@@ -26,10 +26,12 @@ use crate::collision::{self, dist_xz, ray_capsule};
 use crate::geom::MeshBuf;
 use crate::input::PlayerInput;
 use crate::level::{
-    CameraPath, ColliderTag, Level, MarkerKind, CASH_PILES, CASH_REQUIRED, PLAYER_SPAWN,
+    CameraPath, ColliderTag, Level, Marker, MarkerKind, CASH_PILES, CASH_REQUIRED, PLAYER_SPAWN,
     PLAYER_SPAWN_YAW, SUV_SPAWN, SUV_SPAWN_YAW, TELLER_POS, TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS,
     VAULT_DOOR_Z,
 };
+use crate::navigator::Navigator;
+use crate::wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent};
 use crate::vehicles::{Car, PursuitCar, Train};
 use crate::weapons::{
     hitscan, spread_dir, Inventory, Rng, SwitchResult, Weapon, WeaponEvent, WeaponKind,
@@ -376,7 +378,11 @@ pub struct Mission {
     pub stage_log: Vec<Stage>,
 
     /// Wanted level escalated by scripted beats (0..=5).
-    pub wanted: u32,
+    ///
+    /// The [`Wanted`] module is the authority: a scripted beat only *forces*
+    /// a level, and the HUD, the checkpoint and the police response all read
+    /// what it decided. See [`Self::wanted_display`] for the star fill.
+    pub wanted: Wanted,
     /// How the last OWSC beat ended, if one ended since the mission started.
     ///
     /// The manager drops a finished fiber together with a faulted VM's error,
@@ -385,6 +391,22 @@ pub struct Mission {
     pub last_beat_end: Option<BeatEnd>,
     /// OWSC beat currently driving mission state, if any.
     script_beat: Option<ScriptBeat>,
+    /// Shared navigation bake for every agent in the mission.
+    ///
+    /// Actors receive it through their `update_with_nav` entry point; the
+    /// mission re-syncs it after it edits a collider (opening the vault), and
+    /// a door tag flip is an incremental update rather than a re-bake.
+    navigator: Navigator,
+    /// Police units the wanted response spawned, in spawn order.
+    ///
+    /// Each unit remembers the wave slot that owns it, the staging marker it
+    /// occupies and its index in [`Self::police_cars`] (cruisers) or
+    /// [`Self::cops`] (foot cops), so a wave despawn removes exactly its own
+    /// units and index shifts are repaired deterministically.
+    response: Vec<ResponseUnit>,
+    /// Scratch buffer for one frame's wanted events (reused, like the AI
+    /// buffers below).
+    wanted_events: Vec<WantedEvent>,
     /// Landed-shot feedback waiting for the HUD, in shot order. Drained every
     /// frame by [`Self::drain_hit_feedback`]; the weapon event queue bounds how
     /// fast it can grow.
@@ -421,6 +443,23 @@ pub struct Mission {
     rng: Rng,
 }
 
+/// One police unit spawned by the wanted response.
+///
+/// The wanted module owns *what* a wave asks for ([`SpawnSlot`]); this record
+/// is the mission's half of the contract: which staging marker the unit
+/// occupies and where it lives in the actor vectors, so the wave's despawn can
+/// remove exactly its own units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResponseUnit {
+    /// Wave slot that requested the unit.
+    slot: SpawnSlot,
+    /// Marker index within the cruiser (`police_car_N`) or foot (`cop_N`) list.
+    marker: usize,
+    /// Index into [`Mission::police_cars`] (cruisers) or [`Mission::cops`]
+    /// (foot cops).
+    entity: usize,
+}
+
 impl Mission {
     pub fn new(level: &Level) -> Self {
         Self::with_suv_handling(level, None)
@@ -448,6 +487,9 @@ impl Mission {
         brad.follow_target = crate::level::BRAD_SPAWN;
 
         let car = Self::build_suv(SUV_SPAWN, SUV_SPAWN_YAW, suv_handling.as_ref());
+        // Baked once: every agent shares one navigation grid, and a later door
+        // or collider change is applied by `Navigator::sync` instead.
+        let navigator = Navigator::from_level(level);
 
         let mut m = Self {
             stage: Stage::ColdOpen,
@@ -493,9 +535,12 @@ impl Mission {
             fade: 1.0,
             crash_done: false,
             stage_log: Vec::new(),
-            wanted: 0,
+            wanted: Wanted::new(),
             last_beat_end: None,
             script_beat: None,
+            navigator,
+            response: Vec::new(),
+            wanted_events: Vec::new(),
             hit_feedback: Vec::new(),
             getaway_path: level.getaway_path.clone(),
             camera_paths: level.camera_paths.clone(),
@@ -720,7 +765,7 @@ impl Mission {
             in_vehicle: self.in_vehicle,
             car_pos: self.car.pos(),
             car_yaw: self.car.yaw,
-            wanted: self.wanted,
+            wanted: self.wanted.level(),
             shots_fired,
             shots_hit,
             reloads,
@@ -817,6 +862,9 @@ impl Mission {
         self.pursuits.clear();
         self.police_cars.clear();
         self.cops.clear();
+        // The response units index into `police_cars`/`cops`: they must go
+        // with them or a later despawn would remove somebody else's cop.
+        self.response.clear();
         self.pickups.clear();
         self.hostages = actors::spawn_hostages();
         self.trevor.fighting = false;
@@ -830,7 +878,10 @@ impl Mission {
         self.time_scale = 1.0;
         self.crash_done = false;
         self.aim_hold = 0.0;
-        self.wanted = cp.wanted;
+        // A fresh authority: a forced level re-seeds the star ladder, and no
+        // wave from the failed attempt survives into the restored run.
+        self.wanted = Wanted::new();
+        self.wanted.force_level(cp.wanted);
         self.script_beat = None;
         self.failed_reason.clear();
         self.fade = 1.0;
@@ -840,6 +891,9 @@ impl Mission {
 
         if cp.vault_open {
             open_vault(level);
+            // The vault door changed a collider tag: the shared bake must see
+            // it before the rebuilt police line plans its first path.
+            self.navigator.sync(level);
         }
         self.vault_open = cp.vault_open;
         // The checkpoint does not carry the C4: a BlowVault checkpoint is only
@@ -850,9 +904,12 @@ impl Mission {
         self.c4_pos = if self.c4_planted { C4_POS } else { Vec3::ZERO };
 
         // A street checkpoint must rebuild the police line, otherwise retrying
-        // after death leaves the shootout with nothing to fight.
-        if cp.stage == Stage::StreetShootout {
-            self.spawn_police(level);
+        // after death leaves the shootout with nothing to fight. The restored
+        // level is materialised into the first response wave (a zero step: no
+        // time passes, but the wave the forced level owes is spawned). Later
+        // stages rebuild no line: the getaway is a pursuit, not a shootout.
+        if matches!(cp.stage, Stage::PoliceArrival | Stage::StreetShootout) {
+            self.tick_wanted(0.0, level);
         }
 
         // Exactly one level re-upload per restart, whether or not the vault
@@ -888,7 +945,7 @@ impl Mission {
         self.interact_prompt = None;
         // The fail screen shows no wanted stars; a checkpoint restart restores
         // the level captured with the checkpoint.
-        self.wanted = 0;
+        self.wanted.force_level(0);
         self.objective = "MISSION FAILED".into();
         self.stage_log.push(Stage::Failed);
         println!("[MISSION] stage -> Failed ({})", reason);
@@ -967,6 +1024,12 @@ impl Mission {
             Stage::Getaway => self.update_getaway(dt, input, level, camera, events),
             Stage::TrainCrossing => self.update_train_crossing(dt, input, level, camera, events),
             Stage::Passed | Stage::Failed => {}
+        }
+        // The wanted authority simulates only where the heist's police response
+        // is live: in the police stages it ages waves and decides the level, in
+        // the getaway the scripted pursuit owns the street instead.
+        if self.wanted_response_active() {
+            self.tick_wanted(scaled, level);
         }
         // A stage transition may have ended the cinematic that owned the
         // camera: release it before the rest of the frame reads the view.
@@ -1054,8 +1117,10 @@ impl Mission {
             // The first escalation appears at once (there is no lower star to
             // fill from); later ones ramp from the previous level so the HUD
             // shows the fractional phase instead of a pop.
-            beat.wanted_ramp = if self.wanted == 0 { 1.0 } else { 0.0 };
-            self.wanted = level;
+            beat.wanted_ramp = if self.wanted.level() == 0 { 1.0 } else { 0.0 };
+            // The script only *forces* the level; the wanted module keeps
+            // owning the star ladder, the decay and the response waves.
+            self.wanted.force_level(level);
             events.push(MissionEvent::Shake(0.04 * level as f32));
         }
         if let Some((text, seconds)) = subtitle {
@@ -1076,21 +1141,26 @@ impl Mission {
                 Some(fault) => std::slice::from_ref(fault),
                 None => &[],
             };
-            let end = BeatEnd::classify(self.wanted, fault);
+            let end = BeatEnd::classify(self.wanted.level(), fault);
             match &end {
                 BeatEnd::Completed => {
-                    println!("[MISSION] script beat ended (wanted {})", self.wanted);
+                    println!(
+                        "[MISSION] script beat ended (wanted {})",
+                        self.wanted.level()
+                    );
                 }
                 BeatEnd::Truncated => eprintln!(
                     "[MISSION] script beat ended before its final escalation \
                      (wanted {}, expected {}): the VM was truncated or returned \
                      early without reporting a fault",
-                    self.wanted, POLICE_BEAT_FINAL_WANTED
+                    self.wanted.level(),
+                    POLICE_BEAT_FINAL_WANTED
                 ),
                 BeatEnd::Faulted { fiber, error } => eprintln!(
                     "[MISSION] script beat ended on a VM fault in fiber '{fiber}': \
                      {error} (wanted {}, expected {})",
-                    self.wanted, POLICE_BEAT_FINAL_WANTED
+                    self.wanted.level(),
+                    POLICE_BEAT_FINAL_WANTED
                 ),
             }
             self.last_beat_end = Some(end);
@@ -1248,6 +1318,10 @@ impl Mission {
         let fired = input.shoot && self.inventory.current().can_fire();
         if clear && (input.enter_exit || fired) {
             open_vault(level);
+            // The door became walkable: bring the shared navigation bake up to
+            // date before a cop plans its next path. A door tag flip is the
+            // navigator's incremental case, not a re-bake.
+            self.navigator.sync(level);
             events.push(MissionEvent::LevelDirty);
             self.vault_open = true;
             self.set_stage(Stage::CollectCash);
@@ -1303,7 +1377,7 @@ impl Mission {
         }
         if self.stage_time < dt * 1.5 {
             events.push(MissionEvent::Loop(Sound::Siren));
-            self.spawn_police(level);
+            self.reconcile_police_response(level);
         }
         if self.stage_time > 5.0 {
             self.set_stage(Stage::StreetShootout);
@@ -1680,8 +1754,14 @@ impl Mission {
         let feet = self.player.position();
         let mut shots = std::mem::take(&mut self.cop_shots);
         shots.clear();
+        // One bake is shared by the whole line: a cop plans around the bank
+        // wall (and through the vault once it is open) instead of steering
+        // straight at the player. Without a navigator the cop falls back to
+        // the same straight-line update, so the seam is behaviour-preserving
+        // for an empty level.
+        let nav = &mut self.navigator;
         for c in &mut self.cops {
-            if let Some(s) = c.update(dt, level, feet, &mut self.rng) {
+            if let Some(s) = c.update_with_nav(dt, level, feet, &mut self.rng, nav) {
                 shots.push(s);
             }
         }
@@ -2019,25 +2099,177 @@ impl Mission {
         }
     }
 
-    // -- Spawning ----------------------------------------------------------
+    // -- Wanted response and spawning ---------------------------------------
 
-    fn spawn_police(&mut self, level: &Level) {
-        for (i, m) in level
-            .markers_of(MarkerKind::CopSpawn)
-            .filter(|m| m.name.starts_with("police_car"))
-            .enumerate()
-        {
-            let mut car = Car::suv(m.pos, m.yaw);
-            car.model = if i % 2 == 0 { "policeold1" } else { "policeold2" };
-            self.police_cars.push(car);
+    /// Whether the wanted authority drives the police in this stage.
+    ///
+    /// The heist's response lives in the police stages; the getaway is a
+    /// scripted pursuit (`PursuitCar`), and the wanted level is frozen there
+    /// instead of spawning new waves around the fleeing player.
+    fn wanted_response_active(&self) -> bool {
+        matches!(self.stage, Stage::PoliceArrival | Stage::StreetShootout)
+    }
+
+    /// Advances the wanted authority one frame and applies its wave roster.
+    ///
+    /// The module is the authority for the level; this only mirrors its
+    /// decisions onto the mission's actors. The hidden flag is false: the
+    /// heist's police always hold the player's last known position, while the
+    /// search/evasion timers are for the free-roam adoption.
+    fn tick_wanted(&mut self, dt: f32, level: &Level) {
+        self.wanted.tick(dt, self.player.position(), false);
+        let mut events = std::mem::take(&mut self.wanted_events);
+        events.clear();
+        events.extend(self.wanted.drain_events());
+        for event in events.drain(..) {
+            match event {
+                WantedEvent::WaveSpawned { index, .. } => self.spawn_wave(index, level),
+                WantedEvent::WaveDespawned { index } => self.despawn_wave(index),
+                _ => {}
+            }
         }
-        self.cops = actors::spawn_cops(level);
-        if self.cops.is_empty() {
+        self.wanted_events = events;
+    }
+
+    /// Brings the police line in line with the live wave roster.
+    ///
+    /// Used when the response is (re)built without an event stream: stage
+    /// entry and a checkpoint restart. Every unit comes from a staging marker -
+    /// `police_car_N` for cruisers, `cop_N` for foot cops - and a marker hosts
+    /// at most one unit, so the line never outgrows what the level authored.
+    fn reconcile_police_response(&mut self, level: &Level) {
+        let cop_markers = level
+            .markers_of(MarkerKind::CopSpawn)
+            .filter(|m| !m.name.starts_with("police_car"))
+            .count();
+        self.cops_required = 6.min(cop_markers as u32);
+        if self.cops_required == 0 && self.wanted.level() > 0 {
             eprintln!(
                 "[MISSION] no cop spawn markers in the level: the shootout will be skipped"
             );
         }
-        self.cops_required = 6.min(self.cops.len() as u32);
+
+        // Waves the authority no longer holds: their units go, newest first.
+        let live: Vec<u32> = self.wanted.waves().iter().map(|wave| wave.index).collect();
+        let mut stale: Vec<u32> = self
+            .response
+            .iter()
+            .map(|unit| unit.slot.wave)
+            .filter(|wave| !live.contains(wave))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        for wave in stale.into_iter().rev() {
+            self.despawn_wave(wave);
+        }
+
+        // Pending slots in the module's deterministic order.
+        let pending: Vec<SpawnSlot> = self.wanted.pending_spawns().collect();
+        for slot in pending {
+            self.spawn_slot(slot, level);
+        }
+    }
+
+    /// Spawns the units of one active wave, cruisers before foot cops and each
+    /// by slot (the order [`Wanted::pending_spawns`] documents).
+    fn spawn_wave(&mut self, index: u32, level: &Level) {
+        let Some(wave) = self.wanted.wave(index) else {
+            return;
+        };
+        let slots: Vec<SpawnSlot> = wave.slots().to_vec();
+        for slot in slots {
+            self.spawn_slot(slot, level);
+        }
+    }
+
+    /// Spawns one wave slot on the first free staging marker of its kind.
+    ///
+    /// Idempotent for a slot that is already live, and a no-op once every
+    /// marker is taken (the level's police staging is the cap on the line).
+    fn spawn_slot(&mut self, slot: SpawnSlot, level: &Level) {
+        if self.response.iter().any(|unit| unit.slot == slot) {
+            return;
+        }
+        let markers: Vec<&Marker> = level
+            .markers_of(MarkerKind::CopSpawn)
+            .filter(|m| m.name.starts_with("police_car") == (slot.kind == UnitKind::Cruiser))
+            .collect();
+        let used: Vec<usize> = self
+            .response
+            .iter()
+            .filter(|unit| unit.slot.kind == slot.kind)
+            .map(|unit| unit.marker)
+            .collect();
+        let Some(marker) = (0..markers.len()).find(|index| !used.contains(index)) else {
+            return;
+        };
+        let m = markers[marker];
+        match slot.kind {
+            UnitKind::Cruiser => {
+                let mut car = Car::suv(m.pos, m.yaw);
+                car.model = if slot.slot.is_multiple_of(2) {
+                    "policeold1"
+                } else {
+                    "policeold2"
+                };
+                let entity = self.police_cars.len();
+                self.police_cars.push(car);
+                self.response.push(ResponseUnit {
+                    slot,
+                    marker,
+                    entity,
+                });
+            }
+            UnitKind::FootCop => {
+                if let Some(cop) = spawn_foot_cop(level, m, slot.slot as usize) {
+                    let entity = self.cops.len();
+                    self.cops.push(cop);
+                    self.response.push(ResponseUnit {
+                        slot,
+                        marker,
+                        entity,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Removes exactly the units one wave spawned and repairs the indices of
+    /// the units that survive.
+    fn despawn_wave(&mut self, index: u32) {
+        let mut removed: Vec<(UnitKind, usize)> = self
+            .response
+            .iter()
+            .filter(|unit| unit.slot.wave == index)
+            .map(|unit| (unit.slot.kind, unit.entity))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        // Descending index order keeps every earlier removal index valid.
+        removed.sort_unstable_by_key(|unit| std::cmp::Reverse(unit.1));
+        for (kind, entity) in &removed {
+            match kind {
+                UnitKind::Cruiser => {
+                    if *entity < self.police_cars.len() {
+                        self.police_cars.remove(*entity);
+                    }
+                }
+                UnitKind::FootCop => {
+                    if *entity < self.cops.len() {
+                        self.cops.remove(*entity);
+                    }
+                }
+            }
+        }
+        self.response.retain(|unit| unit.slot.wave != index);
+        for unit in &mut self.response {
+            let shift = removed
+                .iter()
+                .filter(|(kind, entity)| *kind == unit.slot.kind && *entity < unit.entity)
+                .count();
+            unit.entity = unit.entity.saturating_sub(shift);
+        }
     }
 
     fn spawn_pursuit(&mut self) {
@@ -2137,12 +2369,12 @@ impl Mission {
     /// Wanted level for the HUD, including the fractional phase of the running
     /// scripted beat.
     ///
-    /// [`Self::wanted`] stays the authoritative integer level; while a beat is
+    /// [`Wanted::level`] is the authoritative integer level; while a beat is
     /// escalating, this returns the previous level plus the beat's star fill so
     /// the HUD row fills instead of popping. With no beat (or once the ramp
-    /// settled) it is exactly `wanted as f32`.
+    /// settled) it is exactly `wanted.level() as f32`.
     pub fn wanted_display(&self) -> f32 {
-        let level = self.wanted as f32;
+        let level = self.wanted.level() as f32;
         match &self.script_beat {
             Some(beat) if level > 0.0 => {
                 let ramp = if beat.wanted_ramp.is_finite() {
@@ -2165,6 +2397,17 @@ impl Mission {
 
     pub fn cops_remaining(&self) -> u32 {
         self.cops.iter().filter(|c| c.actor.is_alive()).count() as u32
+    }
+
+    /// The shared navigation bake every agent plans on.
+    pub fn navigator(&self) -> &Navigator {
+        &self.navigator
+    }
+
+    /// Mutable navigation access for a caller that steers an agent or has just
+    /// edited the level (call [`Navigator::sync`] after the edit).
+    pub fn navigator_mut(&mut self) -> &mut Navigator {
+        &mut self.navigator
     }
 
     /// True while the level should render the bank interior lighting.
@@ -2286,7 +2529,7 @@ struct ScriptBeat {
     /// line when the beat started - derived from the line, not a fixed delay.
     arm_after: f32,
     /// Fill (0..=1) of the star the last escalation added. The wanted level
-    /// itself stays an integer ([`Mission::wanted`]); this phase is folded into
+    /// itself stays an integer ([`Wanted::level`]); this phase is folded into
     /// [`Mission::wanted_display`] so the HUD shows a fractional star while
     /// the beat moves toward the next level.
     wanted_ramp: f32,
@@ -2409,6 +2652,34 @@ fn open_vault(level: &mut Level) {
         .retain(|b| b.name != "vault_door" && !b.name.starts_with("vault_door_"));
 }
 
+/// Places one foot cop on a `cop_N` staging marker.
+///
+/// Mirrors `actors::spawn_cops` (finite guard, collision resolve, terrain
+/// grounding, second resolve) for a single marker instead of the whole line.
+/// The response already knows where the player is, so the cop starts alerted.
+/// A hostile marker or an unresolved placement returns `None`: no inert cop is
+/// ever spawned.
+fn spawn_foot_cop(level: &Level, marker: &Marker, index: usize) -> Option<Cop> {
+    let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !finite(marker.pos) {
+        return None;
+    }
+    let yaw = actors::angle_to(marker.pos, Vec3::ZERO);
+    let mut cop = Cop::new(marker.pos + Vec3::new(0.0, 0.02, 0.0), yaw, marker.pos);
+    // Slight per-cop jitter so the line is not perfectly regular (same shape
+    // as `spawn_cops`, indexed by the response slot).
+    cop.actor.feet.x += ((index as f32) * 1.7).sin() * 0.35;
+    cop.actor.feet.z += ((index as f32) * 2.3).cos() * 0.35;
+    cop.actor.feet = collision::resolve_spawn(level, cop.actor.feet);
+    let feet = cop.actor.feet;
+    if let Some(ground) = level.terrain_height(feet.x, feet.z).filter(|h| h.is_finite()) {
+        cop.actor.feet.y = ground;
+        cop.actor.feet = collision::resolve_spawn(level, cop.actor.feet);
+    }
+    cop.actor.alerted = true;
+    finite(cop.actor.feet).then_some(cop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2529,7 +2800,7 @@ mod tests {
         for _ in 0..120 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 0);
+        assert_eq!(mission.wanted.level(), 0);
         assert!(mission.script_beat.is_none());
         assert!(events.is_empty());
 
@@ -2541,7 +2812,7 @@ mod tests {
         for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
         assert!(mission.subtitle.contains("MICHAEL"));
         assert!(mission.script_beat.is_none());
         let shakes = events
@@ -2556,7 +2827,7 @@ mod tests {
         for _ in 0..30 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
         assert_eq!(mission.subtitle_time, 0.25);
         assert_eq!(events.len(), events_before);
     }
@@ -2570,11 +2841,11 @@ mod tests {
 
         mission.enter_stage(Stage::PoliceArrival);
         let mut ticks = 0;
-        while mission.wanted < 4 && ticks < 600 {
+        while mission.wanted.level() < 4 && ticks < 600 {
             mission.tick_script(DT, &mut events);
             ticks += 1;
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
         assert!(mission.script_beat.is_some());
 
         // The fourth star starts filling from the third while the public level
@@ -2586,7 +2857,7 @@ mod tests {
         }
         let mid = mission.wanted_display();
         assert!((mid - 3.5).abs() < 0.05, "half filled: {mid}");
-        assert_eq!(mission.wanted, 4, "the public API stays integral");
+        assert_eq!(mission.wanted.level(), 4, "the public API stays integral");
 
         // Once the phase is over the display is exactly the integer level.
         for _ in 0..40 {
@@ -2603,11 +2874,11 @@ mod tests {
 
         let mut events = Vec::new();
         let mut ticks = 0;
-        while mission.wanted == 0 && ticks < 600 {
+        while mission.wanted.level() == 0 && ticks < 600 {
             mission.tick_script(DT, &mut events);
             ticks += 1;
         }
-        assert_eq!(mission.wanted, 3, "the beat must escalate before failing");
+        assert_eq!(mission.wanted.level(), 3, "the beat must escalate before failing");
         assert!(mission.script_beat.is_some());
 
         // Real failure path: a dead player detected by check_death.
@@ -2615,14 +2886,14 @@ mod tests {
         mission.check_death(&mut events);
         assert_eq!(mission.stage, Stage::Failed);
         assert!(mission.script_beat.is_none());
-        assert_eq!(mission.wanted, 0);
+        assert_eq!(mission.wanted.level(), 0);
 
         // Further ticks cannot bring the beat or the wanted level back.
         for _ in 0..60 {
             mission.tick_script(DT, &mut events);
         }
         assert!(mission.script_beat.is_none());
-        assert_eq!(mission.wanted, 0);
+        assert_eq!(mission.wanted.level(), 0);
     }
 
     #[test]
@@ -2636,21 +2907,21 @@ mod tests {
         for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
 
         // Entering the shootout saves a checkpoint that carries the level.
         mission.enter_stage(Stage::StreetShootout);
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
 
         // Dying must not silently drop the restored mission back to zero stars.
         mission.player.alive = false;
         mission.check_death(&mut events);
         assert_eq!(mission.stage, Stage::Failed);
-        assert_eq!(mission.wanted, 0);
+        assert_eq!(mission.wanted.level(), 0);
 
         let _ = mission.restart_from_checkpoint(&mut level);
         assert_eq!(mission.stage, Stage::StreetShootout);
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
         assert!(
             mission.script_beat.is_none(),
             "a post-beat checkpoint must not respawn the beat"
@@ -2672,7 +2943,7 @@ mod tests {
         for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
 
         let _ = mission.restart_from_checkpoint(&mut level);
         assert_eq!(mission.stage, Stage::PoliceArrival);
@@ -2681,9 +2952,110 @@ mod tests {
         for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
     }
 
+    #[test]
+    fn wanted_level_round_trips_a_checkpoint() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.wanted.force_level(4);
+        mission.save_checkpoint(Stage::Getaway);
+        assert_eq!(mission.checkpoint.as_ref().expect("checkpoint").wanted, 4);
+
+        // Dying drops the stars; the checkpoint is the only surviving record.
+        mission.wanted.force_level(0);
+        assert_eq!(mission.wanted.level(), 0);
+
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(
+            mission.wanted.level(),
+            4,
+            "the restored authority must re-seed the checkpoint's level"
+        );
+        assert!(
+            mission.wanted.heat() > 0.0,
+            "a restored level must sit in its star band, not at zero heat"
+        );
+    }
+
+    #[test]
+    fn blowing_the_vault_updates_the_navigator_bake() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let lobby = Vec3::new(0.0, 0.0, 10.0);
+        let vault = Vec3::new(0.0, 0.0, 40.0);
+        assert!(
+            mission.navigator.find_path(lobby, vault).is_none(),
+            "the vault must be shut to navigation before the detonation"
+        );
+        let generation = mission.navigator.generation();
+
+        mission.stage = Stage::BlowVault;
+        mission.player = Player::new(Vec3::new(0.0, 0.0, VAULT_DOOR_Z - 8.0), 0.0);
+        let mut camera = test_camera();
+        let mut events = Vec::new();
+        let detonate = PlayerInput {
+            enter_exit: true,
+            ..PlayerInput::default()
+        };
+        mission.update(DT, &detonate, &mut level, &mut camera, &mut events);
+
+        assert!(mission.vault_open, "the C4 did not open the vault");
+        assert!(
+            mission.navigator.generation() > generation,
+            "the bake did not see the opened door"
+        );
+        assert!(
+            mission.navigator.find_path(lobby, vault).is_some(),
+            "the opened vault must be walkable for the agents"
+        );
+    }
+
+    #[test]
+    fn wanted_waves_spawn_and_despawn_a_deterministic_police_line() {
+        let level = Level::procedural();
+
+        // One tick after the forced level spawns the first wave; `extra` more
+        // ticks let the next reinforcement interval pass.
+        fn run(level: &Level, extra: usize) -> Mission {
+            let mut mission = Mission::new(level);
+            mission.reconcile_police_response(level);
+            assert_eq!(mission.cops_required, 6, "the objective stays the authored six");
+            mission.wanted.force_level(3);
+            mission.tick_wanted(DT, level);
+            for _ in 0..extra {
+                mission.tick_wanted(DT, level);
+            }
+            mission
+        }
+
+        let first = run(&level, 0);
+        assert_eq!(first.police_cars.len(), 2, "a level-3 wave fields two cruisers");
+        assert_eq!(first.cops.len(), 4, "a level-3 wave fields four foot cops");
+
+        // A second wave fills the remaining staging markers; the marker pool is
+        // the cap on the line.
+        let interval = (9.0 / DT) as usize + 2;
+        let mut full = run(&level, interval);
+        assert_eq!(full.police_cars.len(), 3, "every police car marker is used");
+        assert_eq!(full.cops.len(), 8, "every cop cover is used");
+
+        // Deterministic: an identical session lands on identical positions.
+        let twin = run(&level, interval);
+        let cars = |m: &Mission| -> Vec<Vec3> { m.police_cars.iter().map(|c| c.pos()).collect() };
+        let feet = |m: &Mission| -> Vec<Vec3> {
+            m.cops.iter().map(|c| c.actor.feet).collect()
+        };
+        assert_eq!(cars(&twin), cars(&full));
+        assert_eq!(feet(&twin), feet(&full));
+
+        // Clearing the level withdraws every wave and its units.
+        full.wanted.force_level(0);
+        full.tick_wanted(DT, &level);
+        assert!(full.police_cars.is_empty(), "cruisers survived the clear");
+        assert!(full.cops.is_empty(), "foot cops survived the clear");
+    }
     #[test]
     fn the_beat_does_not_cut_off_the_stage_opening_line() {
         let level = Level::procedural();
@@ -2702,7 +3074,7 @@ mod tests {
         for _ in 0..150 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 0, "the beat armed before the line ended");
+        assert_eq!(mission.wanted.level(), 0, "the beat armed before the line ended");
         assert!(
             mission.subtitle.starts_with("BRAD"),
             "opening line was cut: {:?}",
@@ -2713,7 +3085,7 @@ mod tests {
         for _ in 0..150 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
     }
 
     #[test]
@@ -2769,7 +3141,7 @@ mod tests {
             }),
             "a faulted fiber must be named, not just classified as truncated"
         );
-        assert_eq!(mission.wanted, 0);
+        assert_eq!(mission.wanted.level(), 0);
 
         // Control: the real police beat ends cleanly and is still Completed.
         mission.enter_stage(Stage::PoliceArrival);
@@ -2777,7 +3149,7 @@ mod tests {
         for _ in 0..300 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, 4);
+        assert_eq!(mission.wanted.level(), 4);
         assert_eq!(mission.last_beat_end, Some(BeatEnd::Completed));
     }
 
@@ -3787,7 +4159,7 @@ mod tests {
     fn empty_police_line_degrades_gracefully() {
         let mut level = test_level(Vec::new());
         let mut mission = shooting_mission(&level);
-        mission.spawn_police(&level);
+        mission.reconcile_police_response(&level);
         assert!(mission.cops.is_empty());
         assert_eq!(mission.cops_required, 0);
 
@@ -3806,11 +4178,11 @@ mod tests {
 
         mission.enter_stage(Stage::PoliceArrival);
         let mut ticks = 0;
-        while mission.wanted == 0 && ticks < 600 {
+        while mission.wanted.level() == 0 && ticks < 600 {
             mission.tick_script(DT, &mut events);
             ticks += 1;
         }
-        assert_eq!(mission.wanted, 3);
+        assert_eq!(mission.wanted.level(), 3);
         assert!(mission.script_beat.is_some());
 
         mission.enter_stage(Stage::StreetShootout);
@@ -3820,13 +4192,13 @@ mod tests {
         );
         let cp = mission.checkpoint.clone().expect("checkpoint");
         assert_eq!(cp.stage, Stage::StreetShootout);
-        assert_eq!(cp.wanted, mission.wanted);
+        assert_eq!(cp.wanted, mission.wanted.level());
 
         // The beat is gone, so it cannot escalate past the checkpoint.
         for _ in 0..180 {
             mission.tick_script(DT, &mut events);
         }
-        assert_eq!(mission.wanted, cp.wanted);
+        assert_eq!(mission.wanted.level(), cp.wanted);
     }
 
     #[test]

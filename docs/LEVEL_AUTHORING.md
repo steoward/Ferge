@@ -246,10 +246,11 @@ cargo test -p ferge-prologue level_data -j 2
 
 ## 9. Known gaps (routed, not owned here)
 
-- `load_v2` does **not** read the revision-1 top-level `camera_paths` or
-  `vehicle_paths`. Converting the shipped street to revision 2 would silently
-  drop the mission camera rails and the getaway path; the loader owner must
-  carry those fields into `load_v2` before `level.json` becomes a district.
+- ~~`load_v2` does not read the revision-1 top-level `camera_paths` or
+  `vehicle_paths`.~~ Fixed: both are carried through shared helpers and the
+  shipped street's full round trip is pinned
+  (`a_shipped_street_manifest_survives_a_v2_round_trip`, `366371c`). Converting
+  the shipped `level.json` itself to revision 2 is still a separate decision.
 - Nothing consumes `Portal` at runtime yet (interiors and doors are a later
   package), so the district portals are metadata plus the walking path.
 - The district's own render batching/LOD is `prologue/src/render.rs`'s

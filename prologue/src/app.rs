@@ -18,6 +18,7 @@ use ow_platform::settings::{
 use ow_platform::xinput::{Gamepad, GamepadButton};
 use ow_platform::{FileSystem, NativeWindow};
 use ow_render::gpu_deferred::GpuDeferred;
+use ow_world::streaming::StreamRequest;
 
 use crate::{
     actors::ActorState,
@@ -40,6 +41,7 @@ use crate::{
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
+    world_stream::WorldStream,
     FIXED_DT,
 };
 
@@ -303,6 +305,10 @@ pub struct App {
     input: InputState,
     /// Optional two-peer driver; `None` when netplay is disabled (default).
     netplay: Option<NetplayDriver>,
+    /// Camera-driven sector streaming for the loaded level.
+    world_stream: WorldStream,
+    /// Stream requests waiting for the renderer/collision adoption.
+    stream_queue: StreamQueue,
 
     frames: u64,
     frame_time_sum: f64,
@@ -378,6 +384,63 @@ impl Toast {
     /// Opacity in `0..=1`, fading out over the last half second.
     fn alpha(&self) -> f32 {
         (self.remaining / 0.5).clamp(0.0, 1.0)
+    }
+}
+
+/// Bounded record of stream requests the app cannot apply itself yet.
+///
+/// The streaming manager decides which sectors must load, unload or change
+/// LOD; mirroring that decision needs the renderer's static-batch upload path
+/// (`render.rs`) and the collision world's collider queries (`collision.rs`).
+/// Both files belong to other packages in this wave, so the app records the
+/// requests here instead of editing them. The queue is the seam: once those
+/// packages expose an apply path, this is the single place that repeats each
+/// request into the renderer and the collision world.
+///
+/// Bounded so a consumer that never drains cannot grow it forever; the oldest
+/// request is dropped first and counted.
+#[derive(Debug, Default)]
+struct StreamQueue {
+    pending: Vec<StreamRequest>,
+    /// Requests recorded since startup.
+    total: u64,
+    /// Requests dropped because the backlog was full.
+    dropped: u64,
+}
+
+impl StreamQueue {
+    /// Maximum backlog kept for the future consumer.
+    const CAPACITY: usize = 256;
+
+    fn push(&mut self, request: StreamRequest) {
+        self.total = self.total.saturating_add(1);
+        if self.pending.len() >= Self::CAPACITY {
+            self.pending.remove(0);
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.pending.push(request);
+    }
+
+    /// Requests recorded but not yet applied, oldest first.
+    fn pending(&self) -> &[StreamRequest] {
+        &self.pending
+    }
+}
+
+/// Advances sector streaming from one camera pose and records its requests.
+///
+/// Free function so a headless test can drive the same path the app loop does
+/// without a window: the app only adds the live camera and player velocity.
+fn drive_world_stream(
+    stream: &mut WorldStream,
+    queue: &mut StreamQueue,
+    camera: &CameraRig,
+    velocity: Vec3,
+    frame: u64,
+) {
+    stream.update_from_camera(camera, velocity, frame);
+    for request in stream.drain_requests() {
+        queue.push(request);
     }
 }
 
@@ -663,6 +726,11 @@ impl App {
             None
         };
 
+        // The stream is a headless mirror of the level: at the shipped budget
+        // the whole Prologue stays resident, so nothing it decides changes
+        // what is drawn until the renderer consumes the requests.
+        let world_stream = WorldStream::for_level(&level);
+
         Ok(Self {
             renderer,
             assets,
@@ -673,6 +741,8 @@ impl App {
             audio,
             input,
             netplay,
+            world_stream,
+            stream_queue: StreamQueue::default(),
             frames: 0,
             frame_time_sum: 0.0,
             smoke,            pending_shot: None,
@@ -917,6 +987,9 @@ impl App {
             );
             self.sim_events = self.apply_events(events);
 
+            // Sector streaming follows the camera the mission just moved.
+            self.drive_world_stream();
+
             let focus = self.camera.pivot;
             self.fx.update(dt, focus);
             self.update_audio();
@@ -928,6 +1001,24 @@ impl App {
         self.tick_toast(dt);
         self.tick_rumble(dt);
         self.pump_netplay();
+    }
+
+    /// Advances sector streaming from the live camera and records the
+    /// requests the app cannot apply yet (see [`StreamQueue`]).
+    fn drive_world_stream(&mut self) {
+        let velocity = if self.mission.in_vehicle {
+            let car = &self.mission.car;
+            Vec3::new(car.yaw.sin(), 0.0, car.yaw.cos()) * car.speed()
+        } else {
+            self.mission.player.actor.vel
+        };
+        drive_world_stream(
+            &mut self.world_stream,
+            &mut self.stream_queue,
+            &self.camera,
+            velocity,
+            self.frames,
+        );
     }
 
     /// One fixed step of the optional netplay driver.
@@ -1402,7 +1493,10 @@ impl App {
             weapon: self.mission.hud_weapon(),
             cops_remaining: self.mission.cops_remaining(),
             // The scripted beat owns the wanted level; end screens show none.
-            wanted: hud::wanted_stars(self.mission.stage.is_playing(), self.mission.wanted),
+            wanted: hud::wanted_stars(
+                self.mission.stage.is_playing(),
+                self.mission.wanted.level(),
+            ),
             speed_kmh: self.mission.car.speed_kmh(),
             in_vehicle,
             fps: if self.frames > 0 {
@@ -1464,7 +1558,13 @@ impl App {
                     self.rumble.kick(a, a * 0.6, 0.18);
                 }
                 MissionEvent::Flash(f) => self.fx.flash = (self.fx.flash + f).min(1.0),
-                MissionEvent::LevelDirty => self.renderer.upload_level(&self.level),
+                MissionEvent::LevelDirty => {
+                    self.renderer.upload_level(&self.level);
+                    // The vault door left the level: the stream's payload
+                    // handles index into the new batch list, so re-register
+                    // instead of keeping stale handles.
+                    self.world_stream.register_level(&self.level);
+                }
             }
         }
         events
@@ -2527,7 +2627,7 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
         reserve: mission.weapon().reserve,
         collected: mission.cash_collected,
         cops_killed: mission.cops_killed,
-        wanted: mission.wanted,
+        wanted: mission.wanted.level(),
         in_vehicle: mission.in_vehicle,
         vault_open: mission.vault_open,
     };
@@ -3556,7 +3656,7 @@ mod tests {
         mission.weapon_mut().shots_fired = 12;
         mission.weapon_mut().shots_hit = 9;
         mission.cops_killed = 3;
-        mission.wanted = 2;
+        mission.wanted.force_level(2);
         mission.vault_open = true;
         mission.in_vehicle = true;
         mission.total_time = 99.5;
@@ -3853,7 +3953,7 @@ mod tests {
         let mut mission = Mission::new(&level);
         mission.weapon_mut().in_magazine = 12;
         mission.weapon_mut().reserve = 34;
-        mission.wanted = 2;
+        mission.wanted.force_level(2);
 
         let mut extras = HudExtras {
             dt: 0.0,
@@ -3902,7 +4002,7 @@ mod tests {
         let level = Level::procedural();
         let mut mission = Mission::new(&level);
         mission.weapon_mut().in_magazine = 7;
-        mission.wanted = 3;
+        mission.wanted.force_level(3);
         let mut extras = HudExtras {
             dt: 0.0,
             ..HudExtras::default()
@@ -3917,7 +4017,7 @@ mod tests {
         // With the pause menu open nothing is fed: no step accumulates and the
         // widgets keep the state they were frozen in.
         extras.dt = 0.0;
-        mission.wanted = 1;
+        mission.wanted.force_level(1);
         mission.weapon_mut().in_magazine = 2;
         feed_hud_extras_for_step(&mut extras, &mission, FIXED_DT, true);
         assert_eq!(extras.dt, 0.0, "a paused frame must not age the widgets");
@@ -4092,11 +4192,11 @@ mod tests {
 
         let mut events = Vec::new();
         let mut ticks = 0;
-        while mission.wanted < 4 && ticks < 600 {
+        while mission.wanted.level() < 4 && ticks < 600 {
             mission.tick_script(FIXED_DT, &mut events);
             ticks += 1;
         }
-        assert_eq!(mission.wanted, 4, "the beat escalated to its final level");
+        assert_eq!(mission.wanted.level(), 4, "the beat escalated to its final level");
 
         let mut extras = HudExtras {
             dt: 0.0,
@@ -4260,5 +4360,94 @@ mod tests {
     fn save_directory_lives_under_the_user_data_dir() {
         let dir = save_directory();
         assert!(dir.ends_with(Path::new("Ferge").join("saves")), "{dir:?}");
+    }
+
+    #[test]
+    fn a_stream_request_is_queued_for_a_far_sector() {
+        // A controlled level: one collider in the near sector and one 400 m
+        // away, so each sector has exactly one payload of the same cost.
+        let mut level = Level::procedural();
+        level.batches.clear();
+        level.colliders.clear();
+        level.bounds_min = Vec3::new(-500.0, -50.0, -500.0);
+        level.bounds_max = Vec3::new(500.0, 50.0, 500.0);
+        let near_pos = Vec3::new(50.0, 1.0, 50.0);
+        let far_pos = Vec3::new(450.0, 1.0, 50.0);
+        level
+            .colliders
+            .push(crate::level::BoxCollider::solid(near_pos, Vec3::splat(1.0)));
+        level
+            .colliders
+            .push(crate::level::BoxCollider::solid(far_pos, Vec3::splat(1.0)));
+
+        let mut stream = WorldStream::for_level(&level);
+        let near = stream.sector_of(near_pos);
+        let far = stream.sector_of(far_pos);
+        assert_ne!(near, far, "the fixture needs two distinct sectors");
+        // Room for one sector: moving unloads the old one instead of keeping
+        // both resident.
+        let cost = stream
+            .chunk(near)
+            .expect("the near sector is registered")
+            .memory_size_bytes;
+        stream.set_memory_budget(cost);
+
+        let mut queue = StreamQueue::default();
+        let mut camera = CameraRig {
+            pos: near_pos,
+            ..CameraRig::default()
+        };
+        drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 1);
+        assert!(
+            queue
+                .pending()
+                .iter()
+                .any(|r| matches!(r, StreamRequest::Load { id, .. } if *id == near)),
+            "the camera sector must be requested: {:?}",
+            queue.pending()
+        );
+        assert!(stream.is_resident(near), "the camera sector must stay resident");
+        assert!(
+            !stream.is_resident(far),
+            "the budget keeps the far sector out of residency"
+        );
+
+        // Move the camera across the level: the far sector is requested and
+        // the near one is given back. The queue is what the renderer and the
+        // collision world will consume once they adopt the stream.
+        let before = queue.pending().len();
+        camera.pos = far_pos;
+        drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 2);
+        let fresh = &queue.pending()[before..];
+        assert!(
+            fresh
+                .iter()
+                .any(|r| matches!(r, StreamRequest::Load { id, .. } if *id == far)),
+            "moving to a far sector must queue its load: {fresh:?}"
+        );
+        assert!(
+            fresh
+                .iter()
+                .any(|r| matches!(r, StreamRequest::Unload { id } if *id == near)),
+            "the sector left behind must be given back: {fresh:?}"
+        );
+        assert_eq!(queue.total, queue.pending().len() as u64 + queue.dropped);
+    }
+
+    #[test]
+    fn the_stream_queue_drops_oldest_requests_when_full() {
+        let mut queue = StreamQueue::default();
+        let sector = |x| ow_world::streaming::SectorId::new(x, 0);
+        for x in 0..StreamQueue::CAPACITY as i32 + 3 {
+            queue.push(StreamRequest::Unload { id: sector(x) });
+        }
+        assert_eq!(queue.pending().len(), StreamQueue::CAPACITY);
+        assert_eq!(queue.dropped, 3);
+        assert_eq!(queue.total, StreamQueue::CAPACITY as u64 + 3);
+        // Oldest first: the first three requests are gone, not the newest.
+        assert_eq!(
+            queue.pending().first(),
+            Some(&StreamRequest::Unload { id: sector(3) })
+        );
     }
 }
