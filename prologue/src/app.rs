@@ -861,9 +861,6 @@ impl App {
                     for event in events {
                         match event {
                             NetplayEvent::Connected => println!("[NETPLAY] peer connected"),
-                            NetplayEvent::Disconnected => {
-                                println!("[NETPLAY] peer disconnected")
-                            }
                             NetplayEvent::Delta { .. } => {}
                         }
                     }

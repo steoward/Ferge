@@ -207,6 +207,10 @@ impl NetplayEntity {
 }
 
 /// Something the session observed while pumping the transport.
+///
+/// A dead link is not an event: [`NetplaySession::poll`] reports it as
+/// [`NetplayError::Transport`] and the caller ends the session. There is
+/// deliberately no `Disconnected` variant, so the error stays the one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetplayEvent {
     /// The first delta arrived: the peer is live.
@@ -218,8 +222,6 @@ pub enum NetplayEvent {
         updated: usize,
         removed: usize,
     },
-    /// The transport reported a terminal condition.
-    Disconnected,
 }
 
 /// Everything that can go wrong in a session.
@@ -520,7 +522,10 @@ impl NetplaySession {
     /// Sends the authoritative state of `entities` at the current tick.
     ///
     /// Only the host may call this; the delta is computed against the state this
-    /// host sent last, so repeated calls with unchanged entities send nothing.
+    /// host sent last, so repeated calls with unchanged entities send nothing,
+    /// even when the tick has advanced. There is no heartbeat: an idle host
+    /// stays silent, a dead peer surfaces only once the reliable channel has
+    /// data in flight, and a caller that needs liveness must time it out itself.
     pub fn snapshot(&mut self, entities: &[NetplayEntity]) -> Result<bool, NetplayError> {
         if !self.mode.is_enabled() {
             return Err(NetplayError::Disabled);
@@ -542,7 +547,11 @@ impl NetplaySession {
             current.insert(entity.id, entity.to_state());
         }
         let delta = current.delta_from(&self.baseline);
-        if delta.is_empty() && delta.tick == self.baseline.tick {
+        if delta.change_count() == 0 {
+            // The tick may have advanced, but the world did not change: an
+            // empty delta carries no state, so it is not queued. The baseline
+            // keeps the tick of the last state actually sent, which is what
+            // `baseline_tick` means.
             return Ok(false);
         }
         let bytes = NetMessage::Delta(delta).encode()?;
@@ -849,6 +858,90 @@ mod tests {
         let mut moved = entity(1, 1.0);
         moved.position.y = 2.0;
         assert!(host.snapshot(&[moved]).unwrap());
+    }
+
+    /// A static world at advancing ticks must not put anything on the wire.
+    ///
+    /// The tick is metadata, not state: an empty delta used to be queued
+    /// whenever the tick advanced, so an idle host sent one datagram per fixed
+    /// step and the peer's remote tick moved for no state. The counts in the
+    /// failure messages are the measurement: before the fix the 32-step loop
+    /// queued 31 datagrams (the first step only seeds the clock) and the peer
+    /// received the same number of empty deltas; after it, zero of each.
+    #[test]
+    fn an_unchanged_world_sends_nothing_even_as_the_tick_advances() {
+        let (mut host, mut join) = NetplaySession::pair(30.0, 8).unwrap();
+        let still = [entity(1, 1.0)];
+        assert!(host.snapshot(&still).unwrap());
+
+        // Deliver the first snapshot so the peer is connected and its clock is on.
+        let mut clock = 0.0;
+        while !join.is_connected() && clock < 3.2 {
+            clock += 0.05;
+            host.poll(clock).unwrap();
+            join.poll(clock).unwrap();
+        }
+        assert!(join.is_connected(), "peer never received the snapshot");
+        let remote_tick = join.remote_tick();
+        let tick_before = host.tick();
+
+        // 32 fixed steps with nothing changing: only the host tick advances.
+        let mut queued = 0usize;
+        let mut received = 0usize;
+        for _ in 0..32 {
+            clock += 0.05;
+            host.advance(clock).unwrap();
+            queued += usize::from(host.snapshot(&still).unwrap());
+            host.poll(clock).unwrap();
+            received += join
+                .poll(clock)
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, NetplayEvent::Delta { .. }))
+                .count();
+        }
+        assert!(
+            host.tick() > tick_before,
+            "the pin is meaningless unless the tick advanced"
+        );
+        assert_eq!(queued, 0, "a static world queued {queued} datagrams in 32 steps");
+        assert_eq!(received, 0, "the peer received {received} empty deltas");
+        assert_eq!(
+            join.remote_tick(),
+            remote_tick,
+            "the remote tick must not move without state"
+        );
+
+        // A real change still goes out and applies after the long silence.
+        let moved = entity(1, 2.0);
+        assert!(host.snapshot(&[moved]).unwrap());
+        let mut events = Vec::new();
+        for _ in 0..64 {
+            clock += 0.05;
+            host.poll(clock).unwrap();
+            events.extend(join.poll(clock).unwrap());
+            if events
+                .iter()
+                .any(|event| matches!(event, NetplayEvent::Delta { .. }))
+            {
+                break;
+            }
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                NetplayEvent::Delta {
+                    added: 0,
+                    updated: 1,
+                    removed: 0,
+                    ..
+                }
+            )),
+            "the change after the silence must arrive as an update: {events:?}"
+        );
+        let mut world = Vec::new();
+        assert_eq!(join.apply_remote(&mut world), 1);
+        assert_eq!(world[0], moved);
     }
 
     #[test]
