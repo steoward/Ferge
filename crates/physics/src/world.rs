@@ -8,6 +8,7 @@ use crate::collider::ColliderShape;
 use crate::gjk::{
     self, BoxSupport, CapsuleSupport, Primitive, SphereSupport, SupportGeometry,
 };
+use crate::joint::Joint;
 
 /// Upper bound on adaptive substeps per `step`, so pathological speeds cannot
 /// stall the frame.
@@ -130,6 +131,8 @@ pub struct PhysicsWorld {
     contact_pairs: Vec<(u32, u32)>,
     /// Contact pairs of the previous step, used to recognise a new contact.
     previous_contact_pairs: Vec<(u32, u32)>,
+    /// Joints in insertion order, solved after contacts in every iteration.
+    pub(crate) joints: Vec<Joint>,
 }
 
 impl PhysicsWorld {
@@ -146,6 +149,7 @@ impl PhysicsWorld {
             candidate_pairs: Vec::new(),
             contact_pairs: Vec::new(),
             previous_contact_pairs: Vec::new(),
+            joints: Vec::new(),
         }
     }
 
@@ -167,6 +171,9 @@ impl PhysicsWorld {
 
     pub fn destroy_body(&mut self, id: u32) {
         self.bodies.remove(id);
+        // A joint to a dead body has nothing left to constrain.
+        self.joints
+            .retain(|joint| joint.body_a != id && joint.body_b != id);
     }
 
     pub fn get_body(&self, id: u32) -> Option<&RigidBody> {
@@ -451,6 +458,11 @@ impl PhysicsWorld {
             if body_a.body_type == BodyType::Static && body_b.body_type == BodyType::Static {
                 continue;
             }
+            // Joint-connected bodies (ragdoll neighbours) overlap by design;
+            // letting them collide would fight the joint holding them.
+            if self.joint_connects(id_a, id_b) {
+                continue;
+            }
 
             if let Some(contact) = collide_bodies(body_a, body_b) {
                 self.collision_events.push(CollisionEvent {
@@ -562,6 +574,30 @@ impl PhysicsWorld {
             }
         }
 
+        // Joints make one island too: a ragdoll must sleep and wake as a whole.
+        for joint in &self.joints {
+            for id in [joint.body_a, joint.body_b] {
+                if self.bodies.get(id).map(|body| body.body_type) == Some(BodyType::Dynamic) {
+                    parent.entry(id).or_insert(id);
+                }
+            }
+        }
+        for joint in &self.joints {
+            let both_dynamic = self
+                .bodies
+                .get(joint.body_a)
+                .map(|body| body.body_type)
+                == Some(BodyType::Dynamic)
+                && self
+                    .bodies
+                    .get(joint.body_b)
+                    .map(|body| body.body_type)
+                    == Some(BodyType::Dynamic);
+            if both_dynamic {
+                union_ids(&mut parent, joint.body_a, joint.body_b);
+            }
+        }
+
         // An island is supported when one of its members touches a non-dynamic
         // body (ground, wall, kinematic platform).
         let mut supported: HashMap<u32, ()> = HashMap::new();
@@ -574,6 +610,24 @@ impl PhysicsWorld {
                 }
                 (Some(other), Some(BodyType::Dynamic)) if other != BodyType::Dynamic => {
                     Some(contact.body_b)
+                }
+                _ => None,
+            };
+            if let Some(id) = dynamic_id {
+                let root = find_root(&mut parent, id);
+                supported.insert(root, ());
+            }
+        }
+        // A joint to a static or kinematic body also holds an island up.
+        for joint in &self.joints {
+            let type_a = self.bodies.get(joint.body_a).map(|body| body.body_type);
+            let type_b = self.bodies.get(joint.body_b).map(|body| body.body_type);
+            let dynamic_id = match (type_a, type_b) {
+                (Some(BodyType::Dynamic), Some(other)) if other != BodyType::Dynamic => {
+                    Some(joint.body_a)
+                }
+                (Some(other), Some(BodyType::Dynamic)) if other != BodyType::Dynamic => {
+                    Some(joint.body_b)
                 }
                 _ => None,
             };
@@ -651,10 +705,16 @@ impl PhysicsWorld {
             for i in 0..self.contacts.len() {
                 self.solve_velocity_contact(i);
             }
+            for i in 0..self.joints.len() {
+                self.solve_velocity_joint(i);
+            }
         }
         for _ in 0..self.config.position_iterations.max(1) {
             for i in 0..self.contacts.len() {
                 self.solve_position_contact(i);
+            }
+            for i in 0..self.joints.len() {
+                self.solve_position_joint(i);
             }
         }
     }
@@ -839,7 +899,7 @@ fn union_ids(parent: &mut HashMap<u32, u32>, a: u32, b: u32) {
 /// bodies are immovable regardless of their raw `inv_mass` field, and a
 /// non-finite or negative field (it is public) is treated as immovable too so
 /// it cannot poison the solver.
-fn effective_inv_mass(body: &RigidBody) -> f32 {
+pub(crate) fn effective_inv_mass(body: &RigidBody) -> f32 {
     if body.body_type == BodyType::Dynamic
         && !body.is_sleeping
         && body.inv_mass.is_finite()
