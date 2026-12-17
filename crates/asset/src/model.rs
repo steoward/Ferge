@@ -367,7 +367,7 @@ pub struct GltfTexture {
 }
 
 /// One draw primitive of a mesh.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct GltfPrimitive {
     /// Attribute name → accessor index. Standard names are POSITION, NORMAL,
     /// TEXCOORD_0, JOINTS_0, WEIGHTS_0, COLOR_0, TANGENT.
@@ -376,6 +376,20 @@ pub struct GltfPrimitive {
     pub material: Option<usize>,
     /// 4 is triangles, the only mode this loader supports.
     pub mode: u32,
+}
+
+/// glTF 2.0 `mesh.primitive` defaults: no attributes, indices or material,
+/// and `mode` 4 (TRIANGLES) - the specification's default. A derived
+/// `Default` would give 0 (POINTS), which draws nothing as triangles.
+impl Default for GltfPrimitive {
+    fn default() -> Self {
+        Self {
+            attributes: Vec::new(),
+            indices: None,
+            material: None,
+            mode: 4,
+        }
+    }
 }
 
 impl GltfPrimitive {
@@ -420,11 +434,24 @@ pub struct GltfMesh {
 }
 
 /// TRS of a node, either decomposed or as a single matrix.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NodeTrs {
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
+}
+
+/// glTF 2.0 `node` defaults: translation `[0, 0, 0]`, rotation `[0, 0, 0, 1]`
+/// (the identity quaternion, `x y z w`) and scale `[1, 1, 1]`. A derived
+/// `Default` would give a zero quaternion and a collapsing zero scale.
+impl Default for NodeTrs {
+    fn default() -> Self {
+        Self {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
 }
 
 /// A node in the scene graph.
@@ -659,6 +686,28 @@ mod tests {
         );
         // A hostile stride overflows instead of wrapping.
         assert_eq!(a.checked_span(Some(usize::MAX)), None);
+    }
+
+    /// glTF's node defaults are the identity transform: rotation
+    /// `[0, 0, 0, 1]` and scale `[1, 1, 1]`. A derived `Default` gave a zero
+    /// quaternion and a collapsing zero scale.
+    #[test]
+    fn node_trs_default_is_the_gltf_identity() {
+        let trs = NodeTrs::default();
+        assert_eq!(trs.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(trs.rotation, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(trs.scale, [1.0, 1.0, 1.0]);
+    }
+
+    /// glTF's primitive default mode is 4 (TRIANGLES). A derived `Default`
+    /// gave 0 (POINTS), which contributes no triangles at all.
+    #[test]
+    fn primitive_default_mode_is_triangles() {
+        let primitive = GltfPrimitive::default();
+        assert_eq!(primitive.mode, 4);
+        assert!(primitive.attributes.is_empty());
+        assert_eq!(primitive.indices, None);
+        assert_eq!(primitive.material, None);
     }
 
     /// A quad sharing its four corners between two triangles.
