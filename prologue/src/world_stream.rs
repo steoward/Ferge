@@ -40,7 +40,8 @@
 //! - A zero memory budget keeps nothing resident, the camera sector included.
 //! - Re-registering a sector releases its previous charge before the new
 //!   definition is inserted, so duplicate registration neither leaks nor
-//!   double-counts budget bytes.
+//!   double-counts budget bytes. A level reload unregisters every owned sector
+//!   first, so definitions from an older level never accumulate.
 //! - A `sector_size` that is zero, negative or non-finite falls back to
 //!   [`DEFAULT_SECTOR_SIZE`]; a payload whose XZ span would cover more than
 //!   [`MAX_SECTORS_PER_PAYLOAD`] sectors degrades to the single sector holding
@@ -100,11 +101,12 @@ const PAYLOAD_OVERHEAD_BYTES: usize = 8;
 /// this module when it builds a frame or a collision query.
 pub struct WorldStream {
     manager: StreamingManager,
-    /// Sectors registered by the latest [`WorldStream::register_level`].
+    /// Sectors owned by the latest [`WorldStream::register_level`].
     ///
-    /// `StreamingManager` keeps every chunk it ever saw (it has no removal
-    /// API), so this set is the authority on which chunks belong to the
-    /// current level when answering resident queries.
+    /// A reload unregisters every sector in this set before the new plan is
+    /// inserted, so it is exactly the set of definitions the stream owns (and
+    /// the authority on which chunks belong to the current level when
+    /// answering resident queries).
     registered_sectors: BTreeSet<SectorId>,
 }
 
@@ -158,23 +160,19 @@ impl WorldStream {
     /// Replaces the registered level content.
     ///
     /// Every static batch and collider is binned into the sectors its XZ
-    /// bounds overlap. Registering the same level again follows the streaming
-    /// crate's re-register policy: each sector's previous residency is
-    /// released before the new definition is stored, so the budget cannot leak
-    /// or double-count. If the new level has *fewer* sectors than the old one,
-    /// the manager is rebuilt, because the crate has no API to forget a chunk
-    /// and stale chunks would otherwise keep loading.
+    /// bounds overlap. The reload is a removal followed by a registration:
+    /// every sector this stream owns is unregistered first, which releases a
+    /// resident chunk's charge exactly once (emitting its
+    /// [`StreamRequest::Unload`]) and cancels a queued load, and only then are
+    /// the new definitions inserted. The manager therefore never holds a
+    /// definition from an older level, no matter how many reloads a long
+    /// session sees, and the resident set and budget accounting after a reload
+    /// are exactly those of a freshly built stream.
     pub fn register_level(&mut self, level: &Level) {
         let planned = plan_level(level, self.sector_size());
-        if self
-            .registered_sectors
-            .iter()
-            .any(|id| !planned.contains_key(id))
-        {
-            let config = self.manager.config.clone();
-            let mut budget = self.manager.budget.clone();
-            budget.current_memory_bytes = 0;
-            self.manager = StreamingManager::new(config, budget);
+        for id in std::mem::take(&mut self.registered_sectors) {
+            let removed = self.manager.unregister_chunk(id);
+            debug_assert!(removed.is_some(), "owned sector {id:?} must be registered");
         }
         let sectors: BTreeSet<SectorId> = planned.keys().copied().collect();
         for chunk in planned.into_values() {
@@ -207,6 +205,16 @@ impl WorldStream {
     /// Residency, budget and lifetime counters.
     pub fn stats(&self) -> StreamingStats {
         self.manager.stats()
+    }
+
+    /// Number of chunk definitions currently registered with the streaming
+    /// manager.
+    ///
+    /// This is the manager's own `total_chunks`; after
+    /// [`Self::register_level`] it equals the number of sectors in the latest
+    /// level plan, and repeated level reloads must not grow it.
+    pub fn registered_chunk_count(&self) -> usize {
+        self.manager.total_chunks()
     }
 
     /// The underlying manager, for LOD selection helpers and diagnostics.
@@ -793,6 +801,117 @@ mod tests {
         assert_eq!(stream.stats().resident_bytes, charged_once);
         assert_eq!(stream.resident_batch_ids(), vec![0]);
         assert_eq!(stream.resident_collider_ids(), vec![0]);
+    }
+
+    /// A reload must release the old level's resident sectors through the
+    /// manager's request queue instead of silently dropping them: the
+    /// renderer/physics mirror only frees a payload when it sees the unload.
+    #[test]
+    fn reloading_releases_resident_sectors_and_never_loads_removed_ones() {
+        let old = test_level(vec![collider_at(50.0, 50.0)], Vec::new());
+        let new = test_level(vec![collider_at(450.0, 50.0)], Vec::new());
+        let mut stream = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+        let removed = SectorId::new(0, 0);
+        stream.register_level(&old);
+        stream.update(Vec3::new(50.0, 1.0, 50.0), Vec3::ZERO, 1);
+        assert!(stream.is_resident(removed));
+        stream.drain_requests();
+
+        stream.register_level(&new);
+        assert_eq!(
+            stream.drain_requests(),
+            vec![StreamRequest::Unload { id: removed }],
+            "the mirror must be told to release the old sector exactly once"
+        );
+        assert!(!stream.is_resident(removed));
+        assert!(stream.chunk(removed).is_none(), "definition is dropped");
+        assert_eq!(stream.stats().resident_chunks, 0);
+        assert_eq!(stream.manager().budget.current_memory_bytes, 0);
+
+        // A removed sector is never queued for loading again.
+        stream.update(Vec3::new(50.0, 1.0, 50.0), Vec3::ZERO, 2);
+        assert!(
+            stream
+                .drain_requests()
+                .iter()
+                .all(|request| !matches!(request, StreamRequest::Load { id, .. } if *id == removed)),
+            "a removed sector must not be streamed back in"
+        );
+    }
+
+    /// Repeated `LevelDirty` reloads leave exactly the current level's sectors
+    /// registered: the manager's chunk map never accumulates old definitions.
+    #[test]
+    fn repeated_reloads_keep_the_chunk_map_at_the_levels_sector_count() {
+        let wide = test_level(
+            vec![collider_at(50.0, 50.0), collider_at(450.0, 50.0)],
+            Vec::new(),
+        );
+        let narrow = test_level(vec![collider_at(250.0, 50.0)], Vec::new());
+        let mut stream = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+
+        for round in 0..8u64 {
+            for level in [&wide, &narrow, &wide] {
+                stream.register_level(level);
+                stream.update(Vec3::new(50.0, 1.0, 50.0), Vec3::ZERO, round);
+                assert_eq!(
+                    stream.registered_chunk_count(),
+                    plan_level(level, stream.sector_size()).len(),
+                    "round {round}: the chunk map must match the current level"
+                );
+            }
+        }
+
+        // The final state is indistinguishable from a stream that only ever
+        // saw the current level.
+        let mut fresh = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+        fresh.register_level(&wide);
+        assert_eq!(
+            stream.registered_chunk_count(),
+            fresh.registered_chunk_count()
+        );
+        assert_eq!(stream.registered_sectors, fresh.registered_sectors);
+    }
+
+    /// After a reload the resident set and budget accounting are exactly those
+    /// of a stream that was built fresh from the new level.
+    #[test]
+    fn reloaded_stream_matches_a_fresh_one() {
+        let old = test_level(vec![collider_at(50.0, 50.0)], Vec::new());
+        let new = test_level(
+            vec![collider_at(50.0, 50.0), collider_at(450.0, 50.0)],
+            vec![batch_at(50.0, 50.0)],
+        );
+        let mut stream = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+        stream.register_level(&old);
+        stream.update(Vec3::new(50.0, 1.0, 50.0), Vec3::ZERO, 1);
+        assert!(stream.is_resident(SectorId::new(0, 0)));
+
+        stream.register_level(&new);
+
+        let mut fresh = WorldStream::new(test_config(500.0), test_budget(usize::MAX));
+        fresh.register_level(&new);
+        assert_eq!(stream.resident_sectors(), fresh.resident_sectors());
+        assert_eq!(stream.resident_batch_ids(), fresh.resident_batch_ids());
+        assert_eq!(stream.resident_collider_ids(), fresh.resident_collider_ids());
+        assert_eq!(stream.stats().resident_chunks, fresh.stats().resident_chunks);
+        assert_eq!(stream.stats().resident_bytes, fresh.stats().resident_bytes);
+        assert_eq!(
+            stream.stats().resident_payload_bytes,
+            fresh.stats().resident_payload_bytes
+        );
+        assert_eq!(
+            stream.manager().budget.current_memory_bytes,
+            fresh.manager().budget.current_memory_bytes
+        );
+        for id in plan_level(&new, stream.sector_size()).keys().copied() {
+            let reloaded = stream.chunk(id).expect("reloaded sector");
+            let fresh_chunk = fresh.chunk(id).expect("fresh sector");
+            assert_eq!(reloaded.bounds, fresh_chunk.bounds);
+            assert_eq!(reloaded.memory_size_bytes, fresh_chunk.memory_size_bytes);
+            assert_eq!(reloaded.geometry, fresh_chunk.geometry);
+            assert_eq!(reloaded.colliders, fresh_chunk.colliders);
+        }
     }
 
     #[test]
