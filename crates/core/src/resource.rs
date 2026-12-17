@@ -17,6 +17,10 @@ pub trait Resource: Send + Sync + 'static {
     fn resource_type(&self) -> &'static str;
     fn size_in_bytes(&self) -> usize;
     fn is_loaded(&self) -> bool;
+    /// Releases the resource. The manager calls this under the resource's own
+    /// write lock ([`ResourceManager::unregister`] / [`ResourceManager::unload_all`]),
+    /// so implementations must not call back into `get` or `unregister` for
+    /// the same resource.
     fn unload(&mut self);
 }
 
@@ -45,6 +49,12 @@ impl ResourceManager {
         }
     }
 
+    /// Registers `resource` and returns its handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `u64` resource id space is exhausted: wrapping would reuse
+    /// an id and make a stale handle alias a newly registered resource.
     pub fn register<R: Resource + 'static>(&self, resource: R) -> ResourceHandle {
         let id = {
             let mut next_id = self.next_id.write();
@@ -79,6 +89,10 @@ impl ResourceManager {
     ///
     /// The resource's own write lock is taken to run `unload`, so do not hold
     /// a guard from [`Self::get`] for the same resource while calling this.
+    ///
+    /// The entry is removed and its bytes are subtracted *before* `unload`
+    /// runs: if `unload` panics, the panic propagates but the registry and its
+    /// accounting are already consistent (the resource is gone).
     pub fn unregister(&self, handle: ResourceHandle) -> bool {
         let entry = {
             let mut resources = self.resources.write();
@@ -631,6 +645,27 @@ mod tests {
             self.unloads.fetch_add(1, Ordering::SeqCst);
             panic!("unload boom");
         }
+    }
+
+    #[test]
+    fn unregister_keeps_accounting_consistent_when_unload_panics() {
+        let manager = ResourceManager::new();
+        let unloads = Arc::new(AtomicUsize::new(0));
+        let handle = manager.register(PanickingResource {
+            unloads: Arc::clone(&unloads),
+        });
+        assert_eq!(manager.total_memory(), 5);
+
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| manager.unregister(handle)));
+        assert!(result.is_err());
+        // The entry and its bytes were removed before `unload` ran, so the
+        // panic leaves neither a phantom resource nor phantom accounting.
+        assert_eq!(unloads.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.resource_count(), 0);
+        assert_eq!(manager.total_memory(), 0);
+        assert!(manager.get(handle).is_none());
+        assert!(!manager.unregister(handle));
     }
 
     #[test]

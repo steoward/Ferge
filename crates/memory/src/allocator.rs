@@ -492,9 +492,11 @@ mod tests {
         let b = free_list.alloc(eight).unwrap();
         assert_eq!(free_list.used(), 16);
 
-        // Oversized, undersized, misaligned and middle frees are all ignored.
+        // Oversized, undersized, zero-sized, misaligned and middle frees are
+        // all ignored.
         free_list.dealloc(a, Layout::from_size_align(16, 8).unwrap());
         free_list.dealloc(b, Layout::from_size_align(4, 8).unwrap());
+        free_list.dealloc(a, Layout::from_size_align(0, 8).unwrap());
         free_list.dealloc(a, Layout::from_size_align(8, 16).unwrap());
         free_list.dealloc(
             NonNull::new(a.as_ptr().wrapping_add(4)).unwrap(),

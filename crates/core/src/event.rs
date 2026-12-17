@@ -427,6 +427,40 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_dispatch_delivers_every_event_exactly_once_per_listener() {
+        let bus = Arc::new(EventBus::new());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_listener = Arc::clone(&hits);
+        bus.subscribe(move |_| {
+            hits_for_listener.fetch_add(1, Ordering::Relaxed);
+        });
+
+        const EVENTS: usize = 2_000;
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let bus = Arc::clone(&bus);
+                scope.spawn(move || {
+                    for _ in 0..EVENTS {
+                        bus.process_events();
+                    }
+                });
+            }
+            for value in 0..EVENTS {
+                bus.emit(TestEvent {
+                    value: value as i32,
+                });
+            }
+        });
+
+        // Empty the queue of anything the workers did not reach; every event
+        // was queued once and must reach the single listener exactly once,
+        // whichever dispatcher took its batch.
+        bus.process_events();
+        assert_eq!(hits.load(Ordering::Relaxed), EVENTS);
+        assert_eq!(bus.pending_events(), 0);
+    }
+
+    #[test]
     fn unsubscribe_stops_a_listener() {
         let bus = EventBus::new();
         let log: Log = Arc::new(Mutex::new(Vec::new()));

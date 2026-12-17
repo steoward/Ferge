@@ -401,6 +401,28 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_guard_holder_does_not_poison_the_scene() {
+        let scene = Scene::new("panic-guard");
+        let id = scene.create_node("n");
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut node = scene.get_node_mut(id).unwrap();
+            node.name = "changed".to_string();
+            panic!("guard holder boom");
+        }));
+        assert!(result.is_err());
+
+        // parking_lot does not poison: unwinding drops the guard and releases
+        // the scene lock, and the mutation made before the panic is committed.
+        assert!(scene.inner.try_write().is_some());
+        assert_eq!(scene.get_node(id).unwrap().name, "changed");
+        let other = scene.create_node("after");
+        scene.destroy_node(id);
+        assert_eq!(scene.node_count(), 1);
+        assert_eq!(scene.get_root_nodes(), vec![other]);
+    }
+
+    #[test]
     fn destroyed_node_ids_stay_dead_after_new_nodes_are_created() {
         let scene = Scene::new("s");
         let stale = scene.create_node("stale");

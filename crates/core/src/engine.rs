@@ -98,6 +98,10 @@ impl Engine {
 
     /// Advances one frame.
     ///
+    /// Elapsed time is advanced before queued events are dispatched, so a
+    /// listener (and any code running after `update`) observes this frame's
+    /// elapsed time, not the previous frame's.
+    ///
     /// Non-finite (`NaN`, `±inf`) and negative frame times are rejected and
     /// recorded as `0.0`: they cannot be integrated into elapsed time and a
     /// stored `NaN` would poison every later delta/fps/elapsed value. The

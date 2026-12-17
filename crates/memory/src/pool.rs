@@ -130,21 +130,27 @@ impl<T> Pool<T> {
     /// Removes every item while keeping the slot table (and therefore the
     /// generation counters) alive, so handles handed out before the clear can
     /// never resolve to items inserted afterwards.
+    ///
+    /// Panic-safe per slot: a slot is put back in the free list (with its
+    /// generation bumped) *before* its item is dropped, so an element whose
+    /// `Drop` panics cannot leak the slot or leave a stale entry behind.
     pub fn clear(&mut self) {
+        self.free_list.clear();
         for index in 0..self.items.len() {
-            if self.items[index].take().is_some() {
+            let taken = self.items[index].take();
+            if taken.is_some() {
                 if let Some(next_generation) = self.generations[index].checked_add(1) {
                     self.generations[index] = next_generation;
                 }
             }
-        }
-        self.free_list.clear();
-        // Push in reverse so the pop order hands out the lowest slot first.
-        for index in (0..self.items.len()).rev() {
             if self.generations[index] != u32::MAX {
                 self.free_list.push(index as u32);
             }
+            // May panic; the slot state above is already consistent.
+            drop(taken);
         }
+        // Pop order hands out the lowest slot first.
+        self.free_list.reverse();
     }
 }
 
@@ -310,6 +316,47 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Pool<u32>>();
         assert_send_sync::<PoolHandle>();
+    }
+
+    struct PanicOnFirstDrop {
+        panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for PanicOnFirstDrop {
+        fn drop(&mut self) {
+            if !self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                panic!("element drop boom");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_element_drop_does_not_leak_the_slot() {
+        let mut pool: Pool<PanicOnFirstDrop> = Pool::new();
+        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let a = pool.insert(PanicOnFirstDrop {
+            panicked: std::sync::Arc::clone(&panicked),
+        });
+        let b = pool.insert(PanicOnFirstDrop {
+            panicked: std::sync::Arc::clone(&panicked),
+        });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.clear()));
+        assert!(result.is_err());
+        // The clear stopped at the panicking element, but the slots it already
+        // emptied are back in the free list with bumped generations: a stale
+        // handle cannot alias anything and the slot is not leaked.
+        assert!(pool.get(a).is_none());
+        assert!(pool.get(b).is_some());
+
+        let reused = pool.insert(PanicOnFirstDrop {
+            panicked: std::sync::Arc::clone(&panicked),
+        });
+        assert_eq!(reused.index, a.index, "the emptied slot must be reusable");
+        assert_ne!(reused.generation, a.generation);
+        assert!(pool.get(a).is_none());
+        assert!(pool.get(reused).is_some());
+        assert_eq!(pool.len(), 2);
     }
 
     #[test]
