@@ -81,6 +81,21 @@ const TAA_HISTORY_WEIGHT: f32 = 0.9;
 /// 65504; leaving headroom keeps the EMA from ever storing Inf).
 const TAA_MAX_HDR: f32 = 60000.0;
 
+/// Eye translation, in metres, above which TAA history is dropped. Normal
+/// motion stays far below it (a car at 60 m/s moves 1 m per 60 fps frame),
+/// while a teleport or a checkpoint respawn moves tens of metres.
+const TAA_CUT_TRANSLATION: f32 = 2.0;
+
+/// Turn above which TAA history is dropped, as the cosine of the angle
+/// between the two camera rotations (45 degrees). A fast turn is a few
+/// degrees per frame; a camera cut snaps by much more.
+const TAA_CUT_ROTATION_COSINE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// Relative focal-length change above which TAA history is dropped (50%):
+/// FOV and aspect jumps. A resize also recreates the pipeline, which drops
+/// the history by construction.
+const TAA_CUT_FOCAL_CHANGE: f32 = 0.5;
+
 /// Point lights the lighting shader evaluates per frame.
 const MAX_POINT_LIGHTS: usize = 4;
 
@@ -2326,6 +2341,11 @@ impl GpuDeferred {
     /// Drops the temporal history: the next frame resolves at weight zero.
     /// Call this on camera cuts, teleports, FOV changes or scene swaps.
     ///
+    /// [`Self::render`] already calls it when the camera itself jumps (see
+    /// [`camera_cut`]), so an explicit request is for changes the camera
+    /// cannot show: a checkpoint restart, a level swap or a settings change
+    /// that replaces the scene under a stationary view.
+    ///
     /// Also clears the frame projection report so a caller cannot read the
     /// previous camera's matrices as if they described the next frame.
     pub fn reset_taa_history(&self) {
@@ -2428,7 +2448,8 @@ impl GpuDeferred {
         // TAA jitters the projection by a sub-pixel Halton offset; the parity
         // harness leaves it disabled and gets the plain projection back.
         let taa_active = self.taa_enabled.get();
-        // A teleport/FOV jump invalidates history before it is sampled.
+        // A teleport/FOV jump invalidates history before it is sampled: the
+        // automatic cut and the explicit request share one reset path.
         if taa_active
             && self.taa_has_history.get()
             && camera_cut(
@@ -2438,8 +2459,7 @@ impl GpuDeferred {
                 projection,
             )
         {
-            self.taa_has_history.set(false);
-            self.taa_frame.set(0);
+            self.reset_taa_history();
         }
         let jitter = if taa_active {
             taa_jitter(self.taa_frame.get())
@@ -4120,16 +4140,29 @@ pub fn resolve_history(
     current.lerp(&clamp_history(history, minimum, maximum), weight.clamp(0.0, 1.0))
 }
 
-/// Whether the camera jumped enough to invalidate TAA history: a teleport
-/// (more than 2 m), a turn (more than 45 degrees) or a large FOV/aspect
-/// change. Small per-frame motion is *not* a cut - that is what reprojection
-/// is for.
+/// Whether the camera jumped enough to invalidate TAA history: a translation
+/// over [`TAA_CUT_TRANSLATION`], a turn over [`TAA_CUT_ROTATION_COSINE`] or a
+/// focal-length change over [`TAA_CUT_FOCAL_CHANGE`].
+///
+/// Reprojection is exact for visible static geometry under any camera motion,
+/// so a cut is not about a wrong reprojection: after a jump this large almost
+/// every pixel is a disocclusion, and blending the old view at up to
+/// [`TAA_HISTORY_WEIGHT`] paints a ghost of the previous world into the new
+/// one. Ordinary motion stays below the thresholds and keeps accumulating.
+/// A non-finite matrix is always a cut: NaN comparisons are all false, and a
+/// garbage camera must never blend stale history.
 pub fn camera_cut(
     previous_view: &Mat4,
     previous_projection: &Mat4,
     view: &Mat4,
     projection: &Mat4,
 ) -> bool {
+    if [previous_view, previous_projection, view, projection]
+        .iter()
+        .any(|matrix| !matrix.m.iter().all(|value| value.is_finite()))
+    {
+        return true;
+    }
     // The view matrix is R * T(-eye), so the eye is -R^T * translation.
     let eye = |m: &Mat4| {
         Vec3::new(
@@ -4138,14 +4171,24 @@ pub fn camera_cut(
             -(m.m[8] * m.m[12] + m.m[9] * m.m[13] + m.m[10] * m.m[14]),
         )
     };
-    // The camera looks down view-space -Z: world forward = -row2.
-    let forward = |m: &Mat4| Vec3::new(-m.m[2], -m.m[6], -m.m[10]).normalize();
-    let moved = (eye(view) - eye(previous_view)).length() > 2.0;
-    let turned = forward(view).dot(&forward(previous_view)) < std::f32::consts::FRAC_1_SQRT_2;
-    let zoomed = (projection.m[0] - previous_projection.m[0]).abs()
-        > previous_projection.m[0].abs() * 0.5
-        || (projection.m[5] - previous_projection.m[5]).abs()
-            > previous_projection.m[5].abs() * 0.5;
+    let moved = (eye(view) - eye(previous_view)).length() > TAA_CUT_TRANSLATION;
+    // The upper-left 3x3 of a view matrix is the camera rotation. For two
+    // orthonormal rotations A and B, trace(A^T B) = 1 + 2 cos(angle), and
+    // that trace is exactly the element-wise dot of the two blocks: this is
+    // the full turn angle, including roll, which a forward-vector dot
+    // cannot see.
+    let mut rotation_trace = 0.0;
+    for column in 0..3 {
+        for row in 0..3 {
+            rotation_trace += previous_view.m[column * 4 + row] * view.m[column * 4 + row];
+        }
+    }
+    let turned = ((rotation_trace - 1.0) * 0.5).clamp(-1.0, 1.0) < TAA_CUT_ROTATION_COSINE;
+    let focal_changed = |current: f32, previous: f32| {
+        (current - previous).abs() > previous.abs() * TAA_CUT_FOCAL_CHANGE
+    };
+    let zoomed = focal_changed(projection.m[0], previous_projection.m[0])
+        || focal_changed(projection.m[5], previous_projection.m[5]);
     moved || turned || zoomed
 }
 
@@ -4893,6 +4936,40 @@ mod tests {
         // FOV jump.
         let zoomed = Mat4::perspective(20f32.to_radians(), 1.5, 0.1, 100.0);
         assert!(camera_cut(&view, &projection, &view, &zoomed));
+        // A small FOV nudge is ordinary motion.
+        let nudged = Mat4::perspective(55f32.to_radians(), 1.5, 0.1, 100.0);
+        assert!(!camera_cut(&view, &projection, &view, &nudged));
+    }
+
+    #[test]
+    fn camera_cut_sees_a_roll_that_keeps_the_forward_axis() {
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        // Roll 90 degrees around the view axis: the eye and the forward
+        // vector are unchanged (a forward-only comparison cannot see it).
+        let rolled = Mat4::rotation_z(std::f32::consts::FRAC_PI_2) * view;
+        let forward = |m: &Mat4| Vec3::new(-m.m[2], -m.m[6], -m.m[10]).normalize();
+        assert!(
+            (forward(&rolled).dot(&forward(&view)) - 1.0).abs() < 1.0e-5,
+            "the roll must keep the forward axis"
+        );
+        assert!(
+            camera_cut(&view, &projection, &rolled, &projection),
+            "a 90-degree roll is a camera cut"
+        );
+    }
+
+    #[test]
+    fn camera_cut_treats_a_non_finite_camera_as_a_cut() {
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        let mut broken_view = view;
+        broken_view.m[12] = f32::NAN;
+        assert!(camera_cut(&view, &projection, &broken_view, &projection));
+        assert!(camera_cut(&broken_view, &projection, &view, &projection));
+        let mut broken_projection = projection;
+        broken_projection.m[5] = f32::INFINITY;
+        assert!(camera_cut(&view, &projection, &view, &broken_projection));
     }
 
     #[test]
@@ -5667,7 +5744,7 @@ mod tests {
             Vec3::new(0.0, 0.0, 6.0),
             Vec3::ZERO,
         );
-        let render = |front: Mat4, view: &Mat4| {
+        let render_on = |gpu: &GpuDeferred, front: Mat4, view: &Mat4| {
             let objects = [
                 GpuObject {
                     vertices: &back_vertices,
@@ -5692,6 +5769,7 @@ mod tests {
             assert_eq!(overlay * *view, gpu.last_view_projection());
             overlay
         };
+        let render = |front: Mat4, view: &Mat4| render_on(&gpu, front, view);
         let resolved = || gpu.read_taa_resolved().expect("TAA history target");
         let max_diff = |a: &[Vec4], b: &[Vec4]| {
             a.iter()
@@ -5959,6 +6037,21 @@ mod tests {
         }
         assert_eq!(ghosted, 0, "removed object left a ghost in {ghosted} pixels");
 
+        // Ordinary camera motion keeps history: a step below every cut
+        // threshold reprojects instead of restarting the accumulation.
+        let before_move = gpu.taa_frame.get();
+        let near_view = Mat4::look_at(Vec3::new(0.4, 0.2, 6.0), Vec3::ZERO, Vec3::UP);
+        render(Mat4::IDENTITY, &near_view);
+        assert!(
+            gpu.taa_has_history.get(),
+            "a normal camera move must keep history"
+        );
+        assert_eq!(
+            gpu.taa_frame.get(),
+            before_move + 1,
+            "a normal camera move must not restart the jitter ramp"
+        );
+
         // Camera cut: history is dropped, so the resolved frame is the
         // current lighting buffer again.
         let cut_view = Mat4::look_at(Vec3::new(30.0, 0.0, 6.0), Vec3::ZERO, Vec3::UP);
@@ -5969,6 +6062,11 @@ mod tests {
             max_diff(&cut, &cut_lighting) < 1.0e-3,
             "camera cut must not blend stale history"
         );
+        assert_eq!(
+            gpu.taa_frame.get(),
+            1,
+            "a camera cut restarts the accumulation from the current frame"
+        );
 
         // Explicit reset keeps the same guarantees.
         gpu.reset_taa_history();
@@ -5976,6 +6074,26 @@ mod tests {
         let reset = resolved();
         let reset_lighting = gpu.read_lighting();
         assert!(max_diff(&reset, &reset_lighting) < 1.0e-3);
+
+        // Render-target resize: Prologue's resize path recreates the pipeline
+        // (`Renderer::resize` -> `GpuDeferred::new`), so the new targets cannot
+        // inherit the TAA flag or a history accumulated at the old size.
+        let resized = GpuDeferred::new(48, 48).expect("resized pipeline");
+        assert!(!resized.taa_enabled(), "a recreated pipeline starts with TAA off");
+        assert!(
+            resized.read_taa_resolved().is_none(),
+            "a recreated pipeline has no history to inherit"
+        );
+        resized.set_taa_enabled(true);
+        render_on(&resized, Mat4::IDENTITY, &view);
+        let resized_first = resized
+            .read_taa_resolved()
+            .expect("resized TAA history target");
+        let resized_lighting = resized.read_lighting();
+        assert!(
+            max_diff(&resized_first, &resized_lighting) < 1.0e-3,
+            "the first frame after a resize must resolve at weight zero"
+        );
 
         // Disabling keeps the toggle honest; enabling again restarts.
         gpu.set_taa_enabled(false);
