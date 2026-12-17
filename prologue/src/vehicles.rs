@@ -375,6 +375,14 @@ pub struct Car {
     pub vehicle: FourWheelVehicle,
     pub yaw: f32,
     pub model: &'static str,
+    /// Catalog archetype this car was built from.
+    ///
+    /// The legacy constructors ([`Car::suv`], [`Car::suv_with_handling`],
+    /// [`Car::suv_with_model`]) set [`VehicleArchetype::Suv`] - the pursuit
+    /// cruiser included, because [`PursuitCar`] keeps its own model-driven
+    /// path - so their behavior is unchanged. Catalog cars come from
+    /// [`Car::from_archetype`].
+    pub archetype: VehicleArchetype,
     /// Remaining body health; reaching zero latches [`Car::destroyed`].
     pub health: f32,
     pub max_health: f32,
@@ -475,17 +483,42 @@ impl Car {
         handling: HandlingConfig,
         model: Option<&crate::assets::ModelAsset>,
     ) -> Self {
-        let handling = Self::with_model_chassis(handling, model);
+        Self::assembled(
+            VehicleArchetype::Suv,
+            "rancherxl",
+            pos,
+            yaw,
+            handling,
+            model,
+            1000.0,
+        )
+    }
+
+    /// Shared constructor: one chassis, one model name and one catalog
+    /// identity. The legacy SUV constructor and the catalog both come through
+    /// here so their field initialization cannot drift apart.
+    #[allow(clippy::too_many_arguments)]
+    fn assembled(
+        archetype: VehicleArchetype,
+        model: &'static str,
+        pos: Vec3,
+        yaw: f32,
+        handling: HandlingConfig,
+        model_asset: Option<&crate::assets::ModelAsset>,
+        max_health: f32,
+    ) -> Self {
+        let handling = Self::with_model_chassis(handling, model_asset);
         let mut v = FourWheelVehicle::new(handling);
-        v.position = Vec3::new(pos.x, pos.y, pos.z);
+        v.position = pos;
         v.rotation = Quat::from_axis_angle(Vec3::UP, yaw);
 
         Self {
             vehicle: v,
             yaw,
-            model: "rancherxl",
-            health: 1000.0,
-            max_health: 1000.0,
+            model,
+            archetype,
+            health: max_health,
+            max_health,
             destroyed: false,
             throttle: 0.0,
             steer: 0.0,
@@ -499,6 +532,37 @@ impl Car {
             headlights_on: true,
             ground_y: 0.0,
         }
+    }
+
+    /// Builds a drivable car from the catalog, or `None` for the train prop.
+    ///
+    /// The archetype supplies its handling row, model name, wheel/mesh binding
+    /// and health; see [`VehicleSpec`]. The SUV entry reproduces [`Car::suv`]
+    /// exactly.
+    pub fn from_archetype(archetype: VehicleArchetype, pos: Vec3, yaw: f32) -> Option<Self> {
+        let spec = archetype.spec()?;
+        Self::from_archetype_with_handling(archetype, pos, yaw, spec.row.to_handling())
+    }
+
+    /// [`Car::from_archetype`] with an explicit handling config: a
+    /// `handling.dat` overlay, or a hostile row that the solver's existing
+    /// sanitiser must absorb.
+    pub fn from_archetype_with_handling(
+        archetype: VehicleArchetype,
+        pos: Vec3,
+        yaw: f32,
+        handling: HandlingConfig,
+    ) -> Option<Self> {
+        let spec = archetype.spec()?;
+        Some(Self::assembled(
+            archetype,
+            spec.model,
+            pos,
+            yaw,
+            handling,
+            None,
+            spec.max_health,
+        ))
     }
 
     pub fn pos(&self) -> Vec3 {
@@ -665,8 +729,8 @@ impl Car {
 
         // Stay on the road: soft walls at the kerbs so the mission cannot be
         // failed by driving into a building during the scripted sequence.
+        let limit = ROAD_HALF_WIDTH - self.body_half_width() * 0.5;
         let p = &mut self.vehicle.position;
-        let limit = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
         if p.x > limit {
             p.x = limit;
             self.vehicle.linear_velocity.x *= -0.2;
@@ -677,6 +741,21 @@ impl Car {
         if p.z < -372.0 {
             p.z = -372.0;
             self.vehicle.linear_velocity.z *= -0.1;
+        }
+    }
+
+    /// Half width used by the road kerb clamp, in metres.
+    ///
+    /// The SUV and cruiser keep the historical [`SUV_HALF_WIDTH`] exactly (the
+    /// cruiser is the SUV body with a light bar), so their clamping arithmetic
+    /// is unchanged; the new catalog archetypes clamp with their own body.
+    fn body_half_width(&self) -> f32 {
+        match self.archetype {
+            VehicleArchetype::Suv | VehicleArchetype::Cruiser => SUV_HALF_WIDTH,
+            _ => self
+                .archetype
+                .spec()
+                .map_or(SUV_HALF_WIDTH, |spec| spec.half_width),
         }
     }
 
@@ -821,7 +900,11 @@ impl Car {
         if let Some(lib) = assets {
             lib.model(self.model).append(out, anchor, self.yaw, 1.0, tint);
         } else {
-            let mesh = fallback_suv_body();
+            let mesh = self
+                .archetype
+                .spec()
+                .map_or(BodyBinding::Suv, |spec| spec.body)
+                .fallback_mesh();
             out.append_transformed(
                 mesh,
                 &ow_math::Mat4::IDENTITY
@@ -880,6 +963,11 @@ impl Car {
     /// pattern once the car has taken enough damage.
     fn append_cracked_glass(&self, out: &mut MeshBuf, anchor: Vec3, state: DamageState) {
         if state.glass <= 0.0 {
+            return;
+        }
+        if self.archetype == VehicleArchetype::Bike {
+            // A bike has no cabin: the SUV window offsets would float in the
+            // air beside it, so glass damage is skipped rather than misplaced.
             return;
         }
         let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
@@ -1144,6 +1232,10 @@ impl Car {
     /// the procedural car. With `overlay_attached` false (real models), only
     /// wheels that have been torn off are drawn.
     fn append_wheels(&self, out: &mut MeshBuf, anchor: Vec3, overlay_attached: bool) {
+        if self.archetype == VehicleArchetype::Bike {
+            self.append_bike_wheels(out, anchor, overlay_attached);
+            return;
+        }
         let (half_track, wheelbase, axle_height, radius, draw_radius) = self.wheel_setup();
         // Rolling angle from distance travelled (the axle points along +X and
         // +Z is forward, so rolling forward is a positive rotation about X).
@@ -1186,6 +1278,48 @@ impl Car {
         }
     }
 
+    /// Draws the bike's two centreline wheels over the solver's four contacts.
+    ///
+    /// The shared solver keeps a left/right pair per axle (see [`BIKE_TRACK`]);
+    /// each drawn wheel sits on the centreline at its axle, uses the pair's
+    /// average health and the shared wheel mesh at the bike's radius.
+    fn append_bike_wheels(&self, out: &mut MeshBuf, anchor: Vec3, overlay_attached: bool) {
+        let chassis = self.vehicle.handling.chassis;
+        let radius = chassis.wheel_radius;
+        let spin = self.wheel_spin(radius);
+        let steer = sanitize_steer(self.steer) * 0.5;
+        let body_rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
+        let front_health = (self.wheel_health[0] + self.wheel_health[1]) * 0.5;
+        let rear_health = (self.wheel_health[2] + self.wheel_health[3]) * 0.5;
+
+        for (index, health, along) in [(0usize, front_health, 1.0f32), (2, rear_health, -1.0)] {
+            // The axle touches while either half of the solver's pair does.
+            let grounded = self.vehicle.wheels[index].is_grounded
+                || self.vehicle.wheels[index + 1].is_grounded;
+            let visual = WheelVisual::from_state(health, index, grounded);
+            if !overlay_attached && visual.attached {
+                continue;
+            }
+            let front = along > 0.0;
+            let wheel_yaw = self.yaw + if front { steer } else { 0.0 } + visual.yaw;
+            let mut center = anchor
+                + body_rotation.rotate_vector(Vec3::new(
+                    0.0,
+                    chassis.wheel_radius,
+                    along * chassis.half_wheelbase(),
+                ));
+            if !visual.attached {
+                center += body_rotation.rotate_vector(visual.offset);
+            }
+            let transform = ow_math::Mat4::IDENTITY
+                .translate(center)
+                .rotate(Quat::from_axis_angle(Vec3::UP, wheel_yaw))
+                .rotate(Quat::from_axis_angle(Vec3::RIGHT, spin))
+                .rotate(Quat::from_axis_angle(Vec3::FORWARD, visual.roll));
+            out.append_transformed(Self::wheel_mesh_cached(radius), &transform, Vec4::ONE);
+        }
+    }
+
     /// Brake lights (brightening with [`Car::brake_light`]) and, at night,
     /// headlamps plus a ground light pool.
     ///
@@ -1193,6 +1327,10 @@ impl Car {
     /// is projected onto the road as a few fading bands instead of a
     /// translucent cone.
     fn append_lights(&self, out: &mut MeshBuf, anchor: Vec3) {
+        if self.archetype == VehicleArchetype::Bike {
+            self.append_bike_lights(out, anchor);
+            return;
+        }
         let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
         let place = |local: Vec3| anchor + rotation.rotate_vector(local);
         let brake = if self.brake_light.is_finite() {
@@ -1265,6 +1403,63 @@ impl Car {
             let d = place(Vec3::new(-far_half, y, far));
             out.quad_uv(a, d, c, b, Vec3::UP, pool_uv, pool_uv, color);
         }
+    }
+
+    /// A motorcycle's single headlamp, tail light and narrow ground pool.
+    ///
+    /// The car light rig is 1.24 m wide and 2.3 m long, which would float off
+    /// a 0.35 m bike; this is the bike-sized version of the same idea.
+    fn append_bike_lights(&self, out: &mut MeshBuf, anchor: Vec3) {
+        let rotation = Quat::from_axis_angle(Vec3::UP, self.yaw);
+        let place = |local: Vec3| anchor + rotation.rotate_vector(local);
+        let brake = if self.brake_light.is_finite() {
+            self.brake_light.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Tail light: one lamp, brightening with the brake pedal.
+        out.oriented_box(
+            place(Vec3::new(0.0, 0.66, -0.82)),
+            Vec3::new(0.07, 0.04, 0.02),
+            rotation,
+            Vec4::new(
+                0.35 + 2.2 * brake,
+                0.02 + 0.06 * brake,
+                0.015 + 0.03 * brake,
+                1.0,
+            ),
+            1.0,
+        );
+        if !self.headlights_on {
+            return;
+        }
+        // Headlamp above the front wheel.
+        out.oriented_box(
+            place(Vec3::new(0.0, 0.93, 0.66)),
+            Vec3::new(0.07, 0.06, 0.03),
+            rotation,
+            Vec4::new(2.4, 2.2, 1.7, 1.0),
+            1.0,
+        );
+        // Narrow pool ahead of the front wheel, one texel like the car pool.
+        let pool_uv = Vec2::new(0.5, 0.5);
+        let (near, far, near_half, far_half) = (0.9f32, 6.0f32, 0.35f32, 1.1f32);
+        let y = 0.035;
+        let a = place(Vec3::new(-near_half, y, near));
+        let b = place(Vec3::new(near_half, y, near));
+        let c = place(Vec3::new(far_half, y, far));
+        let d = place(Vec3::new(-far_half, y, far));
+        out.quad_uv(
+            a,
+            d,
+            c,
+            b,
+            Vec3::UP,
+            pool_uv,
+            pool_uv,
+            Vec4::new(0.62, 0.60, 0.46, 1.0),
+        );
     }
 }
 
@@ -1470,6 +1665,604 @@ impl Default for Train {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle catalog
+// ---------------------------------------------------------------------------
+
+/// Every vehicle the Prologue catalog knows, drivable or not.
+///
+/// [`VehicleArchetype::Train`] is a prop: the locomotive is animated by
+/// [`Train`] and has no handling row, wheel binding or mesh binding here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VehicleArchetype {
+    /// The getaway SUV (`rancherxl`).
+    Suv,
+    /// The pursuit cruiser (`policeold1`).
+    Cruiser,
+    /// A four-door sedan (`asea`).
+    Sedan,
+    /// A panel van (`burrito`).
+    Van,
+    /// A motorcycle (`bati`). It runs the shared four-wheel solver as a
+    /// pinned approximation; see [`BIKE_TRACK`].
+    Bike,
+    /// The locomotive: a kinematic prop, not a drivable vehicle.
+    Train,
+}
+
+impl VehicleArchetype {
+    /// Every archetype, in catalog order.
+    pub const ALL: [Self; 6] = [
+        Self::Suv,
+        Self::Cruiser,
+        Self::Sedan,
+        Self::Van,
+        Self::Bike,
+        Self::Train,
+    ];
+
+    /// The archetypes with a handling row that can be spawned as a [`Car`].
+    pub const DRIVABLE: [Self; 5] = [
+        Self::Suv,
+        Self::Cruiser,
+        Self::Sedan,
+        Self::Van,
+        Self::Bike,
+    ];
+
+    pub const fn is_drivable(self) -> bool {
+        !matches!(self, Self::Train)
+    }
+
+    /// The catalog entry, or `None` for the train prop.
+    pub const fn spec(self) -> Option<&'static VehicleSpec> {
+        match self {
+            Self::Suv => Some(&SUV_SPEC),
+            Self::Cruiser => Some(&CRUISER_SPEC),
+            Self::Sedan => Some(&SEDAN_SPEC),
+            Self::Van => Some(&VAN_SPEC),
+            Self::Bike => Some(&BIKE_SPEC),
+            Self::Train => None,
+        }
+    }
+}
+
+/// Track the bike's solver chassis runs: the narrowest track
+/// [`ChassisGeometry`] accepts (0.5 m).
+///
+/// # The bike is a documented four-contact approximation
+///
+/// A real motorcycle is a single track: its two wheels are in one plane and it
+/// steers by leaning. The Prologue's only vehicle solver is
+/// [`FourWheelVehicle`], whose wheel array is a fixed `[WheelState; 4]` with no
+/// lean or single-track degree of freedom, so a true two-wheel model would
+/// need a new solver in `ow_gameplay` - outside this file's ownership. What
+/// the catalog does instead:
+///
+/// - the solver chassis runs a 0.5 m track, so each axle has two contact
+///   patches 0.25 m either side of the centreline: the bike is simulated as a
+///   very narrow four-wheeler, with the car solver's roll resistance;
+/// - only two wheels are drawn, both on the centreline (front and rear), using
+///   the average health of each solver axle pair;
+/// - a zero track is *not* representable: the solver treats a non-positive
+///   chassis length as malformed and falls back to the 1.70 m car chassis, so
+///   0.5 m is the honest closest stance rather than a silent four-wheel bike.
+///
+/// `the_bike_is_a_pinned_two_wheel_approximation` pins all of this; the
+/// handling itself is therefore an approximation, not a motorcycle model.
+pub const BIKE_TRACK: f32 = 0.5;
+
+/// One authored handling row: the tuning numbers a catalog entry drives with.
+///
+/// This is the Prologue's own row shape, not a `handling.dat` line: it carries
+/// exactly the fields the catalog sets explicitly, and
+/// [`HandlingRow::to_handling`] fills the rest from [`HandlingConfig::default`].
+/// Values are *not* sanitised here: the solver's existing sanitiser runs when
+/// the [`FourWheelVehicle`] is constructed (and every step), exactly as it does
+/// for every other car, so a hostile row reaches it unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HandlingRow {
+    pub mass: f32,
+    pub drive_force: f32,
+    pub brake_force: f32,
+    pub steering_lock: f32,
+    pub tire_grip_lateral: f32,
+    pub tire_grip_longitudinal: f32,
+    pub drivetrain: DrivetrainType,
+    pub drive_bias_front: f32,
+    pub gear_ratios: [f32; 7],
+    pub chassis: ChassisGeometry,
+    pub suspension_stiffness: f32,
+    pub suspension_comp_damping: f32,
+    pub suspension_rebound_damping: f32,
+    pub suspension_travel: f32,
+    pub suspension_rest_length: f32,
+    pub anti_roll_bar_stiffness: f32,
+}
+
+impl HandlingRow {
+    /// The getaway SUV's row: exactly the values [`Car::suv_handling`] builds.
+    pub const fn suv() -> Self {
+        Self {
+            mass: 2100.0,
+            drive_force: 8200.0,
+            brake_force: 12000.0,
+            steering_lock: 0.58,
+            tire_grip_lateral: 1.15,
+            // `HandlingConfig::default` is not const; this is its longitudinal
+            // grip, pinned by `catalog_suv_row_reproduces_the_legacy_baseline`.
+            tire_grip_longitudinal: 1.35,
+            drivetrain: DrivetrainType::AllWheelDrive,
+            drive_bias_front: 0.4,
+            gear_ratios: [-3.0, 3.4, 2.2, 1.55, 1.15, 0.92, 0.78],
+            // The historical fixed chassis; pinned against
+            // `ChassisGeometry::default()`.
+            chassis: ChassisGeometry {
+                track: 1.70,
+                wheelbase: 2.70,
+                wheel_radius: 0.34,
+                mount_height: 0.35,
+            },
+            // Car suspension defaults (`HandlingConfig::default` is not const;
+            // pinned by the SUV baseline test).
+            suspension_stiffness: 38000.0,
+            suspension_comp_damping: 3400.0,
+            suspension_rebound_damping: 4200.0,
+            suspension_travel: 0.22,
+            suspension_rest_length: 0.45,
+            anti_roll_bar_stiffness: 9500.0,
+        }
+    }
+
+    /// The pursuit cruiser's row. Pursuit cars share the SUV baseline today,
+    /// so the catalog does too.
+    pub const fn cruiser() -> Self {
+        Self::suv()
+    }
+
+    /// A mid-size rear-drive sedan.
+    pub const fn sedan() -> Self {
+        Self {
+            mass: 1500.0,
+            drive_force: 6200.0,
+            brake_force: 9500.0,
+            steering_lock: 0.62,
+            tire_grip_lateral: 1.20,
+            tire_grip_longitudinal: 1.30,
+            drivetrain: DrivetrainType::RearWheelDrive,
+            drive_bias_front: 0.0,
+            gear_ratios: [-3.0, 3.5, 2.1, 1.5, 1.1, 0.9, 0.75],
+            chassis: ChassisGeometry {
+                track: 1.56,
+                wheelbase: 2.72,
+                wheel_radius: 0.33,
+                mount_height: 0.35,
+            },
+            suspension_stiffness: 38000.0,
+            suspension_comp_damping: 3400.0,
+            suspension_rebound_damping: 4200.0,
+            suspension_travel: 0.22,
+            suspension_rest_length: 0.45,
+            anti_roll_bar_stiffness: 9500.0,
+        }
+    }
+
+    /// A heavy front-drive panel van.
+    pub const fn van() -> Self {
+        Self {
+            mass: 2400.0,
+            drive_force: 7200.0,
+            brake_force: 10500.0,
+            steering_lock: 0.55,
+            tire_grip_lateral: 1.05,
+            tire_grip_longitudinal: 1.25,
+            drivetrain: DrivetrainType::FrontWheelDrive,
+            drive_bias_front: 1.0,
+            gear_ratios: [-3.4, 4.0, 2.4, 1.6, 1.15, 0.9, 0.72],
+            chassis: ChassisGeometry {
+                track: 1.74,
+                wheelbase: 3.20,
+                wheel_radius: 0.36,
+                mount_height: 0.38,
+            },
+            suspension_stiffness: 38000.0,
+            suspension_comp_damping: 3400.0,
+            suspension_rebound_damping: 4200.0,
+            suspension_travel: 0.22,
+            suspension_rest_length: 0.45,
+            anti_roll_bar_stiffness: 9500.0,
+        }
+    }
+
+    /// A light rear-drive motorcycle. The track is the solver's minimum; see
+    /// [`BIKE_TRACK`].
+    ///
+    /// The suspension is deliberately soft and short: the solver's car
+    /// defaults (38 kN/m springs) are grossly stiff for a 220 kg bike and make
+    /// it pogo metres into the air instead of driving. The stiffness stays
+    /// above the solver's support requirement
+    /// (`mass * g / (4 * travel * 0.8)` = 4,496 N/m) so the row is used as
+    /// written rather than boosted behind its back.
+    pub const fn bike() -> Self {
+        Self {
+            mass: 220.0,
+            drive_force: 2300.0,
+            brake_force: 3600.0,
+            steering_lock: 0.70,
+            tire_grip_lateral: 1.35,
+            tire_grip_longitudinal: 1.30,
+            drivetrain: DrivetrainType::RearWheelDrive,
+            drive_bias_front: 0.0,
+            gear_ratios: [-2.8, 3.2, 2.1, 1.5, 1.1, 0.9, 0.7],
+            chassis: ChassisGeometry {
+                track: BIKE_TRACK,
+                wheelbase: 1.42,
+                wheel_radius: 0.31,
+                mount_height: 0.30,
+            },
+            suspension_stiffness: 4600.0,
+            suspension_comp_damping: 400.0,
+            suspension_rebound_damping: 500.0,
+            suspension_travel: 0.15,
+            suspension_rest_length: 0.28,
+            anti_roll_bar_stiffness: 2000.0,
+        }
+    }
+
+    /// The solver config this row describes. Unset fields stay at
+    /// [`HandlingConfig::default`].
+    pub fn to_handling(self) -> HandlingConfig {
+        HandlingConfig {
+            chassis: self.chassis,
+            mass: self.mass,
+            drivetrain: self.drivetrain,
+            drive_bias_front: self.drive_bias_front,
+            gear_ratios: self.gear_ratios,
+            drive_force: self.drive_force,
+            brake_force: self.brake_force,
+            steering_lock: self.steering_lock,
+            tire_grip_lateral: self.tire_grip_lateral,
+            tire_grip_longitudinal: self.tire_grip_longitudinal,
+            suspension_stiffness: self.suspension_stiffness,
+            suspension_comp_damping: self.suspension_comp_damping,
+            suspension_rebound_damping: self.suspension_rebound_damping,
+            suspension_travel: self.suspension_travel,
+            suspension_rest_length: self.suspension_rest_length,
+            anti_roll_bar_stiffness: self.anti_roll_bar_stiffness,
+            ..HandlingConfig::default()
+        }
+    }
+}
+
+/// How an archetype's real wheels map onto the shared four-wheel solver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelLayout {
+    /// One real wheel per solver corner.
+    Four,
+    /// Two real wheels (front and rear). The solver still simulates four
+    /// contacts; see [`BIKE_TRACK`].
+    Two,
+}
+
+/// Per-archetype wheel binding: how many real wheels the vehicle has and which
+/// solver corners the drawn wheels use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WheelBinding {
+    pub layout: WheelLayout,
+}
+
+impl WheelBinding {
+    /// Solver corner indices drawn for each real wheel.
+    ///
+    /// A two-wheel layout draws the front-left and rear-left corners on the
+    /// centreline: the solver's left/right pair of each axle is one real wheel.
+    pub const fn drawn(self) -> &'static [usize] {
+        match self.layout {
+            WheelLayout::Four => &[0, 1, 2, 3],
+            WheelLayout::Two => &[0, 2],
+        }
+    }
+
+    pub const fn wheel_count(self) -> usize {
+        match self.layout {
+            WheelLayout::Four => 4,
+            WheelLayout::Two => 2,
+        }
+    }
+}
+
+/// The procedural body an archetype draws when no real model asset exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyBinding {
+    /// The shared SUV silhouette (the cruiser reuses it plus its siren bar).
+    Suv,
+    Sedan,
+    Van,
+    Bike,
+}
+
+impl BodyBinding {
+    /// The body mesh, built once per process and shared by every car with the
+    /// same binding.
+    fn fallback_mesh(self) -> &'static MeshBuf {
+        match self {
+            Self::Suv => fallback_suv_body(),
+            Self::Sedan => {
+                static MESH: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
+                MESH.get_or_init(build_sedan_body)
+            }
+            Self::Van => {
+                static MESH: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
+                MESH.get_or_init(build_van_body)
+            }
+            Self::Bike => {
+                static MESH: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
+                MESH.get_or_init(build_bike_body)
+            }
+        }
+    }
+}
+
+/// One catalog entry: the handling row, wheel and mesh bindings, and spawn
+/// identity of an archetype.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSpec {
+    pub archetype: VehicleArchetype,
+    /// The model name assets are looked up by: a real GTA model when the owner
+    /// has it locally, the procedural silhouette otherwise.
+    pub model: &'static str,
+    pub row: HandlingRow,
+    pub wheels: WheelBinding,
+    pub body: BodyBinding,
+    /// Half body width used by the road kerb clamp, metres.
+    pub half_width: f32,
+    pub max_health: f32,
+}
+
+static SUV_SPEC: VehicleSpec = VehicleSpec {
+    archetype: VehicleArchetype::Suv,
+    model: "rancherxl",
+    row: HandlingRow::suv(),
+    wheels: WheelBinding {
+        layout: WheelLayout::Four,
+    },
+    body: BodyBinding::Suv,
+    half_width: SUV_HALF_WIDTH,
+    max_health: 1000.0,
+};
+
+static CRUISER_SPEC: VehicleSpec = VehicleSpec {
+    archetype: VehicleArchetype::Cruiser,
+    model: "policeold1",
+    row: HandlingRow::cruiser(),
+    wheels: WheelBinding {
+        layout: WheelLayout::Four,
+    },
+    body: BodyBinding::Suv,
+    half_width: SUV_HALF_WIDTH,
+    max_health: 320.0,
+};
+
+static SEDAN_SPEC: VehicleSpec = VehicleSpec {
+    archetype: VehicleArchetype::Sedan,
+    model: "asea",
+    row: HandlingRow::sedan(),
+    wheels: WheelBinding {
+        layout: WheelLayout::Four,
+    },
+    body: BodyBinding::Sedan,
+    half_width: 0.90,
+    max_health: 800.0,
+};
+
+static VAN_SPEC: VehicleSpec = VehicleSpec {
+    archetype: VehicleArchetype::Van,
+    model: "burrito",
+    row: HandlingRow::van(),
+    wheels: WheelBinding {
+        layout: WheelLayout::Four,
+    },
+    body: BodyBinding::Van,
+    half_width: 1.00,
+    max_health: 900.0,
+};
+
+static BIKE_SPEC: VehicleSpec = VehicleSpec {
+    archetype: VehicleArchetype::Bike,
+    model: "bati",
+    row: HandlingRow::bike(),
+    wheels: WheelBinding {
+        layout: WheelLayout::Two,
+    },
+    body: BodyBinding::Bike,
+    half_width: 0.16,
+    max_health: 350.0,
+};
+
+/// A place a catalog archetype can spawn, in level space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnMarker {
+    pub archetype: VehicleArchetype,
+    pub pos: Vec3,
+    pub yaw: f32,
+    /// Human-readable purpose, e.g. "getaway".
+    pub label: &'static str,
+}
+
+/// Catalog spawn markers.
+///
+/// The SUV and cruiser keep their existing level positions; the new archetypes
+/// are parked along the escape road, inside the kerbs. The train has no marker:
+/// it is a prop on rails, not a spawnable vehicle.
+pub const SPAWN_MARKERS: [SpawnMarker; 5] = [
+    SpawnMarker {
+        archetype: VehicleArchetype::Suv,
+        pos: crate::level::SUV_SPAWN,
+        yaw: crate::level::SUV_SPAWN_YAW,
+        label: "getaway",
+    },
+    SpawnMarker {
+        archetype: VehicleArchetype::Cruiser,
+        pos: crate::level::POLICE_ARRIVAL[0].0,
+        yaw: crate::level::POLICE_ARRIVAL[0].1,
+        label: "pursuit",
+    },
+    SpawnMarker {
+        archetype: VehicleArchetype::Sedan,
+        pos: Vec3::new(ROAD_HALF_WIDTH - 3.0, 0.0, -120.0),
+        yaw: std::f32::consts::PI,
+        label: "parked sedan",
+    },
+    SpawnMarker {
+        archetype: VehicleArchetype::Van,
+        pos: Vec3::new(-ROAD_HALF_WIDTH + 3.0, 0.0, -190.0),
+        yaw: std::f32::consts::PI,
+        label: "parked van",
+    },
+    SpawnMarker {
+        archetype: VehicleArchetype::Bike,
+        pos: Vec3::new(-3.0, 0.0, -260.0),
+        yaw: std::f32::consts::PI,
+        label: "parked bike",
+    },
+];
+
+/// Every catalog spawn marker.
+pub fn spawn_markers() -> &'static [SpawnMarker] {
+    &SPAWN_MARKERS
+}
+
+/// Procedural four-door sedan (`asea` fallback).
+fn build_sedan_body() -> MeshBuf {
+    let body = Vec4::new(0.36, 0.11, 0.10, 1.0);
+    let glass = Vec4::new(0.10, 0.13, 0.16, 1.0);
+    let trim = Vec4::new(0.10, 0.10, 0.11, 1.0);
+    let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
+    let mut m = MeshBuf::new();
+
+    // Lower body, hood and trunk.
+    m.aabb(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.86, 0.26, 2.30), body, 1.0);
+    m.aabb(Vec3::new(0.0, 0.86, 1.55), Vec3::new(0.82, 0.10, 0.72), body, 1.0);
+    m.aabb(Vec3::new(0.0, 0.86, -1.62), Vec3::new(0.82, 0.10, 0.62), body, 1.0);
+    // Cabin and glass.
+    m.aabb(Vec3::new(0.0, 1.10, -0.10), Vec3::new(0.78, 0.24, 1.15), body, 1.0);
+    m.aabb(Vec3::new(0.0, 1.12, 1.02), Vec3::new(0.74, 0.18, 0.04), glass, 1.0);
+    m.aabb(Vec3::new(0.0, 1.12, -1.22), Vec3::new(0.74, 0.16, 0.04), glass, 1.0);
+    for side in [-1.0f32, 1.0] {
+        m.aabb(
+            Vec3::new(side * 0.79, 1.13, -0.10),
+            Vec3::new(0.02, 0.15, 0.95),
+            glass,
+            1.0,
+        );
+    }
+    // Bumpers.
+    m.aabb(Vec3::new(0.0, 0.50, 2.34), Vec3::new(0.88, 0.10, 0.08), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 0.50, -2.34), Vec3::new(0.88, 0.10, 0.08), trim, 1.0);
+    // Baked wheels, closed on both sidewalls like the SUV silhouette.
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.45f32, 1.45] {
+            let (inner_x, outer_x) = (sx * 0.72, sx * 0.88);
+            let (outward, inward) = if sx > 0.0 {
+                (Vec3::RIGHT, Vec3::LEFT)
+            } else {
+                (Vec3::LEFT, Vec3::RIGHT)
+            };
+            m.cylinder(
+                Vec3::new(inner_x, 0.33, sz),
+                Vec3::new(outer_x, 0.33, sz),
+                0.33,
+                0.33,
+                12,
+                tyre,
+            );
+            m.disc(Vec3::new(outer_x, 0.33, sz), outward, 0.33, 12, tyre);
+            m.disc(Vec3::new(inner_x, 0.33, sz), inward, 0.33, 12, tyre);
+        }
+    }
+    m
+}
+
+/// Procedural panel van (`burrito` fallback).
+fn build_van_body() -> MeshBuf {
+    let body = Vec4::new(0.68, 0.68, 0.66, 1.0);
+    let glass = Vec4::new(0.10, 0.13, 0.16, 1.0);
+    let trim = Vec4::new(0.10, 0.10, 0.11, 1.0);
+    let tyre = Vec4::new(0.045, 0.045, 0.05, 1.0);
+    let mut m = MeshBuf::new();
+
+    // Cab, long cargo box and rear doors.
+    m.aabb(Vec3::new(0.0, 0.72, 1.55), Vec3::new(0.95, 0.34, 0.95), body, 1.0);
+    m.aabb(Vec3::new(0.0, 1.28, -0.55), Vec3::new(0.97, 0.72, 2.05), body, 1.0);
+    m.aabb(Vec3::new(0.0, 1.22, 1.75), Vec3::new(0.92, 0.42, 0.72), body, 1.0);
+    // Windscreen and cab side glass.
+    m.aabb(Vec3::new(0.0, 1.35, 2.40), Vec3::new(0.85, 0.26, 0.05), glass, 1.0);
+    for side in [-1.0f32, 1.0] {
+        m.aabb(
+            Vec3::new(side * 0.94, 1.32, 1.75),
+            Vec3::new(0.02, 0.22, 0.55),
+            glass,
+            1.0,
+        );
+    }
+    // Bumpers and rear door seam.
+    m.aabb(Vec3::new(0.0, 1.15, -2.62), Vec3::new(0.90, 0.55, 0.04), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 0.52, 2.55), Vec3::new(0.96, 0.12, 0.08), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 0.52, -2.68), Vec3::new(0.96, 0.12, 0.08), trim, 1.0);
+    // Wheels.
+    for sx in [-1.0f32, 1.0] {
+        for sz in [-1.70f32, 1.70] {
+            let (inner_x, outer_x) = (sx * 0.80, sx * 0.94);
+            let (outward, inward) = if sx > 0.0 {
+                (Vec3::RIGHT, Vec3::LEFT)
+            } else {
+                (Vec3::LEFT, Vec3::RIGHT)
+            };
+            m.cylinder(
+                Vec3::new(inner_x, 0.36, sz),
+                Vec3::new(outer_x, 0.36, sz),
+                0.36,
+                0.36,
+                12,
+                tyre,
+            );
+            m.disc(Vec3::new(outer_x, 0.36, sz), outward, 0.36, 12, tyre);
+            m.disc(Vec3::new(inner_x, 0.36, sz), inward, 0.36, 12, tyre);
+        }
+    }
+    m
+}
+
+/// Procedural motorcycle (`bati` fallback).
+///
+/// No wheels are baked: the two-wheel overlay in [`Car::append_bike_wheels`]
+/// draws them on the centreline.
+fn build_bike_body() -> MeshBuf {
+    let body = Vec4::new(0.12, 0.14, 0.20, 1.0);
+    let trim = Vec4::new(0.30, 0.30, 0.32, 1.0);
+    let dark = Vec4::new(0.05, 0.05, 0.06, 1.0);
+    let mut m = MeshBuf::new();
+
+    // Engine block and gearbox.
+    m.aabb(Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.16, 0.16, 0.24), trim, 1.0);
+    // Fuel tank.
+    m.aabb(Vec3::new(0.0, 0.64, 0.16), Vec3::new(0.14, 0.10, 0.34), body, 1.0);
+    // Seat.
+    m.aabb(Vec3::new(0.0, 0.70, -0.36), Vec3::new(0.11, 0.05, 0.26), dark, 1.0);
+    // Front fork, handlebar and headstock.
+    m.aabb(Vec3::new(0.0, 0.55, 0.62), Vec3::new(0.04, 0.28, 0.05), trim, 1.0);
+    m.aabb(Vec3::new(0.0, 0.93, 0.62), Vec3::new(0.30, 0.025, 0.025), trim, 1.0);
+    // Rear swingarm and exhaust.
+    m.aabb(Vec3::new(0.0, 0.38, -0.56), Vec3::new(0.05, 0.05, 0.36), trim, 1.0);
+    m.aabb(
+        Vec3::new(0.12, 0.30, -0.36),
+        Vec3::new(0.04, 0.04, 0.30),
+        Vec4::new(0.32, 0.30, 0.26, 1.0),
+        1.0,
+    );
+    m
 }
 
 impl Car {
@@ -2528,5 +3321,501 @@ mod tests {
             wrecked.verts.len() > 32,
             "critical damage should add flames and sparks"
         );
+    }
+
+    // -- vehicle catalog ---------------------------------------------------
+
+    /// One catalog car at its own handling and a level pose.
+    fn catalog_car(archetype: VehicleArchetype) -> Car {
+        Car::from_archetype(archetype, Vec3::ZERO, 0.0)
+            .unwrap_or_else(|| panic!("{archetype:?} must be drivable"))
+    }
+
+    /// Field-by-field equality: `HandlingConfig` deliberately has no
+    /// `PartialEq` (it is a tuning bag, not a value type).
+    fn assert_same_handling(actual: &HandlingConfig, expected: &HandlingConfig) {
+        assert_eq!(actual.chassis, expected.chassis);
+        assert_eq!(actual.mass, expected.mass);
+        assert_eq!(actual.drag_coefficient, expected.drag_coefficient);
+        assert_eq!(actual.downforce_mult, expected.downforce_mult);
+        assert_eq!(actual.drivetrain, expected.drivetrain);
+        assert_eq!(actual.drive_bias_front, expected.drive_bias_front);
+        assert_eq!(actual.gear_count, expected.gear_count);
+        assert_eq!(actual.gear_ratios, expected.gear_ratios);
+        assert_eq!(actual.final_drive_ratio, expected.final_drive_ratio);
+        assert_eq!(actual.drive_force, expected.drive_force);
+        assert_eq!(actual.brake_force, expected.brake_force);
+        assert_eq!(actual.handbrake_force, expected.handbrake_force);
+        assert_eq!(actual.steering_lock, expected.steering_lock);
+        assert_eq!(actual.suspension_stiffness, expected.suspension_stiffness);
+        assert_eq!(
+            actual.suspension_comp_damping,
+            expected.suspension_comp_damping
+        );
+        assert_eq!(
+            actual.suspension_rebound_damping,
+            expected.suspension_rebound_damping
+        );
+        assert_eq!(actual.suspension_travel, expected.suspension_travel);
+        assert_eq!(
+            actual.suspension_rest_length,
+            expected.suspension_rest_length
+        );
+        assert_eq!(
+            actual.anti_roll_bar_stiffness,
+            expected.anti_roll_bar_stiffness
+        );
+        assert_eq!(actual.tire_grip_lateral, expected.tire_grip_lateral);
+        assert_eq!(
+            actual.tire_grip_longitudinal,
+            expected.tire_grip_longitudinal
+        );
+    }
+
+    /// Accelerate, turn and brake one catalog car, asserting each phase.
+    fn assert_drives_brakes_and_turns(archetype: VehicleArchetype) {
+        let mut car = catalog_car(archetype);
+        let start = car.pos();
+
+        // Accelerate: the car must gain speed and move forward.
+        for _ in 0..120 {
+            car.drive(1.0 / 60.0, 1.0, 0.0, false, 0.0, 0.0);
+        }
+        let cruise = car.speed();
+        assert!(cruise > 1.0, "{archetype:?} did not accelerate: {cruise} m/s");
+        assert!(
+            car.pos().z > start.z + 0.5,
+            "{archetype:?} did not move forward: {:?} -> {:?}",
+            start,
+            car.pos()
+        );
+
+        // Turn: the heading must leave the straight line. The solver's yaw
+        // response is gentle (especially for the narrow bike), so this holds
+        // the wheel over a long phase and checks the heading really moved.
+        let heading = car.vehicle.forward_vector();
+        for _ in 0..300 {
+            car.drive(1.0 / 60.0, 0.6, 0.0, false, 1.0, 0.0);
+        }
+        let turned = car.vehicle.forward_vector();
+        assert!(
+            heading.dot(&turned) < 0.99,
+            "{archetype:?} did not turn (dot {})",
+            heading.dot(&turned)
+        );
+
+        // Brake: forward speed must at least halve; holding the pedal after
+        // that may select reverse, which is still a decrease.
+        let before = car.vehicle.linear_velocity.dot(&car.vehicle.forward_vector());
+        for _ in 0..90 {
+            car.drive(1.0 / 60.0, 0.0, 1.0, false, 0.0, 0.0);
+        }
+        let after = car.vehicle.linear_velocity.dot(&car.vehicle.forward_vector());
+        assert!(
+            after < before * 0.5,
+            "{archetype:?} did not brake: {before} -> {after}"
+        );
+    }
+
+    /// A short mixed segment from the archetype's spawn marker: the in-module
+    /// stand-in for the shared smoke run (`smoke.rs` is outside this package's
+    /// file ownership). Every frame must stay finite and the segment must end
+    /// with a buildable mesh.
+    fn smoke_segment(archetype: VehicleArchetype) {
+        let marker = spawn_markers()
+            .iter()
+            .find(|marker| marker.archetype == archetype)
+            .copied()
+            .expect("every drivable archetype has a spawn marker");
+        let mut car = Car::from_archetype(archetype, marker.pos, marker.yaw)
+            .expect("drivable archetype");
+        let start = car.pos();
+        let mut peak = 0.0f32;
+        for frame in 0..240 {
+            let throttle = if frame < 150 { 0.8 } else { 0.0 };
+            let brake = if frame >= 180 { 0.7 } else { 0.0 };
+            let steer = if (60..120).contains(&frame) { 0.45 } else { 0.0 };
+            car.drive(1.0 / 60.0, throttle, brake, false, steer, 0.0);
+            let p = car.pos();
+            assert!(
+                p.x.is_finite() && p.y.is_finite() && p.z.is_finite(),
+                "{archetype:?} frame {frame}: position {p:?}"
+            );
+            assert!(car.yaw.is_finite(), "{archetype:?} frame {frame}: yaw");
+            peak = peak.max(car.speed());
+        }
+        assert!(peak > 1.0, "{archetype:?} never moved");
+        assert!(
+            dist_xz(start, car.pos()) > 0.5,
+            "{archetype:?} ended where it started"
+        );
+
+        let mut mesh = MeshBuf::new();
+        car.build(&mut mesh, None);
+        assert!(!mesh.is_empty(), "{archetype:?} built no mesh");
+        for v in &mesh.verts {
+            assert!(
+                v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite(),
+                "{archetype:?}: non-finite vertex {:?}",
+                v.position
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_lists_every_archetype_once() {
+        let mut seen: Vec<VehicleArchetype> = Vec::new();
+        for archetype in VehicleArchetype::ALL {
+            assert!(!seen.contains(&archetype), "{archetype:?} listed twice");
+            seen.push(archetype);
+        }
+        assert_eq!(seen.len(), 6);
+        for archetype in VehicleArchetype::DRIVABLE {
+            assert!(archetype.is_drivable());
+            let spec = archetype.spec().expect("drivable archetypes have a spec");
+            assert_eq!(spec.archetype, archetype);
+            assert!(!spec.model.is_empty());
+        }
+        assert_eq!(
+            VehicleArchetype::ALL
+                .iter()
+                .filter(|a| a.is_drivable())
+                .count(),
+            VehicleArchetype::DRIVABLE.len()
+        );
+    }
+
+    #[test]
+    fn catalog_spawn_markers_cover_every_drivable_archetype() {
+        for archetype in VehicleArchetype::DRIVABLE {
+            let markers: Vec<_> = spawn_markers()
+                .iter()
+                .filter(|marker| marker.archetype == archetype)
+                .collect();
+            assert_eq!(markers.len(), 1, "{archetype:?} must spawn at one marker");
+            let marker = markers[0];
+            assert!(
+                marker.pos.x.is_finite() && marker.pos.y.is_finite() && marker.pos.z.is_finite()
+            );
+            assert!(
+                marker.pos.x.abs() < ROAD_HALF_WIDTH,
+                "{archetype:?} spawns off the road"
+            );
+            assert!(
+                (crate::level::ROAD_END_Z..=crate::level::ROAD_START_Z).contains(&marker.pos.z),
+                "{archetype:?} spawns off the escape road at z={}",
+                marker.pos.z
+            );
+            assert!(marker.yaw.is_finite());
+            let car = Car::from_archetype(marker.archetype, marker.pos, marker.yaw)
+                .expect("drivable archetype");
+            assert_eq!(car.archetype, archetype);
+        }
+        for marker in spawn_markers() {
+            assert!(
+                marker.archetype.is_drivable(),
+                "the train is a prop, not a spawn"
+            );
+        }
+    }
+
+    #[test]
+    fn train_stays_a_prop() {
+        assert!(!VehicleArchetype::Train.is_drivable());
+        assert!(VehicleArchetype::Train.spec().is_none());
+        assert!(Car::from_archetype(VehicleArchetype::Train, Vec3::ZERO, 0.0).is_none());
+        assert!(spawn_markers()
+            .iter()
+            .all(|marker| marker.archetype != VehicleArchetype::Train));
+
+        // The prop itself still animates on its rail.
+        let mut train = Train::new();
+        train.start(12.0);
+        let x = train.pos.x;
+        train.update(0.5);
+        assert!(train.pos.x > x);
+    }
+
+    #[test]
+    fn catalog_suv_row_reproduces_the_legacy_baseline() {
+        let spec = VehicleArchetype::Suv.spec().expect("suv spec");
+        assert_eq!(spec.row.chassis, ChassisGeometry::default());
+        let mapped = spec.row.to_handling();
+        assert_same_handling(&mapped, &Car::suv_handling());
+
+        // The catalog constructor is the legacy one, field for field.
+        let catalog = catalog_car(VehicleArchetype::Suv);
+        let legacy = Car::suv(Vec3::ZERO, 0.0);
+        assert_eq!(catalog.model, legacy.model);
+        assert_eq!(catalog.max_health, legacy.max_health);
+        assert_eq!(catalog.archetype, VehicleArchetype::Suv);
+        assert_same_handling(&catalog.vehicle.handling, &legacy.vehicle.handling);
+        assert_eq!(catalog.vehicle.position, legacy.vehicle.position);
+        assert_eq!(catalog.vehicle.rotation, legacy.vehicle.rotation);
+        assert_eq!(catalog.wheel_setup(), legacy.wheel_setup());
+    }
+
+    #[test]
+    fn catalog_wheel_bindings_follow_the_solver_chassis() {
+        for archetype in VehicleArchetype::DRIVABLE {
+            let spec = archetype.spec().expect("drivable spec");
+            let car = catalog_car(archetype);
+            let chassis = car.vehicle.handling.chassis;
+            assert_eq!(
+                chassis, spec.row.chassis,
+                "{archetype:?}: a legal row must survive the sanitiser unchanged"
+            );
+            // The solver always has four contacts, whatever the real vehicle.
+            assert_eq!(car.vehicle.wheels.len(), 4, "{archetype:?}");
+            for wheel in &car.vehicle.wheels {
+                assert!((wheel.relative_mount_point.x.abs() - chassis.half_track()).abs() < 1e-6);
+                assert!(
+                    (wheel.relative_mount_point.z.abs() - chassis.half_wheelbase()).abs() < 1e-6
+                );
+                assert_eq!(wheel.wheel_radius, chassis.wheel_radius);
+            }
+            let expected_wheels = if archetype == VehicleArchetype::Bike {
+                2
+            } else {
+                4
+            };
+            assert_eq!(spec.wheels.wheel_count(), expected_wheels, "{archetype:?}");
+        }
+    }
+
+    #[test]
+    fn sedan_handling_row_maps_to_the_solver() {
+        let spec = VehicleArchetype::Sedan.spec().expect("sedan spec");
+        let mapped = spec.row.to_handling();
+        assert_eq!(mapped.mass, 1500.0);
+        assert_eq!(mapped.drivetrain, DrivetrainType::RearWheelDrive);
+        assert_eq!(mapped.drive_bias_front, 0.0);
+        assert_eq!(mapped.chassis.track, 1.56);
+        assert_eq!(mapped.gear_ratios, spec.row.gear_ratios);
+
+        let car = catalog_car(VehicleArchetype::Sedan);
+        assert_same_handling(&car.vehicle.handling, &mapped);
+        assert_eq!(car.model, "asea");
+        assert_eq!(car.max_health, spec.max_health);
+    }
+
+    #[test]
+    fn van_handling_row_maps_to_the_solver() {
+        let spec = VehicleArchetype::Van.spec().expect("van spec");
+        let mapped = spec.row.to_handling();
+        assert_eq!(mapped.mass, 2400.0);
+        assert_eq!(mapped.drivetrain, DrivetrainType::FrontWheelDrive);
+        assert_eq!(mapped.drive_bias_front, 1.0);
+        assert_eq!(mapped.chassis.wheelbase, 3.20);
+
+        let car = catalog_car(VehicleArchetype::Van);
+        assert_same_handling(&car.vehicle.handling, &mapped);
+        assert_eq!(car.model, "burrito");
+        assert_eq!(car.max_health, spec.max_health);
+    }
+
+    #[test]
+    fn bike_handling_row_maps_to_the_solver() {
+        let spec = VehicleArchetype::Bike.spec().expect("bike spec");
+        let mapped = spec.row.to_handling();
+        assert_eq!(mapped.mass, 220.0);
+        assert_eq!(mapped.drivetrain, DrivetrainType::RearWheelDrive);
+        assert_eq!(mapped.chassis.track, BIKE_TRACK);
+        // The bike's soft springs must survive the solver's support check as
+        // written; a stiffer required minimum would silently re-tune the row.
+        assert_eq!(mapped.suspension_stiffness, 4600.0);
+        assert_eq!(mapped.suspension_travel, 0.15);
+        assert!(
+            mapped.suspension_stiffness
+                >= mapped.mass * 9.81 / (4.0 * mapped.suspension_travel * 0.8)
+        );
+
+        let car = catalog_car(VehicleArchetype::Bike);
+        assert_same_handling(&car.vehicle.handling, &mapped);
+        assert_eq!(car.model, "bati");
+        assert_eq!(car.max_health, spec.max_health);
+    }
+
+    #[test]
+    fn sedan_drives_brakes_and_turns() {
+        assert_drives_brakes_and_turns(VehicleArchetype::Sedan);
+        smoke_segment(VehicleArchetype::Sedan);
+    }
+
+    #[test]
+    fn van_drives_brakes_and_turns() {
+        assert_drives_brakes_and_turns(VehicleArchetype::Van);
+        smoke_segment(VehicleArchetype::Van);
+    }
+
+    #[test]
+    fn bike_drives_brakes_and_turns() {
+        assert_drives_brakes_and_turns(VehicleArchetype::Bike);
+        smoke_segment(VehicleArchetype::Bike);
+    }
+
+    #[test]
+    fn hostile_handling_rows_reach_the_existing_sanitiser() {
+        let hostile = HandlingRow {
+            mass: f32::NAN,
+            drive_force: f32::INFINITY,
+            brake_force: -10.0,
+            steering_lock: f32::NAN,
+            tire_grip_lateral: f32::NAN,
+            tire_grip_longitudinal: -1.0,
+            drivetrain: DrivetrainType::RearWheelDrive,
+            drive_bias_front: f32::NAN,
+            gear_ratios: [f32::NAN; 7],
+            chassis: ChassisGeometry {
+                track: f32::NAN,
+                wheelbase: 0.0,
+                wheel_radius: -2.0,
+                mount_height: f32::INFINITY,
+            },
+            suspension_stiffness: f32::NAN,
+            suspension_comp_damping: -1.0,
+            suspension_rebound_damping: f32::INFINITY,
+            suspension_travel: f32::NAN,
+            suspension_rest_length: 0.01,
+            anti_roll_bar_stiffness: -5.0,
+        };
+        let mut car = Car::from_archetype_with_handling(
+            VehicleArchetype::Sedan,
+            Vec3::ZERO,
+            0.0,
+            hostile.to_handling(),
+        )
+        .expect("the sedan is drivable");
+
+        // The solver's own sanitiser is the authority: non-finite values fall
+        // back to the defaults, finite ones clamp to the legal range.
+        let handling = &car.vehicle.handling;
+        let defaults = HandlingConfig::default();
+        assert_eq!(handling.chassis, ChassisGeometry::default());
+        assert_eq!(handling.mass, defaults.mass);
+        assert_eq!(handling.drive_force, defaults.drive_force);
+        assert_eq!(handling.brake_force, 0.0, "a negative brake clamps to none");
+        assert_eq!(handling.steering_lock, defaults.steering_lock);
+        assert_eq!(handling.tire_grip_lateral, defaults.tire_grip_lateral);
+        assert_eq!(
+            handling.tire_grip_longitudinal, 0.05,
+            "grip clamps to its floor"
+        );
+        assert_eq!(handling.drive_bias_front, 0.0, "a NaN bias is 0 for RWD");
+        assert!(handling.gear_ratios.iter().all(|ratio| *ratio == 1.0));
+        assert_eq!(handling.suspension_stiffness, defaults.suspension_stiffness);
+        assert_eq!(handling.suspension_comp_damping, 0.0);
+        assert_eq!(
+            handling.suspension_rebound_damping,
+            defaults.suspension_rebound_damping
+        );
+        assert_eq!(handling.suspension_travel, defaults.suspension_travel);
+        assert!(
+            (0.245..=0.247).contains(&handling.suspension_rest_length),
+            "a too-short rest length is raised to the geometry minimum: {}",
+            handling.suspension_rest_length
+        );
+        assert_eq!(handling.anti_roll_bar_stiffness, 0.0);
+
+        // And it still drives: the hostile row cannot poison later frames.
+        for _ in 0..60 {
+            car.drive(1.0 / 60.0, 1.0, 0.0, false, 0.5, 0.0);
+        }
+        let p = car.pos();
+        assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        assert!(car.yaw.is_finite());
+        let mut mesh = MeshBuf::new();
+        car.build(&mut mesh, None);
+        assert!(!mesh.is_empty());
+        assert!(mesh.verts.iter().all(|v| {
+            v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite()
+        }));
+    }
+
+    #[test]
+    fn the_bike_is_a_pinned_two_wheel_approximation() {
+        let spec = VehicleArchetype::Bike.spec().expect("bike spec");
+        // The catalog says two wheels...
+        assert_eq!(spec.wheels.wheel_count(), 2);
+        assert_eq!(spec.wheels.drawn(), &[0, 2]);
+
+        // ...but the shared solver always simulates four contacts.
+        let car = catalog_car(VehicleArchetype::Bike);
+        assert_eq!(car.vehicle.wheels.len(), 4);
+        let chassis = car.vehicle.handling.chassis;
+        assert_eq!(chassis.track, BIKE_TRACK);
+        assert_eq!(chassis.track, 0.5, "the narrowest track the solver accepts");
+        for wheel in &car.vehicle.wheels {
+            assert_eq!(wheel.relative_mount_point.x.abs(), chassis.half_track());
+        }
+
+        // A true zero track is not representable: the sanitiser treats a
+        // non-positive chassis length as malformed and restores the car
+        // default, which is why the catalog pins 0.5 m instead.
+        let zero_track = HandlingRow {
+            chassis: ChassisGeometry {
+                track: 0.0,
+                ..spec.row.chassis
+            },
+            ..spec.row
+        };
+        let zero = Car::from_archetype_with_handling(
+            VehicleArchetype::Bike,
+            Vec3::ZERO,
+            0.0,
+            zero_track.to_handling(),
+        )
+        .expect("bike");
+        assert_eq!(
+            zero.vehicle.handling.chassis.track,
+            ChassisGeometry::default().track
+        );
+
+        // Only two wheels are drawn, both on the centreline, one per axle.
+        let mut mesh = MeshBuf::new();
+        car.append_wheels(&mut mesh, Vec3::ZERO, true);
+        let wheel = Car::wheel_mesh_cached(chassis.wheel_radius);
+        assert_eq!(mesh.verts.len(), wheel.verts.len() * 2);
+        let per = wheel.verts.len();
+        for (i, chunk) in mesh.verts.chunks_exact(per).enumerate() {
+            let mean = chunk.iter().fold(Vec3::ZERO, |a, v| a + v.position) / per as f32;
+            let expected_z = if i == 0 {
+                chassis.half_wheelbase()
+            } else {
+                -chassis.half_wheelbase()
+            };
+            assert!(
+                mean.x.abs() < 1e-4,
+                "drawn bike wheel left the centreline: {}",
+                mean.x
+            );
+            assert!((mean.z - expected_z).abs() < 1e-4, "wheel {i} at {}", mean.z);
+        }
+    }
+
+    #[test]
+    fn catalog_bodies_are_cached_per_binding() {
+        let sedan = BodyBinding::Sedan.fallback_mesh();
+        assert!(!sedan.is_empty());
+        assert!(std::ptr::eq(sedan, BodyBinding::Sedan.fallback_mesh()));
+        let van = BodyBinding::Van.fallback_mesh();
+        let bike = BodyBinding::Bike.fallback_mesh();
+        assert!(!van.is_empty() && !bike.is_empty());
+        assert!(!std::ptr::eq(sedan, van));
+        assert!(!std::ptr::eq(sedan, bike));
+        assert!(!std::ptr::eq(van, bike));
+
+        // The cruiser reuses the one SUV silhouette.
+        let cruiser = VehicleArchetype::Cruiser
+            .spec()
+            .expect("cruiser spec")
+            .body
+            .fallback_mesh();
+        assert!(std::ptr::eq(cruiser, fallback_suv_body()));
+
+        // And a built catalog car really emits its binding's body.
+        let mut out = MeshBuf::new();
+        catalog_car(VehicleArchetype::Sedan).build(&mut out, None);
+        assert!(out.verts.len() >= sedan.verts.len());
     }
 }
