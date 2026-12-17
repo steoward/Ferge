@@ -345,7 +345,17 @@
           "items": { "$ref": "#/definitions/sector" }
         },
         "road_graph": { "$ref": "#/definitions/nav_graph" },
-        "sidewalk_graph": { "$ref": "#/definitions/nav_graph" }
+        "sidewalk_graph": { "$ref": "#/definitions/nav_graph" },
+        "camera_paths": {
+          "type": "array",
+          "description": "Mission camera rails, carried like revision 1.",
+          "items": { "$ref": "#/definitions/camera_path" }
+        },
+        "vehicle_paths": {
+          "type": "array",
+          "description": "Navigation polylines, carried like revision 1. Unknown names are ignored.",
+          "items": { "$ref": "#/definitions/vehicle_path" }
+        }
       }
     }
   }

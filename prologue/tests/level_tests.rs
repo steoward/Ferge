@@ -14,6 +14,7 @@ use ferge_prologue::level::{
     TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
 };
 use ferge_prologue::FIXED_DT;
+use ow_asset::json::{parse_json, JsonValue};
 use ow_math::Vec3;
 use ow_physics::Heightfield;
 use ow_world::water::{ShoreZone, WaterBody};
@@ -986,5 +987,432 @@ fn revision_two_carries_every_v1_top_level_content_field() {
     assert_eq!(
         actual, expected,
         "an unclassified v1 top-level field appeared: revision 2 would silently lose it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The shipped street as a revision-2 district (round trip)
+// ---------------------------------------------------------------------------
+
+/// The shipped revision-1 manifest, or `None` when `assets/generated` has not
+/// been produced in this checkout (it is gitignored, like every generated GLB).
+fn shipped_manifest() -> Option<JsonValue> {
+    let path = assets_root().join("generated").join("level.json");
+    if !path.exists() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).expect("the shipped manifest is readable");
+    Some(parse_json(&text).expect("the shipped manifest is JSON"))
+}
+
+/// Asserts a content field is authored and non-empty.
+///
+/// Revision 1 replaces a section only when the manifest actually supplies one
+/// (`load_v1` starts from `Level::procedural`), so an absent or empty array
+/// leaves procedural content behind - content a revision-2 district, built from
+/// `Level::empty`, has no way to represent.
+fn require_authored(root: &JsonValue, field: &str) {
+    assert!(
+        root.get_array(field).is_some_and(|items| !items.is_empty()),
+        "field '{field}' is absent or empty in the shipped manifest: revision 1 would keep \
+         procedural defaults that revision 2 cannot represent"
+    );
+}
+
+/// Mechanically wraps a revision-1 manifest's content into one revision-2
+/// sector carrying the same data.
+///
+/// Every top-level field is classified, and an unclassified field panics with
+/// its name: that is the conversion gap this round trip exists to surface,
+/// never something to drop silently. The same applies to content the v1 loader
+/// would inherit from `Level::procedural` instead of from the manifest.
+fn shipped_manifest_as_v2(root: &JsonValue) -> JsonValue {
+    let manifest_pairs = root
+        .object_pairs()
+        .expect("the shipped manifest is a JSON object");
+    let mut manifest = vec![("version".to_string(), JsonValue::Number(2.0))];
+    let mut sector = vec![("name".to_string(), JsonValue::String("street".to_string()))];
+
+    for (key, value) in manifest_pairs {
+        match key.as_str() {
+            // Rewritten: revision 2 is what this conversion produces.
+            "version" => {}
+            // Provenance, plus the fields both revisions read through the same
+            // code (`bounds`, `camera_paths`, `vehicle_paths`).
+            "generator" | "units" | "bounds" | "camera_paths" | "vehicle_paths" => {
+                manifest.push((key.clone(), value.clone()));
+            }
+            // Revision 2 reads these inside each sector instead.
+            "static_objects" | "colliders" | "markers" => {
+                sector.push((key.clone(), value.clone()));
+            }
+            other => panic!("field '{other}' has no revision-2 representation"),
+        }
+    }
+
+    for field in ["static_objects", "colliders", "markers", "camera_paths"] {
+        require_authored(root, field);
+    }
+    // Route names are applied one by one, so a partial list would also keep a
+    // procedural route on the v1 side that revision 2 cannot represent.
+    let routes = root.get_array("vehicle_paths").unwrap_or_default();
+    for name in ["getaway", "enemy", "companion"] {
+        assert!(
+            routes
+                .iter()
+                .any(|path| path.get_str("name") == Some(name) && path.get("points").is_some()),
+            "vehicle path '{name}' is absent from the shipped manifest: revision 1 would keep \
+             the procedural route that revision 2 cannot represent"
+        );
+    }
+
+    manifest.push((
+        "sectors".to_string(),
+        JsonValue::Array(vec![JsonValue::Object(sector)]),
+    ));
+    JsonValue::Object(manifest)
+}
+
+/// Minimal JSON writer for [`JsonValue`] (`ow_asset::json` only parses).
+///
+/// Numbers are kept as the `f64` the parser read, so `to_string` round-trips
+/// them exactly and the converted manifest feeds the loader the same values.
+fn json_text(value: &JsonValue) -> String {
+    fn escape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    match value {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Number(n) => {
+            assert!(n.is_finite(), "a manifest number must be finite");
+            n.to_string()
+        }
+        JsonValue::String(s) => format!("\"{}\"", escape(s)),
+        JsonValue::Array(items) => {
+            let items: Vec<String> = items.iter().map(json_text).collect();
+            format!("[{}]", items.join(", "))
+        }
+        JsonValue::Object(pairs) => {
+            let fields: Vec<String> = pairs
+                .iter()
+                .map(|(key, value)| format!("\"{}\": {}", escape(key), json_text(value)))
+                .collect();
+            format!("{{\n  {}\n}}", fields.join(",\n  "))
+        }
+    }
+}
+
+/// A throwaway assets root holding a converted manifest and the GLBs it names.
+struct TempAssets {
+    root: std::path::PathBuf,
+}
+
+impl TempAssets {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ferge_{tag}_{}_{n}", std::process::id()));
+        std::fs::create_dir_all(&root)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", root.display()));
+        Self { root }
+    }
+}
+
+impl Drop for TempAssets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Asserts two flattened levels expose the same world, field by field.
+///
+/// Values are compared exactly: the revision-2 path re-parses the very same
+/// JSON numbers, so any difference is a real conversion loss, not float noise.
+fn assert_same_world(v1: &Level, v2: &Level, label: &str) {
+    assert_eq!(v1.source, v2.source, "{label}: source");
+
+    assert_eq!(v1.batches.len(), v2.batches.len(), "{label}: static_objects count");
+    for (i, (a, b)) in v1.batches.iter().zip(&v2.batches).enumerate() {
+        assert_eq!(a.name, b.name, "{label}: static_objects[{i}].name");
+        assert_eq!(a.texture, b.texture, "{label}: static_objects[{i}].texture");
+        assert_eq!(a.metallic, b.metallic, "{label}: static_objects[{i}].metallic");
+        assert_eq!(a.roughness, b.roughness, "{label}: static_objects[{i}].roughness");
+        assert_eq!(a.env_mode, b.env_mode, "{label}: static_objects[{i}].env_mode");
+        assert_eq!(
+            a.mesh.verts, b.mesh.verts,
+            "{label}: static_objects[{i}].mesh.vertices"
+        );
+        assert_eq!(
+            a.mesh.indices, b.mesh.indices,
+            "{label}: static_objects[{i}].mesh.indices"
+        );
+    }
+
+    assert_eq!(v1.colliders.len(), v2.colliders.len(), "{label}: colliders count");
+    for (i, (a, b)) in v1.colliders.iter().zip(&v2.colliders).enumerate() {
+        assert_eq!(a.center, b.center, "{label}: colliders[{i}].center");
+        assert_eq!(a.half, b.half, "{label}: colliders[{i}].half_extents");
+        assert_eq!(a.tag, b.tag, "{label}: colliders[{i}].tag");
+        assert_eq!(a.id, b.id, "{label}: colliders[{i}].id");
+    }
+
+    assert_eq!(v1.markers.len(), v2.markers.len(), "{label}: markers count");
+    for (i, (a, b)) in v1.markers.iter().zip(&v2.markers).enumerate() {
+        assert_eq!(a.name, b.name, "{label}: markers[{i}].name");
+        assert_eq!(a.kind, b.kind, "{label}: markers[{i}].kind");
+        assert_eq!(a.pos, b.pos, "{label}: markers[{i}].pos");
+        assert_eq!(a.radius, b.radius, "{label}: markers[{i}].radius");
+        assert_eq!(a.yaw, b.yaw, "{label}: markers[{i}].yaw");
+        assert_eq!(a.value, b.value, "{label}: markers[{i}].value");
+    }
+
+    assert_eq!(
+        v1.camera_paths.len(),
+        v2.camera_paths.len(),
+        "{label}: camera_paths count"
+    );
+    for (i, (a, b)) in v1.camera_paths.iter().zip(&v2.camera_paths).enumerate() {
+        assert_eq!(a.name, b.name, "{label}: camera_paths[{i}].name");
+        assert_eq!(
+            a.keys.len(),
+            b.keys.len(),
+            "{label}: camera_paths[{i}].keys count"
+        );
+        for (k, (ka, kb)) in a.keys.iter().zip(&b.keys).enumerate() {
+            assert_eq!(ka.t, kb.t, "{label}: camera_paths[{i}].keys[{k}].t");
+            assert_eq!(ka.pos, kb.pos, "{label}: camera_paths[{i}].keys[{k}].pos");
+            assert_eq!(ka.look, kb.look, "{label}: camera_paths[{i}].keys[{k}].look");
+            assert_eq!(ka.fov, kb.fov, "{label}: camera_paths[{i}].keys[{k}].fov");
+        }
+    }
+
+    assert_eq!(v1.getaway_path, v2.getaway_path, "{label}: vehicle_paths[getaway]");
+    assert_eq!(v1.enemy_path, v2.enemy_path, "{label}: vehicle_paths[enemy]");
+    assert_eq!(
+        v1.companion_route, v2.companion_route,
+        "{label}: vehicle_paths[companion]"
+    );
+
+    assert_eq!(v1.bounds_min, v2.bounds_min, "{label}: bounds.min");
+    assert_eq!(v1.bounds_max, v2.bounds_max, "{label}: bounds.max");
+
+    // Terrain is derived: equal colliders and bounds must hash sample-for-sample
+    // equal, coverage mask included.
+    assert_eq!(
+        v1.terrain.as_ref().map(|t| t.signature()),
+        v2.terrain.as_ref().map(|t| t.signature()),
+        "{label}: terrain signature"
+    );
+}
+
+/// Mission-relevant collision queries at fixed points: the same world must
+/// answer ground probes, solid tests and raycasts identically.
+fn assert_same_queries(v1: &Level, v2: &Level) {
+    let probes = [
+        PLAYER_SPAWN,
+        TELLER_POS,
+        SUV_SPAWN,
+        TRAIN_TRIGGER,
+        Vec3::new(0.0, 0.0, 8.0),
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::new(0.0, 0.0, 42.0),
+        Vec3::new(0.0, 0.0, -30.0),
+        Vec3::new(-5.0, 0.0, -100.0),
+        Vec3::new(5.0, 0.0, -260.0),
+        Vec3::new(0.0, 0.0, TRAIN_CROSSING_Z + 4.0),
+    ];
+    for p in probes {
+        assert_eq!(v1.ground_height(p, 1.0), v2.ground_height(p, 1.0), "ground probe at {p:?}");
+        let above = p + Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(ground_below(v1, above, 0.5), ground_below(v2, above, 0.5), "ground_below at {p:?}");
+        assert_eq!(
+            v1.terrain_height(p.x, p.z),
+            v2.terrain_height(p.x, p.z),
+            "terrain height at {p:?}"
+        );
+        let body = p + Vec3::new(0.0, 0.9, 0.0);
+        assert_eq!(
+            ferge_prologue::collision::point_in_solid(v1, body),
+            ferge_prologue::collision::point_in_solid(v2, body),
+            "point_in_solid at {p:?} + 0.9"
+        );
+    }
+
+    let door = v1
+        .colliders
+        .iter()
+        .find(|c| c.tag == ColliderTag::Door)
+        .expect("the shipped street has a vault door");
+    let door_front = door.center.z - door.half.z;
+    let rays = [
+        // Down onto the bank hall floor and the street tarmac.
+        (Vec3::new(0.0, 4.0, 8.0), Vec3::DOWN, 8.0),
+        (Vec3::new(0.0, 4.0, -120.0), Vec3::DOWN, 8.0),
+        // Into the closed vault door (the mission's own line).
+        (Vec3::new(0.0, 1.2, door_front - 8.0), Vec3::new(0.0, 0.0, 1.0), 12.0),
+        // Down onto the road, and along it from the bank doorway.
+        (Vec3::new(0.0, 5.0, -30.0), Vec3::DOWN, 20.0),
+        (Vec3::new(0.0, 1.6, 10.0), Vec3::new(0.0, 0.0, -1.0), 40.0),
+    ];
+    for (origin, dir, max_dist) in rays {
+        match (
+            raycast_level(v1, origin, dir, max_dist),
+            raycast_level(v2, origin, dir, max_dist),
+        ) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.t, b.t, "raycast {origin:?} {dir:?}: t");
+                assert_eq!(a.point, b.point, "raycast {origin:?} {dir:?}: point");
+                assert_eq!(a.normal, b.normal, "raycast {origin:?} {dir:?}: normal");
+            }
+            (a, b) => panic!("raycast {origin:?} {dir:?} differs: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+/// The shipped street is convertible to revision 2 without losing anything:
+/// its manifest content is mechanically wrapped into one sector, loaded
+/// through `load_district_from_json`, and compared field by field with the
+/// revision-1 load (the same manifest read by `load_from_json`).
+///
+/// Every representability gap fails with the field named (see
+/// `shipped_manifest_as_v2`), so this pin is both the evidence for the
+/// "shipped street as a district" question and the guard against a future
+/// revision-1 field silently disappearing on the way to revision 2.
+#[test]
+fn a_shipped_street_manifest_survives_a_v2_round_trip() {
+    let Some(manifest) = shipped_manifest() else {
+        return; // assets not generated in this checkout
+    };
+    let glbs: Vec<&str> = manifest
+        .get_array("static_objects")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|object| object.get_str("glb"))
+        .collect();
+    if glbs
+        .iter()
+        .any(|glb| !assets_root().join("generated").join(glb).exists())
+    {
+        return; // a partial asset set would make revision 1 fall back
+    }
+
+    // The shipped street as revision 1 loads today; the district API wraps it
+    // as one sector named "street".
+    let v1_district = ferge_prologue::level_data::load_district_from_json(&assets_root())
+        .expect("the shipped manifest parses")
+        .expect("the shipped manifest exists");
+
+    // The same content as revision 2, written next to copies of its GLBs.
+    let v2_manifest = shipped_manifest_as_v2(&manifest);
+    let assets = TempAssets::new("shipped_v2_round_trip");
+    let generated = assets.root.join("generated");
+    std::fs::create_dir_all(&generated).expect("create the converted manifest directory");
+    std::fs::write(generated.join("level.json"), json_text(&v2_manifest))
+        .expect("write the converted manifest");
+    for &glb in &glbs {
+        std::fs::copy(
+            assets_root().join("generated").join(glb),
+            generated.join(glb),
+        )
+        .unwrap_or_else(|e| panic!("copy {glb}: {e}"));
+    }
+    let v2_district = ferge_prologue::level_data::load_district_from_json(&assets.root)
+        .expect("the converted manifest loads as a revision-2 district")
+        .expect("the converted manifest exists");
+
+    // ---- the flattened world, field by field ----
+    assert_same_world(&v1_district.level, &v2_district.level, "shipped street v1 -> v2");
+    assert_same_queries(&v1_district.level, &v2_district.level);
+
+    // ---- sector metadata: one sector owning everything, like the v1 wrapper ----
+    assert_eq!(v2_district.sectors.len(), 1, "sectors: the v1 street is one sector");
+    let v1_sector = &v1_district.sectors[0];
+    let v2_sector = &v2_district.sectors[0];
+    assert_eq!(v1_sector.name, v2_sector.name, "sectors[0].name");
+    assert_eq!(v1_sector.bounds, v2_sector.bounds, "sectors[0].bounds");
+    assert_eq!(v1_sector.batches, v2_sector.batches, "sectors[0].batches");
+    assert_eq!(v1_sector.colliders, v2_sector.colliders, "sectors[0].colliders");
+    assert_eq!(v1_sector.markers, v2_sector.markers, "sectors[0].markers");
+    assert!(
+        v2_sector.spawn_points.is_empty(),
+        "sectors[0].spawn_points: revision 1 declares none"
+    );
+    assert!(
+        v2_sector.portals.is_empty(),
+        "sectors[0].portals: revision 1 declares none"
+    );
+    assert!(v2_district.road_graph.is_empty(), "road_graph: revision 1 has none");
+    assert!(v2_district.sidewalk_graph.is_empty(), "sidewalk_graph: revision 1 has none");
+
+    // ---- bounds: declared exactly, or fitted to the geometry union ----
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut grow = |lo: Vec3, hi: Vec3| {
+        min = Vec3::new(min.x.min(lo.x), min.y.min(lo.y), min.z.min(lo.z));
+        max = Vec3::new(max.x.max(hi.x), max.y.max(hi.y), max.z.max(hi.z));
+    };
+    for c in &v2_district.level.colliders {
+        grow(c.min(), c.max());
+    }
+    for batch in &v2_district.level.batches {
+        for v in &batch.mesh.verts {
+            grow(v.position, v.position);
+        }
+    }
+    assert!(min.x.is_finite() && max.x.is_finite(), "the shipped geometry is finite");
+    match manifest.get("bounds") {
+        Some(bounds) => {
+            let corner = |key: &str| {
+                let components = bounds
+                    .get(key)
+                    .and_then(|v| v.as_array())
+                    .unwrap_or_else(|| panic!("bounds.{key} is missing"));
+                Vec3::new(
+                    components[0].as_f64().unwrap() as f32,
+                    components[1].as_f64().unwrap() as f32,
+                    components[2].as_f64().unwrap() as f32,
+                )
+            };
+            assert_eq!(
+                v2_district.level.bounds_min,
+                corner("min"),
+                "bounds.min: a declaration is honoured exactly"
+            );
+            assert_eq!(
+                v2_district.level.bounds_max,
+                corner("max"),
+                "bounds.max: a declaration is honoured exactly"
+            );
+        }
+        None => {
+            assert_eq!(
+                v2_district.level.bounds_min, min,
+                "bounds.min: absent means the geometry union"
+            );
+            assert_eq!(
+                v2_district.level.bounds_max, max,
+                "bounds.max: absent means the geometry union"
+            );
+        }
+    }
+    assert_eq!(
+        v2_sector.bounds,
+        Some(ow_physics::Aabb::new(min, max)),
+        "sectors[0].bounds is the geometry union, never a declared margin"
     );
 }

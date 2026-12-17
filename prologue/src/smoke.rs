@@ -11,8 +11,12 @@ use std::time::Instant;
 
 use ow_math::Vec3;
 
+use crate::ambient::{
+    AmbientConfig, AmbientLife, DEFAULT_MAX_PEDESTRIANS, DEFAULT_MAX_VEHICLES,
+};
 use crate::camera::{wrap_angle, CameraRig};
 use crate::collision::dist_xz;
+use crate::geom::MeshBuf;
 use crate::input::PlayerInput;
 use crate::level::{Level, CASH_PILES, CASH_REQUIRED, CASH_TOTAL, TRAIN_TRIGGER, VAULT_DOOR_Z};
 use crate::mission::{Mission, Stage};
@@ -32,6 +36,12 @@ pub struct SmokeReport {
     /// Dead cops: capped by the level's `CopSpawn` markers, so there is no
     /// static upper bound the report could check on its own.
     pub cops_killed: u32,
+    /// Live ambient pedestrians on the last frame: `0..=DEFAULT_MAX_PEDESTRIANS`
+    /// (see [`PEDESTRIAN_BOUNDS`]).
+    pub pedestrians: u32,
+    /// Live ambient vehicles on the last frame: `0..=DEFAULT_MAX_VEHICLES`
+    /// (see [`VEHICLE_BOUNDS`]).
+    pub vehicles: u32,
     /// Hit ratio: `0.0..=1.0` (see [`ACCURACY_BOUNDS`]).
     pub accuracy: f32,
     /// Simulated seconds: `0.0..=f32::MAX` (see [`ELAPSED_BOUNDS`]).
@@ -87,6 +97,19 @@ const ELAPSED_BOUNDS: StatBounds = StatBounds::new("elapsed", 0.0, f32::MAX as f
 /// leave `0.0..=1.0` (it is 0.0 before the first shot).
 const ACCURACY_BOUNDS: StatBounds = StatBounds::new("accuracy", 0.0, 1.0);
 
+/// `pedestrians` is `AmbientLife::pedestrian_count()` after the frame's step.
+/// The population evicts the farthest pedestrian whenever the live count is
+/// above `AmbientConfig::max_pedestrians`, and the smoke harness runs the
+/// default config ([`DEFAULT_MAX_PEDESTRIANS`]), so a larger count means the
+/// cap stopped being enforced (a runaway spawn is a real failure).
+const PEDESTRIAN_BOUNDS: StatBounds =
+    StatBounds::new("pedestrians", 0.0, DEFAULT_MAX_PEDESTRIANS as f64);
+
+/// `vehicles` is `AmbientLife::vehicle_count()`, bounded by
+/// `AmbientConfig::max_vehicles` ([`DEFAULT_MAX_VEHICLES`]) for the same
+/// reason as [`PEDESTRIAN_BOUNDS`].
+const VEHICLE_BOUNDS: StatBounds = StatBounds::new("vehicles", 0.0, DEFAULT_MAX_VEHICLES as f64);
+
 impl SmokeReport {
     /// Stage order the mission must produce for a successful run.
     pub const EXPECTED: [Stage; 11] = [
@@ -118,6 +141,8 @@ impl SmokeReport {
             (WALL_SECONDS_BOUNDS, self.wall_seconds),
             (ELAPSED_BOUNDS, f64::from(self.elapsed)),
             (ACCURACY_BOUNDS, f64::from(self.accuracy)),
+            (PEDESTRIAN_BOUNDS, f64::from(self.pedestrians)),
+            (VEHICLE_BOUNDS, f64::from(self.vehicles)),
         ] {
             bounds.check(value, &mut errs);
         }
@@ -162,14 +187,16 @@ impl SmokeReport {
 
     pub fn summary(&self) -> String {
         format!(
-            "frames={} wall={:.2}s sim={:.1}s stage={:?} cash=${} kills={} acc={:.0}%",
+            "frames={} wall={:.2}s sim={:.1}s stage={:?} cash=${} kills={} acc={:.0}% peds={} vehicles={}",
             self.frames,
             self.wall_seconds,
             self.elapsed,
             self.final_stage,
             self.cash,
             self.cops_killed,
-            self.accuracy * 100.0
+            self.accuracy * 100.0,
+            self.pedestrians,
+            self.vehicles
         )
     }
 }
@@ -586,6 +613,13 @@ fn drive(mission: &Mission, level: &Level) -> PlayerInput {
 // Run bookkeeping
 // ---------------------------------------------------------------------------
 
+/// Ambient draw cadence in frames (1 Hz at the fixed step). The harness's
+/// ambient actor buffer is diagnostic: the app's renderer buffer is outside
+/// this module, so nothing consumes it per frame and rebuilding 18 fallback
+/// meshes every frame would dominate a headless run. Counts still update every
+/// frame; the mesh is refreshed once per simulated second.
+const AMBIENT_DRAW_INTERVAL: u64 = 60;
+
 /// Tracks a smoke run in progress.
 pub struct SmokeRun {
     pub nav: Navigator,
@@ -595,6 +629,11 @@ pub struct SmokeRun {
     pub screenshot_path: Option<String>,
     started: Instant,
     shot_taken: bool,
+    /// Ambient crowd and traffic stepped with the run, built from the level on
+    /// the first [`input`](Self::input) unless one was attached.
+    ambient: Option<AmbientLife>,
+    /// Dynamic actor geometry of the most recent ambient draw.
+    ambient_mesh: MeshBuf,
 }
 
 impl SmokeRun {
@@ -611,11 +650,48 @@ impl SmokeRun {
             screenshot_path: screenshot,
             started: Instant::now(),
             shot_taken: false,
+            ambient: None,
+            ambient_mesh: MeshBuf::new(),
         }
     }
 
+    /// Attaches ambient life instead of the level-derived street.
+    ///
+    /// The run always uses the same fixed step and player-facing direction;
+    /// the attached instance keeps its own seed and capacities. Counts are
+    /// validated against the harness's documented ranges
+    /// ([`PEDESTRIAN_BOUNDS`], [`VEHICLE_BOUNDS`]), which are the default
+    /// `AmbientConfig` caps, so an instance configured above them would be
+    /// reported as out of range.
+    pub fn with_ambient(mut self, ambient: AmbientLife) -> Self {
+        self.ambient = Some(ambient);
+        self
+    }
+
     pub fn input(&mut self, mission: &Mission, level: &Level, camera: &CameraRig) -> PlayerInput {
+        self.step_ambient(mission, level, camera);
         self.nav.sample(mission, level, camera)
+    }
+
+    /// Steps ambient life one frame around the player and refreshes the
+    /// ambient actor mesh at the documented cadence.
+    fn step_ambient(&mut self, mission: &Mission, level: &Level, camera: &CameraRig) {
+        let life = self
+            .ambient
+            .get_or_insert_with(|| AmbientLife::from_level(level, AmbientConfig::default()));
+        let player = mission.player.position();
+        // The same yaw -> forward convention as the player's movement basis.
+        let forward = Vec3::new(camera.yaw.sin(), 0.0, camera.yaw.cos());
+        life.update(STEP, player, forward);
+        if self.frames.is_multiple_of(AMBIENT_DRAW_INTERVAL) {
+            self.ambient_mesh.clear();
+            life.draw(&mut self.ambient_mesh);
+        }
+    }
+
+    /// Ambient actor geometry built by the most recent draw.
+    pub fn ambient_mesh(&self) -> &MeshBuf {
+        &self.ambient_mesh
     }
 
     /// True when the frame's screenshot should be written after rendering. The
@@ -653,6 +729,7 @@ impl SmokeRun {
         self.report.cops_killed = mission.cops_killed;
         self.report.accuracy = mission.accuracy();
         self.report.elapsed = mission.total_time;
+        self.record_ambient_counts();
 
         if std::env::var_os("FERGE_SMOKE_TRACE").is_some()
             && (self.frames.is_multiple_of(60) || mission.stage == Stage::Passed)
@@ -687,9 +764,26 @@ impl SmokeRun {
     pub fn finish(mut self) -> SmokeReport {
         self.report.frames = self.frames;
         self.report.wall_seconds = self.started.elapsed().as_secs_f64();
+        self.record_ambient_counts();
         self.report.errors = self.report.validate();
         self.report
     }
+
+    /// Copies the live ambient body counts into the report (zero when ambient
+    /// life never stepped, e.g. a run that only ticked).
+    fn record_ambient_counts(&mut self) {
+        let Some(ambient) = &self.ambient else {
+            return;
+        };
+        self.report.pedestrians = count_u32(ambient.pedestrian_count());
+        self.report.vehicles = count_u32(ambient.vehicle_count());
+    }
+}
+
+/// Population count as the report's `u32`; a count past `u32::MAX` saturates
+/// and is then rejected by the documented bounds.
+fn count_u32(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -705,6 +799,8 @@ mod tests {
             stages: SmokeReport::EXPECTED.to_vec(),
             cash: CASH_REQUIRED,
             cops_killed: 6,
+            pedestrians: 2,
+            vehicles: 1,
             accuracy: 0.5,
             elapsed: 90.0,
             screenshot: None,
@@ -852,6 +948,22 @@ mod tests {
     }
 
     #[test]
+    fn ambient_count_range_boundaries_are_pinned() {
+        // min, max and one past the cap for both ambient counts.
+        let peds = DEFAULT_MAX_PEDESTRIANS as u32;
+        for (value, valid) in [(0, true), (peds, true), (peds + 1, false)] {
+            assert_range("pedestrians", |r| r.pedestrians = value, valid);
+        }
+        let vehicles = DEFAULT_MAX_VEHICLES as u32;
+        for (value, valid) in [(0, true), (vehicles, true), (vehicles + 1, false)] {
+            assert_range("vehicles", |r| r.vehicles = value, valid);
+        }
+        // A runaway count far past the cap is still rejected, not wrapped.
+        assert_range("pedestrians", |r| r.pedestrians = u32::MAX, false);
+        assert_range("vehicles", |r| r.vehicles = u32::MAX, false);
+    }
+
+    #[test]
     fn reports_at_the_range_extremes_still_validate() {
         let mut report = complete_report();
         report.frames = 1;
@@ -859,6 +971,8 @@ mod tests {
         report.elapsed = 0.0;
         report.accuracy = 0.0;
         report.cash = CASH_REQUIRED;
+        report.pedestrians = 0;
+        report.vehicles = 0;
         assert_eq!(report.validate(), Vec::<String>::new());
 
         let mut report = complete_report();
@@ -867,6 +981,8 @@ mod tests {
         report.elapsed = f32::MAX;
         report.accuracy = 1.0;
         report.cash = CASH_TOTAL;
+        report.pedestrians = DEFAULT_MAX_PEDESTRIANS as u32;
+        report.vehicles = DEFAULT_MAX_VEHICLES as u32;
         assert_eq!(report.validate(), Vec::<String>::new());
     }
 
@@ -917,5 +1033,106 @@ mod tests {
             Some("shot.bmp")
         );
         assert!(run.shot_taken);
+    }
+
+    /// Drives `frames` harness frames against a static mission, mirroring the
+    /// app loop: input, tick, observe.
+    fn drive_frames(
+        run: &mut SmokeRun,
+        mission: &Mission,
+        level: &Level,
+        camera: &CameraRig,
+        frames: usize,
+    ) {
+        for _ in 0..frames {
+            run.input(mission, level, camera);
+            run.tick();
+            run.observe(mission);
+        }
+    }
+
+    /// Camera looking down the street (-Z) instead of at the bank front: the
+    /// ambient population spawns in the player's forward annulus, so the pin
+    /// needs the road ahead, the way the getaway drive has it.
+    fn street_camera() -> CameraRig {
+        let mut camera = CameraRig::new();
+        camera.yaw = std::f32::consts::PI;
+        camera
+    }
+
+    #[test]
+    fn a_smoke_style_run_reports_and_draws_ambient_bodies() {
+        let level = Level::procedural();
+        let mission = mission();
+        let camera = street_camera();
+        let mut run = SmokeRun::new(900, None);
+        drive_frames(&mut run, &mission, &level, &camera, 900);
+
+        let mesh = run.ambient_mesh();
+        assert!(
+            !mesh.is_empty(),
+            "ambient bodies produced no actor geometry"
+        );
+        assert!(
+            mesh.verts.iter().all(|v| {
+                v.position.x.is_finite() && v.position.y.is_finite() && v.position.z.is_finite()
+            }),
+            "drawn ambient geometry must stay finite"
+        );
+
+        let report = run.finish();
+        assert!(report.pedestrians > 0, "no pedestrians: {}", report.summary());
+        assert!(report.vehicles > 0, "no vehicles: {}", report.summary());
+    }
+
+    #[test]
+    fn an_empty_graph_reports_no_ambient_bodies() {
+        let level = Level::procedural();
+        let mission = mission();
+        let ambient = AmbientLife::from_graphs(
+            &level,
+            &crate::level::NavGraph::default(),
+            &crate::level::NavGraph::default(),
+            AmbientConfig::default(),
+        );
+        let mut run = SmokeRun::new(600, None).with_ambient(ambient);
+        drive_frames(&mut run, &mission, &level, &street_camera(), 600);
+        assert!(
+            run.ambient_mesh().is_empty(),
+            "an empty graph must draw nothing"
+        );
+        let report = run.finish();
+        assert_eq!(report.pedestrians, 0, "{}", report.summary());
+        assert_eq!(report.vehicles, 0, "{}", report.summary());
+    }
+
+    #[test]
+    fn the_same_seed_reports_the_same_ambient_counts() {
+        let level = Level::procedural();
+        let mission = mission();
+        let counts = |seed: u64| {
+            let ambient = AmbientLife::from_level(
+                &level,
+                AmbientConfig {
+                    seed,
+                    ..Default::default()
+                },
+            );
+            let mut run = SmokeRun::new(900, None).with_ambient(ambient);
+            drive_frames(&mut run, &mission, &level, &street_camera(), 900);
+            let report = run.finish();
+            (report.pedestrians, report.vehicles)
+        };
+        let seed = AmbientConfig::default().seed;
+        let first = counts(seed);
+        assert!(
+            first.0 > 0 && first.1 > 0,
+            "the pin needs a populated street: {first:?}"
+        );
+        assert_eq!(
+            first,
+            counts(seed),
+            "the same seed must replay the same counts"
+        );
     }
 }

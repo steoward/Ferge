@@ -5,7 +5,9 @@
 //! compass) stay in [`crate::hud`]; menus and panels are described as a tree of
 //! widgets, laid out into absolute rectangles and flattened into draw commands.
 //! Screens are rebuilt from plain data models (for example the pause menu
-//! state), so the same tree code serves any screen.
+//! state), so the same tree code serves any screen. [`UiShell`] stacks those
+//! screens with retained focus and layers notifications, the map screen and
+//! transitions on top.
 
 use ow_asset::json::{parse_json, JsonError, JsonValue};
 use ow_math::Vec2;
@@ -1494,6 +1496,39 @@ impl FocusTree {
         self.restore_focus();
     }
 
+    /// [`Self::set_nodes`] for a flat list of interactive rects, using the
+    /// same stable index-based ids as [`Self::from_rects`].
+    pub fn set_rects(&mut self, rects: Vec<Rect>) {
+        self.set_nodes(
+            rects
+                .into_iter()
+                .enumerate()
+                .map(|(index, rect)| FocusNode::leaf(format!("rect{index}"), rect))
+                .collect(),
+        );
+    }
+
+    /// Focuses the `index`-th focusable leaf in draw order; returns false
+    /// when out of range.
+    pub fn focus_nth(&mut self, index: usize) -> bool {
+        let id = self
+            .focusable_nodes()
+            .get(index)
+            .map(|node| node.id.0.clone());
+        match id {
+            Some(id) => self.focus(&id),
+            None => false,
+        }
+    }
+
+    /// Index of the focused leaf in draw order.
+    pub fn focused_index(&self) -> Option<usize> {
+        let focused = self.focused.as_ref()?;
+        self.focusable_nodes()
+            .iter()
+            .position(|node| &node.id == focused)
+    }
+
     /// Focuses the node with `id`; returns false when no such leaf exists.
     pub fn focus(&mut self, id: &str) -> bool {
         let found = self
@@ -1505,6 +1540,26 @@ impl FocusTree {
             Some((id, rect)) => {
                 self.focused = Some(id);
                 self.last_rect = Some(rect);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Focuses the top-most leaf containing `point`; returns whether one was
+    /// hit.
+    pub fn focus_at(&mut self, point: Vec2) -> bool {
+        let hit = {
+            let leaves = self.focusable_nodes();
+            leaves
+                .iter()
+                .rposition(|node| node.rect.contains(point))
+                .map(|index| leaves[index].id.clone())
+        };
+        match hit {
+            Some(id) => {
+                self.focused = Some(id);
+                self.last_rect = self.focused_rect();
                 true
             }
             None => false,
@@ -3271,12 +3326,25 @@ unsafe fn draw_commands_if_drawable(commands: &[UiCommand], viewport: Vec2) -> b
 // Screen stack
 // ---------------------------------------------------------------------------
 
+/// What a [`Screen`] shows on top of its retained widget tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ScreenKind {
+    /// Only the retained widget tree.
+    #[default]
+    Retained,
+    /// The full map screen. Its district body is drawn by
+    /// [`crate::hud::draw_map_screen`] from this view; the shell routes map
+    /// input here and the retained tree is empty.
+    Map(hud::MapView),
+}
+
 /// A named retained-mode screen: a widget tree plus a stable name for
 /// debugging and stack management.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub name: String,
     pub tree: UiTree,
+    pub kind: ScreenKind,
 }
 
 impl Screen {
@@ -3284,17 +3352,98 @@ impl Screen {
         Self {
             name: name.into(),
             tree,
+            kind: ScreenKind::Retained,
+        }
+    }
+
+    /// The full map screen for `view`.
+    ///
+    /// A pushed map screen is visible by definition, so the view is marked
+    /// open; the stack, not the flag, is what decides visibility.
+    pub fn map(mut view: hud::MapView) -> Self {
+        view.open = true;
+        Self {
+            name: "map".into(),
+            tree: UiTree::new(Widget::Spacer { height: 0.0 }),
+            kind: ScreenKind::Map(view),
+        }
+    }
+
+    pub fn is_map(&self) -> bool {
+        matches!(self.kind, ScreenKind::Map(_))
+    }
+
+    pub fn map_view(&self) -> Option<&hud::MapView> {
+        match &self.kind {
+            ScreenKind::Map(view) => Some(view),
+            ScreenKind::Retained => None,
+        }
+    }
+
+    pub fn map_view_mut(&mut self) -> Option<&mut hud::MapView> {
+        match &mut self.kind {
+            ScreenKind::Map(view) => Some(view),
+            ScreenKind::Retained => None,
         }
     }
 }
 
-/// A stack of screens; only the top screen is current.
+/// One stack entry: a screen plus the focus it owned when it was last
+/// visible.
+#[derive(Debug, Clone, PartialEq)]
+struct ScreenEntry {
+    screen: Screen,
+    focus: FocusTree,
+    /// Viewport `focus` was built for; `None` until focus is first needed.
+    focus_viewport: Option<Vec2>,
+}
+
+impl ScreenEntry {
+    fn new(screen: Screen) -> Self {
+        Self {
+            screen,
+            focus: FocusTree::default(),
+            focus_viewport: None,
+        }
+    }
+
+    /// Focus for `viewport`, built on first use and rebuilt (keeping the
+    /// focused widget by id) when the viewport changes.
+    fn focus_tree(&mut self, viewport: Vec2) -> &mut FocusTree {
+        if self.focus_viewport != Some(viewport) {
+            let rects = self.screen.tree.interactive_rects(viewport);
+            if self.focus_viewport.is_none() {
+                self.focus = FocusTree::from_rects(rects);
+            } else {
+                self.focus.set_rects(rects);
+            }
+            self.focus_viewport = Some(viewport);
+        }
+        &mut self.focus
+    }
+}
+
+/// A stack of screens; only the top screen is visible.
 ///
-/// Screens are pushed when a menu or overlay opens and popped when it closes.
-/// Popping an empty stack is a no-op.
+/// # Robustness policy
+///
+/// One policy covers every hostile input, and each rule is pinned by
+/// `screen_stack_hostile_input_follows_the_documented_policy`:
+///
+/// - **Empty stack / pop past the root.** The stack is a plain LIFO and may
+///   be empty. `pop` on an empty stack returns `None` and changes nothing;
+///   focus accessors return `None`/`false`; no operation panics.
+/// - **Duplicate push.** Pushing a screen whose name is already on the stack
+///   is allowed and creates an independent entry. Entries never share focus;
+///   popping one leaves the other exactly as it was. Callers that want a
+///   single instance check [`Self::top_name`] first.
+/// - **Focus on a hidden screen.** Only the visible (top) screen receives
+///   focus keys or focus changes. A covered screen keeps its focus frozen
+///   and gets it back when it becomes visible again; [`Self::focused_id`]
+///   never reports a hidden screen.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScreenStack {
-    screens: Vec<Screen>,
+    entries: Vec<ScreenEntry>,
 }
 
 impl ScreenStack {
@@ -3303,24 +3452,666 @@ impl ScreenStack {
     }
 
     pub fn push(&mut self, screen: Screen) {
-        self.screens.push(screen);
+        self.entries.push(ScreenEntry::new(screen));
     }
 
-    /// Removes and returns the current screen, or `None` when the stack is empty.
+    /// Removes and returns the current screen, or `None` when the stack is
+    /// empty.
     pub fn pop(&mut self) -> Option<Screen> {
-        self.screens.pop()
+        self.entries.pop().map(|entry| entry.screen)
     }
 
     pub fn current(&self) -> Option<&Screen> {
-        self.screens.last()
+        self.entries.last().map(|entry| &entry.screen)
+    }
+
+    /// Name of the visible screen.
+    pub fn top_name(&self) -> Option<&str> {
+        self.current().map(|screen| screen.name.as_str())
+    }
+
+    /// Screens from bottom to top.
+    pub fn screens(&self) -> impl DoubleEndedIterator<Item = &Screen> + '_ {
+        self.entries.iter().map(|entry| &entry.screen)
     }
 
     pub fn depth(&self) -> usize {
-        self.screens.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.screens.is_empty()
+        self.entries.is_empty()
+    }
+
+    /// Map view of the visible screen, when it is the map screen.
+    pub fn map_view(&self) -> Option<&hud::MapView> {
+        self.current()?.map_view()
+    }
+
+    /// Mutable map view of the visible screen, when it is the map screen.
+    pub fn map_view_mut(&mut self) -> Option<&mut hud::MapView> {
+        self.entries.last_mut()?.screen.map_view_mut()
+    }
+
+    /// Focus tree of the visible screen for `viewport`.
+    ///
+    /// Built on first use and rebuilt when the viewport changes; the focused
+    /// widget is kept by id across rebuilds. Hidden screens are not touched.
+    pub fn focus_tree(&mut self, viewport: Vec2) -> Option<&FocusTree> {
+        Some(self.entries.last_mut()?.focus_tree(viewport))
+    }
+
+    /// Routes a directional key to the visible screen; returns whether focus
+    /// moved.
+    pub fn handle_focus_key(&mut self, viewport: Vec2, key: FocusKey) -> bool {
+        match self.entries.last_mut() {
+            Some(entry) => entry.focus_tree(viewport).handle_key(key),
+            None => false,
+        }
+    }
+
+    /// Focuses the widget with `id` on the visible screen; returns false when
+    /// there is no screen or no such focusable widget.
+    pub fn focus_id(&mut self, viewport: Vec2, id: &str) -> bool {
+        match self.entries.last_mut() {
+            Some(entry) => entry.focus_tree(viewport).focus(id),
+            None => false,
+        }
+    }
+
+    /// Focuses the `index`-th focusable widget (draw order) on the visible
+    /// screen; returns false when out of range.
+    pub fn focus_index(&mut self, viewport: Vec2, index: usize) -> bool {
+        match self.entries.last_mut() {
+            Some(entry) => entry.focus_tree(viewport).focus_nth(index),
+            None => false,
+        }
+    }
+
+    /// Index of the focused widget on the visible screen.
+    pub fn focused_index(&mut self, viewport: Vec2) -> Option<usize> {
+        self.entries.last_mut()?.focus_tree(viewport).focused_index()
+    }
+
+    /// Focuses the top-most interactive widget containing `point`.
+    pub fn focus_at(&mut self, viewport: Vec2, point: Vec2) -> bool {
+        match self.entries.last_mut() {
+            Some(entry) => entry.focus_tree(viewport).focus_at(point),
+            None => false,
+        }
+    }
+
+    /// Id of the focused widget on the visible screen, when focus has been
+    /// built. Never reports a hidden screen.
+    pub fn focused_id(&self) -> Option<&FocusId> {
+        self.entries.last()?.focus.focused_id()
+    }
+
+    /// Rect of the focused widget on the visible screen, when focus has been
+    /// built.
+    pub fn focused_rect(&self) -> Option<Rect> {
+        self.entries.last()?.focus.focused_rect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------
+
+/// Tone of a notification; selects its accent colour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NotificationKind {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl NotificationKind {
+    pub fn accent(self) -> [f32; 4] {
+        match self {
+            NotificationKind::Info => [0.55, 0.75, 0.95, 1.0],
+            NotificationKind::Success => [0.45, 0.85, 0.50, 1.0],
+            NotificationKind::Warning => [0.94, 0.78, 0.32, 1.0],
+            NotificationKind::Error => [0.90, 0.35, 0.30, 1.0],
+        }
+    }
+}
+
+/// One transient message drawn above the screen stack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notification {
+    pub text: String,
+    pub kind: NotificationKind,
+    /// Seconds left before [`Notifications::tick`] drops it.
+    pub remaining: f32,
+    /// Lifetime it was created with, for the fade-out.
+    pub duration: f32,
+}
+
+impl Notification {
+    pub const DEFAULT_DURATION: f32 = 3.0;
+    /// Seconds spent fading out at the end of its life.
+    pub const FADE: f32 = 0.5;
+    /// Longest text kept, in characters.
+    pub const MAX_TEXT: usize = 160;
+
+    /// A notification with sanitised text and a finite, non-negative
+    /// duration (a non-finite one reads as [`Self::DEFAULT_DURATION`]).
+    pub fn new(text: impl AsRef<str>, kind: NotificationKind, duration: f32) -> Self {
+        let text = sanitize_notification_text(text.as_ref(), Self::MAX_TEXT);
+        let duration = if duration.is_finite() {
+            duration.max(0.0)
+        } else {
+            Self::DEFAULT_DURATION
+        };
+        Self {
+            text,
+            kind,
+            remaining: duration,
+            duration,
+        }
+    }
+
+    pub fn info(text: impl AsRef<str>) -> Self {
+        Self::new(text, NotificationKind::Info, Self::DEFAULT_DURATION)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.remaining <= 0.0
+    }
+
+    /// Draw opacity: 1 until the last [`Self::FADE`] seconds, then linear to
+    /// 0. A zero lifetime never fades, it just expires on the next tick.
+    pub fn opacity(&self) -> f32 {
+        let fade = Self::FADE.min(self.duration);
+        if fade <= 0.0 || !self.remaining.is_finite() {
+            1.0
+        } else {
+            (self.remaining / fade).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Retained tree for this notification: a dark panel with the accent bar
+    /// and the wrapped text.
+    ///
+    /// A viewport too narrow to hold the panel's margins yields an empty tree
+    /// instead of text painted past the window edge.
+    pub fn tree(&self, viewport: Vec2) -> UiTree {
+        let inner =
+            (viewport.x - Notifications::MARGIN * 2.0 - Notifications::PADDING * 2.0).max(0.0);
+        if inner <= 0.0 || self.text.is_empty() {
+            return UiTree::new(Widget::Spacer { height: 0.0 });
+        }
+        let panel = Widget::Panel {
+            color: [0.03, 0.04, 0.05, 0.92],
+            accent: Some(self.kind.accent()),
+            size: None,
+            layout: StackLayout {
+                direction: Direction::Column,
+                gap: 4.0,
+                padding: Notifications::PADDING,
+                align: Align::Start,
+            },
+            children: vec![Widget::Paragraph {
+                text: self.text.clone(),
+                scale: 1.2,
+                color: [0.95, 0.96, 0.98, 1.0],
+                max_width: inner,
+            }],
+        };
+        UiTree::new(panel)
+    }
+}
+
+/// Bounded, printable notification text: control characters become spaces
+/// and at most `max` characters are kept.
+fn sanitize_notification_text(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Bounded queue of transient messages.
+///
+/// Policy: the capacity is clamped to `1..=Self::MAX`; a push when full drops
+/// the oldest entry; [`Self::tick`] ignores non-finite or non-positive deltas;
+/// entries expire once their remaining time reaches zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notifications {
+    entries: Vec<Notification>,
+    capacity: usize,
+}
+
+impl Notifications {
+    pub const MAX: usize = 8;
+    pub const DEFAULT_CAPACITY: usize = 4;
+    pub const MARGIN: f32 = 18.0;
+    pub const GAP: f32 = 8.0;
+    pub const PADDING: f32 = 10.0;
+
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.clamp(1, Self::MAX),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Changes the capacity (clamped) and drops the oldest entries that no
+    /// longer fit.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.clamp(1, Self::MAX);
+        let excess = self.entries.len().saturating_sub(self.capacity);
+        self.entries.drain(..excess).for_each(drop);
+    }
+
+    /// Pushes a notification; when full the oldest entry is dropped and
+    /// returned.
+    pub fn push(&mut self, notification: Notification) -> Option<Notification> {
+        let dropped = if self.entries.len() >= self.capacity {
+            Some(self.entries.remove(0))
+        } else {
+            None
+        };
+        self.entries.push(notification);
+        dropped
+    }
+
+    /// Pushes a default-duration text notification; returns what a full
+    /// queue dropped.
+    pub fn notify(
+        &mut self,
+        text: impl AsRef<str>,
+        kind: NotificationKind,
+    ) -> Option<Notification> {
+        self.push(Notification::new(text, kind, Notification::DEFAULT_DURATION))
+    }
+
+    /// Ages every entry and drops the expired ones. A non-finite or
+    /// non-positive delta changes nothing.
+    pub fn tick(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for notification in &mut self.entries {
+            notification.remaining -= dt;
+        }
+        self.entries.retain(|notification| notification.remaining > 0.0);
+    }
+
+    pub fn active(&self) -> &[Notification] {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Placed trees and draw opacity, newest first, stacked down from the
+    /// top-right corner.
+    fn placed(&self, viewport: Vec2) -> impl Iterator<Item = (UiTree, f32)> + '_ {
+        let mut y = Self::MARGIN;
+        self.entries.iter().rev().map(move |notification| {
+            let tree = notification.tree(viewport);
+            let height = tree.root.measure(viewport).y;
+            let placed = tree.with_anchor(Anchor::TopRight, Vec2::new(-Self::MARGIN, y));
+            y += height + Self::GAP;
+            (placed, notification.opacity())
+        })
+    }
+
+    /// Retained trees, newest first, stacked down from the top-right corner.
+    pub fn trees(&self, viewport: Vec2) -> Vec<UiTree> {
+        self.placed(viewport).map(|(tree, _)| tree).collect()
+    }
+
+    /// Appends the notification layer to `commands`, each entry at its own
+    /// fade opacity.
+    pub fn layout_into(&self, viewport: Vec2, commands: &mut Vec<UiCommand>) {
+        for (tree, opacity) in self.placed(viewport) {
+            commands.extend(tree.layout_with_opacity(viewport, opacity));
+        }
+    }
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screen transition
+// ---------------------------------------------------------------------------
+
+/// Presentation-only fade after a screen change.
+///
+/// The stack operation itself is immediate: a transition never defers,
+/// reorders or cancels a push or pop, so a burst of input cannot leave the
+/// stack half-changed. It only drives the fade overlay drawn on top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenTransition {
+    fade: Transition,
+    duration: f32,
+    active: bool,
+}
+
+impl ScreenTransition {
+    pub const DEFAULT_DURATION: f32 = 0.18;
+
+    /// A fade of `duration` seconds; a non-finite or negative duration is
+    /// sanitised (non-finite to the default, negative to zero).
+    pub fn new(duration: f32) -> Self {
+        Self {
+            fade: Transition::new(0.0, 0.0, 0.0),
+            duration: sanitize_duration(duration),
+            active: false,
+        }
+    }
+
+    pub fn duration(&self) -> f32 {
+        self.duration
+    }
+
+    pub fn set_duration(&mut self, duration: f32) {
+        self.duration = sanitize_duration(duration);
+    }
+
+    /// Starts (or restarts from the current alpha) a fade to transparent.
+    pub fn begin(&mut self) {
+        let from = if self.active { self.fade.value() } else { 1.0 };
+        self.fade = Transition::new(from, 0.0, self.duration);
+        self.active = true;
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        if !self.active {
+            return;
+        }
+        self.fade.advance(dt);
+        if self.fade.is_done() {
+            self.active = false;
+        }
+    }
+
+    /// Current overlay alpha; 0 when idle.
+    pub fn alpha(&self) -> f32 {
+        if self.active {
+            self.fade.value().clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Default for ScreenTransition {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_DURATION)
+    }
+}
+
+fn sanitize_duration(duration: f32) -> f32 {
+    if duration.is_finite() {
+        duration.max(0.0)
+    } else {
+        ScreenTransition::DEFAULT_DURATION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI shell
+// ---------------------------------------------------------------------------
+
+/// One retained-UI shell: the HUD layer, the screen stack, notifications and
+/// the screen transition in one fixed draw order.
+///
+/// Draw order, bottom to top: HUD trees, the visible screen, notifications,
+/// then the transition overlay. The map screen's district body is drawn by
+/// [`crate::hud::draw_map_screen`] before this shell's overlay layout; the
+/// shell owns its [`hud::MapView`] and routes map input to the visible screen
+/// only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiShell {
+    stack: ScreenStack,
+    notifications: Notifications,
+    transition: ScreenTransition,
+    hud: Vec<UiTree>,
+}
+
+impl UiShell {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A shell whose HUD layer is `trees`.
+    pub fn with_hud(trees: Vec<UiTree>) -> Self {
+        Self {
+            hud: trees,
+            ..Self::default()
+        }
+    }
+
+    pub fn stack(&self) -> &ScreenStack {
+        &self.stack
+    }
+
+    pub fn notifications(&self) -> &Notifications {
+        &self.notifications
+    }
+
+    pub fn notifications_mut(&mut self) -> &mut Notifications {
+        &mut self.notifications
+    }
+
+    pub fn transition(&self) -> &ScreenTransition {
+        &self.transition
+    }
+
+    pub fn hud(&self) -> &[UiTree] {
+        &self.hud
+    }
+
+    pub fn set_hud(&mut self, trees: Vec<UiTree>) {
+        self.hud = trees;
+    }
+
+    /// Pushes a screen and starts the transition.
+    pub fn push(&mut self, screen: Screen) {
+        self.stack.push(screen);
+        self.transition.begin();
+    }
+
+    /// Pops the visible screen and starts the transition when one was popped.
+    pub fn pop(&mut self) -> Option<Screen> {
+        let popped = self.stack.pop();
+        if popped.is_some() {
+            self.transition.begin();
+        }
+        popped
+    }
+
+    /// Replaces the visible screen with one transition, returning the old one.
+    pub fn replace(&mut self, screen: Screen) -> Option<Screen> {
+        let old = self.stack.pop();
+        self.stack.push(screen);
+        self.transition.begin();
+        old
+    }
+
+    pub fn current(&self) -> Option<&Screen> {
+        self.stack.current()
+    }
+
+    pub fn top_name(&self) -> Option<&str> {
+        self.stack.top_name()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.depth()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Queues a notification; returns what a full queue dropped.
+    pub fn notify(
+        &mut self,
+        text: impl AsRef<str>,
+        kind: NotificationKind,
+    ) -> Option<Notification> {
+        self.notifications.notify(text, kind)
+    }
+
+    /// Advances the transition and expires notifications. Hostile deltas are
+    /// ignored by both.
+    pub fn advance(&mut self, dt: f32) {
+        self.transition.advance(dt);
+        self.notifications.tick(dt);
+    }
+
+    pub fn focus_key(&mut self, viewport: Vec2, key: FocusKey) -> bool {
+        self.stack.handle_focus_key(viewport, key)
+    }
+
+    pub fn focus_index(&mut self, viewport: Vec2, index: usize) -> bool {
+        self.stack.focus_index(viewport, index)
+    }
+
+    pub fn focused_index(&mut self, viewport: Vec2) -> Option<usize> {
+        self.stack.focused_index(viewport)
+    }
+
+    /// Focuses the top-most interactive widget containing `point` on the
+    /// visible screen (pointer hover/click).
+    pub fn focus_at(&mut self, viewport: Vec2, point: Vec2) -> bool {
+        self.stack.focus_at(viewport, point)
+    }
+
+    pub fn focused_id(&self) -> Option<&FocusId> {
+        self.stack.focused_id()
+    }
+
+    pub fn focused_rect(&self) -> Option<Rect> {
+        self.stack.focused_rect()
+    }
+
+    /// Map view of the visible screen, when it is the map screen.
+    pub fn map_view(&self) -> Option<&hud::MapView> {
+        self.stack.map_view()
+    }
+
+    /// Mutable map view of the visible screen, when it is the map screen.
+    pub fn map_view_mut(&mut self) -> Option<&mut hud::MapView> {
+        self.stack.map_view_mut()
+    }
+
+    /// Pushes the map screen, or keeps the existing one when the map is
+    /// already visible (so zoom and waypoint are not reset). Returns whether
+    /// a screen was pushed.
+    pub fn open_map(&mut self, view: hud::MapView) -> bool {
+        if self.map_view().is_some() {
+            return false;
+        }
+        self.push(Screen::map(view));
+        true
+    }
+
+    /// Pops the map screen when it is visible; returns whether one was
+    /// popped.
+    pub fn close_map(&mut self) -> bool {
+        if self.map_view().is_some() {
+            self.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens the map when closed, closes it when open; returns whether the
+    /// map is open afterwards.
+    pub fn toggle_map(&mut self, view: hud::MapView) -> bool {
+        if self.close_map() {
+            false
+        } else {
+            self.open_map(view);
+            true
+        }
+    }
+
+    /// Appends the shell's commands in draw order into `commands` (cleared
+    /// first): HUD trees, visible screen, notifications at their own
+    /// opacity, transition overlay.
+    pub fn layout_into(&self, viewport: Vec2, commands: &mut Vec<UiCommand>) {
+        self.layout_into_with_screen_opacity(viewport, 1.0, commands);
+    }
+
+    /// [`Self::layout_into`] with the visible screen's alpha multiplied by
+    /// `screen_opacity` - the pause menu's fade-out.
+    ///
+    /// Only the screen layer fades: the HUD, notifications and the transition
+    /// overlay keep their own alpha. A non-finite opacity reads as 1.0.
+    pub fn layout_into_with_screen_opacity(
+        &self,
+        viewport: Vec2,
+        screen_opacity: f32,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        commands.clear();
+        // Reused across layers: laying unchanged content out again should
+        // not allocate a fresh buffer per tree.
+        let mut scratch = Vec::new();
+        for tree in &self.hud {
+            tree.layout_into(viewport, &mut scratch);
+            commands.append(&mut scratch);
+        }
+        if let Some(screen) = self.current() {
+            screen.tree.layout_into(viewport, &mut scratch);
+            if screen_opacity.is_finite() && screen_opacity < 1.0 {
+                apply_opacity(&mut scratch, screen_opacity.clamp(0.0, 1.0));
+            }
+            commands.append(&mut scratch);
+        }
+        self.notifications.layout_into(viewport, commands);
+        let alpha = self.transition.alpha();
+        if alpha > 0.002 {
+            fade_screen(alpha).tree.layout_into(viewport, &mut scratch);
+            commands.append(&mut scratch);
+        }
+    }
+
+    pub fn layout(&self, viewport: Vec2) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        self.layout_into(viewport, &mut commands);
+        commands
+    }
+
+    /// Draws the shell's retained layers.
+    ///
+    /// # Safety
+    /// Requires a current GL context; the caller owns the window lifetime.
+    pub unsafe fn draw(&self, viewport: Vec2) {
+        draw_commands(&self.layout(viewport), viewport);
     }
 }
 
@@ -4367,6 +5158,327 @@ mod tests {
         assert_eq!(stack.pop(), None);
         assert!(stack.is_empty());
         assert_eq!(stack.depth(), 0);
+    }
+
+    // -- Shell: stack, focus, notifications, map, transition ----------------
+
+    #[test]
+    fn screen_stack_pushes_and_pops_every_screen_and_keeps_focus() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let settings = SettingsPage {
+            title: "AUDIO".into(),
+            sections: vec![SettingsSection {
+                header: "SOUND".into(),
+                rows: vec![SettingsRow {
+                    label: "MASTER VOLUME".into(),
+                    value: "80".into(),
+                    kind: SettingsKind::Slider { value: 0.8 },
+                }],
+            }],
+        };
+        let mut settings_model = menu_model(3, 0);
+        settings_model.settings = Some(settings);
+        let loaded = screen_from_json(
+            "loaded",
+            r#"{"root": {"type": "row", "label": "ONE", "value": "1"}}"#,
+        )
+        .expect("valid screen");
+
+        let screens = vec![
+            pause_menu_screen(menu_model(4, 0), viewport),
+            pause_menu_screen(settings_model, viewport),
+            title_card_screen(viewport),
+            fade_screen(0.5),
+            loaded,
+            Screen::map(hud::MapView::new()),
+        ];
+        let mut stack = ScreenStack::new();
+        for screen in screens {
+            let name = screen.name.clone();
+            stack.push(screen);
+            assert_eq!(stack.top_name(), Some(name.as_str()));
+        }
+        assert_eq!(
+            stack
+                .screens()
+                .map(|screen| screen.name.as_str())
+                .collect::<Vec<_>>(),
+            ["pause", "pause", "title_card", "fade", "loaded", "map"]
+        );
+        // Only the visible screen owns focus: the map has no focusable tree.
+        assert_eq!(stack.focused_id(), None);
+        assert!(!stack.focus_index(viewport, 0));
+
+        stack.pop();
+        assert!(stack.focus_index(viewport, 0));
+        assert_eq!(stack.focused_index(viewport), Some(0));
+
+        while stack.pop().is_some() {}
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn screen_stack_keeps_the_focus_of_a_covered_screen() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut stack = ScreenStack::new();
+        stack.push(pause_menu_screen(menu_model(4, 0), viewport));
+        assert!(stack.focus_index(viewport, 2));
+        assert_eq!(stack.focused_index(viewport), Some(2));
+
+        stack.push(title_card_screen(viewport));
+        // The title card has no rows, and the hidden pause screen must not
+        // receive focus changes.
+        assert!(!stack.focus_index(viewport, 1));
+        assert_eq!(stack.focused_id(), None);
+
+        stack.pop();
+        assert_eq!(stack.focused_index(viewport), Some(2));
+        assert!(stack.handle_focus_key(viewport, FocusKey::Down));
+        assert_eq!(stack.focused_index(viewport), Some(3));
+    }
+
+    #[test]
+    fn screen_stack_focus_survives_a_viewport_change() {
+        let reference = Vec2::new(1280.0, 720.0);
+        let mut stack = ScreenStack::new();
+        stack.push(pause_menu_screen(menu_model(4, 0), reference));
+        assert!(stack.focus_index(reference, 3));
+        assert_eq!(stack.focused_index(Vec2::new(960.0, 540.0)), Some(3));
+        assert_eq!(stack.focused_index(reference), Some(3));
+    }
+
+    #[test]
+    fn screen_stack_hostile_input_follows_the_documented_policy() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut stack = ScreenStack::new();
+
+        // Empty stack: every access is a safe no-op.
+        assert_eq!(stack.pop(), None);
+        assert_eq!(stack.current(), None);
+        assert_eq!(stack.top_name(), None);
+        assert_eq!(stack.focus_tree(viewport), None);
+        assert!(!stack.handle_focus_key(viewport, FocusKey::Down));
+        assert!(!stack.focus_id(viewport, "rect0"));
+        assert!(!stack.focus_index(viewport, 0));
+        assert!(!stack.focus_at(viewport, Vec2::new(10.0, 10.0)));
+        assert_eq!(stack.focused_index(viewport), None);
+        assert_eq!(stack.focused_id(), None);
+        assert_eq!(stack.focused_rect(), None);
+        assert_eq!(stack.map_view(), None);
+
+        // Pop past the root: the last screen pops, a further pop is a no-op.
+        stack.push(pause_menu_screen(menu_model(4, 0), viewport));
+        assert!(stack.focus_index(viewport, 1));
+        assert!(stack.pop().is_some());
+        assert_eq!(stack.pop(), None);
+        assert!(stack.is_empty());
+
+        // Duplicate push: independent entries, focus is never shared.
+        stack.push(pause_menu_screen(menu_model(4, 0), viewport));
+        assert!(stack.focus_index(viewport, 1));
+        stack.push(pause_menu_screen(menu_model(4, 0), viewport));
+        assert_eq!(stack.depth(), 2);
+        assert_eq!(stack.focused_index(viewport), Some(0));
+        assert!(stack.focus_index(viewport, 3));
+        stack.pop();
+        assert_eq!(stack.focused_index(viewport), Some(1));
+        stack.pop();
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn notifications_drop_the_oldest_when_full_and_expire_on_tick() {
+        let mut notifications = Notifications::new(2);
+        assert_eq!(notifications.capacity(), 2);
+        assert!(notifications.notify("first", NotificationKind::Info).is_none());
+        assert!(notifications
+            .notify("second", NotificationKind::Success)
+            .is_none());
+        let dropped = notifications
+            .notify("third", NotificationKind::Warning)
+            .expect("the oldest is dropped");
+        assert_eq!(dropped.text, "first");
+        assert_eq!(
+            notifications
+                .active()
+                .iter()
+                .map(|notification| notification.text.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+
+        // Hostile deltas change nothing.
+        let before = notifications.clone();
+        notifications.tick(f32::NAN);
+        notifications.tick(-1.0);
+        notifications.tick(f32::NEG_INFINITY);
+        assert_eq!(notifications, before);
+
+        notifications.tick(Notification::DEFAULT_DURATION + 0.1);
+        assert!(notifications.is_empty());
+    }
+
+    #[test]
+    fn notifications_clamp_capacity_and_sanitize_text() {
+        assert_eq!(Notifications::new(0).capacity(), 1);
+        assert_eq!(Notifications::new(usize::MAX).capacity(), Notifications::MAX);
+
+        let mut notifications = Notifications::new(1);
+        let hostile = format!("\u{7}{}", "A".repeat(Notification::MAX_TEXT + 10));
+        notifications.notify(hostile, NotificationKind::Info);
+        let active = &notifications.active()[0];
+        assert!(!active.text.chars().any(char::is_control), "{:?}", active.text);
+        assert!(active.text.chars().count() <= Notification::MAX_TEXT);
+
+        let mut notifications = Notifications::new(3);
+        for text in ["a", "b", "c"] {
+            notifications.notify(text, NotificationKind::Info);
+        }
+        notifications.set_capacity(1);
+        assert_eq!(notifications.active().len(), 1);
+        assert_eq!(notifications.active()[0].text, "c");
+
+        // A non-finite lifetime falls back to the default; a zero one expires
+        // on the first positive tick.
+        let fallback = Notification::new("x", NotificationKind::Info, f32::NAN);
+        assert_eq!(fallback.duration, Notification::DEFAULT_DURATION);
+        let mut instant = Notifications::new(1);
+        instant.push(Notification::new("x", NotificationKind::Info, 0.0));
+        assert_eq!(instant.len(), 1);
+        instant.tick(0.1);
+        assert!(instant.is_empty());
+    }
+
+    #[test]
+    fn notification_trees_stack_inside_the_viewport() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut notifications = Notifications::default();
+        notifications.notify("SHORT", NotificationKind::Info);
+        notifications.notify(
+            "A MUCH LONGER NOTIFICATION THAT WRAPS ACROSS THE AVAILABLE WIDTH",
+            NotificationKind::Error,
+        );
+        let trees = notifications.trees(viewport);
+        assert_eq!(trees.len(), 2);
+        let mut previous_bottom = 0.0;
+        for tree in &trees {
+            let size = tree.root.measure(viewport);
+            let rect = anchored_rect(viewport, tree.anchor, tree.offset, size);
+            assert!(rect.x >= 0.0 && rect.y >= 0.0, "{rect:?}");
+            assert!(rect.x + rect.w <= viewport.x + 0.001, "{rect:?}");
+            assert!(rect.y >= previous_bottom, "{rect:?}");
+            previous_bottom = rect.y + rect.h;
+        }
+        assert!(previous_bottom <= viewport.y);
+
+        // A viewport too narrow for the margins draws nothing, not text past
+        // the edge.
+        let narrow = Vec2::new(Notifications::MARGIN * 2.0, 100.0);
+        assert!(notifications
+            .trees(narrow)
+            .iter()
+            .all(|tree| tree.root.measure(narrow).y == 0.0));
+    }
+
+    #[test]
+    fn screen_transition_fades_out_and_ignores_hostile_deltas() {
+        let mut transition = ScreenTransition::new(0.2);
+        assert!(!transition.is_active());
+        assert_eq!(transition.alpha(), 0.0);
+
+        transition.begin();
+        assert!(transition.is_active());
+        assert_eq!(transition.alpha(), 1.0);
+
+        transition.advance(-1.0);
+        assert_eq!(transition.alpha(), 1.0);
+        transition.advance(f32::NAN);
+        assert_eq!(transition.alpha(), 1.0);
+
+        transition.advance(0.1);
+        let mid = transition.alpha();
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+        transition.advance(0.1);
+        assert!(!transition.is_active());
+        assert_eq!(transition.alpha(), 0.0);
+
+        // Restarting mid-fade continues from the current alpha, never jumps
+        // back up.
+        transition.begin();
+        transition.advance(0.05);
+        let alpha = transition.alpha();
+        transition.begin();
+        assert!(transition.alpha() <= alpha + 1e-6);
+    }
+
+    #[test]
+    fn shell_draws_hud_then_screen_then_notifications_then_transition() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let hud_trees = hud_trees_for_viewport(&HudPanels::default(), viewport);
+        let mut shell = UiShell::with_hud(hud_trees.clone());
+        shell.notify("MISSION SAVED", NotificationKind::Success);
+        shell.push(pause_menu_screen(menu_model(4, 0), viewport));
+        assert_eq!(shell.transition().alpha(), 1.0);
+
+        let commands = shell.layout(viewport);
+
+        // HUD layer, then the visible screen: exact prefixes of the stream.
+        let mut expected = Vec::new();
+        layout_trees_into(&hud_trees, viewport, &mut expected);
+        let mut screen_commands = Vec::new();
+        shell
+            .current()
+            .expect("pause screen")
+            .tree
+            .layout_into(viewport, &mut screen_commands);
+        expected.extend(screen_commands);
+        let screen_end = expected.len();
+        assert_eq!(&commands[..screen_end], expected.as_slice());
+
+        // Notification layer, then the transition overlay as the tail.
+        let fade = fade_screen(1.0).tree.layout(viewport);
+        let overlay_start = commands.len() - fade.len();
+        assert_eq!(&commands[overlay_start..], fade.as_slice());
+        let notification_texts: Vec<&str> = commands[screen_end..overlay_start]
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notification_texts.contains(&"MISSION SAVED"),
+            "missing notification: {notification_texts:?}"
+        );
+    }
+
+    #[test]
+    fn shell_map_screen_round_trips_a_waypoint_through_the_map_layout() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let bounds = hud::MapBounds::new(Vec2::new(-500.0, -500.0), Vec2::new(500.0, 500.0));
+        let mut shell = UiShell::new();
+        assert!(shell.open_map(hud::MapView::new()));
+        assert!(shell.current().expect("map screen").is_map());
+        assert_eq!(shell.depth(), 1);
+
+        let view = shell.map_view().expect("map view");
+        let layout = hud::MapLayout::for_viewport(viewport, bounds, view.focus, view.zoom);
+        let click = Vec2::new(700.0, 300.0);
+        let world = shell
+            .map_view_mut()
+            .expect("map view")
+            .set_waypoint(&layout, click);
+        assert_eq!(
+            shell.map_view().expect("map view").waypoint_screen(&layout),
+            Some(layout.waypoint_marker(world).0)
+        );
+
+        // Re-opening while visible keeps the view (no waypoint reset).
+        assert!(!shell.open_map(hud::MapView::new()));
+        assert_eq!(shell.map_view().expect("map view").waypoint, Some(world));
+        assert!(shell.close_map());
+        assert!(!shell.close_map());
+        assert!(shell.is_empty());
     }
 
     #[test]

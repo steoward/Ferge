@@ -26,6 +26,22 @@
 //! * Single-player is untouched: [`NetplayMode::Disabled`] sessions own no
 //!   transport, produce no events and refuse to author state.
 //!
+//! # Authenticated transport
+//!
+//! [`NetplaySession::new`] and [`NetplaySession::pair`] keep the historical
+//! sessionless path: `NetMessage` bytes go straight into a
+//! [`ReliableChannel`](ow_net::transport::ReliableChannel) and the transport
+//! header is unauthenticated. The authenticated constructors
+//! ([`NetplaySession::new_authenticated`], [`NetplaySession::pair_authenticated`]
+//! and [`NetplaySession::pair_authenticated_with`]) run a real
+//! [`SecureSessionTransport`](ow_net::SecureSessionTransport) instead: the
+//! session owns the channel, every application message is sealed, and once the
+//! handshake establishes the transport header carries an HMAC derived from the
+//! session key. A modified header is then rejected before it can retire,
+//! retransmit or reorder anything, and [`NetplaySession::rehandshake`] rotates
+//! the keys by running a fresh handshake. [`CoopConfig::authenticated`] selects
+//! the same path for the co-op driver.
+//!
 //! # Co-op slice
 //!
 //! On top of the two-peer session this module carries a small co-op protocol
@@ -48,8 +64,9 @@
 //!
 //! # Hostile input policy
 //!
-//! A peer address is not authenticated, so every input is treated as hostile.
-//! One policy covers all of it:
+//! In the sessionless path a peer address is not authenticated, so every input
+//! is treated as hostile; the authenticated path still treats every *payload*
+//! as hostile once it is decrypted. One policy covers all of it:
 //!
 //! * Input is integer-only on the wire: [`InputFrame`] carries fixed-point axes
 //!   and a quantized heading, so a decoded input can never be non-finite. The
@@ -80,10 +97,22 @@
 //!   and reported as an event, and the mission owns what a shot does.
 //! * `local_input` still buffers opaque bytes for callers that want their own
 //!   channel; the co-op protocol above uses its own tagged messages instead.
-//! * No NAT traversal, no encryption beyond what the transport's reliable
-//!   channel already provides, and no guarantee a peer is who it claims to be.
-//! * The in-process transport ([`NetplaySession::pair`]) is for tests and demos:
-//!   it is deterministic and lossless only to the extent its own
+//! * The authenticated mode protects the transport header after the handshake,
+//!   not the handshake itself: HELLO, HELLO_CHALLENGE and WELCOME have no key
+//!   yet and are protected end to end by the transcript only (see
+//!   `docs/design/net-transport-auth.md` §2.4). Before establishment an
+//!   attacker can make the handshake fail; it cannot forge a session.
+//! * Authenticated UDP is reachable through
+//!   [`NetplaySession::new_authenticated`], but the app driver in `app.rs`
+//!   still calls [`NetplaySession::new`]/[`NetplaySession::pair`] and carries
+//!   no identity or pin, so `--netplay` remains on the sessionless path until
+//!   the app passes one in.
+//! * No NAT traversal. The authenticated mode authenticates the peer only as
+//!   far as its trust policy (`Pinned` or `Tofu`) says; the sessionless path
+//!   has no guarantee a peer is who it claims to be.
+//! * The in-process transports ([`NetplaySession::pair`] and
+//!   [`NetplaySession::pair_authenticated`]) are for tests and demos: they are
+//!   deterministic and lossless only to the extent their own
 //!   [`SimulatedLink`](ow_net::transport::SimulatedLink) configuration says.
 
 use std::cell::RefCell;
@@ -91,16 +120,23 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ow_math::Vec3;
 use ow_net::messages::NetMessage;
+use ow_net::secure::AuthenticatedTrust;
 use ow_net::serialize::{NetError, Reader, Writer};
 use ow_net::snapshot::Snapshot;
 use ow_net::state::{
     dequantize_heading, quantize_heading, EntityFlags, EntityKind, EntityState,
 };
 use ow_net::transport::{
-    LinkConfig, Loopback, ReliableChannelConfig, TransportError, UdpLink,
+    Direction, HeaderAuthState, LinkConfig, Loopback, ReliableChannelConfig, SimulatedLink,
+    TransportError, UdpEndpoint, UdpLink,
+};
+use ow_net::{
+    Ed25519Identity, Identity, SecureSession, SecureSessionTransport, SessionConfig,
+    SessionOutput, SessionTransportError,
 };
 
 /// Default snapshot rate. The engine's fixed step is 60 Hz, so the wire carries
@@ -367,6 +403,11 @@ pub enum NetplayError {
     DuplicateEntity(u32),
     /// Local input exceeded [`MAX_INPUT_BYTES`].
     InputTooLarge(usize),
+    /// The authenticated session cannot seal yet (handshake still running, or
+    /// the session ended). Nothing was sent and the caller may retry.
+    SessionUnavailable,
+    /// The authenticated session ended; the string states why.
+    SessionEnded(&'static str),
 }
 
 impl fmt::Display for NetplayError {
@@ -384,6 +425,10 @@ impl fmt::Display for NetplayError {
             NetplayError::InputTooLarge(len) => {
                 write!(f, "netplay input is {len} bytes, cap is {MAX_INPUT_BYTES}")
             }
+            NetplayError::SessionUnavailable => {
+                f.write_str("netplay session is not ready to send")
+            }
+            NetplayError::SessionEnded(reason) => write!(f, "netplay session ended: {reason}"),
         }
     }
 }
@@ -402,11 +447,109 @@ impl From<NetError> for NetplayError {
     }
 }
 
-/// Which half of an in-process [`Loopback`] this session owns.
+impl From<SessionTransportError> for NetplayError {
+    fn from(error: SessionTransportError) -> Self {
+        match error {
+            SessionTransportError::SessionUnavailable => NetplayError::SessionUnavailable,
+            SessionTransportError::Transport(error) => NetplayError::Transport(error),
+        }
+    }
+}
+
+/// Which half of an in-process link this session owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     Client,
     Server,
+}
+
+/// Datagram direction this side sends in: the client is side A.
+fn send_direction(side: Side) -> Direction {
+    match side {
+        Side::Client => Direction::AtoB,
+        Side::Server => Direction::BtoA,
+    }
+}
+
+/// Largest payload a single UDP datagram can carry (IPv4: 65,507 bytes).
+///
+/// The authenticated UDP transport reads into a buffer of this size, so no
+/// datagram can ever be truncated: the oversized-datagram error the sessionless
+/// path has to special-case cannot occur here.
+const MAX_UDP_PAYLOAD: usize = 65_507;
+
+/// Datagrams one authenticated UDP receive call drains at most, so a flood
+/// cannot spin one poll forever.
+const MAX_DATAGRAMS_PER_RECEIVE: usize = 64;
+
+/// Shared datagram path of an in-process authenticated pair.
+///
+/// The [`SimulatedLink`] is the same deterministic lossy link the sessionless
+/// path uses, but each endpoint owns its own
+/// [`SecureSessionTransport`](ow_net::SecureSessionTransport) (and with it its
+/// own reliable channel), so the link cannot be stepped from one [`Loopback`].
+/// Each side steps the link to its own clock and sends its outgoing datagrams;
+/// deliveries are routed into per-end inboxes that the matching side drains on
+/// its next poll, so a datagram for the other side is never consumed by the
+/// wrong endpoint.
+struct SecureWire {
+    link: SimulatedLink,
+    to_client: VecDeque<Vec<u8>>,
+    to_server: VecDeque<Vec<u8>>,
+}
+
+impl SecureWire {
+    fn new(link: LinkConfig, seed: u32) -> Self {
+        Self {
+            link: SimulatedLink::new(link, seed),
+            to_client: VecDeque::new(),
+            to_server: VecDeque::new(),
+        }
+    }
+
+    /// Advances the link to `now` and routes every due datagram to its receiver.
+    fn advance_to(&mut self, now: f64) {
+        if now.is_finite() && now > self.link.now() {
+            self.link.advance(now - self.link.now());
+        }
+        for (direction, bytes) in self.link.deliver() {
+            match direction {
+                Direction::AtoB => self.to_server.push_back(bytes),
+                Direction::BtoA => self.to_client.push_back(bytes),
+            }
+        }
+    }
+}
+
+/// What an authenticated transport needs to build (and rebuild) its session.
+#[derive(Clone)]
+struct SessionAuth {
+    /// This endpoint's Ed25519 identity. The host signs its WELCOME with it;
+    /// the join only uses its verification half.
+    identity: Arc<Ed25519Identity>,
+    /// How the join decides the host is the peer it expected.
+    trust: AuthenticatedTrust,
+}
+
+/// Session timeouts used by the authenticated netplay transport.
+fn session_config() -> SessionConfig {
+    SessionConfig::default()
+}
+
+/// Builds this endpoint's half of an authenticated handshake.
+fn build_session(mode: NetplayMode, auth: &SessionAuth) -> Result<SecureSession, NetplayError> {
+    let identity: Arc<dyn Identity> = auth.identity.clone();
+    match mode {
+        NetplayMode::Host => Ok(SecureSession::server_secure(session_config(), identity)),
+        NetplayMode::Join => Ok(SecureSession::client_secure(
+            session_config(),
+            auth.trust.clone(),
+            identity,
+        )),
+        NetplayMode::Disabled => Err(NetplayError::InvalidConfig(
+            "an authenticated session needs host or join mode",
+        )),
+    }
 }
 
 /// Where the bytes go.
@@ -420,6 +563,20 @@ enum Transport {
     },
     /// A real UDP socket with a reliable channel on top.
     Udp(Box<UdpLink>),
+    /// An authenticated session over the shared in-process link.
+    SecureInProcess {
+        wire: Rc<RefCell<SecureWire>>,
+        side: Side,
+        transport: Box<SecureSessionTransport>,
+    },
+    /// An authenticated session over a real UDP socket.
+    SecureUdp {
+        endpoint: UdpEndpoint,
+        peer: SocketAddr,
+        transport: Box<SecureSessionTransport>,
+        /// Receive buffer, sized for the largest possible UDP datagram.
+        buffer: Vec<u8>,
+    },
 }
 
 /// One end of a two-peer session.
@@ -428,6 +585,12 @@ pub struct NetplaySession {
     tick_rate: f64,
     max_entities: usize,
     transport: Transport,
+    /// Handshake material of the authenticated transport, if this session has
+    /// one; `None` on the sessionless path.
+    auth: Option<SessionAuth>,
+    /// Simulation time of the last [`Self::advance`]/[`Self::poll`], used to
+    /// timestamp sealed sends.
+    now: f64,
     tick: u32,
     accumulator: f64,
     last_now: Option<f64>,
@@ -526,12 +689,177 @@ impl NetplaySession {
         Ok((host, join))
     }
 
+    /// Builds a session whose transport runs an authenticated session.
+    ///
+    /// `identity` is this endpoint's Ed25519 identity: the host signs its
+    /// WELCOME with it, the join only presents it as the verifier (which key is
+    /// accepted is decided by the trust policy, not by the verifier's own key).
+    /// A join must also pass the trust policy for the host (`Pinned` or
+    /// `Tofu`); a host ignores `trust`. This is the UDP counterpart of
+    /// [`Self::pair_authenticated`].
+    pub fn new_authenticated(
+        config: &NetplayConfig,
+        identity: Ed25519Identity,
+        trust: Option<AuthenticatedTrust>,
+    ) -> Result<Self, NetplayError> {
+        config.validate()?;
+        if !config.mode.is_enabled() {
+            return Ok(Self::with_transport(config, Transport::Offline));
+        }
+        let endpoint =
+            UdpEndpoint::bind(&config.bind).map_err(|error| NetplayError::Bind(error.to_string()))?;
+        Self::with_endpoint_authenticated(config, endpoint, identity, trust)
+    }
+
+    /// [`Self::new_authenticated`] over an already bound UDP endpoint.
+    ///
+    /// The endpoint's local address is the session's bind address; the peer
+    /// still comes from [`NetplayConfig::peer`].
+    pub fn with_endpoint_authenticated(
+        config: &NetplayConfig,
+        endpoint: UdpEndpoint,
+        identity: Ed25519Identity,
+        trust: Option<AuthenticatedTrust>,
+    ) -> Result<Self, NetplayError> {
+        config.validate()?;
+        if !config.mode.is_enabled() {
+            return Ok(Self::with_transport(config, Transport::Offline));
+        }
+        let peer = config
+            .peer
+            .ok_or(NetplayError::InvalidConfig("peer address is required"))?;
+        let identity = Arc::new(identity);
+        let trust = match config.mode {
+            NetplayMode::Join => trust.ok_or(NetplayError::InvalidConfig(
+                "a joining session needs the host's trust policy",
+            ))?,
+            // The host's own trust is never consulted; keep a valid value so
+            // the field is uniform.
+            _ => trust.unwrap_or(AuthenticatedTrust::Pinned(identity.verifying_key())),
+        };
+        let auth = SessionAuth { identity, trust };
+        let session = build_session(config.mode, &auth)?;
+        let mut transport =
+            SecureSessionTransport::with_channel_config(session, ReliableChannelConfig::default());
+        if config.mode == NetplayMode::Join {
+            for datagram in transport.start(0.0) {
+                endpoint
+                    .send_to(&datagram, peer)
+                    .map_err(|error| NetplayError::Bind(error.to_string()))?;
+            }
+        }
+        Ok(Self::with_transport_and_auth(
+            config,
+            Transport::SecureUdp {
+                endpoint,
+                peer,
+                transport: Box::new(transport),
+                buffer: vec![0u8; MAX_UDP_PAYLOAD],
+            },
+            Some(auth),
+        ))
+    }
+
+    /// Builds two sessions wired to each other with an authenticated
+    /// transport.
+    ///
+    /// Both ends run a real `SecureSessionTransport` (ChaCha20-Poly1305 over
+    /// X25519, Ed25519-pinned host identity) over the same deterministic
+    /// in-process link as [`Self::pair`]. The host is the session server and
+    /// the join its client, matching the snapshot direction. The long-term
+    /// identities are fixed seeds so a re-handshake keeps verifying against
+    /// the same pin; the session keys are still fresh per handshake.
+    pub fn pair_authenticated(
+        tick_rate: f64,
+        max_entities: usize,
+    ) -> Result<(Self, Self), NetplayError> {
+        Self::pair_authenticated_with(tick_rate, max_entities, LinkConfig::default(), 0x5eed_1234)
+    }
+
+    /// [`Self::pair_authenticated`] with an explicit link configuration and
+    /// seed.
+    pub fn pair_authenticated_with(
+        tick_rate: f64,
+        max_entities: usize,
+        link_config: LinkConfig,
+        seed: u32,
+    ) -> Result<(Self, Self), NetplayError> {
+        let host_config = NetplayConfig {
+            mode: NetplayMode::Host,
+            peer: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            tick_rate,
+            max_entities,
+            ..NetplayConfig::default()
+        };
+        host_config.validate()?;
+        let join_config = NetplayConfig {
+            mode: NetplayMode::Join,
+            ..host_config.clone()
+        };
+
+        // Deterministic identities: the host's key is what the join pins, so
+        // a re-handshake (which keeps the long-term identity) still verifies.
+        let server_identity = Arc::new(Ed25519Identity::from_seed([0x5e; 32]));
+        let client_identity = Arc::new(Ed25519Identity::from_seed([0x0c; 32]));
+        let server_pin = server_identity.verifying_key();
+        let host_auth = SessionAuth {
+            identity: Arc::clone(&server_identity),
+            trust: AuthenticatedTrust::Pinned(server_pin),
+        };
+        let join_auth = SessionAuth {
+            identity: Arc::clone(&client_identity),
+            trust: AuthenticatedTrust::Pinned(server_pin),
+        };
+
+        let host_session = build_session(NetplayMode::Host, &host_auth)?;
+        let join_session = build_session(NetplayMode::Join, &join_auth)?;
+        let wire = Rc::new(RefCell::new(SecureWire::new(link_config, seed)));
+        let host_transport =
+            SecureSessionTransport::with_channel_config(host_session, ReliableChannelConfig::default());
+        let mut join_transport = SecureSessionTransport::with_channel_config(
+            join_session,
+            ReliableChannelConfig::default(),
+        );
+        for datagram in join_transport.start(0.0) {
+            wire.borrow_mut().link.send(Direction::AtoB, datagram);
+        }
+        let host = Self::with_transport_and_auth(
+            &host_config,
+            Transport::SecureInProcess {
+                wire: Rc::clone(&wire),
+                side: Side::Server,
+                transport: Box::new(host_transport),
+            },
+            Some(host_auth),
+        );
+        let join = Self::with_transport_and_auth(
+            &join_config,
+            Transport::SecureInProcess {
+                wire,
+                side: Side::Client,
+                transport: Box::new(join_transport),
+            },
+            Some(join_auth),
+        );
+        Ok((host, join))
+    }
+
     fn with_transport(config: &NetplayConfig, transport: Transport) -> Self {
+        Self::with_transport_and_auth(config, transport, None)
+    }
+
+    fn with_transport_and_auth(
+        config: &NetplayConfig,
+        transport: Transport,
+        auth: Option<SessionAuth>,
+    ) -> Self {
         Self {
             mode: config.mode,
             tick_rate: config.tick_rate,
             max_entities: config.max_entities,
             transport,
+            auth,
+            now: 0.0,
             tick: 0,
             accumulator: 0.0,
             last_now: None,
@@ -589,6 +917,7 @@ impl NetplaySession {
         if !now.is_finite() {
             return Ok(0);
         }
+        self.now = now;
         let Some(previous) = self.last_now else {
             self.last_now = Some(now);
             return Ok(0);
@@ -620,6 +949,9 @@ impl NetplaySession {
         let mut events = Vec::new();
         if !self.mode.is_enabled() {
             return Ok(events);
+        }
+        if now.is_finite() {
+            self.now = now;
         }
         let datagrams = self.drain_transport(now)?;
         for bytes in datagrams {
@@ -728,8 +1060,11 @@ impl NetplaySession {
                 Ok(())
             }
             // Backpressure, not a dead link: the send queue clears as the
-            // transport drains, so the probe is retried on a later poll.
-            Err(NetplayError::Transport(TransportError::QueueFull { .. })) => Ok(()),
+            // transport drains, so the probe is retried on a later poll. A
+            // handshake still running is the same "not yet": the probe carries
+            // no state and is retried once the session can seal.
+            Err(NetplayError::Transport(TransportError::QueueFull { .. }))
+            | Err(NetplayError::SessionUnavailable) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -771,7 +1106,14 @@ impl NetplaySession {
             return Ok(false);
         }
         let bytes = NetMessage::Delta(delta).encode()?;
-        self.queue(&bytes)?;
+        match self.queue(&bytes) {
+            Ok(()) => {}
+            // The authenticated session is still handshaking (or ended): the
+            // delta was not sent, so the baseline must not move and the same
+            // delta is retried on the next tick.
+            Err(NetplayError::SessionUnavailable) => return Ok(false),
+            Err(error) => return Err(error),
+        }
         self.baseline = current;
         Ok(true)
     }
@@ -836,7 +1178,8 @@ impl NetplaySession {
         let bytes = message.encode()?;
         match self.queue(&bytes) {
             Ok(()) => Ok(true),
-            Err(NetplayError::Transport(TransportError::QueueFull { .. })) => Ok(false),
+            Err(NetplayError::Transport(TransportError::QueueFull { .. }))
+            | Err(NetplayError::SessionUnavailable) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -848,6 +1191,7 @@ impl NetplaySession {
 
     /// Queues `bytes` on the session's own channel.
     fn queue(&mut self, bytes: &[u8]) -> Result<(), NetplayError> {
+        let now = self.now;
         match &mut self.transport {
             Transport::Offline => Err(NetplayError::Disabled),
             Transport::InProcess { link, side } => {
@@ -864,6 +1208,8 @@ impl NetplaySession {
                 link.queue(bytes.to_vec())?;
                 Ok(())
             }
+            Transport::SecureInProcess { transport, .. }
+            | Transport::SecureUdp { transport, .. } => transport.send(bytes, now).map_err(Into::into),
         }
     }
 
@@ -906,6 +1252,196 @@ impl NetplaySession {
                 }
                 Ok(link.take_delivered())
             }
+            Transport::SecureInProcess {
+                wire,
+                side,
+                transport,
+            } => {
+                let side = *side;
+                let wire = Rc::clone(wire);
+                let mut delivered = Vec::new();
+                let mut errors = Vec::new();
+                let mut ended = None;
+                {
+                    let mut wire = wire.borrow_mut();
+                    wire.advance_to(now);
+                    let inbox = match side {
+                        Side::Client => &mut wire.to_client,
+                        Side::Server => &mut wire.to_server,
+                    };
+                    let incoming: Vec<Vec<u8>> = inbox.drain(..).collect();
+                    for datagram in incoming {
+                        match transport.receive(&datagram, now) {
+                            Ok(outputs) => {
+                                collect_secure_outputs(outputs, &mut delivered, &mut ended)
+                            }
+                            Err(error) => errors.push(error),
+                        }
+                        if ended.is_some() {
+                            break;
+                        }
+                    }
+                    if ended.is_none() {
+                        for datagram in transport.poll(now) {
+                            wire.link.send(send_direction(side), datagram);
+                        }
+                    }
+                }
+                if let Some(error) = transport.take_error() {
+                    errors.push(error);
+                }
+                finish_secure_drain(
+                    delivered,
+                    errors,
+                    ended,
+                    &mut self.dropped_datagrams,
+                    &mut self.connected,
+                )
+            }
+            Transport::SecureUdp {
+                endpoint,
+                peer,
+                transport,
+                buffer,
+            } => {
+                let mut delivered = Vec::new();
+                let mut errors = Vec::new();
+                let mut ended = None;
+                for _ in 0..MAX_DATAGRAMS_PER_RECEIVE {
+                    match endpoint.recv_from(buffer) {
+                        Ok((length, from)) => {
+                            if from != *peer {
+                                continue;
+                            }
+                            match transport.receive(&buffer[..length], now) {
+                                Ok(outputs) => {
+                                    collect_secure_outputs(outputs, &mut delivered, &mut ended)
+                                }
+                                Err(error) => errors.push(error),
+                            }
+                            if ended.is_some() {
+                                break;
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(error) => return Err(NetplayError::Bind(error.to_string())),
+                    }
+                }
+                if ended.is_none() {
+                    for datagram in transport.poll(now) {
+                        endpoint
+                            .send_to(&datagram, *peer)
+                            .map_err(|error| NetplayError::Bind(error.to_string()))?;
+                    }
+                }
+                if let Some(error) = transport.take_error() {
+                    errors.push(error);
+                }
+                finish_secure_drain(
+                    delivered,
+                    errors,
+                    ended,
+                    &mut self.dropped_datagrams,
+                    &mut self.connected,
+                )
+            }
+        }
+    }
+
+    /// Whether this session runs an authenticated transport at all.
+    pub fn is_authenticated(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// Whether the transport header is currently MACed: authenticated mode,
+    /// once the handshake has installed the keys.
+    pub fn is_header_authenticated(&self) -> bool {
+        match &self.transport {
+            Transport::SecureInProcess { transport, .. }
+            | Transport::SecureUdp { transport, .. } => transport.is_header_authenticated(),
+            _ => false,
+        }
+    }
+
+    /// The framing the transport channel writes, in authenticated mode.
+    pub fn header_auth_state(&self) -> Option<HeaderAuthState> {
+        match &self.transport {
+            Transport::SecureInProcess { transport, .. }
+            | Transport::SecureUdp { transport, .. } => {
+                Some(transport.channel().header_auth_state())
+            }
+            _ => None,
+        }
+    }
+
+    /// The established session id, shared by both ends; `None` before the
+    /// handshake completes or on the sessionless path.
+    pub fn session_id(&self) -> Option<u32> {
+        match &self.transport {
+            Transport::SecureInProcess { transport, .. }
+            | Transport::SecureUdp { transport, .. } => transport.session().session_id(),
+            _ => None,
+        }
+    }
+
+    /// Re-runs the authenticated handshake with fresh sessions, rotating the
+    /// transport header keys.
+    ///
+    /// The old keys are dropped before the first new handshake datagram and
+    /// the new ones are installed at the new `Established` (the `ow_net`
+    /// composition owns that lifecycle). Both peers must call this: a peer
+    /// that does not is still on the old session and drops the new handshake.
+    pub fn rehandshake(&mut self, now: f64) -> Result<(), NetplayError> {
+        let auth = self
+            .auth
+            .as_ref()
+            .ok_or(NetplayError::InvalidConfig(
+                "re-handshake needs an authenticated transport",
+            ))?
+            .clone();
+        let session = build_session(self.mode, &auth)?;
+        if now.is_finite() {
+            self.now = now;
+        }
+        match &mut self.transport {
+            Transport::SecureInProcess {
+                wire,
+                side,
+                transport,
+            } => {
+                let side = *side;
+                let datagrams = transport.rehandshake(session, now);
+                let mut wire = wire.borrow_mut();
+                for datagram in datagrams {
+                    wire.link.send(send_direction(side), datagram);
+                }
+                Ok(())
+            }
+            Transport::SecureUdp {
+                endpoint,
+                peer,
+                transport,
+                ..
+            } => {
+                for datagram in transport.rehandshake(session, now) {
+                    endpoint
+                        .send_to(&datagram, *peer)
+                        .map_err(|error| NetplayError::Bind(error.to_string()))?;
+                }
+                Ok(())
+            }
+            _ => Err(NetplayError::InvalidConfig(
+                "re-handshake needs an authenticated transport",
+            )),
         }
     }
 }
@@ -928,10 +1464,12 @@ impl fmt::Debug for NetplaySession {
 /// unresponsive peer and an exhausted 32-bit sequence space both leave the link
 /// unusable, so the session has to end and say so. Everything else on this list
 /// is a single datagram the transport already dropped — malformed, oversized,
-/// unqueueable — or local backpressure that clears when the application drains.
-/// Treating those as fatal would let one packet end the session, and the peer
-/// address is not authenticated, so the packet need not even come from the peer.
-/// The wildcard is deliberate: an unknown condition stays fatal.
+/// unqueueable, a forged header tag or a pre-#4 framing on a keyed channel — or
+/// local backpressure that clears when the application drains. Treating those
+/// as fatal would let one packet end the session, and even on the authenticated
+/// path a datagram arrives before its tag is checked, so the packet need not
+/// come from the peer. The wildcard is deliberate: an unknown condition stays
+/// fatal.
 fn is_discarded_datagram(error: &TransportError) -> bool {
     matches!(
         error,
@@ -941,7 +1479,67 @@ fn is_discarded_datagram(error: &TransportError) -> bool {
             | TransportError::EmptyPayload
             | TransportError::QueueFull { .. }
             | TransportError::DeliveredFull { .. }
+            | TransportError::UnauthenticatedHeader
+            | TransportError::UnsupportedVersion { .. }
     )
+}
+
+/// Routes the outputs of one received authenticated frame.
+///
+/// `SessionTransport` already consumes `Send` (it queues the frame on the
+/// channel) and the empty key-readiness payload; what is left is application
+/// data and the terminal states. A terminal state is kept as a reason string so
+/// the drain can end the netplay session with a typed error.
+fn collect_secure_outputs(
+    outputs: Vec<SessionOutput>,
+    delivered: &mut Vec<Vec<u8>>,
+    ended: &mut Option<&'static str>,
+) {
+    for output in outputs {
+        match output {
+            SessionOutput::Payload(payload) => {
+                if !payload.is_empty() {
+                    delivered.push(payload);
+                }
+            }
+            // The composition owns `Send` frames and the key-readiness signal.
+            SessionOutput::Send(_) | SessionOutput::Established => {}
+            SessionOutput::Closed => *ended = Some("the peer closed it"),
+            SessionOutput::Fault(_) => *ended = Some("it hit a protocol fault"),
+            SessionOutput::TimedOut => *ended = Some("it timed out"),
+            SessionOutput::Failed(_) => *ended = Some("the handshake was rejected"),
+        }
+    }
+}
+
+/// Turns one authenticated drain's recorded conditions into the session's
+/// outcome.
+///
+/// A single discarded datagram (a forged header included) is counted, never
+/// fatal: anyone who can reach the port must not be able to end the session.
+/// Only conditions that leave the channel unusable come back as an error, and
+/// a terminal session state always does.
+fn finish_secure_drain(
+    delivered: Vec<Vec<u8>>,
+    errors: Vec<TransportError>,
+    ended: Option<&'static str>,
+    dropped: &mut u64,
+    connected: &mut bool,
+) -> Result<Vec<Vec<u8>>, NetplayError> {
+    if let Some(reason) = ended {
+        *connected = false;
+        return Err(NetplayError::SessionEnded(reason));
+    }
+    for error in errors {
+        if !is_discarded_datagram(&error) {
+            if matches!(error, TransportError::PeerUnresponsive) {
+                *connected = false;
+            }
+            return Err(NetplayError::Transport(error));
+        }
+        *dropped = dropped.saturating_add(1);
+    }
+    Ok(delivered)
 }
 
 /// Zeroes a non-finite vector so a broken caller cannot put NaN on the wire.
@@ -1500,6 +2098,10 @@ pub struct CoopConfig {
     pub link: LinkConfig,
     /// Seed of the in-process link.
     pub seed: u32,
+    /// Whether [`CoopHost::pair`] runs the authenticated transport
+    /// ([`NetplaySession::pair_authenticated_with`]) instead of the historical
+    /// sessionless one. Off by default so the two paths can be compared.
+    pub authenticated: bool,
 }
 
 impl Default for CoopConfig {
@@ -1514,6 +2116,7 @@ impl Default for CoopConfig {
             spawn: Vec3::ZERO,
             link: LinkConfig::default(),
             seed: 0x5eed_1234,
+            authenticated: false,
         }
     }
 }
@@ -1627,18 +2230,38 @@ impl CoopHost {
     }
 
     /// Two peers wired together in-process, under `config.link`.
+    ///
+    /// Runs the authenticated transport when [`CoopConfig::authenticated`] is
+    /// set, and the historical sessionless one otherwise.
     pub fn pair(config: &CoopConfig) -> Result<(Self, CoopJoin), NetplayError> {
         config.validate()?;
-        let (host, join) = NetplaySession::pair_with(
-            config.tick_rate,
-            config.max_entities,
-            config.link,
-            config.seed,
-        )?;
+        let (host, join) = if config.authenticated {
+            NetplaySession::pair_authenticated_with(
+                config.tick_rate,
+                config.max_entities,
+                config.link,
+                config.seed,
+            )?
+        } else {
+            NetplaySession::pair_with(
+                config.tick_rate,
+                config.max_entities,
+                config.link,
+                config.seed,
+            )?
+        };
         Ok((
             Self::from_session(host, config)?,
             CoopJoin::from_session(join, config)?,
         ))
+    }
+
+    /// [`Self::pair`] over the authenticated transport.
+    pub fn pair_authenticated(config: &CoopConfig) -> Result<(Self, CoopJoin), NetplayError> {
+        Self::pair(&CoopConfig {
+            authenticated: true,
+            ..config.clone()
+        })
     }
 
     pub fn session(&self) -> &NetplaySession {
@@ -2085,6 +2708,7 @@ mod tests {
     use super::*;
     use ow_net::snapshot::{Delta, EntityDelta};
     use ow_net::state::FIELD_POSITION;
+    use ow_net::transport::ReliableChannel;
 
     fn entity(id: u32, x: f32) -> NetplayEntity {
         NetplayEntity::new(id, Vec3::new(x, 0.0, 0.0), Vec3::ZERO, 0.0)
@@ -2712,6 +3336,11 @@ mod tests {
                 delivered: 9,
                 max: 8,
             },
+            // Post-#4: a forged header tag or a downgraded framing is one
+            // datagram, not a dead channel - the whole point of verifying
+            // before touching state.
+            TransportError::UnauthenticatedHeader,
+            TransportError::UnsupportedVersion { magic: 0x4647_5431 },
         ] {
             assert!(
                 is_discarded_datagram(&dropped),
@@ -3366,5 +3995,354 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    // -- Authenticated transport -------------------------------------------
+
+    /// The shared wire of an in-process authenticated pair.
+    fn secure_wire(session: &NetplaySession) -> Rc<RefCell<SecureWire>> {
+        match &session.transport {
+            Transport::SecureInProcess { wire, .. } => Rc::clone(wire),
+            _ => panic!("not an in-process authenticated session"),
+        }
+    }
+
+    /// One step of an authenticated pair.
+    fn step_secure_pair(host: &mut NetplaySession, join: &mut NetplaySession, clock: &mut f64) {
+        *clock += 0.05;
+        host.advance(*clock).expect("host clock");
+        join.advance(*clock).expect("join clock");
+        host.poll(*clock).expect("host poll");
+        join.poll(*clock).expect("join poll");
+    }
+
+    /// Drives an authenticated pair until both ends keyed their header auth.
+    fn pump_authenticated(host: &mut NetplaySession, join: &mut NetplaySession, clock: &mut f64) {
+        for _ in 0..1024 {
+            step_secure_pair(host, join, clock);
+            if host.is_header_authenticated() && join.is_header_authenticated() {
+                return;
+            }
+        }
+        panic!("the authenticated pair never installed its header keys");
+    }
+
+    /// The header key the join writes with (client -> server), if keyed.
+    fn join_send_key(join: &NetplaySession) -> Option<[u8; ow_net::transport::HEADER_KEY_BYTES]> {
+        match &join.transport {
+            Transport::SecureInProcess { transport, .. } => transport.session().local_header_key(),
+            _ => None,
+        }
+    }
+
+    /// The channel counters of an in-process authenticated session.
+    fn secure_stats(session: &NetplaySession) -> ow_net::TransportStats {
+        match &session.transport {
+            Transport::SecureInProcess { transport, .. } => transport.channel().stats(),
+            _ => panic!("not an in-process authenticated session"),
+        }
+    }
+
+    /// The authenticated pair completes a real handshake, installs the header
+    /// keys on both ends and replicates state.
+    #[test]
+    fn the_authenticated_pair_establishes_and_replicates() {
+        let (mut host, mut join) = NetplaySession::pair_authenticated(30.0, 8).unwrap();
+        assert!(host.is_authenticated());
+        assert!(join.is_authenticated());
+        assert_eq!(
+            host.header_auth_state(),
+            Some(HeaderAuthState::Plain),
+            "nothing is tagged before the handshake"
+        );
+
+        let mut clock = 0.0;
+        let mut sent = false;
+        for _ in 0..1024 {
+            step_secure_pair(&mut host, &mut join, &mut clock);
+            if !sent && host.is_header_authenticated() && join.is_header_authenticated() {
+                assert!(host.snapshot(&[entity(1, 1.0)]).unwrap());
+                sent = true;
+            }
+            if sent && join.remote_len() == 1 {
+                break;
+            }
+        }
+        assert!(sent, "the handshake never installed the header keys");
+        assert!(host.session_id().is_some());
+        assert_eq!(host.session_id(), join.session_id());
+        assert_eq!(join.remote_len(), 1);
+
+        let mut world = Vec::new();
+        assert_eq!(join.apply_remote(&mut world), 1);
+        assert_eq!(world[0], entity(1, 1.0));
+    }
+
+    /// Pin 1: a modified transport header is rejected before any netplay state
+    /// moves, and the genuine datagram still applies afterwards.
+    #[test]
+    fn a_forged_transport_header_is_rejected_before_netplay_state_changes() {
+        let (mut host, mut join) = NetplaySession::pair_authenticated(30.0, 8).unwrap();
+        let mut clock = 0.0;
+        pump_authenticated(&mut host, &mut join, &mut clock);
+
+        // Author a delta and take the datagram the host produced for it.
+        assert!(host.snapshot(&[entity(1, 1.0)]).unwrap());
+        let genuine = {
+            let Transport::SecureInProcess { transport, .. } = &mut host.transport else {
+                panic!("authenticated in-process transport");
+            };
+            transport
+                .poll(clock)
+                .into_iter()
+                .max_by_key(Vec::len)
+                .expect("the delta leaves as one datagram")
+        };
+        let mut forged = genuine.clone();
+        // Claim everything arrived: believed, this would retire the window.
+        forged[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let before = (
+            join.remote_len(),
+            join.remote_tick(),
+            join.is_connected(),
+            join.dropped_datagrams(),
+            secure_stats(&join),
+        );
+        secure_wire(&join).borrow_mut().to_client.push_back(forged);
+        let events = join
+            .poll(clock)
+            .expect("a forged header must not fail the frame");
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(join.remote_len(), before.0, "no remote state may change");
+        assert_eq!(join.remote_tick(), before.1);
+        assert_eq!(join.is_connected(), before.2);
+        assert_eq!(
+            join.dropped_datagrams(),
+            before.3 + 1,
+            "the forgery is counted as one dropped datagram"
+        );
+        assert_eq!(
+            secure_stats(&join),
+            before.4,
+            "a forged header is rejected before the channel changes any counter"
+        );
+
+        // Control leg: the genuine datagram is accepted and applied.
+        secure_wire(&join).borrow_mut().to_client.push_back(genuine);
+        let events = join.poll(clock).expect("the genuine datagram applies");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, NetplayEvent::Delta { added: 1, .. })),
+            "{events:?}"
+        );
+        assert_eq!(join.remote_len(), 1);
+    }
+
+    /// Pin 2: a re-handshake rotates the header keys - an old-key datagram is
+    /// rejected, a new-key one is accepted.
+    #[test]
+    fn a_rehandshake_rotates_the_header_keys() {
+        let (mut host, mut join) = NetplaySession::pair_authenticated(30.0, 8).unwrap();
+        let mut clock = 0.0;
+        pump_authenticated(&mut host, &mut join, &mut clock);
+        let old_key = join_send_key(&join).expect("old join key");
+
+        host.rehandshake(clock).expect("host re-handshake");
+        join.rehandshake(clock).expect("join re-handshake");
+        assert_eq!(
+            join.header_auth_state(),
+            Some(HeaderAuthState::Plain),
+            "a re-handshake starts from the Plain framing"
+        );
+        assert_eq!(
+            host.header_auth_state(),
+            Some(HeaderAuthState::Plain),
+            "both ends drop the old keys"
+        );
+
+        pump_authenticated(&mut host, &mut join, &mut clock);
+        let new_key = join_send_key(&join).expect("new join key");
+        assert_ne!(new_key, old_key, "a fresh handshake derives a fresh key");
+
+        // Let any old-session datagram still in flight be delivered and counted
+        // before measuring, so the assertion below is about the stale datagram.
+        for _ in 0..40 {
+            step_secure_pair(&mut host, &mut join, &mut clock);
+        }
+        host.poll(clock).expect("host poll");
+        let before = (
+            host.dropped_datagrams(),
+            secure_stats(&host),
+            host.remote_len(),
+            host.is_connected(),
+        );
+
+        // A datagram framed exactly as the old session would have sent it.
+        let mut stale = ReliableChannel::new(ReliableChannelConfig::default());
+        assert!(stale.set_header_auth(&old_key, &old_key));
+        stale.queue(b"stale".to_vec()).expect("stale queue");
+        let stale_wire = stale.poll_outgoing(clock).pop().expect("stale datagram");
+        secure_wire(&host).borrow_mut().to_server.push_back(stale_wire);
+        let events = host
+            .poll(clock)
+            .expect("an old-key datagram must not fail the frame");
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(
+            host.dropped_datagrams(),
+            before.0 + 1,
+            "the old-key datagram is one dropped datagram"
+        );
+        assert_eq!(
+            secure_stats(&host),
+            before.1,
+            "it is rejected before the channel changes state"
+        );
+        assert_eq!(host.remote_len(), before.2);
+        assert_eq!(host.is_connected(), before.3);
+
+        // The new key is live: co-op input from the join reaches the host.
+        let packet = InputPacket::new(vec![InputFrame::new(1, 0, Vec3::ZERO, 0.0, false)]).unwrap();
+        assert!(join
+            .send_coop(&CoopMessage::Input(packet.clone()))
+            .unwrap());
+        let mut received = Vec::new();
+        for _ in 0..256 {
+            step_secure_pair(&mut host, &mut join, &mut clock);
+            received.extend(host.take_coop_messages());
+            if !received.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(received, vec![CoopMessage::Input(packet)]);
+    }
+
+    /// Pin 3: the co-op join still converges over the authenticated path under
+    /// the seeded lossy link.
+    #[test]
+    fn the_join_converges_over_the_authenticated_path_under_a_lossy_link() {
+        let config = CoopConfig {
+            authenticated: true,
+            link: LinkConfig {
+                latency: 0.03,
+                jitter: 0.01,
+                loss: 0.2,
+                duplicate: 0.1,
+                reorder: 0.02,
+            },
+            seed: 0x0c0f_ffee,
+            ..CoopConfig::default()
+        };
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        assert!(host.session().is_authenticated());
+        assert!(join.session().is_authenticated());
+        let world = host_world();
+        let dt = coop_dt();
+        for step in 0..180u32 {
+            host.step(dt, &world).expect("host step");
+            join.step(
+                dt,
+                Some(CoopInput::new(
+                    Vec3::new(1.0, 0.0, 0.25),
+                    step as f32 * 0.1,
+                    false,
+                )),
+            )
+            .expect("join step");
+        }
+        for _ in 0..600 {
+            host.step(dt, &world).expect("host settle");
+            join.step(dt, None).expect("join settle");
+        }
+
+        assert!(
+            join.reconciliations() > 0,
+            "no authority ever arrived over the authenticated path"
+        );
+        let authority = host.remote_pose();
+        let predicted = join.predicted_player().pose();
+        assert!(
+            (authority.position - predicted.position).length() < 1e-4,
+            "prediction {:?} did not converge to authority {:?}",
+            predicted.position,
+            authority.position
+        );
+        assert_eq!(authority.yaw, predicted.yaw);
+    }
+
+    /// The authenticated UDP path (the production socket composition) also
+    /// establishes and replicates over real loopback sockets.
+    #[test]
+    fn the_authenticated_udp_pair_establishes_and_replicates() {
+        let host_endpoint = UdpEndpoint::bind("127.0.0.1:0").expect("host socket");
+        let join_endpoint = UdpEndpoint::bind("127.0.0.1:0").expect("join socket");
+        let host_addr = host_endpoint.local_addr().expect("host address");
+        let join_addr = join_endpoint.local_addr().expect("join address");
+
+        let host_identity = Ed25519Identity::from_seed([0x51; 32]);
+        let pin = host_identity.verifying_key();
+        let host_config = NetplayConfig {
+            mode: NetplayMode::Host,
+            bind: host_addr.to_string(),
+            peer: Some(join_addr),
+            tick_rate: 30.0,
+            max_entities: 8,
+        };
+        let join_config = NetplayConfig {
+            mode: NetplayMode::Join,
+            bind: join_addr.to_string(),
+            peer: Some(host_addr),
+            tick_rate: 30.0,
+            max_entities: 8,
+        };
+        let mut host = NetplaySession::with_endpoint_authenticated(
+            &host_config,
+            host_endpoint,
+            host_identity,
+            None,
+        )
+        .expect("host session");
+        let mut join = NetplaySession::with_endpoint_authenticated(
+            &join_config,
+            join_endpoint,
+            Ed25519Identity::from_seed([0x52; 32]),
+            Some(AuthenticatedTrust::Pinned(pin)),
+        )
+        .expect("join session");
+
+        let started = std::time::Instant::now();
+        let mut clock = 0.0;
+        let mut converged = false;
+        for _ in 0..4000 {
+            clock += 0.01;
+            host.advance(clock).expect("host clock");
+            join.advance(clock).expect("join clock");
+            host.poll(clock).expect("host poll");
+            join.poll(clock).expect("join poll");
+            host.snapshot(&[entity(1, 1.0)]).expect("host snapshot");
+            if join.is_connected()
+                && join.remote_len() == 1
+                && host.is_header_authenticated()
+                && join.is_header_authenticated()
+            {
+                converged = true;
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            converged,
+            "the authenticated UDP pair never converged (host {host:?}, join {join:?})"
+        );
+        assert!(host.is_header_authenticated());
+        assert!(join.is_header_authenticated());
+
+        let mut world = Vec::new();
+        join.apply_remote(&mut world);
+        assert_eq!(world, vec![entity(1, 1.0)]);
     }
 }

@@ -81,6 +81,17 @@ const DEFAULT_SPEED_LIMIT_KMH: f32 = 35.0;
 /// Fallback sidewalk width for an edge without one (m).
 const DEFAULT_SIDEWALK_WIDTH: f32 = 1.5;
 
+/// Default cap on live pedestrians ([`AmbientConfig::default`]).
+///
+/// The population evicts the farthest pedestrian above it, so a live count can
+/// never exceed this; consumers that document a count range can use it.
+pub const DEFAULT_MAX_PEDESTRIANS: usize = 12;
+
+/// Default cap on live vehicles ([`AmbientConfig::default`]).
+///
+/// See [`DEFAULT_MAX_PEDESTRIANS`] for why this is the documented ceiling.
+pub const DEFAULT_MAX_VEHICLES: usize = 6;
+
 /// Lane width of the synthesised street: the whole road strip, so a
 /// vehicle's right-hand offset and a pedestrian's kerb hint land on the real
 /// road instead of its middle.
@@ -182,8 +193,8 @@ impl Default for AmbientConfig {
     fn default() -> Self {
         Self {
             seed: 0x5EED_A3B1_4C0F_2D77,
-            max_pedestrians: 12,
-            max_vehicles: 6,
+            max_pedestrians: DEFAULT_MAX_PEDESTRIANS,
+            max_vehicles: DEFAULT_MAX_VEHICLES,
             spawn_inner_radius: 25.0,
             spawn_outer_radius: 70.0,
             despawn_radius: 110.0,
