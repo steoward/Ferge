@@ -1,5 +1,4 @@
-//! Bridges decoded RAGE resources into the engine's animation and render
-//! systems.
+//! Bridges decoded RAGE resources into the engine's animation system.
 //!
 //! The RAGE reader in [`crate::rage`] produces a provider-neutral description
 //! of a drawable and of a skeleton. This module converts that description into
@@ -10,11 +9,14 @@
 //!   that the animation system can treat them correctly.
 //! * [`rage_skin`] produces an `ow_animation::Skin` from the blend weights and
 //!   blend indices that a GTA 5 vertex carries.
-//! * [`crate::rage_bridge::geometry_to_vertices`] converts a decoded RAGE
-//!   geometry into the engine's `ow_render` vertex layout, including the
-//!   skinning attributes.
+//! * [`skin_weight_total`] and [`skin_is_normalised`] report whether the
+//!   decoded weights are usable as a skin.
+//!
+//! Geometry-to-render-vertex conversion is not part of this module: this crate
+//! does not depend on `ow-render`, and the drawable assembly lives in
+//! [`crate::gta`] and [`crate::ped_assembler`].
 
-use ow_animation::skinning::{BoneWeight, Skin, VertexInfluences, MAX_INFLUENCES};
+use ow_animation::skinning::{BoneWeight, Skin, VertexInfluences};
 use ow_animation::skeleton::{BoneFlags, Skeleton, NO_PARENT};
 use ow_math::{Quat, Transform};
 
@@ -31,11 +33,7 @@ pub fn rage_skeleton(skeleton: &RageSkeleton) -> Skeleton {
     // so a single pass in index order is enough when the file is well formed;
     // a defensive fallback inserts orphan bones at the root.
     for (index, bone) in skeleton.bones.iter().enumerate() {
-        let parent: usize = if bone.parent_index >= 0 && (bone.parent_index as usize) < index {
-            bone.parent_index as usize
-        } else {
-            NO_PARENT as usize
-        };
+        let parent = engine_parent(bone, index);
         let slot = if parent == NO_PARENT as usize {
             out.add_root(bone_name(bone, index))
         } else {
@@ -46,6 +44,20 @@ pub fn rage_skeleton(skeleton: &RageSkeleton) -> Skeleton {
     }
     out.recompute_bind_pose();
     out
+}
+
+/// The engine parent slot for a RAGE bone, or [`NO_PARENT`] for a root.
+///
+/// The engine stores a parent as a `u16` whose sentinel is [`NO_PARENT`], so
+/// only indices below it are representable. A parent that is negative,
+/// forward-referencing, or past the sentinel falls back to the root (the same
+/// defensive behaviour as an orphan bone): casting it to `u16` would alias it
+/// onto an unrelated bone.
+fn engine_parent(bone: &RageBone, index: usize) -> usize {
+    usize::try_from(bone.parent_index)
+        .ok()
+        .filter(|&parent| parent < index && parent < NO_PARENT as usize)
+        .unwrap_or(NO_PARENT as usize)
 }
 
 /// The name of a RAGE bone, falling back to a positional name when the name
@@ -82,20 +94,28 @@ fn bone_flags(bone: &RageBone) -> BoneFlags {
 /// Builds an engine skin from a decoded RAGE geometry.
 ///
 /// The GTA 5 vertex layout stores four normalised blend weights and four
-/// bone indices, which map directly onto the engine's four-influence skin.
+/// bone indices, which map onto the engine's four-influence skin. Bone
+/// indices are `u32` in the resource but `u16` in an engine influence: an
+/// index the engine cannot name is dropped instead of being truncated onto
+/// another bone, and the remaining weights are renormalised.
 pub fn rage_skin(geometry: &RageGeometry) -> Skin {
     let mut influences = Vec::with_capacity(geometry.vertices.len());
     for vertex in &geometry.vertices {
-        let mut entry = VertexInfluences {
-            weights: [BoneWeight {
-                bone_index: 0,
-                weight: 0.0,
-            }; MAX_INFLUENCES],
-        };
-        for slot in 0..MAX_INFLUENCES {
-            entry.weights[slot] = BoneWeight {
-                bone_index: vertex.blend_indices[slot] as u16,
-                weight: vertex.blend_weights[slot],
+        let mut entry = VertexInfluences::default();
+        for (slot, influence) in entry.weights.iter_mut().enumerate() {
+            // `get` instead of indexing: the bridge stays correct even if
+            // `MAX_INFLUENCES` ever outgrows the four-slot RAGE layout.
+            let (Some(&raw_index), Some(&weight)) =
+                (vertex.blend_indices.get(slot), vertex.blend_weights.get(slot))
+            else {
+                continue;
+            };
+            let Ok(bone_index) = u16::try_from(raw_index) else {
+                continue;
+            };
+            *influence = BoneWeight {
+                bone_index,
+                weight,
             };
         }
         entry.normalize();
@@ -104,8 +124,11 @@ pub fn rage_skin(geometry: &RageGeometry) -> Skin {
     Skin::new(influences)
 }
 
-/// The total skinning weight a vertex carries, which should be one for a
-/// correctly authored mesh.
+/// The largest per-vertex skinning weight total in a geometry.
+///
+/// A correctly authored mesh has a total of one for every vertex, so the
+/// maximum is the value to compare against one. Vertices whose total is NaN
+/// are ignored by the running maximum; an empty geometry reports zero.
 pub fn skin_weight_total(geometry: &RageGeometry) -> f32 {
     geometry
         .vertices
@@ -115,17 +138,30 @@ pub fn skin_weight_total(geometry: &RageGeometry) -> f32 {
 }
 
 /// Reports whether every vertex of a geometry carries a normalised skin.
+///
+/// Normalised means what [`VertexInfluences::normalize`] accepts without
+/// changing: every weight is finite and non-negative, and the weights sum to
+/// one within a small tolerance. A signed quadruple that merely sums to one
+/// (for example `[2, -1, 0, 0]`) is not a normalised skin.
 pub fn skin_is_normalised(geometry: &RageGeometry) -> bool {
     geometry.vertices.iter().all(|vertex| {
-        let total: f32 = vertex.blend_weights.iter().sum();
-        (total - 1.0).abs() < 0.02
+        vertex
+            .blend_weights
+            .iter()
+            .all(|weight| weight.is_finite() && *weight >= 0.0)
+            && {
+                let total: f32 = vertex.blend_weights.iter().sum();
+                (total - 1.0).abs() < 0.02
+            }
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rage::{BoneChannelMask, RageBone};
+    use crate::rage::{
+        BoneChannelMask, RageBone, RageGeometry, RageVertex, VertexDeclaration,
+    };
     use ow_math::Vec3;
 
     fn bone(name: &str, parent: i32) -> RageBone {
@@ -139,6 +175,16 @@ mod tests {
             translation: Vec3::ZERO,
             rotation: ow_math::Vec4::new(0.0, 0.0, 0.0, 1.0),
             scale: Vec3::ONE,
+        }
+    }
+
+    fn geometry(vertices: Vec<RageVertex>) -> RageGeometry {
+        RageGeometry {
+            lod_index: 0,
+            geometry_index: 0,
+            declaration: VertexDeclaration::gta_v1(),
+            vertices,
+            indices: Vec::new(),
         }
     }
 
@@ -175,5 +221,69 @@ mod tests {
         };
         let converted = rage_skeleton(&skeleton);
         assert_eq!(converted.bones[0].parent, NO_PARENT);
+    }
+
+    /// The engine's parent field is a `u16` with `NO_PARENT` as its sentinel:
+    /// a RAGE parent at or past the sentinel cannot be represented. Casting it
+    /// would alias the bone onto an unrelated parent (65 536 wraps to bone 0).
+    #[test]
+    fn unrepresentable_parents_fall_back_to_the_root() {
+        let mut parent = bone("A", 65_535);
+        assert_eq!(engine_parent(&parent, 65_536), NO_PARENT as usize);
+        parent.parent_index = 65_536;
+        assert_eq!(engine_parent(&parent, 65_537), NO_PARENT as usize);
+        // Ordinary parents are untouched.
+        parent.parent_index = 4;
+        assert_eq!(engine_parent(&parent, 5), 4);
+    }
+
+    /// A `u32` bone index that the engine's `u16` influence cannot name must
+    /// not wrap onto another bone (65 536 would become bone 0).
+    #[test]
+    fn bone_indices_that_do_not_fit_the_engine_influence_are_dropped() {
+        let vertex = RageVertex {
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+            blend_indices: [65_536, 0, 0, 0],
+            ..RageVertex::default()
+        };
+
+        let skin = rage_skin(&geometry(vec![vertex]));
+
+        assert_eq!(skin.influences[0].total_weight(), 0.0);
+    }
+
+    /// Dropping an unrepresentable influence renormalises the rest instead of
+    /// leaving the vertex under-weighted.
+    #[test]
+    fn dropped_bone_indices_redistribute_their_weight() {
+        let vertex = RageVertex {
+            blend_weights: [0.5, 0.5, 0.0, 0.0],
+            blend_indices: [1, 100_000, 0, 0],
+            ..RageVertex::default()
+        };
+
+        let skin = rage_skin(&geometry(vec![vertex]));
+        let weights = &skin.influences[0].weights;
+
+        assert_eq!(weights[0].bone_index, 1);
+        assert!((weights[0].weight - 1.0).abs() < 1.0e-6);
+        assert!((weights.iter().map(|w| w.weight).sum::<f32>() - 1.0).abs() < 1.0e-6);
+    }
+
+    /// A signed quadruple that sums to one is not a normalised skin: the
+    /// engine's normaliser would discard the negative share and rescale.
+    #[test]
+    fn negative_weights_are_not_a_normalised_skin() {
+        let signed = RageVertex {
+            blend_weights: [2.0, -1.0, 0.0, 0.0],
+            ..RageVertex::default()
+        };
+        let valid = RageVertex {
+            blend_weights: [0.5, 0.5, 0.0, 0.0],
+            ..RageVertex::default()
+        };
+
+        assert!(!skin_is_normalised(&geometry(vec![signed])));
+        assert!(skin_is_normalised(&geometry(vec![valid])));
     }
 }

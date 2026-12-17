@@ -38,7 +38,7 @@ pub use model::{
     GltfAnimation, GltfAnimationSampler, GltfAnimationChannel, GltfTexture,
     ComponentType, AccessorType, Interpolation as GltfInterpolation, TargetPath,
 };
-pub use loader::{load_glb, load_gltf_from_bytes, LoadedModel};
+pub use loader::{load_glb, load_gltf_from_bytes, LoadError, LoadedModel};
 pub use glb::GlbError;
 pub use rpf::{
     RpfArchive, RpfEntry, RpfDirectoryEntry, RpfBinaryFileEntry, RpfResourceFileEntry,
