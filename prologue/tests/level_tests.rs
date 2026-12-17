@@ -783,3 +783,208 @@ fn the_schema_documents_the_optional_bounds_envelope() {
         "the containment rule is no longer documented"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Revision 2: districts
+// ---------------------------------------------------------------------------
+
+/// A checked-in minimal revision-2 manifest must keep loading through the
+/// public loader: sectors, portals, spawn points, both graphs and the mission
+/// content shared with revision 1. The fixture carries no static objects (a
+/// GLB would dwarf it), so sector envelopes come from colliders.
+#[test]
+fn the_checked_in_revision_two_fixture_loads() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("district_v2");
+    let district = ferge_prologue::level_data::load_district_from_json(&root)
+        .expect("the checked-in v2 fixture parses")
+        .expect("the checked-in v2 fixture exists");
+
+    // Sectors keep their declaration order and their content ranges.
+    let names: Vec<&str> = district.sectors.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["plaza", "annex"]);
+    assert_eq!(district.level.colliders.len(), 2);
+    assert_eq!(district.level.markers.len(), 2);
+    assert_eq!(district.sectors[0].colliders, 0..1);
+    assert_eq!(district.sectors[1].colliders, 1..2);
+
+    // Spawn points resolve by name, per sector and across the district.
+    assert_eq!(district.spawn_points().count(), 2);
+    assert_eq!(
+        district
+            .sector("plaza")
+            .unwrap()
+            .spawn_point("plaza_spawn")
+            .map(|s| s.kind),
+        Some(ferge_prologue::level::SpawnKind::Player)
+    );
+    assert_eq!(
+        district
+            .sector("annex")
+            .unwrap()
+            .spawn_point("annex_cop")
+            .map(|s| s.kind),
+        Some(ferge_prologue::level::SpawnKind::Police)
+    );
+
+    // Portals survive and keep their cross-sector targets.
+    assert_eq!(district.portals().count(), 2);
+    assert_eq!(
+        district
+            .sector("plaza")
+            .unwrap()
+            .portal("plaza_gate")
+            .expect("plaza portal")
+            .target,
+        "annex"
+    );
+    assert_eq!(
+        district
+            .sector("annex")
+            .unwrap()
+            .portal("annex_gate")
+            .expect("annex portal")
+            .target,
+        "plaza"
+    );
+
+    // Both graphs resolve their edges to node indices.
+    let (road_a, _) = district.road_graph.node("road_a").expect("road_a");
+    assert_eq!(
+        district.road_graph.neighbors(road_a).collect::<Vec<_>>(),
+        vec![(1, 6.0)]
+    );
+    let (walk_a, _) = district.sidewalk_graph.node("walk_a").expect("walk_a");
+    assert_eq!(
+        district.sidewalk_graph.neighbors(walk_a).collect::<Vec<_>>(),
+        vec![(1, 4.0)]
+    );
+
+    // The v1 mission content is carried into revision 2.
+    assert_eq!(district.level.camera_paths.len(), 1);
+    assert_eq!(district.level.camera_paths[0].name, "cold_open");
+    assert_eq!(district.level.camera_paths[0].keys.len(), 2);
+    assert_eq!(
+        district.level.getaway_path,
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)]
+    );
+
+    // `load_from_json` flattens the same fixture into one level.
+    let level = ferge_prologue::level_data::load_from_json(&root)
+        .expect("the fixture parses")
+        .expect("the fixture exists");
+    assert_eq!(level.colliders.len(), 2);
+    assert_eq!(level.camera_paths.len(), 1);
+    assert_eq!(level.getaway_path.len(), 2);
+    assert!(level.terrain.is_some(), "the fixture lost its terrain");
+}
+
+/// Traversal pin for the generated district: the avenue spine (road-graph
+/// edges whose endpoints both sit on the centre line) and every portal
+/// endpoint are sampled every 0.25 m and must stand on ground with clear body
+/// space. This is the route the portals chain from the bank into the district.
+///
+/// `prologue/assets/generated/` is gitignored, so this test skips when the
+/// district has not been generated instead of making the normal suite depend
+/// on a local artifact.
+#[test]
+fn the_generated_district_is_walkable_along_its_graphs() {
+    let root = assets_root().join("generated").join("district");
+    if !root.join("generated").join("level.json").exists() {
+        return;
+    }
+    let district = ferge_prologue::level_data::load_district_from_json(&root)
+        .expect("the generated district parses")
+        .expect("the generated district exists");
+    let level = &district.level;
+    assert!(!district.sectors.is_empty());
+    assert!(!level.colliders.is_empty());
+
+    let mut samples = 0usize;
+    let mut check = |p: Vec3| {
+        let ground = level
+            .ground_height(p, 0.6)
+            .unwrap_or_else(|| panic!("no ground under {p:?}"));
+        assert!(
+            (p.y - ground).abs() <= 0.6,
+            "{p:?} floats {:.2} m above ground {ground}",
+            p.y - ground
+        );
+        for height in [0.3, 0.9, 1.6] {
+            assert!(
+                !ferge_prologue::collision::point_in_solid(level, p + Vec3::new(0.0, height, 0.0)),
+                "{p:?} is blocked at body height {height}"
+            );
+        }
+        samples += 1;
+    };
+
+    for edge in &district.road_graph.edges {
+        let a = district.road_graph.nodes[edge.from].pos;
+        let b = district.road_graph.nodes[edge.to].pos;
+        // Decorative cross-street arms run through placed street props; the
+        // avenue spine is the traversal the portals and spawns use.
+        if a.x != 0.0 || b.x != 0.0 {
+            continue;
+        }
+        let steps = (((b - a).length() / 0.25).ceil() as usize).max(1);
+        for step in 0..=steps {
+            check(a + (b - a) * (step as f32 / steps as f32));
+        }
+    }
+    for sector in &district.sectors {
+        for portal in &sector.portals {
+            check(portal.from);
+            check(portal.to);
+        }
+    }
+    assert!(samples > 500, "only {samples} walk samples");
+}
+
+/// Every top-level revision-1 field must be classified for revision 2: it is
+/// either carried at the top level, read by shared machinery, moved under
+/// `sectors`, or provenance metadata. This pin fails when the v1 schema grows
+/// a field that nobody classified - exactly how a v2 manifest would silently
+/// lose content.
+#[test]
+fn revision_two_carries_every_v1_top_level_content_field() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/schema/level.schema.json"
+    );
+    let text = std::fs::read_to_string(path).expect("level schema is missing");
+    let schema = ow_asset::json::parse_json(&text).expect("the schema is JSON");
+    let properties = schema
+        .get("definitions")
+        .and_then(|definitions| definitions.get("manifest_v1"))
+        .and_then(|manifest| manifest.get("properties"))
+        .and_then(|properties| properties.object_pairs())
+        .expect("manifest_v1.properties vanished from the schema");
+
+    // The list this package pins: v1 top-level content with no revision-2
+    // structural equivalent, carried by both loaders.
+    let carried = ["camera_paths", "vehicle_paths"];
+    // Read by both revisions' shared machinery.
+    let shared = ["version", "bounds"];
+    // Revision 2 reads these inside each sector instead.
+    let sector_scoped = ["static_objects", "colliders", "markers"];
+    // Provenance only: neither loader reads them.
+    let metadata = ["generator", "units"];
+
+    let mut expected: Vec<&str> = carried
+        .iter()
+        .chain(&shared)
+        .chain(&sector_scoped)
+        .chain(&metadata)
+        .copied()
+        .collect();
+    expected.sort_unstable();
+    let mut actual: Vec<&str> = properties.iter().map(|(name, _)| name.as_str()).collect();
+    actual.sort_unstable();
+    assert_eq!(
+        actual, expected,
+        "an unclassified v1 top-level field appeared: revision 2 would silently lose it"
+    );
+}

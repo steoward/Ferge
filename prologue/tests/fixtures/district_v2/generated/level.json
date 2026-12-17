@@ -1,0 +1,64 @@
+{
+  "version": 2,
+  "generator": "checked-in loader fixture",
+  "units": "metres",
+  "sectors": [
+    {
+      "name": "plaza",
+      "colliders": [
+        {"center": [0, 0.5, 0], "half_extents": [10, 0.5, 10], "tag": "floor"}
+      ],
+      "markers": [
+        {"name": "plaza_hint", "kind": "interact", "pos": [0, 1, 0]}
+      ],
+      "spawn_points": [
+        {"name": "plaza_spawn", "kind": "player", "pos": [0, 1, 0], "yaw": 0.5}
+      ],
+      "portals": [
+        {"name": "plaza_gate", "from": [10, 0, 0], "to": [-10, 0, 0], "target": "annex", "radius": 2}
+      ]
+    },
+    {
+      "name": "annex",
+      "colliders": [
+        {"center": [25, 0.5, 0], "half_extents": [5, 0.5, 5], "tag": "floor"}
+      ],
+      "markers": [
+        {"name": "annex_cache", "kind": "pickup", "pos": [25, 1, 0], "value": 50}
+      ],
+      "spawn_points": [
+        {"name": "annex_cop", "kind": "police", "pos": [25, 1, 0]}
+      ],
+      "portals": [
+        {"name": "annex_gate", "from": [20, 0, 0], "to": [0, 0, 0], "target": "plaza"}
+      ]
+    }
+  ],
+  "road_graph": {
+    "nodes": [
+      {"name": "road_a", "pos": [0, 0, 0]},
+      {"name": "road_b", "pos": [20, 0, 0]}
+    ],
+    "edges": [
+      {"from": "road_a", "to": "road_b", "width": 6}
+    ]
+  },
+  "sidewalk_graph": {
+    "nodes": [
+      {"name": "walk_a", "pos": [0, 0, 5]},
+      {"name": "walk_b", "pos": [20, 0, 5]}
+    ],
+    "edges": [
+      {"from": "walk_a", "to": "walk_b"}
+    ]
+  },
+  "camera_paths": [
+    {"name": "cold_open", "keys": [
+      {"t": 0, "pos": [0, 2, -5], "look": [0, 1, 0]},
+      {"t": 2, "pos": [1, 2, -4], "look": [0, 1, 0], "fov": 50}
+    ]}
+  ],
+  "vehicle_paths": [
+    {"name": "getaway", "points": [[0, 0, 0], [0, 0, 10]]}
+  ]
+}

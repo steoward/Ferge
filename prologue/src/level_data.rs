@@ -12,6 +12,12 @@
 //!     [`load_district_from_json`] keeps the sector metadata as a
 //!     [`District`].
 //!
+//! Both revisions also read the top-level `camera_paths` and `vehicle_paths`
+//! mission content (camera rails, getaway/enemy/companion routes) through the
+//! same helpers: a revision-2 manifest has no sector-scoped equivalent for
+//! them, so omitting them keeps the empty defaults while providing them loads
+//! exactly as revision 1 does.
+//!
 //! Hostile manifests are rejected whole, never partially loaded: an
 //! unsupported `version`, overlapping sectors, duplicate sector/marker/spawn/
 //! portal/graph-node names, a portal or graph edge that references something
@@ -256,7 +262,20 @@ fn load_v1(root: &JsonValue, assets_root: &Path) -> Result<Level, LevelDataError
         }
     }
 
-    // ---- camera paths ----
+    // ---- mission content shared with revision 2 ----
+    apply_camera_paths(&mut level, root)?;
+    apply_vehicle_paths(&mut level, root)?;
+
+    Ok(level)
+}
+
+/// Applies the top-level `camera_paths` array to `level`.
+///
+/// Shared by both manifest revisions so revision 2 cannot silently lose the
+/// mission camera rails. The parse is exactly revision 1's: missing `t`/`fov`
+/// take the documented defaults, keys are sorted by time, a path with no keys
+/// is skipped, and an empty result leaves the level's existing paths alone.
+fn apply_camera_paths(level: &mut Level, root: &JsonValue) -> Result<(), LevelDataError> {
     if let Some(paths) = root.get_array("camera_paths") {
         let mut v = Vec::with_capacity(paths.len());
         for p in paths {
@@ -281,8 +300,15 @@ fn load_v1(root: &JsonValue, assets_root: &Path) -> Result<Level, LevelDataError
             level.camera_paths = v;
         }
     }
+    Ok(())
+}
 
-    // ---- navigation paths ----
+/// Applies the top-level `vehicle_paths` array to `level`.
+///
+/// Shared by both manifest revisions: `getaway`, `enemy` and `companion`
+/// overwrite the matching route and unknown names are ignored, exactly as
+/// revision 1 always did.
+fn apply_vehicle_paths(level: &mut Level, root: &JsonValue) -> Result<(), LevelDataError> {
     if let Some(vs) = root.get_array("vehicle_paths") {
         for p in vs {
             let name = p.get_str("name").unwrap_or("");
@@ -300,8 +326,7 @@ fn load_v1(root: &JsonValue, assets_root: &Path) -> Result<Level, LevelDataError
             }
         }
     }
-
-    Ok(level)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +481,12 @@ fn load_v2(root: &JsonValue, assets_root: &Path) -> Result<District, LevelDataEr
     // ---- road and sidewalk graphs ----
     let road_graph = parse_nav_graph(root, "road_graph")?;
     let sidewalk_graph = parse_nav_graph(root, "sidewalk_graph")?;
+
+    // ---- mission content shared with revision 1 ----
+    // A district that omits them keeps `Level::empty`'s empty defaults; one
+    // that provides them parses exactly as a revision-1 manifest does.
+    apply_camera_paths(&mut level, root)?;
+    apply_vehicle_paths(&mut level, root)?;
 
     // ---- envelope: geometry-tight unless declared, same contract as v1 ----
     finalize_bounds(&mut level, root)?;
@@ -1842,6 +1873,136 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("sectors"), "{error}");
+    }
+
+    /// The same mission content loads identically through both revisions:
+    /// revision 2 must not silently lose the v1 camera rails or vehicle
+    /// routes. This is the pin for the v2-carry package.
+    #[test]
+    fn revision_two_carries_camera_and_vehicle_paths_like_revision_one() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let colliders = r#"[
+            {"center": [0, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"},
+            {"center": [5, 1, 0], "half_extents": [1, 1, 1], "tag": "solid", "id": 7}
+        ]"#;
+        let markers = r#"[
+            {"name": "hint", "kind": "interact", "pos": [0, 1, 0]},
+            {"name": "cash", "kind": "pickup", "pos": [1, 1, 0], "value": 10}
+        ]"#;
+        // Deliberately authored out of order: both revisions sort by `t`.
+        let camera_paths = r#"[
+            {"name": "cold_open", "keys": [
+                {"t": 2.0, "pos": [1, 2, 3], "look": [0, 1, 0], "fov": 50},
+                {"t": 0.0, "pos": [0, 2, 3], "look": [0, 1, 0]}
+            ]},
+            {"name": "police_arrival", "keys": [
+                {"t": 0, "pos": [4, 5, 6], "look": [1, 1, 1], "fov": 30}
+            ]}
+        ]"#;
+        let vehicle_paths = r#"[
+            {"name": "getaway", "points": [[0, 0, 0], [0, 0, 10]]},
+            {"name": "enemy", "points": [[1, 0, 0], [2, 0, 0]]},
+            {"name": "companion", "points": [[3, 0, 0], [4, 0, 0]]},
+            {"name": "unknown", "points": [[9, 9, 9]]}
+        ]"#;
+
+        let v1_manifest = format!(
+            r#"{{"version": 1, "colliders": {colliders}, "markers": {markers},
+                "camera_paths": {camera_paths}, "vehicle_paths": {vehicle_paths}}}"#
+        );
+        std::fs::write(dir.path().join("generated").join("level.json"), v1_manifest).unwrap();
+        let v1 = load_from_json(dir.path()).unwrap().expect("v1 parsed");
+
+        let v2_manifest = format!(
+            r#"{{"version": 2, "sectors": [{{"name": "street",
+                "colliders": {colliders}, "markers": {markers}}}],
+                "camera_paths": {camera_paths}, "vehicle_paths": {vehicle_paths}}}"#
+        );
+        std::fs::write(dir.path().join("generated").join("level.json"), v2_manifest).unwrap();
+        let v2 = load_district_from_json(dir.path())
+            .unwrap()
+            .expect("v2 parsed")
+            .level;
+
+        // Counts first: v2 appends sector content exactly once.
+        assert_eq!(v1.colliders.len(), v2.colliders.len());
+        assert_eq!(v1.markers.len(), v2.markers.len());
+
+        // Field-by-field camera path equivalence (no PartialEq on the types).
+        assert_eq!(v1.camera_paths.len(), v2.camera_paths.len());
+        for (a, b) in v1.camera_paths.iter().zip(&v2.camera_paths) {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.keys.len(), b.keys.len(), "{}", a.name);
+            for (ka, kb) in a.keys.iter().zip(&b.keys) {
+                assert_eq!(ka.t, kb.t, "{}", a.name);
+                assert_eq!(ka.pos, kb.pos, "{}", a.name);
+                assert_eq!(ka.look, kb.look, "{}", a.name);
+                assert_eq!(ka.fov, kb.fov, "{}", a.name);
+            }
+        }
+        assert_eq!(v2.camera_paths[0].name, "cold_open");
+        assert_eq!(
+            v2.camera_paths[0]
+                .keys
+                .iter()
+                .map(|k| k.t)
+                .collect::<Vec<_>>(),
+            vec![0.0, 2.0],
+            "v2 must sort camera keys by time like v1"
+        );
+
+        // Vehicle routes, including the ignored unknown name.
+        assert_eq!(v1.getaway_path, v2.getaway_path);
+        assert_eq!(v1.enemy_path, v2.enemy_path);
+        assert_eq!(v1.companion_route, v2.companion_route);
+        assert_eq!(
+            v2.getaway_path,
+            vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)]
+        );
+    }
+
+    /// A district that omits the shared v1 mission content keeps the
+    /// documented empty defaults instead of inheriting anything.
+    #[test]
+    fn a_district_without_shared_content_keeps_empty_defaults() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let district = load_district_manifest(&dir, &two_sector_manifest(""))
+            .unwrap()
+            .expect("district parsed");
+        assert!(district.level.camera_paths.is_empty());
+        assert!(district.level.getaway_path.is_empty());
+        assert!(district.level.enemy_path.is_empty());
+        assert!(district.level.companion_route.is_empty());
+    }
+
+    /// The shared content keeps v1's validation in a district: a non-numeric
+    /// camera key coordinate is a manifest error, not a silently zeroed point.
+    #[test]
+    fn a_district_rejects_malformed_shared_content_like_revision_one() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let manifest = r#"{
+            "version": 2,
+            "sectors": [{"name": "street"}],
+            "camera_paths": [
+                {"name": "cold_open", "keys": [
+                    {"t": 0, "pos": ["x", 0, 0], "look": [0, 0, 0]}
+                ]}
+            ]
+        }"#;
+        let error = match load_district_manifest(&dir, manifest) {
+            Ok(_) => panic!("a malformed camera key must be rejected"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("pos"), "{message}");
+        assert!(message.contains("component 0"), "{message}");
     }
 
     /// An unknown revision is rejected rather than guessed as revision 1.
