@@ -18,6 +18,7 @@ pub mod rustcrypto;
 pub mod secure;
 pub mod serialize;
 pub mod session;
+pub mod session_transport;
 pub mod snapshot;
 pub mod state;
 pub mod transport;
@@ -27,13 +28,14 @@ pub use auth::{HandshakeError, TofuStore, TofuStoreError, TrustPolicy};
 pub use crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 pub use messages::NetMessage;
 pub use rustcrypto::{ChaCha20Poly1305Aead, Ed25519Identity, X25519KeyExchange};
-pub use secure::{SecureSession, SecureSessionTable};
+pub use secure::{SecureSession, SecureSessionTable, SecureSessionTransport};
 pub use replication::{plan_packets, PacketPlan, ReplicationConfig};
 pub use serialize::{NetError, Reader, Writer};
 pub use session::{
     ReplayWindow, Session, SessionConfig, SessionFault, SessionOutput, SessionRole, SessionTable,
     PROTOCOL_VERSION,
 };
+pub use session_transport::{SessionTransport, SessionTransportError};
 pub use snapshot::{
     tick_is_newer, BaselineHistory, Delta, EntityDelta, RecordOutcome, Snapshot,
     MAX_DELTA_ENTRIES,

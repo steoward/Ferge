@@ -38,6 +38,8 @@ use crate::auth::{TofuStore, TrustPolicy};
 use crate::crypto::Identity;
 use crate::rustcrypto::{ChaCha20Poly1305Aead, X25519KeyExchange};
 use crate::session::{Session, SessionConfig, SessionTable};
+use crate::session_transport::SessionTransport;
+use crate::transport::{ReliableChannel, ReliableChannelConfig};
 
 /// Trust configuration accepted by [`SecureSession::client_secure`].
 ///
@@ -99,6 +101,14 @@ pub type SecureSession = Session<ChaCha20Poly1305Aead, X25519KeyExchange>;
 
 /// A [`SessionTable`] using the production AEAD and key exchange.
 pub type SecureSessionTable = SessionTable<ChaCha20Poly1305Aead, X25519KeyExchange>;
+
+/// A [`SessionTransport`] using the production AEAD and key exchange.
+///
+/// This is the usable end-to-end stack: a session sealed with
+/// ChaCha20-Poly1305 over X25519 carried by a reliable channel, with the
+/// transport header authenticated from the session key once the handshake
+/// establishes (see [`crate::session_transport`]).
+pub type SecureSessionTransport = SessionTransport<ChaCha20Poly1305Aead, X25519KeyExchange>;
 
 impl SecureSession {
     /// Client endpoint sealed with ChaCha20-Poly1305 and X25519, authenticating
@@ -173,6 +183,40 @@ impl SecureSessionTable {
             X25519KeyExchange::new(),
             max_sessions,
             identity,
+        )
+    }
+}
+
+impl SecureSessionTransport {
+    /// Client end of the composed stack: ChaCha20-Poly1305 over X25519,
+    /// authenticating the server identity according to `trust`, carried by a
+    /// reliable channel configured with `channel`.
+    ///
+    /// `trust` cannot be [`TrustPolicy::Ephemeral`]; use
+    /// [`SecureSession::client_unauthenticated`] plus [`SessionTransport::new`]
+    /// for that explicit opt-in.
+    pub fn client_secure(
+        config: SessionConfig,
+        trust: AuthenticatedTrust,
+        verifier: Arc<dyn Identity>,
+        channel: ReliableChannelConfig,
+    ) -> Self {
+        Self::new(
+            SecureSession::client_secure(config, trust, verifier),
+            ReliableChannel::new(channel),
+        )
+    }
+
+    /// Server end of the composed stack, signing the handshake with
+    /// `identity` and carried by a reliable channel configured with `channel`.
+    pub fn server_secure(
+        config: SessionConfig,
+        identity: Arc<dyn Identity>,
+        channel: ReliableChannelConfig,
+    ) -> Self {
+        Self::new(
+            SecureSession::server_secure(config, identity),
+            ReliableChannel::new(channel),
         )
     }
 }
