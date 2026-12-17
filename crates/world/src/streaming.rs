@@ -65,7 +65,70 @@ pub enum ChunkState {
     Unloading,
 }
 
+/// A chunk's geometry payload: the mesh handle, the bounds to cull it with,
+/// and the actual geometry bytes.
+///
+/// The streaming manager never parses `data`; it moves the payload with its
+/// chunk and reports its size, so a hand-authored level can ship geometry
+/// through the load/unload queue instead of only an id that points elsewhere.
+/// The renderer decides the byte format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometryPayload {
+    /// Caller-defined mesh handle.
+    pub mesh_id: u32,
+    /// World-space bounds of the geometry.
+    pub bounds: AABB,
+    /// Opaque geometry bytes (vertices, indices, material keys, ...).
+    pub data: Vec<u8>,
+}
+
+impl GeometryPayload {
+    /// Creates a geometry payload. `data` accepts anything convertible to
+    /// `Vec<u8>`, such as a `Vec<u8>` or a `&[u8]` slice.
+    pub fn new(mesh_id: u32, bounds: AABB, data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            mesh_id,
+            bounds,
+            data: data.into(),
+        }
+    }
+}
+
+/// A chunk's collider payload: the physics body handle, the bounds it covers,
+/// and the shape bytes.
+///
+/// Like [`GeometryPayload`], `data` is opaque to the streaming manager: it is
+/// owned by the chunk, queued with it and released when it unloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColliderPayload {
+    /// Caller-defined collision body handle.
+    pub body_id: u32,
+    /// World-space bounds of the collider.
+    pub bounds: AABB,
+    /// Opaque collider bytes (shape, material, layer mask, ...).
+    pub data: Vec<u8>,
+}
+
+impl ColliderPayload {
+    /// Creates a collider payload. `data` accepts anything convertible to
+    /// `Vec<u8>`.
+    pub fn new(body_id: u32, bounds: AABB, data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            body_id,
+            bounds,
+            data: data.into(),
+        }
+    }
+}
+
 /// Represents a partitioned chunk of the open world.
+///
+/// The `*_ids` vectors are lightweight handles; [`Self::geometry`] and
+/// [`Self::colliders`] carry the full payloads. [`Self::memory_size_bytes`] is
+/// the caller's resident-cost estimate that the streaming budget charges; it is
+/// deliberately independent of the raw payload size because payloads can be
+/// compressed or shared, while [`Self::payload_bytes`] reports what is actually
+/// attached.
 #[derive(Debug, Clone)]
 pub struct WorldChunk {
     pub id: SectorId,
@@ -75,9 +138,17 @@ pub struct WorldChunk {
     pub state: ChunkState,
     pub memory_size_bytes: usize,
     pub last_accessed_frame: u64,
+    /// Lightweight entity handles owned by this chunk.
     pub entities: Vec<u64>,
+    /// Lightweight mesh handles. Full geometry travels in [`Self::geometry`].
     pub mesh_ids: Vec<u32>,
+    /// Lightweight collision body handles. Full colliders travel in
+    /// [`Self::colliders`].
     pub collision_body_ids: Vec<u32>,
+    /// Full geometry payloads, loaded and released with the chunk.
+    pub geometry: Vec<GeometryPayload>,
+    /// Full collider payloads, loaded and released with the chunk.
+    pub colliders: Vec<ColliderPayload>,
 }
 
 impl WorldChunk {
@@ -94,7 +165,44 @@ impl WorldChunk {
             entities: Vec::new(),
             mesh_ids: Vec::new(),
             collision_body_ids: Vec::new(),
+            geometry: Vec::new(),
+            colliders: Vec::new(),
         }
+    }
+
+    /// Attaches a geometry payload and returns the chunk (builder style).
+    pub fn with_geometry(mut self, payload: GeometryPayload) -> Self {
+        self.add_geometry(payload);
+        self
+    }
+
+    /// Attaches a geometry payload.
+    ///
+    /// This does not change [`Self::memory_size_bytes`]: the caller owns the
+    /// resident-cost estimate, and [`Self::payload_bytes`] reports the raw
+    /// attached size.
+    pub fn add_geometry(&mut self, payload: GeometryPayload) {
+        self.geometry.push(payload);
+    }
+
+    /// Attaches a collider payload and returns the chunk (builder style).
+    pub fn with_collider(mut self, payload: ColliderPayload) -> Self {
+        self.add_collider(payload);
+        self
+    }
+
+    /// Attaches a collider payload without changing the memory estimate.
+    pub fn add_collider(&mut self, payload: ColliderPayload) {
+        self.colliders.push(payload);
+    }
+
+    /// Saturating sum of the bytes attached as geometry and collider payloads.
+    pub fn payload_bytes(&self) -> usize {
+        self.geometry
+            .iter()
+            .map(|payload| payload.data.len())
+            .chain(self.colliders.iter().map(|payload| payload.data.len()))
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn is_resident(&self) -> bool {
@@ -121,6 +229,47 @@ impl Default for StreamingBudget {
             max_loading_per_frame: 4,
         }
     }
+}
+
+/// One load, unload or LOD transition produced by [`StreamingManager::update`].
+///
+/// The manager applies every transition to its own bookkeeping immediately
+/// (chunk state, memory budget, counters) and enqueues the request so the
+/// caller can mirror it in the renderer and the physics world. A headless
+/// caller may ignore the queue; a game drains it once per frame with
+/// [`StreamingManager::drain_requests`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRequest {
+    /// The chunk became resident: upload its payloads and activate them at `lod`.
+    Load { id: SectorId, lod: ChunkLod },
+    /// The chunk is no longer resident: release its payloads.
+    Unload { id: SectorId },
+    /// The chunk stayed resident but its LOD changed.
+    SetLod { id: SectorId, lod: ChunkLod },
+}
+
+/// A snapshot of the streaming manager's residency, budget and lifetime
+/// counters, suitable for a debug overlay or a test assertion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamingStats {
+    /// Chunks currently resident (`Loaded` or `Active`).
+    pub resident_chunks: usize,
+    /// Bytes charged against the budget by resident chunks.
+    pub resident_bytes: usize,
+    /// Raw payload bytes attached to resident chunks.
+    pub resident_payload_bytes: usize,
+    /// Chunks waiting in the internal load queue.
+    pub queued_chunks: usize,
+    /// Cumulative successful loads since construction.
+    pub loads: u64,
+    /// Cumulative resident unloads (leaving radius, eviction, re-register, manual).
+    pub unloads: u64,
+    /// Cumulative unloads forced by the memory budget.
+    pub evictions: u64,
+    /// Cumulative LOD changes applied to resident chunks.
+    pub lod_changes: u64,
+    /// Requests waiting for the caller to drain.
+    pub pending_requests: usize,
 }
 
 /// Configuration parameters for distance tiers and predictive streaming.
@@ -165,6 +314,12 @@ pub struct StreamingManager {
     /// Predicted focus from the latest update. Eviction protects its chunk
     /// too, but only after the camera chunk.
     last_focus_point: Vec3,
+    /// Load/unload/LOD work produced for the caller to drain.
+    requests: VecDeque<StreamRequest>,
+    loads: u64,
+    unloads: u64,
+    evictions: u64,
+    lod_changes: u64,
 }
 
 /// Clamps `value` into the range spanned by `a` and `b`, in either order.
@@ -225,6 +380,11 @@ impl StreamingManager {
             desired_sectors: HashSet::new(),
             last_camera_point: Vec3::ZERO,
             last_focus_point: Vec3::ZERO,
+            requests: VecDeque::new(),
+            loads: 0,
+            unloads: 0,
+            evictions: 0,
+            lod_changes: 0,
         }
     }
 
@@ -261,10 +421,67 @@ impl StreamingManager {
         self.active_sectors.len()
     }
 
+    /// Residency, budget and lifetime counters for this manager.
+    ///
+    /// Resident totals are derived from the chunks themselves rather than
+    /// from the incremental budget counter, so the snapshot stays truthful
+    /// even if a caller mutated a chunk through [`Self::get_chunk_mut`].
+    pub fn stats(&self) -> StreamingStats {
+        let mut resident_chunks = 0;
+        let mut resident_bytes = 0usize;
+        let mut resident_payload_bytes = 0usize;
+        for chunk in self.chunks.values().filter(|chunk| chunk.is_resident()) {
+            resident_chunks += 1;
+            resident_bytes = resident_bytes.saturating_add(chunk.memory_size_bytes);
+            resident_payload_bytes =
+                resident_payload_bytes.saturating_add(chunk.payload_bytes());
+        }
+        StreamingStats {
+            resident_chunks,
+            resident_bytes,
+            resident_payload_bytes,
+            queued_chunks: self.load_queue.len(),
+            loads: self.loads,
+            unloads: self.unloads,
+            evictions: self.evictions,
+            lod_changes: self.lod_changes,
+            pending_requests: self.requests.len(),
+        }
+    }
+
+    /// Number of load/unload/LOD requests waiting to be drained.
+    pub fn pending_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Pops the oldest load/unload/LOD request, if any.
+    pub fn pop_request(&mut self) -> Option<StreamRequest> {
+        self.requests.pop_front()
+    }
+
+    /// Drains every pending request in the order the manager produced them.
+    pub fn drain_requests(&mut self) -> Vec<StreamRequest> {
+        self.requests.drain(..).collect()
+    }
+
+    /// Keeps the last finite camera position when a component is non-finite.
+    fn sanitize_camera(&self, camera_pos: Vec3) -> Vec3 {
+        Vec3::new(
+            finite_or(camera_pos.x, self.last_camera_point.x),
+            finite_or(camera_pos.y, self.last_camera_point.y),
+            finite_or(camera_pos.z, self.last_camera_point.z),
+        )
+    }
+
     /// Anticipates future player position based on current velocity (RAGE predictive streaming).
+    ///
+    /// Non-finite camera, velocity or anticipation components fall back to the
+    /// last finite camera point (the origin before the first update), zero
+    /// velocity or zero anticipation respectively, so the returned point is
+    /// always finite. An infinite focus would silently disable eviction
+    /// protection.
     pub fn predict_focus_point(&self, camera_pos: Vec3, velocity: Vec3) -> Vec3 {
-        // Non-finite velocity or anticipation must not poison the focus point:
-        // an infinite focus would silently disable eviction protection.
+        let camera_pos = self.sanitize_camera(camera_pos);
         let velocity = Vec3::new(
             finite_or(velocity.x, 0.0),
             finite_or(velocity.y, 0.0),
@@ -275,7 +492,15 @@ impl StreamingManager {
     }
 
     /// Determines the desired LOD tier for a given distance from the focus point.
+    ///
+    /// Non-finite distances select no LOD (treated as out of range) and
+    /// negative distances are treated as zero, so hostile input cannot select
+    /// an arbitrary tier through a NaN comparison.
     pub fn determine_lod(&self, distance: f32) -> Option<ChunkLod> {
+        if !distance.is_finite() {
+            return None;
+        }
+        let distance = distance.max(0.0);
         if distance <= self.config.high_lod_radius {
             Some(ChunkLod::High)
         } else if distance <= self.config.medium_lod_radius {
@@ -289,6 +514,18 @@ impl StreamingManager {
         }
     }
 
+    /// The LOD tier the camera alone selects for a registered chunk.
+    ///
+    /// [`Self::update`] also folds in the predicted focus point; this helper is
+    /// the camera-only view, useful for tooling and for asserting a chunk's
+    /// tier. Non-finite camera components fall back to the last finite camera
+    /// position, and unregistered chunks return `None`.
+    pub fn select_lod(&self, id: SectorId, camera_pos: Vec3) -> Option<ChunkLod> {
+        let chunk = self.chunks.get(&id)?;
+        let camera_pos = self.sanitize_camera(camera_pos);
+        self.determine_lod(distance_to_bounds(&chunk.bounds, camera_pos))
+    }
+
     /// Updates the streaming state machine based on the camera position and velocity.
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
         self.reconcile_accounting();
@@ -296,11 +533,7 @@ impl StreamingManager {
         // A non-finite camera component would poison every distance, empty the
         // desired set and unload the whole world for a frame (recovery is then
         // throttled by the load budget). Keep the last finite value instead.
-        let camera_pos = Vec3::new(
-            finite_or(camera_pos.x, self.last_camera_point.x),
-            finite_or(camera_pos.y, self.last_camera_point.y),
-            finite_or(camera_pos.z, self.last_camera_point.z),
-        );
+        let camera_pos = self.sanitize_camera(camera_pos);
         self.last_camera_point = camera_pos;
         let focus_point = self.predict_focus_point(camera_pos, velocity);
         self.last_focus_point = focus_point;
@@ -350,11 +583,23 @@ impl StreamingManager {
                     }
                     ChunkState::Loaded => {
                         chunk.state = ChunkState::Active;
-                        chunk.current_lod = target_lod;
+                        if chunk.current_lod != target_lod {
+                            chunk.current_lod = target_lod;
+                            self.requests.push_back(StreamRequest::SetLod {
+                                id,
+                                lod: target_lod,
+                            });
+                            self.lod_changes = self.lod_changes.saturating_add(1);
+                        }
                         self.active_sectors.insert(id);
                     }
-                    ChunkState::Active => {
+                    ChunkState::Active if chunk.current_lod != target_lod => {
                         chunk.current_lod = target_lod;
+                        self.requests.push_back(StreamRequest::SetLod {
+                            id,
+                            lod: target_lod,
+                        });
+                        self.lod_changes = self.lod_changes.saturating_add(1);
                     }
                     _ => {}
                 }
@@ -399,6 +644,7 @@ impl StreamingManager {
                     if chunk.state == ChunkState::Queued {
                         chunk.state = ChunkState::Loaded;
                         chunk.current_lod = chunk.target_lod;
+                        let lod = chunk.current_lod;
                         // Saturating: absurd chunk sizes must not panic in
                         // debug or wrap the budget to a tiny number in release.
                         self.budget.current_memory_bytes = self
@@ -406,6 +652,8 @@ impl StreamingManager {
                             .current_memory_bytes
                             .saturating_add(chunk.memory_size_bytes);
                         self.active_sectors.insert(id);
+                        self.requests.push_back(StreamRequest::Load { id, lod });
+                        self.loads = self.loads.saturating_add(1);
                         loaded_this_frame += 1;
                     }
                 }
@@ -428,6 +676,8 @@ impl StreamingManager {
         chunk.current_lod = ChunkLod::Impostor;
         self.active_sectors.remove(&id);
         if was_resident {
+            self.requests.push_back(StreamRequest::Unload { id });
+            self.unloads = self.unloads.saturating_add(1);
             if self.budget.current_memory_bytes == usize::MAX {
                 // The running total saturated on load, so subtracting here
                 // would silently under-count the other resident chunks (and
@@ -513,6 +763,7 @@ impl StreamingManager {
                 break;
             }
             self.unload_chunk(id);
+            self.evictions = self.evictions.saturating_add(1);
         }
     }
 }
@@ -898,5 +1149,265 @@ mod tests {
             m.budget.current_memory_bytes, 250,
             "the budget must follow the resident chunk, not a stale counter"
         );
+    }
+
+    /// A 100-byte chunk: 64 bytes of geometry plus 36 bytes of collider data,
+    /// charged as 100 resident bytes.
+    fn payload_chunk(id: SectorId) -> WorldChunk {
+        let bounds = id.to_bounds(100.0, -10.0, 10.0);
+        WorldChunk::new(id, 100.0, -10.0, 10.0, 100)
+            .with_geometry(GeometryPayload::new(7, bounds, vec![0xAB; 64]))
+            .with_collider(ColliderPayload::new(9, bounds, vec![0xCD; 36]))
+    }
+
+    fn load_ids(requests: &[StreamRequest]) -> Vec<(i32, i32)> {
+        requests
+            .iter()
+            .filter_map(|request| match request {
+                StreamRequest::Load { id, .. } => Some((id.x, id.z)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn streams_payload_chunks_in_order_and_unloads_far_sectors_under_budget() {
+        let mut m = manager(250.0, 200);
+        m.config.high_lod_radius = 50.0;
+        m.config.medium_lod_radius = 150.0;
+        m.config.low_lod_radius = 250.0;
+        m.config.max_streaming_radius = 250.0;
+        for x in 0..5 {
+            m.register_chunk(payload_chunk(SectorId::new(x, 0)));
+        }
+
+        // Standing in sector 0: sectors 0..=3 are in range and sorted by
+        // distance; the 200-byte budget keeps only two of them.
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(
+            m.drain_requests(),
+            vec![
+                StreamRequest::Load {
+                    id: SectorId::new(0, 0),
+                    lod: ChunkLod::High,
+                },
+                StreamRequest::Load {
+                    id: SectorId::new(1, 0),
+                    lod: ChunkLod::High,
+                },
+                StreamRequest::Load {
+                    id: SectorId::new(2, 0),
+                    lod: ChunkLod::Medium,
+                },
+                StreamRequest::Load {
+                    id: SectorId::new(3, 0),
+                    lod: ChunkLod::Low,
+                },
+                StreamRequest::Unload {
+                    id: SectorId::new(3, 0),
+                },
+                StreamRequest::Unload {
+                    id: SectorId::new(2, 0),
+                },
+            ]
+        );
+        let stats = m.stats();
+        assert_eq!(stats.resident_chunks, 2);
+        assert_eq!(stats.resident_bytes, 200);
+        assert_eq!(stats.resident_payload_bytes, 200);
+        assert_eq!((stats.loads, stats.unloads, stats.evictions), (4, 2, 2));
+        assert_eq!(stats.pending_requests, 0);
+
+        // Payloads travel with the chunk, not just their ids.
+        let chunk = m.get_chunk(SectorId::new(1, 0)).unwrap();
+        assert_eq!(chunk.geometry.len(), 1);
+        assert_eq!(chunk.geometry[0].mesh_id, 7);
+        assert_eq!(chunk.geometry[0].data.len(), 64);
+        assert_eq!(chunk.colliders[0].body_id, 9);
+        assert_eq!(chunk.payload_bytes(), 100);
+
+        // One sector forward: sector 4 enters, and the budget evicts the
+        // furthest chunk first, then the sector left behind.
+        m.update(Vec3::new(150.0, 0.0, 50.0), Vec3::ZERO, 2);
+        let second = m.drain_requests();
+        assert_eq!(load_ids(&second), vec![(2, 0), (3, 0), (4, 0)]);
+        assert_eq!(
+            second,
+            vec![
+                StreamRequest::Load {
+                    id: SectorId::new(2, 0),
+                    lod: ChunkLod::High,
+                },
+                StreamRequest::Load {
+                    id: SectorId::new(3, 0),
+                    lod: ChunkLod::Medium,
+                },
+                StreamRequest::Load {
+                    id: SectorId::new(4, 0),
+                    lod: ChunkLod::Low,
+                },
+                StreamRequest::Unload {
+                    id: SectorId::new(4, 0),
+                },
+                StreamRequest::Unload {
+                    id: SectorId::new(3, 0),
+                },
+                StreamRequest::Unload {
+                    id: SectorId::new(0, 0),
+                },
+            ]
+        );
+        assert_eq!(
+            m.get_chunk(SectorId::new(0, 0)).unwrap().state,
+            ChunkState::Unloaded
+        );
+        assert_eq!(
+            m.get_chunk(SectorId::new(4, 0)).unwrap().state,
+            ChunkState::Unloaded
+        );
+        let ahead = m.get_chunk(SectorId::new(2, 0)).unwrap();
+        assert!(ahead.is_resident());
+        assert_eq!(ahead.current_lod, ChunkLod::High);
+        let stats = m.stats();
+        assert_eq!(stats.resident_chunks, 2);
+        assert_eq!(stats.resident_bytes, 200);
+        assert_eq!((stats.loads, stats.unloads, stats.evictions), (7, 5, 5));
+    }
+
+    #[test]
+    fn request_queue_is_fifo_and_drainable() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.budget.max_loading_per_frame = 2;
+        for x in 0..2 {
+            m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+        }
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.pending_requests(), 2);
+        assert_eq!(
+            m.pop_request(),
+            Some(StreamRequest::Load {
+                id: SectorId::new(0, 0),
+                lod: ChunkLod::High,
+            })
+        );
+        assert_eq!(
+            m.drain_requests(),
+            vec![StreamRequest::Load {
+                id: SectorId::new(1, 0),
+                lod: ChunkLod::High,
+            }]
+        );
+        assert_eq!(m.pop_request(), None);
+    }
+
+    #[test]
+    fn per_chunk_lod_follows_the_camera_and_reports_changes() {
+        let mut m = manager(250.0, usize::MAX);
+        m.config.high_lod_radius = 50.0;
+        m.config.medium_lod_radius = 150.0;
+        m.config.low_lod_radius = 250.0;
+        m.config.max_streaming_radius = 250.0;
+        let id = SectorId::new(0, 0);
+        m.register_chunk(WorldChunk::new(id, 100.0, -10.0, 10.0, 100));
+        assert_eq!(
+            m.select_lod(id, Vec3::new(50.0, 0.0, 50.0)),
+            Some(ChunkLod::High)
+        );
+        assert_eq!(
+            m.select_lod(id, Vec3::new(250.0, 0.0, 50.0)),
+            Some(ChunkLod::Medium)
+        );
+        assert_eq!(m.select_lod(id, Vec3::new(500.0, 0.0, 50.0)), None);
+        assert_eq!(m.select_lod(SectorId::new(9, 9), Vec3::ZERO), None);
+
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        m.drain_requests();
+        m.update(Vec3::new(250.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert_eq!(
+            m.drain_requests(),
+            vec![StreamRequest::SetLod {
+                id,
+                lod: ChunkLod::Medium,
+            }]
+        );
+        assert_eq!(m.stats().lod_changes, 1);
+
+        // A non-finite camera keeps the last finite position instead of
+        // unloading the chunk.
+        let before = m.select_lod(id, Vec3::new(250.0, 0.0, 50.0));
+        let hostile = m.select_lod(id, Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY));
+        assert_eq!(hostile, before);
+    }
+
+    #[test]
+    fn duplicate_registration_replaces_payloads_and_releases_charge() {
+        let mut m = manager(10_000.0, usize::MAX);
+        let id = SectorId::new(0, 0);
+        m.register_chunk(payload_chunk(id));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+
+        let bounds = id.to_bounds(100.0, -10.0, 10.0);
+        m.register_chunk(
+            WorldChunk::new(id, 100.0, -10.0, 10.0, 60)
+                .with_geometry(GeometryPayload::new(8, bounds, vec![1u8; 7])),
+        );
+        assert_eq!(m.budget.current_memory_bytes, 0, "old residency released");
+        let chunk = m.get_chunk(id).unwrap();
+        assert_eq!(chunk.geometry.len(), 1);
+        assert_eq!(chunk.geometry[0].mesh_id, 8);
+        assert!(chunk.colliders.is_empty(), "old collider payload replaced");
+        assert_eq!(chunk.payload_bytes(), 7);
+
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert_eq!(m.budget.current_memory_bytes, 60);
+        let stats = m.stats();
+        assert_eq!((stats.loads, stats.unloads), (2, 1));
+    }
+
+    #[test]
+    fn zero_budget_keeps_nothing_resident() {
+        let mut m = manager(10_000.0, 0);
+        for x in 0..3 {
+            m.register_chunk(WorldChunk::new(SectorId::new(x, 0), 100.0, -10.0, 10.0, 100));
+        }
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.active_chunk_count(), 0);
+        assert_eq!(m.budget.current_memory_bytes, 0);
+        let stats = m.stats();
+        assert_eq!(stats.resident_chunks, 0);
+        assert_eq!(stats.resident_bytes, 0);
+        assert_eq!(stats.loads, 3);
+        assert_eq!(stats.unloads, 3);
+        assert_eq!(stats.evictions, 3);
+        assert!(m
+            .chunks
+            .values()
+            .all(|chunk| chunk.state == ChunkState::Unloaded));
+    }
+
+    #[test]
+    fn huge_payload_keeps_accounting_saturating() {
+        let mut m = manager(10_000.0, usize::MAX);
+        let id = SectorId::new(0, 0);
+        let bounds = id.to_bounds(100.0, -10.0, 10.0);
+        let mut chunk = WorldChunk::new(id, 100.0, -10.0, 10.0, usize::MAX);
+        chunk.add_geometry(GeometryPayload::new(1, bounds, vec![0u8; 4096]));
+        m.register_chunk(chunk);
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, usize::MAX);
+        let stats = m.stats();
+        assert_eq!(stats.resident_bytes, usize::MAX);
+        assert_eq!(stats.resident_payload_bytes, 4096);
+    }
+
+    #[test]
+    fn non_finite_focus_inputs_stay_finite() {
+        let m = manager(10_000.0, usize::MAX);
+        let focus = m.predict_focus_point(
+            Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+            Vec3::new(f32::INFINITY, f32::NAN, f32::NEG_INFINITY),
+        );
+        assert_eq!(focus, Vec3::ZERO);
     }
 }

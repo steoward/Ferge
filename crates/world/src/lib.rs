@@ -7,7 +7,8 @@ pub mod navigation;
 pub mod population;
 
 pub use streaming::{
-    SectorId, ChunkLod, ChunkState, WorldChunk, StreamingBudget,
+    SectorId, ChunkLod, ChunkState, WorldChunk, GeometryPayload,
+    ColliderPayload, StreamRequest, StreamingStats, StreamingBudget,
     StreamingConfig, StreamingManager,
 };
 pub use terrain::{TerrainChunk, TerrainStreamer};
