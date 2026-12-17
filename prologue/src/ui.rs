@@ -3183,12 +3183,37 @@ pub unsafe fn draw_trees(trees: &[UiTree], viewport: Vec2) {
     draw_commands(&commands, viewport);
 }
 
+/// Whether a 2D pass is valid for `viewport`.
+///
+/// One policy for every 2D pass in this module, the same one the HUD applies:
+/// both extents must be finite and positive. A zero, negative or non-finite
+/// extent makes the ortho projection singular (divide by zero) and every
+/// emitted vertex garbage, so [`draw_commands`] skips its whole pass instead:
+/// no GL matrix is pushed, no state is touched and no command is executed.
+fn viewport_is_drawable(viewport: Vec2) -> bool {
+    viewport.x.is_finite() && viewport.y.is_finite() && viewport.x > 0.0 && viewport.y > 0.0
+}
+
 /// Executes flattened commands with the bitmap font primitives.
+///
+/// A degenerate viewport is a documented no-op (see [`viewport_is_drawable`]):
+/// nothing is drawn and nothing panics.
 ///
 /// # Safety
 /// Requires a current GL context; the caller owns the window lifetime.
 pub unsafe fn draw_commands(commands: &[UiCommand], viewport: Vec2) {
+    draw_commands_if_drawable(commands, viewport);
+}
+
+/// [`draw_commands`] with its outcome: `false` when the viewport was
+/// degenerate and the entire pass - matrices, GL state and commands - was
+/// skipped.
+unsafe fn draw_commands_if_drawable(commands: &[UiCommand], viewport: Vec2) -> bool {
     use ow_platform::gl;
+
+    if !viewport_is_drawable(viewport) {
+        return false;
+    }
 
     crate::render::begin_2d(viewport.x, viewport.y);
     gl::glDisable(gl::GL_DEPTH_TEST);
@@ -3239,6 +3264,7 @@ pub unsafe fn draw_commands(commands: &[UiCommand], viewport: Vec2) {
     gl::glDisable(gl::GL_BLEND);
     gl::glEnable(gl::GL_DEPTH_TEST);
     crate::render::end_2d();
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -5769,6 +5795,114 @@ mod tests {
                 color: [1.0; 4],
             }]
         );
+    }
+
+    // -- 2D pass viewport policy -------------------------------------------
+
+    /// The same policy the HUD applies: only a finite, positive viewport may
+    /// begin a 2D pass. A small window is still valid; a zero, negative or
+    /// non-finite one is not.
+    #[test]
+    fn viewport_policy_accepts_only_finite_positive_extents() {
+        for (w, h) in [
+            (1280.0, 720.0),
+            (320.0, 200.0),
+            (1.0, 1.0),
+            (0.5, 4000.0),
+        ] {
+            assert!(
+                viewport_is_drawable(Vec2::new(w, h)),
+                "{w}x{h} must be drawable"
+            );
+        }
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (0.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::NAN),
+            (f32::INFINITY, 720.0),
+            (1280.0, f32::NEG_INFINITY),
+        ] {
+            assert!(
+                !viewport_is_drawable(Vec2::new(w, h)),
+                "{w}x{h} must be rejected"
+            );
+        }
+    }
+
+    /// A small but valid viewport is not skipped: the policy accepts it and
+    /// its menu still lays out a non-empty command stream. (The GL emission
+    /// itself needs a context, so this pins the policy boundary and the
+    /// commands; the reference-size stream is pinned by the 1280x720 golden.)
+    #[test]
+    fn a_small_valid_viewport_is_not_skipped() {
+        use crate::menu::PauseMenu;
+
+        let viewport = Vec2::new(320.0, 200.0);
+        assert!(viewport_is_drawable(viewport));
+        let mut menu = PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        assert!(!menu.model(true).tree(viewport).layout(viewport).is_empty());
+    }
+
+    /// Every command of a non-empty stream is skipped on a degenerate
+    /// viewport: the pass returns before its first GL call, so no matrix is
+    /// pushed and nothing is executed. `false` is the observable outcome;
+    /// without the guard the pass would run to the end and report `true`.
+    #[test]
+    fn degenerate_viewports_skip_the_2d_pass_without_panicking() {
+        let commands = [
+            UiCommand::Rect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                color: [1.0; 4],
+            },
+            UiCommand::Outline {
+                rect: Rect::new(1.0, 1.0, 20.0, 20.0),
+                width: 2.0,
+                color: [0.5; 4],
+            },
+            UiCommand::Text {
+                text: "HI".into(),
+                position: Vec2::new(2.0, 3.0),
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+            UiCommand::TextRight {
+                text: "R".into(),
+                right: 100.0,
+                y: 4.0,
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+            UiCommand::TextCentered {
+                text: "C".into(),
+                center_x: 50.0,
+                y: 5.0,
+                scale: 1.0,
+                color: [1.0; 4],
+            },
+        ];
+        let tree = UiTree::new(Widget::Fill { color: [1.0; 4] });
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (0.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::NAN),
+            (f32::INFINITY, 720.0),
+            (1280.0, f32::NEG_INFINITY),
+        ] {
+            let viewport = Vec2::new(w, h);
+            // Safe: a degenerate viewport returns before any GL call.
+            let drew = unsafe { draw_commands_if_drawable(&commands, viewport) };
+            assert!(!drew, "a degenerate viewport must not draw ({w}x{h})");
+            unsafe { draw_trees(std::slice::from_ref(&tree), viewport) };
+        }
     }
 
     // -- Pause surface at small and reference sizes ------------------------
