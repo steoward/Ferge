@@ -178,8 +178,9 @@ pub struct ActionBinding {
     pub key: Key,
     /// Required keyboard modifiers for this binding.
     ///
-    /// Only consulted for keyboard-driven bindings; an empty [`Modifiers`]
-    /// means "no modifier required".
+    /// Modifiers are read from the keyboards in the binding's device scope
+    /// (see [`ActionBinding::device_id`]); an empty [`Modifiers`] means "no
+    /// modifier required".
     pub modifiers: Modifiers,
     /// Analog activation threshold for trigger/stick keys.
     ///
@@ -191,7 +192,9 @@ pub struct ActionBinding {
     /// of the type implied by [`ActionBinding::key`].
     pub device_id: Option<u32>,
     /// Set when the binding is first added so a key that is already held
-    /// reports `Pressed` once instead of `Held` forever.
+    /// reports `Pressed` once instead of `Held` forever. Also re-armed after a
+    /// frame in which the binding matched nothing (key idle, modifier
+    /// released, device gone), so re-engaging a chord is a new press.
     pub(crate) fresh: bool,
 }
 
@@ -538,13 +541,15 @@ impl ActionMap {
         old_key: Key,
         new_key: Key,
     ) -> Result<RebindOutcome, RebindError> {
+        // A rebind onto the key the action already owns changes nothing, even
+        // when another action shares that key: no conflict is created.
+        if old_key == new_key && self.is_bound(action, new_key) {
+            return Ok(RebindOutcome::Unchanged);
+        }
         if let Some(conflict) = self.conflicting_action(new_key, action) {
             return Err(RebindError::Conflict { action: conflict });
         }
         if old_key == new_key {
-            if self.is_bound(action, new_key) {
-                return Ok(RebindOutcome::Unchanged);
-            }
             self.bind(ActionBinding::new(action, new_key));
             return Ok(RebindOutcome::Rebound { previous: None });
         }
@@ -591,9 +596,16 @@ impl ActionMap {
     /// otherwise the action's binding with the lowest key code. Only the key
     /// changes.
     ///
+    /// When `action` is already bound only to `new_key` this is a no-op and
+    /// the binding keeps its consumed press edge (`fresh`), so confirming the
+    /// current key in the capture UI cannot manufacture a new `Pressed`.
+    ///
     /// Refused with [`RebindError::Conflict`] when `new_key` belongs to a
     /// different action; the map is unchanged on error.
     pub fn rebind_action(&mut self, action: Action, new_key: Key) -> Result<(), RebindError> {
+        if self.keys_for_action(action) == vec![new_key] {
+            return Ok(());
+        }
         if let Some(conflict) = self.conflicting_action(new_key, action) {
             return Err(RebindError::Conflict { action: conflict });
         }
@@ -669,7 +681,10 @@ impl ActionMap {
     /// replaces all of that action's keys with the single overridden key,
     /// keeping the replaced binding's modifiers, dead zone and device
     /// restriction; other actions keep their bindings even if the key ends up
-    /// shared (the map supports that, see the module docs).
+    /// shared (the map supports that, see the module docs). An override that
+    /// names the action's only current key is already in effect: it is counted
+    /// as applied, but the binding keeps its consumed press edge instead of
+    /// being re-armed.
     pub fn apply_overrides<I, A, K>(&mut self, overrides: I) -> OverrideReport
     where
         I: IntoIterator<Item = (A, K)>,
@@ -703,6 +718,12 @@ impl ActionMap {
         report.unknown_keys.dedup();
 
         for (_, (action, key)) in pending {
+            if self.keys_for_action(action) == vec![key] {
+                // Already in effect: keep the binding and its consumed press
+                // edge instead of re-arming a new `Pressed`.
+                report.applied += 1;
+                continue;
+            }
             let shape = self.shape_for(action, key);
             self.clear_action(action);
             let mut binding = shape.unwrap_or_else(|| ActionBinding::new(action, key));
@@ -1173,6 +1194,53 @@ mod tests {
             !untouched.fresh,
             "an unchanged rebind must not manufacture a press edge"
         );
+    }
+
+    #[test]
+    fn rebind_action_to_the_already_sole_key_does_not_rearm_fresh() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.get_bindings_mut(Key::Space.key_code()).unwrap()[0].fresh = false;
+
+        map.rebind_action(Action::Jump, Key::Space).unwrap();
+
+        let binding = &map.get_bindings(Key::Space.key_code()).unwrap()[0];
+        assert_eq!(binding.action, Action::Jump);
+        assert!(
+            !binding.fresh,
+            "confirming the same key must not manufacture a press edge"
+        );
+        assert_eq!(map.binding_count(), 1);
+    }
+
+    #[test]
+    fn apply_overrides_to_the_already_sole_key_does_not_rearm_fresh() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.get_bindings_mut(Key::Space.key_code()).unwrap()[0].fresh = false;
+
+        let report = map.apply_overrides([("jump", "space")]);
+
+        assert_eq!(report.applied, 1);
+        let binding = &map.get_bindings(Key::Space.key_code()).unwrap()[0];
+        assert!(
+            !binding.fresh,
+            "an override that is already in effect must not manufacture a press edge"
+        );
+    }
+
+    #[test]
+    fn no_op_rebind_on_a_shared_key_reports_unchanged() {
+        let mut map = ActionMap::new();
+        map.bind(ActionBinding::new(Action::Jump, Key::Space));
+        map.bind(ActionBinding::new(Action::Interact, Key::Space));
+
+        assert_eq!(
+            map.rebind(Action::Jump, Key::Space, Key::Space),
+            Ok(RebindOutcome::Unchanged),
+            "rebinding a binding to the key it already owns changes nothing"
+        );
+        assert_eq!(map.binding_count(), 2);
     }
 
     #[test]

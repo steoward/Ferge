@@ -278,7 +278,10 @@ impl Mouse {
             };
         }
         if !is_finite_vec2(self.prev_position) {
-            self.prev_position = Vec2::ZERO;
+            // No trustworthy origin: adopt the current (already repaired)
+            // position instead of delta-ing from (0, 0), which would report
+            // the whole cursor position as a phantom look delta.
+            self.prev_position = self.position;
         }
         if !self.wheel.is_finite() {
             self.wheel = 0.0;
@@ -970,6 +973,26 @@ mod tests {
         mouse.update();
         assert_eq!(mouse.delta, Vec2::ZERO, "no jump from a poisoned origin");
         assert!(mouse.prev_position.x.is_finite());
+    }
+
+    #[test]
+    fn update_repairs_a_poisoned_origin_without_a_phantom_delta() {
+        let mut mouse = Mouse::new(0);
+        mouse.set_position(10.0, 10.0);
+        mouse.update();
+
+        mouse.prev_position = Vec2::new(f32::NAN, 0.0);
+        mouse.update();
+        assert_eq!(
+            mouse.delta,
+            Vec2::ZERO,
+            "a poisoned origin must not become a jump from (0, 0)"
+        );
+        assert!(mouse.prev_position.x.is_finite());
+
+        mouse.move_by(2.0, 3.0);
+        mouse.update();
+        assert_eq!(mouse.delta, Vec2::new(2.0, 3.0));
     }
 
     #[test]

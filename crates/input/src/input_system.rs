@@ -415,6 +415,10 @@ impl InputSystem {
     /// re-press, release + re-press) are always latched and reported as
     /// `Pressed`. Use an event queue upstream if lossless sub-frame input is
     /// required for analog values too.
+    ///
+    /// Not reentrant: two concurrent calls can both resolve the same edge
+    /// before either snapshots the devices and report it twice. Run one update
+    /// per frame from one thread (device feeds may come from other threads).
     pub fn update(&self) {
         let previous = self.action_states.read().clone();
         let latch_taps = self.latch_taps.load(Ordering::Relaxed);
@@ -437,14 +441,26 @@ impl InputSystem {
                     let Some(mut state) =
                         binding_state(&keyboards, &mice, &gamepads, binding, latch_taps)
                     else {
+                        // Nothing matched this frame (key idle, modifier
+                        // missing, device gone). Re-arm the press edge so a
+                        // re-engaged chord reports Pressed instead of a bare
+                        // Held after the gated gap.
+                        binding.fresh = true;
                         continue;
                     };
-                    binding.fresh = false;
-                    if was_fresh && is_active_state(state) {
-                        // A binding added while its key is already held must
-                        // still produce one Pressed edge.
-                        state = ActionState::Pressed;
+                    if was_fresh {
+                        if is_active_state(state) {
+                            // A binding added while its key is already held must
+                            // still produce one Pressed edge.
+                            state = ActionState::Pressed;
+                        } else if state == ActionState::Released {
+                            // The press this release ends happened before the
+                            // binding existed, so no consumer ever saw it.
+                            // Keep `fresh` armed and drop the phantom edge.
+                            continue;
+                        }
                     }
+                    binding.fresh = false;
                     merge_action_state(&mut action_states, binding.action, state);
                 }
             }
@@ -1112,6 +1128,40 @@ mod tests {
     }
 
     #[test]
+    fn re_engaging_a_modifier_chord_reports_pressed_again() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+            }),
+        );
+
+        press(&system, Key::ShiftLeft);
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
+
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+
+        // The chord breaks while the main key stays held.
+        release(&system, Key::ShiftLeft);
+        system.update();
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        // Re-engaging it is a new press, not a bare Held.
+        press(&system, Key::ShiftLeft);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(
+            system.is_action_just_pressed(Action::Jump),
+            "a re-engaged chord must report a fresh press"
+        );
+    }
+
+    #[test]
     fn held_chord_releases_on_the_modifier_release_frame() {
         let system = system_with_keyboard();
         system.bind_action(
@@ -1565,6 +1615,26 @@ mod tests {
         system.update();
         assert!(system.is_action_pressed(Action::Jump));
         assert!(!system.is_action_just_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn binding_added_after_release_reports_no_phantom_release() {
+        let system = system_with_keyboard();
+        press(&system, Key::Space);
+        system.update();
+        release(&system, Key::Space);
+
+        // The press happened before the binding existed; the first update
+        // must not report a release for an action that was never pressed.
+        system.bind_action(ActionBinding::new(Action::Jump, Key::Space));
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Jump));
+
+        // A real press afterwards is still reported normally.
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_just_pressed(Action::Jump));
     }
 
     #[test]
