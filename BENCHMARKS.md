@@ -300,3 +300,37 @@ retransmissions) and the simulated link dropped 61.
 
 
 
+
+## 8. District render path (`benchmark district`, 2026-12-17)
+
+A development-host run of the district scene: 10,000 objects over 8 stream
+chunks with 6 resident, 3 real LOD-group prototypes and 4 materials, planned and
+expanded through `DistrictScene`/`draw_district` on the CPU software path.
+Timings are best-of-3 on a host shared with other builds, so the milliseconds
+move between runs; the counters are deterministic and asserted against an
+independent sphere-vs-frustum brute force (0 missing, 0 extra) and a strict
+box-corner reference (0 missing; 10 conservative sphere keeps are reported, not
+hidden).
+
+```
+district 10000 objects, 6/8 chunks resident:
+  submitted :   2540 visible |   4963 culled |  36 batches |     3555 tris
+
+  LOD 0 :     58 instances |      696 tris
+  LOD 1 :    377 instances |      754 tris
+  LOD 2 :   2105 instances |     2105 tris
+per-object submission would be 2540 draws / 30480 tris at LOD0
+software : plan 2.005 ms/frame | pack 0.004 ms | expand 0.270 ms (9215 verts)
+```
+
+Scaling rows (same camera, growing district footprint):
+
+```
+ objects  resident   visible   batches     tris plan ms/frame
+    1000       750       378        29     1331        0.127
+   10000      7503      2540        36     3555        1.946
+   50000     37500     10858        36    11881       12.174
+```
+
+These are Ferge's own before/after figures for its software path. They are not
+a comparison with GTA V (RAGE), which renders the equivalent on the GPU.
