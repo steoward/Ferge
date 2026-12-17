@@ -3,6 +3,25 @@
 //! Ferge stores Story and Sandbox saves in separate files. Each write uses
 //! atomic replacement, a CRC-protected payload and an explicit version so
 //! incompatible saves can be rejected before loading.
+//!
+//! # Payload versions
+//!
+//! Version 1 is the original payload: the world position, vehicle, cash and the
+//! free-form `flags` word. Version 2 appends the new world state (wanted,
+//! ambient, the active mission id, the vehicle catalog, map waypoints) and the
+//! progression fields (money, completed missions, unlocked activities) after
+//! the version 1 fields. The migration is therefore explicit: a reader parses
+//! the version 1 prefix exactly as before, then either stops (version 1) or
+//! reads the extension block (version 2). Every extension field has a
+//! documented default that a migrated version 1 save receives, and
+//! [`SaveGame::encode`] only ever writes version 2.
+//!
+//! The Prologue keeps its own version tag for the mission state it packs into
+//! [`SaveGame::flags`] and [`SaveGame::drift_score`] (`INVENTORY_VERSION` in
+//! `prologue/src/app.rs`). That scheme versions the *contents* of two opaque
+//! fields; this header versions the file layout. They are independent: version
+//! 2 keeps both fields byte for byte, so a Prologue payload written under the
+//! version 1 file format still decodes unchanged after migration.
 
 use std::fmt::Write as _;
 use std::io;
@@ -10,8 +29,24 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SAVE_MAGIC: [u8; 4] = *b"FRGS";
-pub const SAVE_FORMAT_VERSION: u16 = 1;
+/// Payload version written by [`SaveGame::encode`].
+pub const SAVE_FORMAT_VERSION: u16 = 2;
+/// Original payload version. Still read; it migrates into version 2 on load.
+pub const SAVE_FORMAT_VERSION_V1: u16 = 1;
 pub const MAX_SLOTS: u8 = 9;
+
+/// Wanted star levels the format carries (the Prologue's `wanted::MAX_STARS`).
+pub const MAX_WANTED_STARS: u8 = 5;
+/// Longest mission or activity id, in UTF-8 bytes.
+pub const MAX_SAVE_ID_LEN: usize = 64;
+/// Most vehicle catalog codes one save carries.
+pub const MAX_VEHICLE_CATALOG: usize = 64;
+/// Most map waypoints one save carries.
+pub const MAX_MAP_WAYPOINTS: usize = 32;
+/// Most completed mission ids one save carries.
+pub const MAX_COMPLETED_MISSIONS: usize = 64;
+/// Most unlocked activity ids one save carries.
+pub const MAX_UNLOCKED_ACTIVITIES: usize = 64;
 
 const FLAG_HAS_VEHICLE: u16 = 1 << 0;
 const FLAG_ENGINE_RUNNING: u16 = 1 << 1;
@@ -67,6 +102,51 @@ impl Default for VehicleSnapshot {
     }
 }
 
+/// Wanted-system state restored on load (payload version 2).
+///
+/// Mirrors the persistent part of the Prologue's `Wanted`: the current level,
+/// accumulated heat, the police search centre and how long the player has been
+/// hidden or outside it. Active waves are not saved; the response respawns
+/// them from the level on load.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WantedSnapshot {
+    /// Star level, `0..=MAX_WANTED_STARS`.
+    pub level: u8,
+    /// Accumulated crime heat.
+    pub heat: f32,
+    /// Last known search centre.
+    pub search_center: [f32; 3],
+    /// Seconds hidden or outside the search area.
+    pub search_time: f32,
+    /// Seconds outside the search area.
+    pub escape_time: f32,
+    /// Whether the player was hidden.
+    pub hidden: bool,
+    /// Whether heat was decaying.
+    pub evading: bool,
+}
+
+/// Ambient-life state restored on load (payload version 2).
+///
+/// Ambient bodies are respawned around the player, so a save keeps only what
+/// makes the simulation deterministic again: the RNG seed and elapsed time.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AmbientSnapshot {
+    /// Deterministic RNG seed.
+    pub seed: u64,
+    /// Elapsed simulation time in seconds.
+    pub sim_time: f32,
+}
+
+/// One marker on the map screen (payload version 2).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MapWaypoint {
+    /// World-space point on the map plane, as `(x, z)`.
+    pub position: [f32; 2],
+    /// Marker kind. The game assigns the meaning; `ow-gameplay` only stores it.
+    pub kind: u8,
+}
+
 /// Everything a slot needs to resume play.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SaveGame {
@@ -87,7 +167,30 @@ pub struct SaveGame {
     pub time_hours: f32,
     pub drift_score: u64,
     /// Bitfield for free-form progress flags (collected items, unlocks, ...).
+    ///
+    /// The Prologue packs its own versioned mission payload here; see the
+    /// module docs on how that scheme relates to the file format version.
     pub flags: u64,
+
+    // -- payload version 2 --------------------------------------------------
+    /// Wanted-system state. Default on a migrated version 1 save.
+    pub wanted: WantedSnapshot,
+    /// Ambient-life state. Default on a migrated version 1 save.
+    pub ambient: AmbientSnapshot,
+    /// Id of the mission being played, if any.
+    pub mission_id: Option<String>,
+    /// Vehicle catalog codes the player has unlocked. The game owns the code
+    /// space; `ow-gameplay` only stores and bounds it.
+    pub vehicle_catalog: Vec<u16>,
+    /// Player-set map waypoints.
+    pub map_waypoints: Vec<MapWaypoint>,
+    /// Persistent player balance. [`Self::cash`] is the on-mission counter the
+    /// Prologue has always written; `money` is the banked total.
+    pub money: u64,
+    /// Ids of missions the player has completed.
+    pub completed_missions: Vec<String>,
+    /// Ids of side activities the player has unlocked.
+    pub unlocked_activities: Vec<String>,
 }
 
 impl Default for SaveGame {
@@ -108,6 +211,14 @@ impl Default for SaveGame {
             time_hours: 12.0,
             drift_score: 0,
             flags: 0,
+            wanted: WantedSnapshot::default(),
+            ambient: AmbientSnapshot::default(),
+            mission_id: None,
+            vehicle_catalog: Vec::new(),
+            map_waypoints: Vec::new(),
+            money: 0,
+            completed_missions: Vec::new(),
+            unlocked_activities: Vec::new(),
         }
     }
 }
@@ -142,8 +253,15 @@ impl SaveGame {
         out
     }
 
+    /// Encodes the save as a version 2 file.
+    ///
+    /// Variable-length fields saturate at their documented caps: lists keep
+    /// their first entries and ids keep their longest UTF-8 prefix, so the
+    /// output is always decodable. Use [`Self::write_slot`] to also sanitise
+    /// numeric state before writing.
     pub fn encode(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(96);
+        let mut payload = Vec::with_capacity(192);
+        // -- version 1 prefix (unchanged by version 2) ----------------------
         payload.push(self.mode as u8);
         payload.push(self.slot);
         let mut flags = 0u16;
@@ -179,7 +297,44 @@ impl SaveGame {
         payload.extend_from_slice(&self.drift_score.to_le_bytes());
         payload.extend_from_slice(&self.flags.to_le_bytes());
 
-        let mut out = Vec::with_capacity(payload.len() + 16);
+        // -- version 2 extension -------------------------------------------
+        payload.push(self.wanted.level.min(MAX_WANTED_STARS));
+        payload.extend_from_slice(&self.wanted.heat.to_le_bytes());
+        write_vec3(&mut payload, self.wanted.search_center);
+        payload.extend_from_slice(&self.wanted.search_time.to_le_bytes());
+        payload.extend_from_slice(&self.wanted.escape_time.to_le_bytes());
+        payload.push(self.wanted.hidden as u8);
+        payload.push(self.wanted.evading as u8);
+
+        payload.extend_from_slice(&self.ambient.seed.to_le_bytes());
+        payload.extend_from_slice(&self.ambient.sim_time.to_le_bytes());
+
+        write_optional_string(&mut payload, self.mission_id.as_deref());
+
+        let catalog = &self.vehicle_catalog
+            [..self.vehicle_catalog.len().min(MAX_VEHICLE_CATALOG)];
+        payload.extend_from_slice(&(catalog.len() as u16).to_le_bytes());
+        for code in catalog {
+            payload.extend_from_slice(&code.to_le_bytes());
+        }
+
+        let waypoints = &self.map_waypoints[..self.map_waypoints.len().min(MAX_MAP_WAYPOINTS)];
+        payload.extend_from_slice(&(waypoints.len() as u16).to_le_bytes());
+        for waypoint in waypoints {
+            payload.extend_from_slice(&waypoint.position[0].to_le_bytes());
+            payload.extend_from_slice(&waypoint.position[1].to_le_bytes());
+            payload.push(waypoint.kind);
+        }
+
+        payload.extend_from_slice(&self.money.to_le_bytes());
+        write_id_list(&mut payload, &self.completed_missions, MAX_COMPLETED_MISSIONS);
+        write_id_list(
+            &mut payload,
+            &self.unlocked_activities,
+            MAX_UNLOCKED_ACTIVITIES,
+        );
+
+        let mut out = Vec::with_capacity(payload.len() + 14);
         out.extend_from_slice(&SAVE_MAGIC);
         out.extend_from_slice(&SAVE_FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -196,7 +351,7 @@ impl SaveGame {
             return Err(SaveError::BadMagic);
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != SAVE_FORMAT_VERSION {
+        if version != SAVE_FORMAT_VERSION && version != SAVE_FORMAT_VERSION_V1 {
             return Err(SaveError::UnsupportedVersion(version));
         }
         let length = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -222,11 +377,17 @@ impl SaveGame {
             return Err(SaveError::Corrupt("checksum mismatch"));
         }
 
-        Self::decode_payload(payload)
+        Self::decode_payload(payload, version)
     }
 
-    fn decode_payload(payload: &[u8]) -> Result<Self, SaveError> {
+    /// Parses one payload.
+    ///
+    /// The version 1 prefix is parsed identically for both versions; the
+    /// version 2 block is read only for a version 2 file, so a version 1 save
+    /// migrates by keeping the documented [`Default`] of every extension field.
+    fn decode_payload(payload: &[u8], version: u16) -> Result<Self, SaveError> {
         let mut reader = Reader::new(payload);
+        // -- version 1 prefix (unchanged by version 2) ----------------------
         let mode = match reader.u8()? {
             0 => GameMode::Story,
             1 => GameMode::Sandbox,
@@ -289,7 +450,44 @@ impl SaveGame {
             time_hours,
             drift_score,
             flags: progress_flags,
+            ..Default::default()
         };
+
+        // -- version 2 extension -------------------------------------------
+        match version {
+            SAVE_FORMAT_VERSION_V1 => {
+                // Migration: the extension fields keep their defaults.
+            }
+            SAVE_FORMAT_VERSION => {
+                save.wanted = WantedSnapshot {
+                    level: reader.u8()?,
+                    heat: reader.f32()?,
+                    search_center: reader.vec3()?,
+                    search_time: reader.f32()?,
+                    escape_time: reader.f32()?,
+                    hidden: reader.flag("wanted.hidden")?,
+                    evading: reader.flag("wanted.evading")?,
+                };
+                save.ambient = AmbientSnapshot {
+                    seed: reader.u64()?,
+                    sim_time: reader.f32()?,
+                };
+                save.mission_id = reader.optional_string("mission_id", MAX_SAVE_ID_LEN)?;
+                save.vehicle_catalog =
+                    reader.u16_list("vehicle_catalog", MAX_VEHICLE_CATALOG)?;
+                save.map_waypoints = reader.map_waypoints()?;
+                save.money = reader.u64()?;
+                save.completed_missions =
+                    reader.string_list("completed_missions", MAX_COMPLETED_MISSIONS)?;
+                save.unlocked_activities =
+                    reader.string_list("unlocked_activities", MAX_UNLOCKED_ACTIVITIES)?;
+            }
+            other => return Err(SaveError::UnsupportedVersion(other)),
+        }
+
+        // The payload is exactly the documented fields: no forward-compatible
+        // slack, so a hand-edited length cannot smuggle bytes past the parser.
+        reader.finish()?;
         save.sanitize();
         Ok(save)
     }
@@ -336,6 +534,23 @@ impl SaveGame {
             }
             vehicle.gear = vehicle.gear.clamp(-1, 6);
             vehicle.engine_rpm = finite_or(vehicle.engine_rpm, 800.0).clamp(0.0, 12000.0);
+        }
+        // Version 2 state follows the same policy as the version 1 floats:
+        // structural problems are typed errors in `decode`, while non-finite
+        // numbers are repaired here so a hand-edited save cannot poison the
+        // simulation.
+        self.wanted.level = self.wanted.level.min(MAX_WANTED_STARS);
+        self.wanted.heat = finite_or(self.wanted.heat, 0.0).max(0.0);
+        for value in &mut self.wanted.search_center {
+            *value = finite_or(*value, 0.0);
+        }
+        self.wanted.search_time = finite_or(self.wanted.search_time, 0.0).max(0.0);
+        self.wanted.escape_time = finite_or(self.wanted.escape_time, 0.0).max(0.0);
+        self.ambient.sim_time = finite_or(self.ambient.sim_time, 0.0).max(0.0);
+        for waypoint in &mut self.map_waypoints {
+            for value in &mut waypoint.position {
+                *value = finite_or(*value, 0.0);
+            }
         }
     }
 
@@ -405,6 +620,44 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 fn write_vec3(out: &mut Vec<u8>, values: [f32; 3]) {
     for value in values {
         out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Longest prefix of `text` at most `max` bytes, cut on a char boundary so a
+/// saturated id stays valid UTF-8.
+fn utf8_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Writes an optional id: a presence byte, then the bounded string. An empty id
+/// is written as absent, because a present id is never empty on decode.
+fn write_optional_string(out: &mut Vec<u8>, text: Option<&str>) {
+    match text.filter(|text| !text.is_empty()) {
+        Some(text) => {
+            out.push(1);
+            let text = utf8_prefix(text, MAX_SAVE_ID_LEN);
+            out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+/// Writes a bounded list of ids, keeping the first `max` entries.
+fn write_id_list(out: &mut Vec<u8>, ids: &[String], max: usize) {
+    let ids = &ids[..ids.len().min(max)];
+    out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+    for id in ids {
+        let id = utf8_prefix(id, MAX_SAVE_ID_LEN);
+        out.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        out.extend_from_slice(id.as_bytes());
     }
 }
 
@@ -545,6 +798,94 @@ impl<'a> Reader<'a> {
 
     fn vec3(&mut self) -> Result<[f32; 3], SaveError> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+
+    /// A 0/1 boolean; any other byte is a typed error instead of a silent
+    /// truthy value.
+    fn flag(&mut self, field: &'static str) -> Result<bool, SaveError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(SaveError::CorruptValue(field, u32::from(other))),
+        }
+    }
+
+    /// A bounded, non-empty UTF-8 string.
+    fn string(&mut self, field: &'static str, max: usize) -> Result<String, SaveError> {
+        let len = self.u16()? as usize;
+        if len == 0 || len > max {
+            return Err(SaveError::CorruptValue(field, len as u32));
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| SaveError::Corrupt("string is not UTF-8"))
+    }
+
+    fn optional_string(
+        &mut self,
+        field: &'static str,
+        max: usize,
+    ) -> Result<Option<String>, SaveError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.string(field, max)?)),
+            other => Err(SaveError::CorruptValue(field, u32::from(other))),
+        }
+    }
+
+    /// A bounded element count. The cap is checked before anything is
+    /// allocated or read, so a hostile count cannot drive a huge allocation.
+    fn count(&mut self, field: &'static str, max: usize) -> Result<usize, SaveError> {
+        let count = self.u16()? as usize;
+        if count > max {
+            return Err(SaveError::CorruptValue(field, count as u32));
+        }
+        Ok(count)
+    }
+
+    fn u16_list(&mut self, field: &'static str, max: usize) -> Result<Vec<u16>, SaveError> {
+        let count = self.count(field, max)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.u16()?);
+        }
+        Ok(out)
+    }
+
+    fn string_list(
+        &mut self,
+        field: &'static str,
+        max: usize,
+    ) -> Result<Vec<String>, SaveError> {
+        let count = self.count(field, max)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.string(field, MAX_SAVE_ID_LEN)?);
+        }
+        Ok(out)
+    }
+
+    fn map_waypoints(&mut self) -> Result<Vec<MapWaypoint>, SaveError> {
+        let count = self.count("map_waypoints", MAX_MAP_WAYPOINTS)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(MapWaypoint {
+                position: [self.f32()?, self.f32()?],
+                kind: self.u8()?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Rejects trailing bytes: the payload must be exactly the fields the
+    /// version documents.
+    fn finish(&self) -> Result<(), SaveError> {
+        if self.offset == self.data.len() {
+            Ok(())
+        } else {
+            Err(SaveError::Corrupt("trailing payload bytes"))
+        }
     }
 }
 
@@ -742,10 +1083,12 @@ mod tests {
         ));
     }
 
-    /// A payload with every float slot set to `bad`, wrapped in a valid header
-    /// and a correct checksum: the shape a hand-edited save has once someone
-    /// fixes the CRC. A save file is untrusted input, so `decode` has to survive
-    /// this without a poisoned or out-of-range world state.
+    /// A version 1 payload with every float slot set to `bad`, wrapped in a
+    /// valid header and a correct checksum: the shape a hand-edited save has
+    /// once someone fixes the CRC. A save file is untrusted input, so `decode`
+    /// has to survive this without a poisoned or out-of-range world state; it
+    /// also exercises the v1 migration, which must not change any of these
+    /// repairs.
     fn poisoned_save_bytes(bad: f32) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.push(GameMode::Story as u8);
@@ -773,7 +1116,7 @@ mod tests {
 
         let mut out = Vec::new();
         out.extend_from_slice(&SAVE_MAGIC);
-        out.extend_from_slice(&SAVE_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&SAVE_FORMAT_VERSION_V1.to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload);
         out.extend_from_slice(&crc32(&payload).to_le_bytes());
@@ -842,5 +1185,424 @@ mod tests {
         let mut truncated = valid;
         truncated.truncate(truncated.len() - 6);
         assert!(matches!(SaveGame::decode(&truncated), Err(SaveError::Corrupt(_))));
+    }
+
+    // -- Payload versioning -------------------------------------------------
+
+    /// Bytes version 2 appends to a version 1 payload with no mission id and
+    /// empty collections: wanted (27) + ambient (12) + mission presence (1) +
+    /// three counts and one money field (2 + 2 + 8 + 2 + 2).
+    const V2_EXTENSION_LEN: usize = 56;
+    /// Version 1 payload without a vehicle.
+    const V1_PLAIN_LEN: usize = 70;
+    /// Version 1 vehicle block (position, rotation, velocities, gear, rpm).
+    const V1_VEHICLE_LEN: usize = 60;
+
+    fn wrap_payload(version: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&SAVE_MAGIC);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(payload).to_le_bytes());
+        out
+    }
+
+    fn payload_of(file: &[u8]) -> Vec<u8> {
+        let length = u32::from_le_bytes([file[6], file[7], file[8], file[9]]) as usize;
+        file[10..10 + length].to_vec()
+    }
+
+    /// The exact payload a version 1 writer produced, every field non-default.
+    fn v1_payload() -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(GameMode::Sandbox as u8);
+        payload.push(3);
+        payload.extend_from_slice(&(FLAG_HAS_VEHICLE | FLAG_ENGINE_RUNNING).to_le_bytes());
+        payload.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        payload.extend_from_slice(&1234.5f64.to_le_bytes());
+        payload.extend_from_slice(&7u32.to_le_bytes());
+        payload.push(1);
+        write_vec3(&mut payload, [1.0, 2.0, 3.0]);
+        payload.extend_from_slice(&0.5f32.to_le_bytes());
+        payload.extend_from_slice(&90.0f32.to_le_bytes());
+        payload.extend_from_slice(&555u32.to_le_bytes());
+        write_vec3(&mut payload, [4.0, 5.0, 6.0]);
+        for component in [0.0f32, 0.0, 0.0, 1.0] {
+            payload.extend_from_slice(&component.to_le_bytes());
+        }
+        write_vec3(&mut payload, [7.0, 8.0, 9.0]);
+        write_vec3(&mut payload, [0.1, 0.2, 0.3]);
+        payload.extend_from_slice(&2i32.to_le_bytes());
+        payload.extend_from_slice(&1500.0f32.to_le_bytes());
+        payload.push(4);
+        payload.extend_from_slice(&18.25f32.to_le_bytes());
+        payload.extend_from_slice(&99u64.to_le_bytes());
+        payload.extend_from_slice(&0xDEAD_BEEF_CAFE_F00Du64.to_le_bytes());
+        payload
+    }
+
+    /// A save with every field set to a distinct, sanitize-stable value.
+    fn populated_save() -> SaveGame {
+        let mut save = SaveGame::new(GameMode::Sandbox, 4);
+        save.saved_at_unix = 1_700_000_123;
+        save.playtime_secs = 4321.5;
+        save.mission_stage = 6;
+        save.character = 1;
+        save.player_position = [1.5, -2.0, 3.25];
+        save.player_yaw = 1.25;
+        save.player_health = 87.5;
+        save.cash = 1234;
+        save.vehicle = Some(VehicleSnapshot {
+            position: [10.0, 0.5, -42.0],
+            // 180 degrees around Y: unit length and exactly preserved.
+            rotation: [0.0, 1.0, 0.0, 0.0],
+            linear_velocity: [0.0, 0.0, 22.0],
+            angular_velocity: [0.0, 0.2, 0.0],
+            gear: 4,
+            engine_rpm: 5200.0,
+            engine_running: true,
+        });
+        save.weather = 4;
+        save.time_hours = 18.25;
+        save.drift_score = 12_345;
+        save.flags = 0x1234_5678_9ABC_DEF0;
+        save.wanted = WantedSnapshot {
+            level: 3,
+            heat: 42.5,
+            search_center: [5.0, 0.0, -7.0],
+            search_time: 2.5,
+            escape_time: 1.5,
+            hidden: true,
+            evading: false,
+        };
+        save.ambient = AmbientSnapshot {
+            seed: 0x5EED_A3B1_4C0F_2D77,
+            sim_time: 321.25,
+        };
+        save.mission_id = Some("prologue-heist".to_string());
+        save.vehicle_catalog = vec![0, 1, 2, 3];
+        save.map_waypoints = vec![
+            MapWaypoint {
+                position: [12.5, -3.5],
+                kind: 1,
+            },
+            MapWaypoint {
+                position: [-8.0, 4.25],
+                kind: 2,
+            },
+        ];
+        save.money = 987_654_321_012;
+        save.completed_missions = vec!["prologue-heist".to_string(), "district-chase".to_string()];
+        save.unlocked_activities = vec!["street-race".to_string(), "robbery".to_string()];
+        save
+    }
+
+    /// A version 1 file migrates field by field: every old field survives and
+    /// every version 2 field takes its documented default.
+    #[test]
+    fn a_v1_save_migrates_every_v2_field_to_its_default() {
+        let save = SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION_V1, &v1_payload()))
+            .expect("a version 1 save migrates");
+
+        // Version 1 fields, unchanged.
+        assert_eq!(save.mode, GameMode::Sandbox);
+        assert_eq!(save.slot, 3);
+        assert_eq!(save.saved_at_unix, 1_700_000_000);
+        assert_eq!(save.playtime_secs, 1234.5);
+        assert_eq!(save.mission_stage, 7);
+        assert_eq!(save.character, 1);
+        assert_eq!(save.player_position, [1.0, 2.0, 3.0]);
+        assert_eq!(save.player_yaw, 0.5);
+        assert_eq!(save.player_health, 90.0);
+        assert_eq!(save.cash, 555);
+        assert_eq!(save.weather, 4);
+        assert_eq!(save.time_hours, 18.25);
+        assert_eq!(save.drift_score, 99);
+        assert_eq!(save.flags, 0xDEAD_BEEF_CAFE_F00D);
+        let vehicle = save.vehicle.expect("the vehicle flag was set");
+        assert_eq!(vehicle.position, [4.0, 5.0, 6.0]);
+        assert_eq!(vehicle.rotation, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(vehicle.gear, 2);
+        assert_eq!(vehicle.engine_rpm, 1500.0);
+        assert!(vehicle.engine_running);
+
+        // Version 2 fields, one pin per field.
+        assert_eq!(save.wanted, WantedSnapshot::default());
+        assert_eq!(save.wanted.level, 0);
+        assert_eq!(save.wanted.heat, 0.0);
+        assert_eq!(save.wanted.search_center, [0.0; 3]);
+        assert_eq!(save.wanted.search_time, 0.0);
+        assert_eq!(save.wanted.escape_time, 0.0);
+        assert!(!save.wanted.hidden);
+        assert!(!save.wanted.evading);
+        assert_eq!(save.ambient, AmbientSnapshot::default());
+        assert_eq!(save.ambient.seed, 0);
+        assert_eq!(save.ambient.sim_time, 0.0);
+        assert_eq!(save.mission_id, None);
+        assert!(save.vehicle_catalog.is_empty());
+        assert!(save.map_waypoints.is_empty());
+        assert_eq!(save.money, 0);
+        assert!(save.completed_missions.is_empty());
+        assert!(save.unlocked_activities.is_empty());
+    }
+
+    #[test]
+    fn a_v2_round_trip_preserves_every_field() {
+        let save = populated_save();
+        let bytes = save.encode();
+        assert_eq!(
+            u16::from_le_bytes([bytes[4], bytes[5]]),
+            SAVE_FORMAT_VERSION,
+            "encode writes the current version"
+        );
+        let loaded = SaveGame::decode(&bytes).expect("a valid save decodes");
+        assert_eq!(loaded, save);
+
+        // Explicit pins for the version 2 block (struct equality covers the
+        // rest, but these name every new field).
+        assert_eq!(loaded.wanted, save.wanted);
+        assert_eq!(loaded.ambient, save.ambient);
+        assert_eq!(loaded.mission_id.as_deref(), Some("prologue-heist"));
+        assert_eq!(loaded.vehicle_catalog, vec![0, 1, 2, 3]);
+        assert_eq!(loaded.map_waypoints, save.map_waypoints);
+        assert_eq!(loaded.money, 987_654_321_012);
+        assert_eq!(loaded.completed_missions, save.completed_missions);
+        assert_eq!(loaded.unlocked_activities, save.unlocked_activities);
+    }
+
+    /// The exact payload sizes pin the field order and widths: any inserted,
+    /// dropped or resized field changes these numbers.
+    #[test]
+    fn the_v2_payload_layout_is_pinned() {
+        let plain = payload_of(&SaveGame::new(GameMode::Story, 1).encode());
+        assert_eq!(plain.len(), V1_PLAIN_LEN + V2_EXTENSION_LEN);
+
+        let mut with_vehicle = SaveGame::new(GameMode::Story, 1);
+        with_vehicle.vehicle = Some(VehicleSnapshot::default());
+        let with_vehicle = payload_of(&with_vehicle.encode());
+        assert_eq!(
+            with_vehicle.len(),
+            V1_PLAIN_LEN + V1_VEHICLE_LEN + V2_EXTENSION_LEN
+        );
+    }
+
+    #[test]
+    fn a_corrupted_v2_checksum_is_rejected() {
+        let mut bytes = populated_save().encode();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        assert!(matches!(
+            SaveGame::decode(&bytes),
+            Err(SaveError::Corrupt("checksum mismatch"))
+        ));
+
+        // A payload byte flipped without fixing the CRC is caught the same way.
+        let mut bytes = populated_save().encode();
+        bytes[10] ^= 0xFF;
+        assert!(matches!(
+            SaveGame::decode(&bytes),
+            Err(SaveError::Corrupt("checksum mismatch"))
+        ));
+    }
+
+    #[test]
+    fn trailing_payload_bytes_are_rejected_in_both_versions() {
+        let mut payload = payload_of(&populated_save().encode());
+        payload.push(0);
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::Corrupt("trailing payload bytes"))
+        ));
+
+        // The version 1 migration is exact too: it has no slack for a future
+        // field, which is what the version number is for.
+        let mut payload = v1_payload();
+        payload.push(0);
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION_V1, &payload)),
+            Err(SaveError::Corrupt("trailing payload bytes"))
+        ));
+    }
+
+    /// Every proper prefix of the version 2 block is a typed error: a
+    /// truncated payload never decodes as a shorter valid save.
+    #[test]
+    fn every_truncation_of_the_v2_extension_is_a_typed_error() {
+        let mut save = populated_save();
+        save.vehicle = None;
+        let file = save.encode();
+        let payload = payload_of(&file);
+
+        for end in V1_PLAIN_LEN..payload.len() {
+            let bytes = wrap_payload(SAVE_FORMAT_VERSION, &payload[..end]);
+            assert!(
+                SaveGame::decode(&bytes).is_err(),
+                "a version 2 payload cut to {end} of {} bytes decoded",
+                payload.len()
+            );
+        }
+        assert!(SaveGame::decode(&file).is_ok());
+    }
+
+    #[test]
+    fn huge_collection_counts_are_typed_errors() {
+        let base = payload_of(&SaveGame::new(GameMode::Story, 1).encode());
+        assert_eq!(base.len(), V1_PLAIN_LEN + V2_EXTENSION_LEN);
+
+        // Offsets in the version 2 block with an empty mission id and no lists.
+        let counts = [
+            (110usize, "vehicle_catalog", MAX_VEHICLE_CATALOG),
+            (112, "map_waypoints", MAX_MAP_WAYPOINTS),
+            (122, "completed_missions", MAX_COMPLETED_MISSIONS),
+            (124, "unlocked_activities", MAX_UNLOCKED_ACTIVITIES),
+        ];
+        for (offset, field, max) in counts {
+            for hostile in [(max + 1) as u16, u16::MAX] {
+                let mut payload = base.clone();
+                payload[offset..offset + 2].copy_from_slice(&hostile.to_le_bytes());
+                match SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)) {
+                    Err(SaveError::CorruptValue(name, value)) => {
+                        assert_eq!(name, field);
+                        assert_eq!(value, u32::from(hostile));
+                    }
+                    other => panic!("{field} count {hostile} decoded as {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_v2_field_values_are_typed_errors() {
+        let base = payload_of(&SaveGame::new(GameMode::Story, 1).encode());
+
+        let mut payload = base.clone();
+        payload[95] = 2; // wanted.hidden
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::CorruptValue("wanted.hidden", 2))
+        ));
+
+        let mut payload = base.clone();
+        payload[96] = 0xFF; // wanted.evading
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::CorruptValue("wanted.evading", 0xFF))
+        ));
+
+        let mut payload = base.clone();
+        payload[109] = 2; // mission_id presence
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::CorruptValue("mission_id", 2))
+        ));
+
+        // A present id is never empty.
+        let mut payload = base.clone();
+        payload[109] = 1;
+        payload[110..112].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::CorruptValue("mission_id", 0))
+        ));
+
+        // An id longer than the cap is rejected before it is read.
+        let mut payload = base.clone();
+        payload[109] = 1;
+        payload[110..112].copy_from_slice(&((MAX_SAVE_ID_LEN + 1) as u16).to_le_bytes());
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::CorruptValue("mission_id", 65))
+        ));
+
+        // A well-sized id with invalid UTF-8.
+        let mut payload = base;
+        payload[109] = 1;
+        payload[110..112].copy_from_slice(&2u16.to_le_bytes());
+        payload[112..114].copy_from_slice(&[0xFF, 0xFE]);
+        assert!(matches!(
+            SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload)),
+            Err(SaveError::Corrupt("string is not UTF-8"))
+        ));
+    }
+
+    #[test]
+    fn non_finite_v2_state_is_sanitized() {
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.map_waypoints = vec![MapWaypoint {
+            position: [1.0, 2.0],
+            kind: 3,
+        }];
+        let mut payload = payload_of(&save.encode());
+
+        payload[70] = 200; // wanted.level: clamped
+        payload[71..75].copy_from_slice(&f32::NAN.to_le_bytes()); // heat
+        payload[75..79].copy_from_slice(&f32::INFINITY.to_le_bytes()); // search x
+        payload[79..83].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes()); // search y
+        payload[83..87].copy_from_slice(&f32::NAN.to_le_bytes()); // search z
+        payload[87..91].copy_from_slice(&f32::NAN.to_le_bytes()); // search time
+        payload[91..95].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes()); // escape time
+        payload[105..109].copy_from_slice(&f32::NAN.to_le_bytes()); // ambient time
+        payload[114..118].copy_from_slice(&f32::NAN.to_le_bytes()); // waypoint x
+        payload[118..122].copy_from_slice(&f32::INFINITY.to_le_bytes()); // waypoint z
+
+        let loaded = SaveGame::decode(&wrap_payload(SAVE_FORMAT_VERSION, &payload))
+            .expect("a checksum-valid save must decode");
+        assert_eq!(loaded.wanted.level, MAX_WANTED_STARS);
+        assert_eq!(loaded.wanted.heat, 0.0);
+        assert_eq!(loaded.wanted.search_center, [0.0; 3]);
+        assert_eq!(loaded.wanted.search_time, 0.0);
+        assert_eq!(loaded.wanted.escape_time, 0.0);
+        assert_eq!(loaded.ambient.sim_time, 0.0);
+        assert_eq!(
+            loaded.map_waypoints,
+            vec![MapWaypoint {
+                position: [0.0, 0.0],
+                kind: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn encode_saturates_the_bounded_collections() {
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        // 30 three-byte chars = 90 bytes. The 64-byte cap falls mid-character,
+        // so the prefix must stop at 63 bytes (21 chars) to stay valid UTF-8.
+        save.mission_id = Some("€".repeat(30));
+        save.vehicle_catalog = (0..(MAX_VEHICLE_CATALOG as u16 + 5)).collect();
+        save.map_waypoints = vec![
+            MapWaypoint {
+                position: [1.0, 2.0],
+                kind: 7,
+            };
+            MAX_MAP_WAYPOINTS + 5
+        ];
+        save.completed_missions =
+            vec!["m".repeat(MAX_SAVE_ID_LEN + 1); MAX_COMPLETED_MISSIONS + 5];
+        save.unlocked_activities = vec!["a".to_string(); MAX_UNLOCKED_ACTIVITIES + 5];
+
+        let loaded = SaveGame::decode(&save.encode()).expect("saturated output decodes");
+        assert_eq!(loaded.mission_id, Some("€".repeat(21)));
+        assert_eq!(
+            loaded.vehicle_catalog,
+            (0..MAX_VEHICLE_CATALOG as u16).collect::<Vec<_>>()
+        );
+        assert_eq!(loaded.map_waypoints.len(), MAX_MAP_WAYPOINTS);
+        assert!(loaded.map_waypoints.iter().all(|waypoint| waypoint.kind == 7));
+        assert_eq!(loaded.completed_missions.len(), MAX_COMPLETED_MISSIONS);
+        assert!(loaded
+            .completed_missions
+            .iter()
+            .all(|id| id.len() == MAX_SAVE_ID_LEN));
+        assert_eq!(loaded.unlocked_activities.len(), MAX_UNLOCKED_ACTIVITIES);
+    }
+
+    #[test]
+    fn a_future_payload_version_is_rejected() {
+        let bytes = wrap_payload(3, &v1_payload());
+        assert!(matches!(
+            SaveGame::decode(&bytes),
+            Err(SaveError::UnsupportedVersion(3))
+        ));
     }
 }
