@@ -134,7 +134,12 @@ impl StreamableTexture {
     /// avoids a second square root and dot product per texture per frame.
     fn view_metrics(&self, cam_pos: Vec3, cam_dir: Vec3) -> (f32, f32) {
         let to_tex = self.world_pos - cam_pos;
-        let dist = to_tex.length().max(0.1);
+        let length = to_tex.length();
+        // `f32::max` ignores NaN, so `.max(0.1)` silently turned a NaN position
+        // into the closest possible distance: a malformed record outranked real
+        // nearby geometry and streamed to full resolution. An unknown distance
+        // is ranked far away instead (infinity already behaves that way).
+        let dist = if length.is_nan() { f32::MAX } else { length.max(0.1) };
         let dot = (to_tex / dist).dot(&cam_dir).max(0.0);
         (dist, dot)
     }
@@ -201,6 +206,10 @@ impl Ord for StreamingRequest {
             .total_cmp(&other.priority)
             .then_with(|| self.texture_id.cmp(&other.texture_id))
     }
+}
+
+fn is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 /// Coarse view state used to skip updates when nothing relevant moved.
@@ -355,7 +364,29 @@ impl TextureStreamer {
     }
 
     /// Main frame update tick: evaluates camera viewpoint, prioritizes mips, streams data, and evicts LRU.
+    ///
+    /// A camera position with a non-finite component is rejected without
+    /// touching the streamer's state, mirroring `SmartStreamer` in `ow-asset`.
+    /// The `as i32` cast in `FocusKey` would fold it onto sector 0 and
+    /// `f32::max` turns a NaN distance into the 0.1 m floor, so every
+    /// texture would be priced as ultra-close; caching that focus key would
+    /// then make the next valid update in sector 0 skip as "unchanged" and
+    /// freeze the over-promoted mips. A non-finite view direction carries no
+    /// orientation and is ranked as zero.
     pub fn update(&mut self, camera_pos: Vec3, camera_dir: Vec3, _dt: f32) {
+        if !is_finite(camera_pos) {
+            self.stats.mips_loaded_this_frame = 0;
+            self.stats.mips_evicted_this_frame = 0;
+            self.stats.bytes_streamed_this_frame = 0;
+            self.stats.starved_requests_this_frame = 0;
+            self.stats.pending_requests_count = self.queued_targets.len();
+            return;
+        }
+        let camera_dir = if is_finite(camera_dir) {
+            camera_dir
+        } else {
+            Vec3::ZERO
+        };
         let focus = FocusKey::new(camera_pos, camera_dir);
         if self.last_focus == Some(focus) && self.request_queue.is_empty() && !self.pending_retry {
             // Nothing relevant moved and no work is queued: skip the whole
@@ -493,7 +524,12 @@ impl TextureStreamer {
         self.stats.pending_requests_count = self.queued_targets.len() + starved_requests;
         self.stats.starved_requests_this_frame = starved_requests;
         self.stats.bytes_streamed_this_frame = frame_bytes_transferred;
-        self.stats.cumulative_bytes_streamed += frame_bytes_transferred as u64;
+        // A header-max footprint prices one promotion at nearly `usize::MAX`,
+        // so repeated re-registrations can reach the counter's ceiling.
+        self.stats.cumulative_bytes_streamed = self
+            .stats
+            .cumulative_bytes_streamed
+            .saturating_add(frame_bytes_transferred as u64);
         self.stats.current_vram_used_bytes = self.vram_used_bytes;
     }
 
@@ -598,7 +634,9 @@ impl TextureStreamer {
                 self.resident_bytes.insert(id, after);
                 let freed = before.saturating_sub(after);
                 self.vram_used_bytes = self.vram_used_bytes.saturating_sub(freed);
-                bytes_freed += freed;
+                // Several saturated footprints can free more than `usize` can
+                // hold in one call; the tally only gates the loop.
+                bytes_freed = bytes_freed.saturating_add(freed);
                 self.stats.mips_evicted_this_frame += 1;
                 self.queued_targets.remove(&id);
             }
@@ -778,7 +816,10 @@ mod tests {
         tex.resident_mips = mips.min(tex.total_mips);
         let new = tex.resident_vram_bytes();
         streamer.resident_bytes.insert(id, new);
-        streamer.vram_used_bytes = streamer.vram_used_bytes - old + new;
+        streamer.vram_used_bytes = streamer
+            .vram_used_bytes
+            .saturating_sub(old)
+            .saturating_add(new);
     }
 
     #[test]
@@ -1371,5 +1412,268 @@ mod tests {
         // A saturated budget must keep updating without panicking.
         streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
         assert_eq!(streamer.current_vram_used(), usize::MAX);
+    }
+
+    /// A non-finite camera is not a viewpoint. `f32::max` ignores NaN, so a NaN
+    /// camera position turned the distance floor into 0.1 m: every texture was
+    /// priced as ultra-close and promoted to its full pyramid. Worse, the
+    /// NaN-derived focus key was cached like a real one, so the next valid
+    /// update in that sector skipped as "unchanged" and the over-promoted mips
+    /// were never re-evaluated.
+    #[test]
+    fn test_non_finite_camera_is_rejected_without_promoting_or_caching_focus() {
+        let mut streamer = TextureStreamer::new(1 << 30);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "far",
+            1024,
+            1024,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 1000.0),
+        ));
+        let dir = Vec3::new(0.0, 0.0, 1.0);
+        // A valid camera two sectors away, so the NaN position's sector-0 key
+        // is a genuine change and forces the rebuild under test.
+        streamer.update(Vec3::new(128.0, 0.0, 0.0), dir, 0.016);
+        let frame = streamer.frame_counter;
+        let baseline = streamer
+            .get_texture(TextureId(1))
+            .expect("texture")
+            .resident_mips;
+        assert_eq!(baseline, 1, "a 1 km texture sits at the ambient baseline");
+
+        streamer.update(Vec3::new(f32::NAN, 0.0, 0.0), dir, 0.016);
+
+        assert_eq!(
+            streamer
+                .get_texture(TextureId(1))
+                .expect("texture")
+                .resident_mips,
+            baseline,
+            "a NaN camera must not be read as ultra-close"
+        );
+        assert_eq!(
+            streamer.frame_counter, frame,
+            "an invalid camera is not a new streaming frame"
+        );
+
+        // The NaN frame must not have cached a focus key that makes the next
+        // valid update in the same sector skip: the texture is still at its
+        // baseline and must be re-evaluated (and here, stays baseline).
+        streamer.update(Vec3::ZERO, dir, 0.016);
+        assert_eq!(
+            streamer
+                .get_texture(TextureId(1))
+                .expect("texture")
+                .resident_mips,
+            baseline,
+            "the poisoned focus must not freeze an over-promoted LOD"
+        );
+    }
+
+    /// Header edge cases: a zero-size declaration still costs one mip block,
+    /// and re-registering an id replaces its footprint instead of doubling it.
+    #[test]
+    fn test_zero_size_and_reregistered_textures_keep_accounting_exact() {
+        let mut streamer = TextureStreamer::new(1024);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "zero",
+            0,
+            0,
+            TextureFormat::Bc1Dxt1,
+            Vec3::ZERO,
+        ));
+        let zero = streamer.get_texture(TextureId(1)).expect("texture");
+        assert_eq!(zero.total_mips, 1, "a zero-size texture is one mip");
+        let zero_bytes = zero.resident_vram_bytes();
+        assert!(zero_bytes > 0, "the block math floors dimensions at 1");
+        assert_eq!(streamer.current_vram_used(), zero_bytes);
+
+        // Same id again: the old footprint is replaced, not added.
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "zero",
+            0,
+            0,
+            TextureFormat::Bc1Dxt1,
+            Vec3::ZERO,
+        ));
+        assert_eq!(streamer.current_vram_used(), zero_bytes);
+        assert_eq!(streamer.stats().total_registered_textures, 1);
+
+        // Replaced by a different declaration: the total follows the new
+        // texture instead of retaining the old footprint (the ambient baseline
+        // is one block for both, so a double count would read 2x).
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "big",
+            256,
+            256,
+            TextureFormat::Bc1Dxt1,
+            Vec3::ZERO,
+        ));
+        let replaced = streamer.get_texture(TextureId(1)).expect("texture");
+        assert_eq!(replaced.base_width, 256);
+        assert_eq!(
+            streamer.current_vram_used(),
+            replaced.resident_vram_bytes()
+        );
+        assert_eq!(streamer.current_vram_used(), zero_bytes);
+        assert_cache_consistent(&streamer);
+    }
+
+    /// A budget smaller than one baseline mip cannot be honored: the ambient
+    /// baseline is always resident by contract. The streamer must report the
+    /// starvation and keep exact accounting instead of underflowing or
+    /// pretending the promotion fit.
+    #[test]
+    fn test_budget_below_one_baseline_starves_without_underflow() {
+        let mut streamer = TextureStreamer::new(0);
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "near",
+            256,
+            256,
+            TextureFormat::Bc1Dxt1,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+        let baseline = streamer
+            .get_texture(TextureId(1))
+            .expect("texture")
+            .resident_vram_bytes();
+        assert_eq!(streamer.current_vram_used(), baseline);
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+
+        assert_eq!(
+            streamer
+                .get_texture(TextureId(1))
+                .expect("texture")
+                .resident_mips,
+            1
+        );
+        assert_eq!(streamer.current_vram_used(), baseline);
+        assert_eq!(streamer.stats().starved_requests_this_frame, 1);
+        assert_cache_consistent(&streamer);
+    }
+
+    /// A texture whose position is not a number has no distance. `f32::max`
+    /// ignores NaN, so the distance floor made it the *closest* texture: it
+    /// outranked real nearby geometry and streamed to full resolution.
+    #[test]
+    fn test_nan_texture_position_does_not_outrank_real_geometry() {
+        let mut streamer = TextureStreamer::new(1 << 20);
+        streamer.set_bandwidth_limit(0); // Keep requests queued for inspection.
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(1),
+            "malformed",
+            1024,
+            1024,
+            TextureFormat::Bc7,
+            Vec3::new(f32::NAN, 0.0, 0.0),
+        ));
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(2),
+            "near",
+            1024,
+            1024,
+            TextureFormat::Bc7,
+            Vec3::new(0.0, 0.0, 5.0),
+        ));
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+
+        assert!(
+            streamer
+                .request_queue
+                .iter()
+                .all(|req| req.texture_id != TextureId(1)),
+            "a NaN position must not be priced as ultra-close"
+        );
+        assert!(
+            streamer
+                .request_queue
+                .iter()
+                .any(|req| req.texture_id == TextureId(2)),
+            "the genuinely near texture still streams"
+        );
+    }
+
+    /// Repeatedly re-registering a header-max texture at a saturated budget
+    /// used to overflow the cumulative streamed-bytes counter (`usize` ->
+    /// `u64`, debug panic): each promotion reports ~`usize::MAX` bytes and the
+    /// plain `+=` wrapped on the second one.
+    #[test]
+    fn test_cumulative_streamed_bytes_saturate_across_huge_reregistrations() {
+        let huge = || {
+            StreamableTexture::new(
+                TextureId(1),
+                "huge",
+                u32::MAX,
+                u32::MAX,
+                TextureFormat::Rgba8,
+                Vec3::ZERO,
+            )
+        };
+        let mut streamer = TextureStreamer::new(usize::MAX);
+        let cam = Vec3::ZERO;
+        let dir = Vec3::new(0.0, 0.0, 1.0);
+
+        streamer.register_texture(huge());
+        streamer.update(cam, dir, 0.016);
+        let first = streamer.stats().cumulative_bytes_streamed;
+        assert!(first > 0, "the header-max promotion must be priced");
+
+        streamer.register_texture(huge());
+        streamer.update(cam, dir, 0.016);
+        assert!(
+            streamer.stats().cumulative_bytes_streamed >= first,
+            "the counter must saturate, not wrap or panic"
+        );
+    }
+
+    /// Eviction accumulates the bytes it frees across candidates in one call.
+    /// With two saturated footprints each freeing more than `usize::MAX / 2`,
+    /// the second addition used to overflow (debug panic) even though the
+    /// first candidate alone could not satisfy the request.
+    #[test]
+    fn test_eviction_byte_tally_saturates_for_huge_footprints() {
+        let mut streamer = TextureStreamer::new(usize::MAX / 2);
+        for id in [TextureId(1), TextureId(2)] {
+            streamer.register_texture(StreamableTexture::new(
+                id,
+                "huge",
+                u32::MAX,
+                u32::MAX,
+                TextureFormat::Bc1Dxt1,
+                Vec3::ZERO,
+            ));
+            let total = streamer.get_texture(id).expect("texture").total_mips;
+            force_resident(&mut streamer, id, total);
+        }
+        // Promotion of a third header-max texture needs more than one
+        // candidate can free.
+        streamer.register_texture(StreamableTexture::new(
+            TextureId(3),
+            "huge again",
+            u32::MAX,
+            u32::MAX,
+            TextureFormat::Rgba8,
+            Vec3::ZERO,
+        ));
+
+        streamer.update(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.016);
+
+        assert_eq!(
+            streamer.get_texture(TextureId(1)).expect("texture").resident_mips,
+            1,
+            "the first candidate was evicted to its baseline"
+        );
+        assert_eq!(
+            streamer.get_texture(TextureId(2)).expect("texture").resident_mips,
+            1,
+            "the second candidate was evicted to its baseline"
+        );
     }
 }
