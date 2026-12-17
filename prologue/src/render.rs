@@ -8,17 +8,21 @@
 // documented once here.
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::BTreeSet;
+
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ow_net::state::EntityKind;
 use ow_platform::{gl, GlProgram};
-use ow_render::mesh::Vertex;
+use ow_render::mesh::{Mesh, Vertex};
 use ow_render::gpu_deferred::{
     ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred, GpuLighting,
     GpuMaterial, GpuObject, GroundShadowBlocks,
 };
-use ow_render::gpu_mesh::MeshBatch;
+use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
-use ow_render::renderer::ObjectBatch;
+use ow_render::renderer::{
+    LodMetric, MeshLodGroup, ObjectBatch, ObjectBatchKey, ObjectDrawBatch, ObjectInstance,
+};
 use ow_render::{
     shader, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -627,6 +631,555 @@ impl WaterSurface {
 
 
 // ---------------------------------------------------------------------------
+// District batching: culling, LOD and streaming
+// ---------------------------------------------------------------------------
+
+/// Levels a district prototype may register.
+///
+/// Four matches the Blender pipeline's LOD0..LOD3 chain and the world
+/// streamer's four tiers, and it lets [`DistrictStats::lod_instances`] stay a
+/// fixed array. A chain with more levels is refused at registration instead of
+/// being silently truncated.
+pub const DISTRICT_MAX_LODS: usize = 4;
+
+/// Planes in a view frustum: left, right, bottom, top, near, far.
+const FRUSTUM_PLANES: usize = 6;
+
+/// Surface family a district batch draws with.
+///
+/// The variants mirror the Prologue's four static material groups, so a
+/// district prop shades like its street counterpart instead of inventing a
+/// fifth material set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistrictMaterial {
+    Street = 0,
+    Bank = 1,
+    RealBank = 2,
+    Props = 3,
+}
+
+impl DistrictMaterial {
+    /// Every variant, in batch-key order.
+    pub const ALL: [DistrictMaterial; 4] = [
+        DistrictMaterial::Street,
+        DistrictMaterial::Bank,
+        DistrictMaterial::RealBank,
+        DistrictMaterial::Props,
+    ];
+
+    /// The family a batch key's `material_id` encodes; unknown ids draw as
+    /// the street material rather than panicking.
+    fn from_id(id: Option<u32>) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|material| Some(*material as u32) == id)
+            .unwrap_or(DistrictMaterial::Street)
+    }
+}
+
+/// GL texture ids the district material families draw with.
+///
+/// The same three textures the static level groups bind, so a district prop
+/// and its street twin cannot shade differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DistrictTextures {
+    street: u32,
+    bank: u32,
+    realbank: u32,
+}
+
+impl DistrictTextures {
+    /// Texture, metallic and roughness for one family, using the static
+    /// groups' constants.
+    fn surface(self, material: DistrictMaterial) -> (u32, f32, f32) {
+        match material {
+            DistrictMaterial::Street => (self.street, STREET_METALLIC, STREET_ROUGHNESS),
+            DistrictMaterial::Bank => (self.bank, BANK_METALLIC, BANK_ROUGHNESS),
+            DistrictMaterial::RealBank => {
+                (self.realbank, REALBANK_METALLIC, REALBANK_ROUGHNESS)
+            }
+            DistrictMaterial::Props => (self.realbank, PROPS_METALLIC, PROPS_ROUGHNESS),
+        }
+    }
+}
+
+/// One placed prop in the district stream.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistrictObject {
+    /// Prototype id from [`DistrictScene::register_prototype`].
+    pub prototype: u32,
+    /// Surface family; one prototype under two materials lands in two
+    /// batches.
+    pub material: DistrictMaterial,
+    /// World transform applied to the prototype mesh.
+    pub transform: Mat4,
+    /// Streaming group this object belongs to.
+    ///
+    /// Opaque to the renderer: it is only compared against the resident set
+    /// installed by [`DistrictScene::set_resident_chunks`]. The app maps
+    /// whatever its streamer reports (a sector or level-batch id) into it.
+    pub chunk: u32,
+}
+
+impl DistrictObject {
+    pub fn new(
+        prototype: u32,
+        material: DistrictMaterial,
+        transform: Mat4,
+        chunk: u32,
+    ) -> Self {
+        Self {
+            prototype,
+            material,
+            transform,
+            chunk,
+        }
+    }
+}
+
+/// Camera inputs the district planner reads.
+#[derive(Clone, Copy, Debug)]
+pub struct DistrictCamera {
+    pub position: Vec3,
+    /// World -> clip transform (`projection * view`).
+    pub view_projection: Mat4,
+    /// Vertical field of view in radians, read only by screen-radius LOD
+    /// chains.
+    pub fov_y: f32,
+    /// Viewport height in pixels, read only by screen-radius LOD chains.
+    pub viewport_height: f32,
+}
+
+impl DistrictCamera {
+    pub fn new(
+        position: Vec3,
+        view_projection: Mat4,
+        fov_y: f32,
+        viewport_height: f32,
+    ) -> Self {
+        Self {
+            position,
+            view_projection,
+            fov_y,
+            viewport_height,
+        }
+    }
+
+    /// The camera the Prologue renders one frame with at `width` x `height`.
+    ///
+    /// Builds the same projection and view [`Renderer::render`] builds from the
+    /// sanitised view, so a headless plan matches the real frame.
+    pub fn from_view(view: &CameraView, width: u32, height: u32) -> Self {
+        let view = sanitized_camera_view(view);
+        let aspect = width as f32 / height.max(1) as f32;
+        let proj = Mat4::perspective(
+            view.fov_deg.to_radians(),
+            aspect,
+            CAMERA_NEAR,
+            CAMERA_FAR,
+        );
+        let camera = Mat4::look_at(view.pos, view.look, Vec3::UP);
+        Self {
+            position: view.pos,
+            view_projection: proj * camera,
+            fov_y: view.fov_deg.to_radians(),
+            viewport_height: height as f32,
+        }
+    }
+}
+
+/// What one district plan contains.
+///
+/// The counters are the evidence: `objects` is the whole scene, `visible` the
+/// instances submitted and `batches` the draw calls they need.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DistrictStats {
+    /// Objects in the scene.
+    pub objects: u32,
+    /// Objects whose chunk is resident (the streamed-in set).
+    pub resident: u32,
+    /// Resident objects dropped for a non-finite transform.
+    pub invalid: u32,
+    /// Resident objects whose prototype id is not registered.
+    pub unresolved: u32,
+    /// Resident objects rejected by the view frustum.
+    pub culled: u32,
+    /// Objects submitted as instances.
+    pub visible: u32,
+    /// Instanced submissions: one draw call each.
+    pub batches: u32,
+    /// Triangles submitted after LOD selection.
+    pub triangles: u32,
+    /// Instances per LOD level.
+    pub lod_instances: [u32; DISTRICT_MAX_LODS],
+}
+
+/// One frame's district draw plan: the batches to submit and what they cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DistrictPlan {
+    pub batches: Vec<ObjectDrawBatch>,
+    pub stats: DistrictStats,
+}
+
+/// Streamed prop objects and their LOD chains, as the district render path
+/// consumes them.
+///
+/// Pure CPU state: no GL is touched until [`Renderer::draw_district`] submits a
+/// plan. The app feeds it (from the level and the streamer) and the renderer
+/// plans it once per frame.
+#[derive(Clone, Debug, Default)]
+pub struct DistrictScene {
+    prototypes: Vec<MeshLodGroup>,
+    objects: Vec<DistrictObject>,
+    /// Chunks currently resident; `None` means the whole district is.
+    resident: Option<BTreeSet<u32>>,
+    /// Bumped on every mutation; the GPU batch cache re-submits only when it
+    /// changes.
+    revision: u64,
+}
+
+impl DistrictScene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a LOD chain as a district prototype and returns its id.
+    ///
+    /// Bounds are sanitised exactly like the engine's
+    /// `Renderer::register_mesh_lod`: a non-finite bound becomes `+infinity`,
+    /// a negative one zero, and levels are stably sorted ascending, so a metric
+    /// exactly equal to a bound selects the next level. Returns `None` for an
+    /// empty chain (nothing could ever be drawn) or one longer than
+    /// [`DISTRICT_MAX_LODS`] (the counters could not index it).
+    pub fn register_prototype(&mut self, group: MeshLodGroup) -> Option<u32> {
+        if group.levels.is_empty() || group.levels.len() > DISTRICT_MAX_LODS {
+            return None;
+        }
+        let mut levels = group.levels;
+        for level in &mut levels {
+            level.max = if level.max.is_finite() {
+                level.max.max(0.0)
+            } else {
+                f32::INFINITY
+            };
+        }
+        // Stable: equal bounds keep registration order.
+        levels.sort_by(|a, b| a.max.total_cmp(&b.max));
+        let id = u32::try_from(self.prototypes.len()).ok()?;
+        self.prototypes.push(MeshLodGroup {
+            metric: group.metric,
+            levels,
+        });
+        self.revision += 1;
+        Some(id)
+    }
+
+    /// Number of registered prototypes.
+    pub fn prototype_count(&self) -> usize {
+        self.prototypes.len()
+    }
+
+    /// The LOD chain registered under `id`, if any.
+    pub fn prototype(&self, id: u32) -> Option<&MeshLodGroup> {
+        self.prototypes.get(id as usize)
+    }
+
+    /// Adds one placed prop and returns its index.
+    pub fn add_object(&mut self, object: DistrictObject) -> u32 {
+        let id = self.objects.len() as u32;
+        self.objects.push(object);
+        self.revision += 1;
+        id
+    }
+
+    /// The objects, in insertion order.
+    pub fn objects(&self) -> &[DistrictObject] {
+        &self.objects
+    }
+
+    /// Number of objects in the scene.
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Restricts the district to `chunks`: an object draws only while its
+    /// chunk is in this set.
+    ///
+    /// Chunk ids are opaque to the renderer; the app maps whatever the
+    /// streamer reports (a `WorldStream` sector or level-batch id) into
+    /// [`DistrictObject::chunk`].
+    pub fn set_resident_chunks(&mut self, chunks: impl IntoIterator<Item = u32>) {
+        self.resident = Some(chunks.into_iter().collect());
+        self.revision += 1;
+    }
+
+    /// Drops the residency filter: every chunk is resident again.
+    pub fn clear_resident_filter(&mut self) {
+        self.resident = None;
+        self.revision += 1;
+    }
+
+    /// Whether `chunk` is currently resident.
+    pub fn chunk_is_resident(&self, chunk: u32) -> bool {
+        match &self.resident {
+            Some(resident) => resident.contains(&chunk),
+            None => true,
+        }
+    }
+
+    /// Monotonic revision of the scene's contents, bumped by every mutation.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Culls, LOD-selects and batches the resident district for `camera`.
+    ///
+    /// Hostile input follows one policy:
+    ///
+    /// - an object whose transform has a non-finite element is dropped
+    ///   (`invalid`), exactly like the engine's object batches;
+    /// - an object whose prototype id is not registered is dropped
+    ///   (`unresolved`) instead of panicking;
+    /// - a non-finite world centre or radius is kept (`+infinity` radius): a
+    ///   conservative bound must never lose drawable geometry;
+    /// - an empty district plans to zero batches and the draw is skipped.
+    pub fn plan(&self, camera: &DistrictCamera) -> DistrictPlan {
+        let frustum = Frustum::from_view_projection(&camera.view_projection);
+        let mut stats = DistrictStats {
+            objects: self.objects.len() as u32,
+            ..DistrictStats::default()
+        };
+        let mut items: Vec<(ObjectBatchKey, ObjectInstance)> = Vec::new();
+        let mut triangles: u64 = 0;
+
+        for object in &self.objects {
+            if !self.chunk_is_resident(object.chunk) {
+                continue;
+            }
+            stats.resident += 1;
+            if !object.transform.m.iter().all(|value| value.is_finite()) {
+                stats.invalid += 1;
+                continue;
+            }
+            let Some(group) = self.prototypes.get(object.prototype as usize) else {
+                stats.unresolved += 1;
+                continue;
+            };
+            let Some(first) = group.levels.first() else {
+                stats.unresolved += 1;
+                continue;
+            };
+            let lod = select_lod(group, camera, &object.transform);
+            let Some(level) = group.levels.get(lod) else {
+                continue;
+            };
+            let (center, radius) = first.mesh.bounding_sphere;
+            let world_center = object.transform.transform_point(center);
+            let world_radius = sphere_world_radius(radius, &object.transform);
+            if !frustum.intersects_sphere(world_center, world_radius) {
+                stats.culled += 1;
+                continue;
+            }
+            let material_id = Some(object.material as u32);
+            items.push((
+                ObjectBatchKey {
+                    mesh_id: object.prototype,
+                    lod: lod as u32,
+                    material_id,
+                },
+                ObjectInstance {
+                    transform: object.transform,
+                    material_id,
+                },
+            ));
+            stats.visible += 1;
+            stats.lod_instances[lod] += 1;
+            triangles += level.mesh.triangle_count() as u64;
+        }
+
+        // Stable sort: batches come out in key order whatever the insertion
+        // order, exactly like the engine's object batches.
+        items.sort_by_key(|(key, _)| *key);
+        let mut batches: Vec<ObjectDrawBatch> = Vec::new();
+        for (key, instance) in items {
+            match batches.last_mut() {
+                Some(batch) if batch.key == key => batch.instances.push(instance),
+                _ => batches.push(ObjectDrawBatch {
+                    key,
+                    instances: vec![instance],
+                }),
+            }
+        }
+        // Canonical instance order inside a batch: the stream may deliver the
+        // same objects in any order, and sorting makes the plan a pure
+        // function of the resident set instead of of its history.
+        for batch in &mut batches {
+            batch.instances.sort_by(|a, b| transform_order(&a.transform, &b.transform));
+        }
+
+        stats.batches = batches.len() as u32;
+        stats.triangles = triangles.min(u32::MAX as u64) as u32;
+        DistrictPlan { batches, stats }
+    }
+}
+
+/// Canonical order of two transforms, independent of insertion history.
+///
+/// Bit order, not numeric order: it must be a total order over the exact
+/// `f32`s (the transforms are finite, so this only decides which comes first,
+/// never whether they are equal).
+fn transform_order(a: &Mat4, b: &Mat4) -> std::cmp::Ordering {
+    a.m.map(f32::to_bits).cmp(&b.m.map(f32::to_bits))
+}
+
+/// LOD level for one object, mirroring the engine's selection policy:
+/// half-open bounds (a metric exactly on a bound selects the next level), a
+/// NaN metric keeps the highest detail, and `+infinity` selects the cheapest.
+fn select_lod(group: &MeshLodGroup, camera: &DistrictCamera, transform: &Mat4) -> usize {
+    let Some(first) = group.levels.first() else {
+        return 0;
+    };
+    let (center, radius) = first.mesh.bounding_sphere;
+    let world_center = transform.transform_point(center);
+    let value = match group.metric {
+        LodMetric::Distance => (world_center - camera.position).length(),
+        LodMetric::ScreenRadius => screen_radius(radius, transform, camera, world_center),
+    };
+    let value = if value.is_nan() { 0.0 } else { value };
+    group
+        .levels
+        .iter()
+        .position(|level| value < level.max)
+        .unwrap_or(group.levels.len() - 1)
+}
+
+/// Projected radius in pixels, matching the engine's screen-radius metric.
+///
+/// The Prologue's cameras are perspective, so only that projection exists
+/// here; a hostile fov or viewport is clamped exactly like the camera's own
+/// projection instead of producing NaN.
+fn screen_radius(
+    radius: f32,
+    transform: &Mat4,
+    camera: &DistrictCamera,
+    world_center: Vec3,
+) -> f32 {
+    let scale = max_axis_scale(transform);
+    if !scale.is_finite() || !radius.is_finite() {
+        return f32::NAN;
+    }
+    let world_radius = (radius * scale).max(0.0);
+    let distance = (world_center - camera.position).length();
+    if !distance.is_finite() || distance <= 0.0 {
+        return f32::INFINITY;
+    }
+    let fov_y = if camera.fov_y.is_finite() {
+        camera
+            .fov_y
+            .clamp(1.0e-3, std::f32::consts::PI - 1.0e-3)
+    } else {
+        std::f32::consts::FRAC_PI_3
+    };
+    let viewport = if camera.viewport_height.is_finite() {
+        camera.viewport_height.max(0.0)
+    } else {
+        0.0
+    };
+    let focal = viewport / (2.0 * (fov_y * 0.5).tan());
+    world_radius * focal / distance
+}
+
+/// Largest column length of a transform's linear part: its largest axis
+/// scale.
+fn max_axis_scale(transform: &Mat4) -> f32 {
+    let m = &transform.m;
+    let column = |c: usize| Vec3::new(m[c * 4], m[c * 4 + 1], m[c * 4 + 2]).length();
+    column(0).max(column(1)).max(column(2))
+}
+
+/// World-space radius of a prototype's bounding sphere under `transform`.
+///
+/// The largest axis scale keeps the sphere conservative under rotation and
+/// non-uniform scale. A non-finite result becomes `+infinity`: such an object
+/// is never culled, because dropping drawable geometry is worse than one
+/// wasted draw.
+fn sphere_world_radius(radius: f32, transform: &Mat4) -> f32 {
+    let scale = max_axis_scale(transform);
+    if !radius.is_finite() || !scale.is_finite() {
+        return f32::INFINITY;
+    }
+    let world = radius.max(0.0) * scale;
+    if world.is_finite() {
+        world
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// View frustum as six inward-facing, normalised planes (`ax + by + cz + d >= 0`
+/// inside).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Frustum {
+    planes: [Vec4; FRUSTUM_PLANES],
+}
+
+impl Frustum {
+    /// Extracts the planes from a world -> clip matrix (`projection * view`).
+    ///
+    /// Gribb-Hartmann: each plane is the clip-space `w` row plus or minus one
+    /// of the `x`/`y`/`z` rows. `Mat4` is column-major (`m[col * 4 + row]`), so
+    /// a row is gathered across the four columns.
+    fn from_view_projection(view_projection: &Mat4) -> Self {
+        let m = &view_projection.m;
+        let row = |r: usize| Vec4::new(m[r], m[4 + r], m[8 + r], m[12 + r]);
+        let (x, y, z, w) = (row(0), row(1), row(2), row(3));
+        Self {
+            planes: [
+                normalize_plane(w + x),
+                normalize_plane(w - x),
+                normalize_plane(w + y),
+                normalize_plane(w - y),
+                normalize_plane(w + z),
+                normalize_plane(w - z),
+            ],
+        }
+    }
+
+    /// Whether a bounding sphere touches the frustum.
+    ///
+    /// Conservative: a sphere straddling a plane is kept, and an unusable
+    /// centre or radius is kept too (see [`DistrictScene::plan`]).
+    fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !vec3_is_finite(center) {
+            return true;
+        }
+        // Infinite radius always passes every plane; NaN is folded to it.
+        let radius = if radius.is_nan() {
+            f32::INFINITY
+        } else {
+            radius
+        };
+        self.planes.iter().all(|plane| {
+            plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w
+                >= -radius
+        })
+    }
+}
+
+/// Normalises one frustum plane.
+///
+/// A degenerate plane (zero normal, or a non-finite one from a hostile
+/// matrix) is replaced by `(0, 0, 0, 1)`, which rejects nothing: a camera the
+/// renderer cannot trust must never cull the whole scene.
+fn normalize_plane(plane: Vec4) -> Vec4 {
+    let length = Vec3::new(plane.x, plane.y, plane.z).length();
+    if !length.is_finite() || length <= 1.0e-6 {
+        return Vec4::new(0.0, 0.0, 0.0, 1.0);
+    }
+    plane * (1.0 / length)
+}
+
+// ---------------------------------------------------------------------------
 // Environment presets
 // ---------------------------------------------------------------------------
 
@@ -693,6 +1246,31 @@ impl Env {
 // Renderer
 // ---------------------------------------------------------------------------
 
+/// Persistent GPU state for one district batch key.
+///
+/// `InstancedMeshBatch::submit` re-uploads the prototype vertices, so a slot
+/// remembers which scene revision and instance count it already holds and only
+/// re-submits when one of them changed.
+struct DistrictBatchSlot {
+    key: ObjectBatchKey,
+    batch: InstancedMeshBatch,
+    /// Instance count of the last submission that reached the GPU.
+    submitted: u32,
+    /// [`DistrictScene::revision`] at that submission.
+    revision: u64,
+}
+
+impl DistrictBatchSlot {
+    fn new(key: ObjectBatchKey) -> Self {
+        Self {
+            key,
+            batch: InstancedMeshBatch::new(),
+            submitted: 0,
+            revision: 0,
+        }
+    }
+}
+
 pub struct Renderer {
     pub pbr: GlProgram,
     pub sky: GlProgram,
@@ -747,6 +1325,26 @@ pub struct Renderer {
     street_static: MeshBuf,
     props_static: MeshBuf,
     realbank_static: MeshBuf,
+
+    /// Streamed district props and their LOD chains.
+    district: DistrictScene,
+    /// Persistent GPU submission per district batch key, sorted by key.
+    ///
+    /// The plan's keys move with the camera (LOD) and the stream (residency),
+    /// so a slot is created the first time a key appears and reused after;
+    /// the count is bounded by prototypes * LOD levels * materials.
+    district_batches: Vec<DistrictBatchSlot>,
+    /// Instance matrices of one batch, reused every frame.
+    district_matrices: Vec<Mat4>,
+    /// Scratch mesh for expanded district draws when instancing is not
+    /// available on this driver.
+    district_scratch: MeshBuf,
+    /// Forward-PBR variant that consumes [`InstancedMeshBatch`]'s per-instance
+    /// model columns; `None` when the driver or the shader cannot support it
+    /// and the expanded path is used instead.
+    pbr_instanced: Option<GlProgram>,
+    /// Counters of the last planned district frame.
+    last_district_stats: DistrictStats,
 
     /// Per-frame dynamic buffers.
     pub dyn_actors: MeshBuf,
@@ -1013,6 +1611,42 @@ unsafe fn apply_forward_map_flags(program: &GlProgram, flags: ForwardMapFlags) {
     }
 }
 
+/// Uploads the per-frame scene block to `program`.
+///
+/// Shared by the forward PBR program and its instanced district variant so
+/// the two can never drift; the uniform names are the forward shader's own.
+fn upload_scene_uniforms(
+    program: &GlProgram,
+    proj: &Mat4,
+    view: &Mat4,
+    env: Env,
+    camera_pos: Vec3,
+) {
+    let p = env.params();
+    program.set_uniform_mat4("u_proj", proj);
+    program.set_uniform_mat4("u_view", view);
+    program.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+    program.set_uniform_vec3("u_cam_pos", camera_pos);
+    program.set_uniform_vec3("u_sun_dir", p.sun_dir);
+    program.set_uniform_vec3("u_sun_color", p.sun_color);
+    program.set_uniform_1f("u_sun_intensity", p.sun_intensity);
+    program.set_uniform_3f(
+        "u_ambient_sky",
+        p.ambient_sky.x,
+        p.ambient_sky.y,
+        p.ambient_sky.z,
+    );
+    program.set_uniform_3f(
+        "u_ambient_ground",
+        p.ambient_ground.x,
+        p.ambient_ground.y,
+        p.ambient_ground.z,
+    );
+    program.set_uniform_1f("u_fog_density", p.fog_density);
+    program.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
+    program.set_uniform_1i("u_env_mode", env as i32);
+}
+
 impl Renderer {
     pub fn new(width: u32, height: u32, level: &Level) -> Result<Self, String> {
         let pbr = GlProgram::from_source_with_attribs(
@@ -1038,6 +1672,10 @@ impl Renderer {
         // so the Rust `#version 130` constants stay the default and the derived
         // pair is only used when the reported version allows it.
         let driver_version = gl::get_driver_string(gl::GL_VERSION);
+        // District props instance through `InstancedMeshBatch` when the
+        // driver and the forward shader allow it; otherwise the district
+        // expands each batch and draws it once (same image, more vertices).
+        let pbr_instanced = instanced_pbr_program(&driver_version);
         let shadow_source = shader::select_and_set_ground_shadow_source(&driver_version);
         let (shadow_vertex, shadow_fragment) = shader::ground_shadow_sources_for(shadow_source);
         let shadow = GlProgram::from_source(shadow_vertex, shadow_fragment)
@@ -1084,6 +1722,12 @@ impl Renderer {
             street_static: MeshBuf::new(),
             props_static: MeshBuf::new(),
             realbank_static: MeshBuf::new(),
+            district: DistrictScene::new(),
+            district_batches: Vec::new(),
+            district_matrices: Vec::new(),
+            district_scratch: MeshBuf::new(),
+            pbr_instanced,
+            last_district_stats: DistrictStats::default(),
             dyn_actors: MeshBuf::with_capacity(64_000, 128_000),
             dyn_textured: TexturedBatch::default(),
             dyn_emissive: MeshBuf::with_capacity(4_000, 8_000),
@@ -1137,6 +1781,10 @@ impl Renderer {
         // The uniform blocks own GL buffer objects and their `Drop` deletes
         // them; taking them out runs it now, while the context is current.
         drop(self.shadow_blocks.take());
+        // District batches and the instanced program own GL objects too, so
+        // they are released here rather than at field drop after the window.
+        drop(self.pbr_instanced.take());
+        self.district_batches.clear();
     }
 
     pub fn upload_level(&mut self, level: &Level) {
@@ -1166,6 +1814,149 @@ impl Renderer {
             dst.indices.extend(b.mesh.indices.iter().map(|i| i + base));
         }
         self.water.apply_level(level);
+    }
+
+    // -- district -----------------------------------------------------------
+
+    /// Replaces the streamed district object set.
+    ///
+    /// Drops the cached GPU batches with the old scene: their keys (prototype
+    /// ids) belong to the old prototype table, so reusing a slot could draw an
+    /// old mesh under a new key. Call after a level change or when a streamed
+    /// region is delivered.
+    pub fn set_district(&mut self, district: DistrictScene) {
+        self.district = district;
+        self.district_batches.clear();
+    }
+
+    /// The installed district.
+    pub fn district(&self) -> &DistrictScene {
+        &self.district
+    }
+
+    /// Mutable access for stream updates (objects, residency, prototypes).
+    pub fn district_mut(&mut self) -> &mut DistrictScene {
+        &mut self.district
+    }
+
+    /// Marks which streaming chunks are resident.
+    ///
+    /// Objects in other chunks stay in the scene but are neither planned nor
+    /// drawn, so streaming out never loses their data.
+    pub fn set_district_resident_chunks(&mut self, chunks: impl IntoIterator<Item = u32>) {
+        self.district.set_resident_chunks(chunks);
+    }
+
+    /// Counters of the last planned district frame.
+    pub fn district_stats(&self) -> DistrictStats {
+        self.last_district_stats
+    }
+
+    /// Submits one planned district frame.
+    ///
+    /// Each batch is one instanced draw when the driver supports it
+    /// ([`InstancedMeshBatch`]); otherwise its instances are expanded into one
+    /// scratch mesh per batch and drawn once. Either way the draw count is the
+    /// plan's batch count, never its instance count. An empty plan touches no
+    /// GL state at all.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn draw_district(
+        &mut self,
+        plan: &DistrictPlan,
+        proj: &Mat4,
+        view: &Mat4,
+        env: Env,
+        camera_pos: Vec3,
+        textures: DistrictTextures,
+    ) {
+        if plan.batches.is_empty() {
+            return;
+        }
+        if let Some(program) = self.pbr_instanced.as_ref() {
+            program.bind();
+            upload_scene_uniforms(program, proj, view, env, camera_pos);
+            program.set_uniform_mat4("u_model", &Mat4::IDENTITY);
+            for batch in &plan.batches {
+                let Some(group) = self.district.prototype(batch.key.mesh_id) else {
+                    continue;
+                };
+                let Some(level) = group.levels.get(batch.key.lod as usize) else {
+                    continue;
+                };
+                let (texture, metallic, roughness) =
+                    textures.surface(DistrictMaterial::from_id(batch.key.material_id));
+                set_district_material(program, texture, metallic, roughness);
+
+                let slot_index = match self
+                    .district_batches
+                    .binary_search_by(|slot| slot.key.cmp(&batch.key))
+                {
+                    Ok(index) => index,
+                    Err(index) => {
+                        self.district_batches
+                            .insert(index, DistrictBatchSlot::new(batch.key));
+                        index
+                    }
+                };
+                self.district_matrices.clear();
+                self.district_matrices
+                    .extend(batch.instances.iter().map(|instance| instance.transform));
+                let revision = self.district.revision;
+                let slot = &mut self.district_batches[slot_index];
+                // `submit` re-uploads the prototype vertices, so it only runs
+                // when the scene or this batch's instance count changed.
+                if slot.revision != revision || slot.submitted as usize != batch.instances.len() {
+                    slot.batch.submit(
+                        &level.mesh.vertex_buffer.vertices,
+                        &level.mesh.index_buffer.indices,
+                        &self.district_matrices,
+                    );
+                    slot.submitted = slot.batch.instance_count();
+                    slot.revision = revision;
+                }
+                if slot.batch.is_ready() {
+                    slot.batch.draw();
+                    self.draw_calls += 1;
+                    self.triangles +=
+                        level.mesh.triangle_count() as u32 * slot.batch.instance_count();
+                }
+            }
+        } else {
+            self.pbr.bind();
+            self.upload_scene_uniforms(proj, view, env, camera_pos);
+            for batch in &plan.batches {
+                let Some(group) = self.district.prototype(batch.key.mesh_id) else {
+                    continue;
+                };
+                let Some(level) = group.levels.get(batch.key.lod as usize) else {
+                    continue;
+                };
+                let (texture, metallic, roughness) =
+                    textures.surface(DistrictMaterial::from_id(batch.key.material_id));
+                set_district_material(&self.pbr, texture, metallic, roughness);
+                self.district_scratch.clear();
+                for instance in &batch.instances {
+                    append_transformed_mesh(
+                        &mut self.district_scratch,
+                        &level.mesh,
+                        &instance.transform,
+                    );
+                }
+                if !self.district_scratch.indices.is_empty() {
+                    draw_mesh(
+                        &self.district_scratch.verts,
+                        &self.district_scratch.indices,
+                    );
+                    self.draw_calls += 1;
+                    self.triangles += self.district_scratch.indices.len() as u32 / 3;
+                }
+            }
+        }
+        // Later passes bind their own programs, but a frame with no shadows
+        // and no overlays must not end on the instanced variant.
+        self.pbr.bind();
     }
 
     /// Resizes the viewport and rebuilds the size-dependent deferred targets.
@@ -1360,6 +2151,26 @@ impl Renderer {
             Vec::new()
         };
 
+        // District plan: culled, LOD-selected and streamed once per frame and
+        // shared by the forward and deferred submissions below. It owns its
+        // batches, so it holds no borrow of the renderer while they draw.
+        let district_plan = {
+            let district_camera = DistrictCamera::new(
+                camera.pos,
+                proj * view,
+                camera.fov_deg.to_radians(),
+                self.height as f32,
+            );
+            let plan = self.district.plan(&district_camera);
+            self.last_district_stats = plan.stats;
+            plan
+        };
+        let district_textures = DistrictTextures {
+            street: snow_tex,
+            bank: bank_tex,
+            realbank: realbank_tex,
+        };
+
         // Optional GPU deferred path: the same opaque scene through the
         // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
         if self.use_gpu_deferred {
@@ -1443,6 +2254,31 @@ impl Renderer {
                                 material: gpu_material_for_textured_range(material),
                                 bone_count: bones.map_or(0, |bones| bones.len() as u32),
                                 bones,
+                            });
+                        }
+                    }
+                    // District props: the plan already culled, LOD-selected
+                    // and streamed them, so each surviving instance is one
+                    // deferred object at its own transform.
+                    for batch in &district_plan.batches {
+                        let Some(group) = self.district.prototype(batch.key.mesh_id) else {
+                            continue;
+                        };
+                        let Some(level) = group.levels.get(batch.key.lod as usize) else {
+                            continue;
+                        };
+                        let material = gpu_material_for_district(
+                            DistrictMaterial::from_id(batch.key.material_id),
+                            district_textures,
+                        );
+                        for instance in &batch.instances {
+                            objects.push(GpuObject {
+                                vertices: &level.mesh.vertex_buffer.vertices,
+                                indices: &level.mesh.index_buffer.indices,
+                                model: instance.transform,
+                                bones: None,
+                                bone_count: 0,
+                                material,
                             });
                         }
                     }
@@ -1533,6 +2369,9 @@ impl Renderer {
                 draw_static_mesh(&self.props_static, &mut self.draw_calls, &mut self.triangles);
             }
 
+            // ---- District (streamed props, LOD-selected and instanced) ----
+            self.draw_district(&district_plan, &proj, &view, env, camera.pos, district_textures);
+
             // ---- Ground contact shadows (blended, no depth write) ----
             self.draw_ground_shadows(&proj, &view);
 
@@ -1571,24 +2410,7 @@ impl Renderer {
     /// would otherwise be the GL defaults (or last frame's camera) when the
     /// water is empty and does not upload them itself.
     fn upload_scene_uniforms(&self, proj: &Mat4, view: &Mat4, env: Env, camera_pos: Vec3) {
-        let p = env.params();
-        self.pbr.set_uniform_mat4("u_proj", proj);
-        self.pbr.set_uniform_mat4("u_view", view);
-        self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-        self.pbr.set_uniform_vec3("u_cam_pos", camera_pos);
-        self.pbr.set_uniform_vec3("u_sun_dir", p.sun_dir);
-        self.pbr.set_uniform_vec3("u_sun_color", p.sun_color);
-        self.pbr.set_uniform_1f("u_sun_intensity", p.sun_intensity);
-        self.pbr.set_uniform_3f("u_ambient_sky", p.ambient_sky.x, p.ambient_sky.y, p.ambient_sky.z);
-        self.pbr.set_uniform_3f(
-            "u_ambient_ground",
-            p.ambient_ground.x,
-            p.ambient_ground.y,
-            p.ambient_ground.z,
-        );
-        self.pbr.set_uniform_1f("u_fog_density", p.fog_density);
-        self.pbr.set_uniform_3f("u_fog_color", p.fog_color.x, p.fog_color.y, p.fog_color.z);
-        self.pbr.set_uniform_1i("u_env_mode", env as i32);
+        upload_scene_uniforms(&self.pbr, proj, view, env, camera_pos);
     }
 
     /// Neutral PBR material state, re-applied after every blended pass so the
@@ -1896,6 +2718,143 @@ impl Drop for Renderer {
         // the field-order invariant documented on `App`.
         self.release_gl_resources();
     }
+}
+
+// ---------------------------------------------------------------------------
+// District submission
+// ---------------------------------------------------------------------------
+
+/// First attribute location of [`InstancedMeshBatch`]'s per-instance matrix
+/// columns.
+const INSTANCE_ATTRIBUTE_BASE: u32 = ow_render::gpu_mesh::INSTANCE_ATTRIBUTE_BASE;
+
+/// Compiles the instanced district variant of the forward PBR program.
+///
+/// The instanced draw needs a vertex shader that consumes the per-instance
+/// model columns [`InstancedMeshBatch`] uploads at attribute locations
+/// `INSTANCE_ATTRIBUTE_BASE..+3`; the shipped forward shader does not. The
+/// variant is derived from [`PBR_VERTEX_SHADER`] by anchor, never copied, so a
+/// shader edit cannot leave a stale duplicate behind. Any failure - no
+/// derivable source, a driver below the instancing floor (3.3, where
+/// `glVertexAttribDivisor` is core), or a compile error - returns `None` and
+/// the district falls back to expanded draws, which render the same image with
+/// one draw per batch instead of one per instance.
+fn instanced_pbr_program(driver_version: &str) -> Option<GlProgram> {
+    let (major, minor) = shader::parse_gl_version(driver_version)?;
+    if (major, minor) < (3, 3) {
+        return None;
+    }
+    let source = instanced_pbr_vertex_source(PBR_VERTEX_SHADER)?;
+    match GlProgram::from_source_with_attribs(
+        &source,
+        PBR_FRAGMENT_SHADER,
+        &[
+            (0, "in_position"),
+            (1, "in_normal"),
+            (2, "in_color"),
+            (3, "in_uv0"),
+            (4, "in_tangent"),
+            (5, "in_bitangent"),
+        ],
+    ) {
+        Ok(program) => Some(program),
+        Err(error) => {
+            eprintln!("[RENDER] instanced district shader unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// Derives the instanced forward-PBR vertex shader from `base`.
+///
+/// Three anchors must be present and are replaced by name: the `u_model`
+/// declaration (adds the four instance columns), the world-position multiply
+/// and the normal matrix. Returns `None` when any anchor is missing, which
+/// keeps the caller on the non-instanced path: a shader that silently kept
+/// `u_model` alone would draw every instance on top of the first one.
+fn instanced_pbr_vertex_source(base: &str) -> Option<String> {
+    const MODEL_DECL: &str = "uniform mat4 u_model;";
+    const WORLD_POS: &str = "vec4 world_pos = u_model * vec4(in_position, 1.0);";
+    const NORMAL_MATRIX: &str = "mat3 normal_matrix = mat3(u_model);";
+    if !base.contains(MODEL_DECL) || !base.contains(WORLD_POS) || !base.contains(NORMAL_MATRIX) {
+        return None;
+    }
+    let declarations = format!(
+        "{MODEL_DECL}\n\
+         layout(location = {0}) in vec4 in_instance_col0;\n\
+         layout(location = {1}) in vec4 in_instance_col1;\n\
+         layout(location = {2}) in vec4 in_instance_col2;\n\
+         layout(location = {3}) in vec4 in_instance_col3;",
+        INSTANCE_ATTRIBUTE_BASE,
+        INSTANCE_ATTRIBUTE_BASE + 1,
+        INSTANCE_ATTRIBUTE_BASE + 2,
+        INSTANCE_ATTRIBUTE_BASE + 3,
+    );
+    let world_pos = "mat4 instance_model = mat4(in_instance_col0, in_instance_col1, \
+                     in_instance_col2, in_instance_col3);\n    \
+                     vec4 world_pos = u_model * instance_model * vec4(in_position, 1.0);";
+    let normal_matrix = "mat3 normal_matrix = mat3(u_model * instance_model);";
+    Some(
+        base.replace(MODEL_DECL, &declarations)
+            .replace(WORLD_POS, world_pos)
+            .replace(NORMAL_MATRIX, normal_matrix),
+    )
+}
+
+/// Writes the material state of one district batch on `program`.
+///
+/// Every `u_has_*` flag the forward shader declares is written, so a batch
+/// never inherits the previous one's maps - the same rule the static groups
+/// follow.
+///
+/// # Safety
+/// Requires the GL context documented at the top of the module and the linked
+/// forward PBR program.
+unsafe fn set_district_material(
+    program: &GlProgram,
+    texture: u32,
+    metallic: f32,
+    roughness: f32,
+) {
+    apply_forward_map_flags(program, ForwardMapFlags::new(true, false, false));
+    program.set_uniform_1i("u_albedo_map", 0);
+    program.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
+    program.set_uniform_1f("u_alpha", 1.0);
+    program.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
+    program.set_uniform_1f("u_metallic", metallic);
+    program.set_uniform_1f("u_roughness", roughness);
+    bind_texture(texture);
+}
+
+/// G-buffer material for one district surface family.
+fn gpu_material_for_district(
+    material: DistrictMaterial,
+    textures: DistrictTextures,
+) -> GpuMaterial {
+    let (albedo, metallic, roughness) = textures.surface(material);
+    GpuMaterial {
+        albedo,
+        ..GpuMaterial::flat(roughness, metallic)
+    }
+}
+
+/// Appends `mesh` transformed by `model` to `out`.
+///
+/// Positions go through the full matrix and normals/tangents/bitangents
+/// through its linear part, so an expanded instance shades exactly like the
+/// instanced draw.
+fn append_transformed_mesh(out: &mut MeshBuf, mesh: &Mesh, model: &Mat4) {
+    let base = out.verts.len() as u32;
+    for vertex in &mesh.vertex_buffer.vertices {
+        let mut placed = *vertex;
+        placed.position = model.transform_point(vertex.position);
+        placed.normal = crate::geom::transform_normal(model, vertex.normal);
+        placed.tangent = crate::geom::transform_normal(model, vertex.tangent);
+        placed.bitangent = crate::geom::transform_normal(model, vertex.bitangent);
+        out.verts.push(placed);
+    }
+    out.indices
+        .extend(mesh.index_buffer.indices.iter().map(|index| index + base));
 }
 
 // ---------------------------------------------------------------------------
@@ -4772,5 +5731,604 @@ mod tests {
         assert!(casters.iter().all(|caster| caster.grounded));
         assert_eq!(casters[0].pos, entities[0].position);
         assert_eq!(casters[0].yaw, entities[0].yaw);
+    }
+
+    // -- district batching -------------------------------------------------
+
+    /// Allowed number of objects the conservative sphere test may keep beyond
+    /// the brute-force 1280x720 reference view.
+    ///
+    /// The sphere test never drops a visible object; it can only keep one whose
+    /// box corners all fell outside the clip volume because the sphere
+    /// straddles a plane. The reference scene measures zero extras today; the
+    /// tolerance keeps a couple of legitimate boundary keeps from turning a
+    /// future, slightly different prop mesh into a false failure.
+    const REFERENCE_FRAME_TOLERANCE: usize = 4;
+
+    /// LOD mesh for one level: a full box at LOD0 and a flat quad below it, so
+    /// triangle counts differ between levels.
+    fn district_lod_mesh(level: usize) -> Mesh {
+        let mut buf = MeshBuf::new();
+        if level == 0 {
+            buf.aabb(Vec3::ZERO, Vec3::splat(0.5), Vec4::ONE, 1.0);
+        } else {
+            buf.quad(
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(-0.5, 0.0, 0.5),
+                Vec3::UP,
+                Vec4::ONE,
+            );
+        }
+        Mesh::new(format!("prop-lod{level}"))
+            .with_vertices(buf.verts)
+            .with_indices(buf.indices)
+    }
+
+    /// A three-level prototype chain with the given LOD bounds.
+    fn district_group(metric: LodMetric, bounds: [f32; 3]) -> MeshLodGroup {
+        let mut group = MeshLodGroup::new(metric);
+        for (level, bound) in bounds.into_iter().enumerate() {
+            group = group.with_level(district_lod_mesh(level), bound);
+        }
+        group
+    }
+
+    /// Camera at `position` looking at `look`, built like the Prologue's own.
+    fn district_camera(
+        position: Vec3,
+        look: Vec3,
+        fov_deg: f32,
+        width: u32,
+        height: u32,
+    ) -> DistrictCamera {
+        DistrictCamera::from_view(
+            &CameraView {
+                pos: position,
+                look,
+                fov_deg,
+            },
+            width,
+            height,
+        )
+    }
+
+    /// Whether a world point lands inside the OpenGL clip volume.
+    fn point_in_clip(view_projection: &Mat4, point: Vec3) -> bool {
+        let clip = *view_projection * Vec4::new(point.x, point.y, point.z, 1.0);
+        clip.w > 0.0
+            && clip.x.abs() <= clip.w
+            && clip.y.abs() <= clip.w
+            && clip.z.abs() <= clip.w
+    }
+
+    /// Every transform the plan submits, as exact bits.
+    fn planned_transforms(plan: &DistrictPlan) -> std::collections::BTreeSet<[u32; 16]> {
+        plan.batches
+            .iter()
+            .flat_map(|batch| batch.instances.iter())
+            .map(|instance| instance.transform.m.map(f32::to_bits))
+            .collect()
+    }
+
+    /// A district-sized crowd must cost a handful of batch draws, not one
+    /// draw per object, and the triangle counter must be the selected LOD
+    /// levels' geometry, not LOD0's.
+    #[test]
+    fn district_crowd_submits_in_batches_not_per_object() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(
+                LodMetric::Distance,
+                [30.0, 80.0, f32::INFINITY],
+            ))
+            .expect("prototype");
+
+        // 10,000 props across the four materials, spread far enough along +Z
+        // that all three LOD levels are selected, all inside the frustum.
+        const PER_MATERIAL: u32 = 2_500;
+        for material in DistrictMaterial::ALL {
+            for i in 0..PER_MATERIAL {
+                let x = (i % 10) as f32 - 5.0;
+                let z = 10.0 + (i / 10) as f32 * 0.5;
+                scene.add_object(DistrictObject::new(
+                    prototype,
+                    material,
+                    Mat4::translation(Vec3::new(x, 0.0, z)),
+                    0,
+                ));
+            }
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+
+        assert_eq!(plan.stats.objects, 10_000);
+        assert_eq!(plan.stats.resident, 10_000);
+        assert_eq!(plan.stats.invalid, 0);
+        assert_eq!(plan.stats.unresolved, 0);
+        assert_eq!(plan.stats.culled, 0, "every prop was placed inside the view");
+        assert_eq!(plan.stats.visible, 10_000);
+        // One key per (prototype, LOD, material): 1 * 3 * 4 = 12.
+        assert_eq!(plan.stats.batches, 12);
+        assert_eq!(plan.batches.len() as u32, plan.stats.batches);
+        assert_eq!(
+            plan.stats.visible,
+            plan.batches
+                .iter()
+                .map(|batch| batch.instances.len() as u32)
+                .sum::<u32>()
+        );
+        assert_eq!(
+            plan.stats.lod_instances.iter().sum::<u32>(),
+            plan.stats.visible
+        );
+        assert!(plan.stats.lod_instances[..3].iter().all(|count| *count > 0));
+        assert_eq!(plan.stats.lod_instances[3], 0, "only three levels exist");
+
+        // The counter is the drawn geometry: every batch contributes its
+        // selected level's triangles per instance.
+        let expected: u32 = plan
+            .batches
+            .iter()
+            .map(|batch| {
+                let group = &scene.prototypes[batch.key.mesh_id as usize];
+                group.levels[batch.key.lod as usize].mesh.triangle_count() as u32
+                    * batch.instances.len() as u32
+            })
+            .sum();
+        assert_eq!(plan.stats.triangles, expected);
+        let full_detail: u32 = 10_000 * district_lod_mesh(0).triangle_count() as u32;
+        assert!(
+            plan.stats.triangles < full_detail / 2,
+            "LOD saved nothing: {} of {full_detail} triangles",
+            plan.stats.triangles
+        );
+
+        println!(
+            "district batching: {} objects -> {} batches, {} triangles (LOD0 would be {full_detail})",
+            plan.stats.visible, plan.stats.batches, plan.stats.triangles
+        );
+    }
+
+    /// Objects behind the camera (or outside the cone or the far plane) are
+    /// rejected; the one in front is submitted. The frustum stays
+    /// conservative at a boundary instead of dropping a straddling sphere.
+    #[test]
+    fn district_culling_rejects_objects_behind_the_camera() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for position in [
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, -10.0),
+            Vec3::new(100.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, CAMERA_FAR + 50.0),
+        ] {
+            scene.add_object(DistrictObject::new(
+                prototype,
+                DistrictMaterial::Street,
+                Mat4::translation(position),
+                0,
+            ));
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+
+        assert_eq!(plan.stats.objects, 4);
+        assert_eq!(plan.stats.culled, 3);
+        assert_eq!(plan.stats.visible, 1);
+        let drawn = planned_transforms(&plan);
+        assert!(drawn.contains(
+            &Mat4::translation(Vec3::new(0.0, 0.0, 10.0))
+                .m
+                .map(f32::to_bits)
+        ));
+
+        // Conservative at the boundary: a sphere reaching into the frustum is
+        // kept even when its centre is behind the near plane.
+        let mut boundary = DistrictScene::new();
+        let mut big = MeshBuf::new();
+        big.aabb(Vec3::ZERO, Vec3::splat(5.0), Vec4::ONE, 1.0);
+        let big = Mesh::new("big")
+            .with_vertices(big.verts)
+            .with_indices(big.indices);
+        let prototype = boundary
+            .register_prototype(
+                MeshLodGroup::new(LodMetric::Distance).with_level(big, f32::INFINITY),
+            )
+            .expect("prototype");
+        boundary.add_object(DistrictObject::new(
+            prototype,
+            DistrictMaterial::Street,
+            Mat4::translation(Vec3::new(0.0, 0.0, -5.0)),
+            0,
+        ));
+        assert_eq!(
+            boundary.plan(&camera).stats.visible,
+            1,
+            "a straddling sphere must be kept"
+        );
+    }
+
+    /// Deterministic street-sized reference scene for the 1280x720 pin: a
+    /// grid of props with three prototypes, all four materials and two stream
+    /// chunks, all resident.
+    fn reference_district() -> DistrictScene {
+        let mut scene = DistrictScene::new();
+        let prototypes: Vec<u32> = (0..3)
+            .map(|i| {
+                scene
+                    .register_prototype(district_group(
+                        LodMetric::Distance,
+                        [25.0 + i as f32 * 5.0, 80.0, f32::INFINITY],
+                    ))
+                    .expect("prototype")
+            })
+            .collect();
+        let mut index = 0u32;
+        for row in 0..16 {
+            for col in 0..16 {
+                let prototype = prototypes[(row + col) % prototypes.len()];
+                let material = DistrictMaterial::ALL[(row * col) % DistrictMaterial::ALL.len()];
+                let transform = Mat4::translation(Vec3::new(
+                    col as f32 * 4.0 - 30.0,
+                    0.0,
+                    row as f32 * 6.0 - 6.0,
+                )) * Mat4::rotation_y((index % 8) as f32 * 0.125);
+                scene.add_object(DistrictObject::new(
+                    prototype,
+                    material,
+                    transform,
+                    index % 2,
+                ));
+                index += 1;
+            }
+        }
+        scene
+    }
+
+    /// The 1280x720 reference frame on the fixed camera: nothing the brute
+    /// force clip test calls visible may be culled, and the conservative
+    /// sphere test may only add objects that straddle a frustum plane.
+    #[test]
+    fn district_reference_frame_at_1280x720_stays_within_tolerance() {
+        let scene = reference_district();
+        let camera = DistrictCamera::from_view(&CameraView::default(), 1280, 720);
+        let plan = scene.plan(&camera);
+
+        // Independent reference: project every corner of each object's LOD0
+        // box and keep the object when any corner lands in the clip volume.
+        let mut reference: Vec<Mat4> = Vec::new();
+        for object in &scene.objects {
+            if !scene.chunk_is_resident(object.chunk)
+                || !object.transform.m.iter().all(|value| value.is_finite())
+            {
+                continue;
+            }
+            let group = &scene.prototypes[object.prototype as usize];
+            let (min, max) = group.levels[0].mesh.bounding_box;
+            let corners = (0..8).map(|corner| {
+                Vec3::new(
+                    if corner & 1 == 0 { min.x } else { max.x },
+                    if corner & 2 == 0 { min.y } else { max.y },
+                    if corner & 4 == 0 { min.z } else { max.z },
+                )
+            });
+            if corners
+                .map(|corner| object.transform.transform_point(corner))
+                .any(|point| point_in_clip(&camera.view_projection, point))
+            {
+                reference.push(object.transform);
+            }
+        }
+
+        let planned = planned_transforms(&plan);
+        for transform in &reference {
+            assert!(
+                planned.contains(&transform.m.map(f32::to_bits)),
+                "a reference-visible object was culled: {transform:?}"
+            );
+        }
+        assert!(
+            plan.stats.visible as usize >= reference.len(),
+            "the plan lost reference-visible objects"
+        );
+        let extra = plan.stats.visible as usize - reference.len();
+        assert!(
+            extra <= REFERENCE_FRAME_TOLERANCE,
+            "{extra} conservative extras over the brute-force view \
+             (tolerance {REFERENCE_FRAME_TOLERANCE})"
+        );
+        assert_eq!(planned.len(), plan.stats.visible as usize);
+
+        println!(
+            "1280x720 reference frame: {} objects, {} visible (brute force {}), \
+             {} batches, {} triangles",
+            plan.stats.objects,
+            plan.stats.visible,
+            reference.len(),
+            plan.stats.batches,
+            plan.stats.triangles
+        );
+    }
+
+    /// Streaming keeps the whole district in the scene but plans and draws
+    /// only resident chunks; clearing the filter restores the exact old plan.
+    #[test]
+    fn district_streaming_draws_only_resident_chunks() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for chunk in 0..3u32 {
+            for i in 0..10u32 {
+                scene.add_object(DistrictObject::new(
+                    prototype,
+                    DistrictMaterial::Street,
+                    Mat4::translation(Vec3::new(i as f32 * 0.5 - 2.0, 0.0, 20.0 + chunk as f32)),
+                    chunk,
+                ));
+            }
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let all = scene.plan(&camera);
+        assert_eq!(all.stats.resident, 30);
+
+        // Only chunk 1 streamed in: the other 20 objects stay in the scene
+        // but are neither planned nor drawn.
+        scene.set_resident_chunks([1]);
+        let plan = scene.plan(&camera);
+        assert_eq!(plan.stats.objects, 30);
+        assert_eq!(plan.stats.resident, 10);
+        assert_eq!(plan.stats.visible, 10);
+        assert!(plan
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.instances)
+            .all(|instance| (instance.transform.m[14] - 21.0).abs() < 1.0e-6));
+
+        // Nothing resident: no batch at all, so the draw is skipped.
+        scene.set_resident_chunks([]);
+        let empty = scene.plan(&camera);
+        assert_eq!(empty.stats.resident, 0);
+        assert!(empty.batches.is_empty());
+
+        // Clearing the filter is the unstreamed district again, identical to
+        // the first plan.
+        scene.clear_resident_filter();
+        assert_eq!(scene.plan(&camera), all);
+    }
+
+    /// One documented policy for hostile district input, pinned at every
+    /// boundary: poisoned transforms are dropped, unknown prototypes draw
+    /// nothing, unusable LOD bounds are sanitised, and an empty district
+    /// plans to nothing.
+    #[test]
+    fn district_hostile_input_follows_one_policy() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for transform in [
+            Mat4::translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+            Mat4::translation(Vec3::new(0.0, f32::INFINITY, 0.0)),
+            Mat4 { m: [f32::NAN; 16] },
+        ] {
+            scene.add_object(DistrictObject::new(
+                prototype,
+                DistrictMaterial::Street,
+                transform,
+                0,
+            ));
+        }
+        // A dangling prototype id never panics.
+        scene.add_object(DistrictObject::new(
+            999,
+            DistrictMaterial::Street,
+            Mat4::translation(Vec3::new(0.0, 0.0, 10.0)),
+            0,
+        ));
+        scene.add_object(DistrictObject::new(
+            prototype,
+            DistrictMaterial::Street,
+            Mat4::translation(Vec3::new(0.0, 0.0, 10.0)),
+            0,
+        ));
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+        assert_eq!(plan.stats.objects, 5);
+        assert_eq!(plan.stats.invalid, 3);
+        assert_eq!(plan.stats.unresolved, 1);
+        assert_eq!(plan.stats.visible, 1);
+        assert_eq!(plan.stats.culled, 0);
+        for batch in &plan.batches {
+            for instance in &batch.instances {
+                assert!(instance.transform.m.iter().all(|value| value.is_finite()));
+            }
+        }
+
+        // Registration refuses chains the counters could not index.
+        assert_eq!(
+            scene.register_prototype(MeshLodGroup::new(LodMetric::Distance)),
+            None
+        );
+        let mut long = MeshLodGroup::new(LodMetric::Distance);
+        for _ in 0..=DISTRICT_MAX_LODS {
+            long = long.with_level(district_lod_mesh(0), 10.0);
+        }
+        assert_eq!(scene.register_prototype(long), None);
+
+        // Registration sanitises bounds exactly like the engine's LOD groups.
+        let mut hostile = MeshLodGroup::new(LodMetric::Distance);
+        hostile = hostile.with_level(district_lod_mesh(0), f32::NAN);
+        hostile = hostile.with_level(district_lod_mesh(1), -3.0);
+        hostile = hostile.with_level(district_lod_mesh(2), 10.0);
+        let id = scene.register_prototype(hostile).expect("sanitised chain");
+        let bounds: Vec<f32> = scene.prototypes[id as usize]
+            .levels
+            .iter()
+            .map(|level| level.max)
+            .collect();
+        assert_eq!(bounds, [0.0, 10.0, f32::INFINITY]);
+
+        // An empty district is zero work and zero batches.
+        assert_eq!(DistrictScene::new().plan(&camera), DistrictPlan::default());
+    }
+
+    /// Distance LOD is half-open (a metric exactly on a bound belongs to the
+    /// next level); screen-radius LOD only gets cheaper with distance.
+    #[test]
+    fn district_lod_switches_on_half_open_bounds() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(
+                LodMetric::Distance,
+                [20.0, 60.0, f32::INFINITY],
+            ))
+            .expect("prototype");
+        for z in [10.0f32, 19.999, 20.0, 59.999, 60.0, 200.0] {
+            scene.add_object(DistrictObject::new(
+                prototype,
+                DistrictMaterial::Street,
+                Mat4::translation(Vec3::new(0.0, 0.0, z)),
+                0,
+            ));
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+        assert_eq!(plan.stats.visible, 6);
+        assert_eq!(plan.stats.lod_instances, [2, 2, 2, 0]);
+
+        // Screen-radius chains switch on the projected size: at 720p and a
+        // 58 degree fov a 0.87 m sphere is ~56 px at 10 m and ~70 px at 8 m.
+        let mut sized = DistrictScene::new();
+        let prototype = sized
+            .register_prototype(district_group(
+                LodMetric::ScreenRadius,
+                [64.0, 256.0, f32::INFINITY],
+            ))
+            .expect("prototype");
+        let group = sized.prototype(prototype).expect("prototype");
+        let level_at = |z: f32| select_lod(group, &camera, &Mat4::translation(Vec3::new(0.0, 0.0, z)));
+        assert_eq!(level_at(10.0), 0);
+        assert_eq!(level_at(8.0), 1, "a larger projected radius moves up a level");
+        assert_eq!(level_at(2.0), 2, "a near prop reaches the cheapest level");
+        // The engine orders levels by the metric, so a receding prop can only
+        // move back towards level 0, never oscillate.
+        let mut previous = usize::MAX;
+        for z in [2.0f32, 6.0, 12.0, 24.0, 48.0, 96.0] {
+            let level = level_at(z);
+            assert!(level <= previous, "the level must not rise with distance");
+            previous = level;
+        }
+        assert_eq!(previous, 0, "far props keep full detail");
+
+        // A NaN metric keeps full detail; an infinite one selects the
+        // cheapest level.
+        assert_eq!(
+            select_lod(group, &camera, &Mat4 { m: [f32::NAN; 16] }),
+            0
+        );
+        assert_eq!(
+            select_lod(
+                group,
+                &camera,
+                &Mat4::translation(Vec3::splat(f32::MAX))
+            ),
+            group.levels.len() - 1
+        );
+    }
+
+    /// The plan depends on the resident set, not on the order the stream
+    /// delivered it: batches are key-ordered and instances canonically
+    /// ordered inside each batch.
+    #[test]
+    fn district_plan_is_canonical_for_any_insertion_order() {
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let objects: Vec<DistrictObject> = (0..120u32)
+            .map(|i| {
+                DistrictObject::new(
+                    i % 3,
+                    DistrictMaterial::ALL[(i % 4) as usize],
+                    Mat4::translation(Vec3::new((i % 7) as f32 - 3.0, 0.0, 8.0 + i as f32 * 0.25)),
+                    i % 2,
+                )
+            })
+            .collect();
+        let build = |objects: &mut dyn Iterator<Item = &DistrictObject>| {
+            let mut scene = DistrictScene::new();
+            for _ in 0..3 {
+                scene
+                    .register_prototype(district_group(
+                        LodMetric::Distance,
+                        [15.0, 40.0, f32::INFINITY],
+                    ))
+                    .expect("prototype");
+            }
+            for object in objects {
+                scene.add_object(*object);
+            }
+            scene
+        };
+        let forward = build(&mut objects.iter());
+        let backward = build(&mut objects.iter().rev());
+        assert_eq!(forward.plan(&camera), backward.plan(&camera));
+    }
+
+    /// The instanced variant consumes exactly the attributes
+    /// [`InstancedMeshBatch`] uploads, and derivation refuses when the
+    /// shipped shader no longer matches its anchors.
+    #[test]
+    fn instanced_district_shader_consumes_the_instance_matrix() {
+        let source = instanced_pbr_vertex_source(PBR_VERTEX_SHADER)
+            .expect("the shipped forward vertex shader is derivable");
+        for column in 0..4u32 {
+            let location = INSTANCE_ATTRIBUTE_BASE + column;
+            assert!(source.contains(&format!(
+                "layout(location = {location}) in vec4 in_instance_col{column};"
+            )));
+        }
+        assert!(source.contains("mat4 instance_model = mat4(in_instance_col0"));
+        assert!(source.contains("u_model * instance_model * vec4(in_position, 1.0)"));
+        assert!(source.contains("mat3(u_model * instance_model)"));
+        // Derived, never copied back into the shipped constant.
+        assert!(!PBR_VERTEX_SHADER.contains("in_instance_col"));
+        // The result is still parseable GLSL for the vertex stage.
+        shader::validate_glsl(&source, ow_render::ShaderStage::Vertex)
+            .expect("the derived source parses");
+
+        // Missing anchors refuse the variant: the caller then uses the
+        // expanded path instead of drawing every instance at one transform.
+        assert_eq!(instanced_pbr_vertex_source("void main() {}"), None);
+        let no_normal =
+            PBR_VERTEX_SHADER.replace("mat3 normal_matrix = mat3(u_model);", "");
+        assert_eq!(instanced_pbr_vertex_source(&no_normal), None);
+    }
+
+    /// The expanded fallback carries each instance's transform and offsets the
+    /// appended copy's indices, so both submission paths render the same
+    /// geometry.
+    #[test]
+    fn expanded_district_instances_carry_their_transforms() {
+        let mesh = district_lod_mesh(0);
+        let model = Mat4::translation(Vec3::new(3.0, 0.0, 4.0)) * Mat4::rotation_y(0.7);
+        let mut out = MeshBuf::new();
+        append_transformed_mesh(&mut out, &mesh, &model);
+        assert_eq!(out.verts.len(), mesh.vertex_buffer.vertices.len());
+        assert_eq!(out.indices, mesh.index_buffer.indices);
+        for (placed, source) in out.verts.iter().zip(&mesh.vertex_buffer.vertices) {
+            let expected = model.transform_point(source.position);
+            assert!((placed.position - expected).length() < 1.0e-5);
+        }
+
+        let vertex_base = out.verts.len() as u32;
+        let first_copy = out.indices.len();
+        append_transformed_mesh(&mut out, &mesh, &model);
+        assert_eq!(out.indices.len(), first_copy * 2);
+        assert!(out.indices[first_copy..]
+            .iter()
+            .all(|index| *index >= vertex_base));
     }
 }
