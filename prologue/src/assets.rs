@@ -713,9 +713,10 @@ const PHONEME_KEYS: [&str; 5] = ["AA", "E", "IH", "OH", "U"];
 
 /// The conventional phoneme key a morph track name carries, if any.
 ///
-/// The glTF parser drops the mesh's morph-target names, so the track name is
-/// derived from the animated node; a phoneme is recognised as a whole token
-/// (`FACE_AA_morph0` -> `AA`), never as a substring.
+/// A track is named after the mesh's authored morph-target name when the
+/// document supplied one, otherwise `<node>_morph<index>`; a phoneme is
+/// recognised as a whole token (`FACE_AA_morph0` and `FACIAL_Viseme_AA` both
+/// yield `AA`), never as a substring.
 fn phoneme_key(target: &str) -> Option<&'static str> {
     target
         .split(['_', '.', ':', '/'])
@@ -728,20 +729,23 @@ fn phoneme_key(target: &str) -> Option<&'static str> {
 /// Extracts morph-target weight channels from a GLB animation.
 ///
 /// Only `weights` channels are read; bone channels belong to
-/// [`SkinnedModel::add_clip_from_glb`]. A track is named
-/// `<node>_morph<index>` because the document's morph-target names are not
-/// retained by the parser. Cubic keys are read at their value offset
+/// [`SkinnedModel::add_clip_from_glb`]. A track takes the mesh's authored
+/// morph-target name (`extras.targetNames`, retained by the asset parser) when
+/// one is available, and falls back to `<node>_morph<index>` for an absent,
+/// short or ambiguous list. Cubic keys are read at their value offset
 /// (in-tangent, value, out-tangent). Non-finite times or weights are dropped,
 /// a channel whose output is not a whole multiple of its key count is
 /// ignored, and a document that does not parse yields `None`: hostile GLB
 /// input stays total. Phoneme-named tracks are also grouped into a viseme
-/// track with an identity phoneme map (a caller with a facial-target table
-/// re-maps it).
+/// track: a named target binds its phoneme to the real facial target, while an
+/// ordinal fallback keeps an identity entry (a caller with a facial-target
+/// table re-maps it).
 fn morph_tracks_from_glb(bytes: &[u8]) -> Option<GlbMorphs> {
     let loaded = load_glb(bytes).ok()?;
     let animation = loaded.document.animations.first()?;
     let mut morphs = Vec::new();
     let mut phoneme_tracks = Vec::new();
+    let mut phoneme_targets = Vec::new();
 
     for channel in &animation.channels {
         if channel.target_path != TargetPath::Weights {
@@ -786,6 +790,9 @@ fn morph_tracks_from_glb(bytes: &[u8]) -> Option<GlbMorphs> {
             .get(node)
             .and_then(|node| node.name.clone())
             .unwrap_or_else(|| format!("node{node}"));
+        // Morph-target names live on the mesh the animated node references;
+        // a node without a mesh keeps the ordinal fallback.
+        let mesh = loaded.document.nodes.get(node).and_then(|node| node.mesh);
 
         for target in 0..stride {
             let mut keys = Vec::with_capacity(times.len());
@@ -806,12 +813,27 @@ fn morph_tracks_from_glb(bytes: &[u8]) -> Option<GlbMorphs> {
             if keys.is_empty() {
                 continue;
             }
-            let track = MorphTrack::new(format!("{node_name}_morph{target}"), interpolation)
-                .with_keys(keys);
+            let authored = mesh.and_then(|mesh| loaded.morph_target_name(mesh, target));
+            let track = MorphTrack::new(
+                authored
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{node_name}_morph{target}")),
+                interpolation,
+            )
+            .with_keys(keys);
             if let Some(phoneme) = phoneme_key(&track.target) {
                 let mut phoneme_track = track.clone();
                 phoneme_track.target = phoneme.to_string();
                 phoneme_tracks.push(phoneme_track);
+                // A named target binds its phoneme to the real facial target;
+                // the ordinal fallback has no facial-target name to bind, so
+                // it keeps the identity entry a caller can re-map.
+                let mapped = if authored.is_some() {
+                    track.target.clone()
+                } else {
+                    phoneme.to_string()
+                };
+                phoneme_targets.push((phoneme.to_string(), mapped));
             }
             morphs.push(track);
         }
@@ -820,11 +842,7 @@ fn morph_tracks_from_glb(bytes: &[u8]) -> Option<GlbMorphs> {
     let visemes = if phoneme_tracks.is_empty() {
         None
     } else {
-        let map = VisemeMap::from_pairs(
-            phoneme_tracks
-                .iter()
-                .map(|track| (track.target.as_str(), track.target.as_str())),
-        );
+        let map = VisemeMap::from_pairs(phoneme_targets);
         Some(VisemeTrack::new(map).with_phonemes(phoneme_tracks))
     };
     Some(GlbMorphs { morphs, visemes })
@@ -3360,6 +3378,18 @@ mod tests {
 
     /// GLB carrying one animation `weights` channel on `node`.
     fn morph_glb(node: &str, times: &[f32], values: &[f32], interpolation: &str) -> Vec<u8> {
+        morph_glb_with_names(node, times, values, interpolation, &[])
+    }
+
+    /// GLB carrying one animation `weights` channel on `node`, whose mesh
+    /// authors `target_names` through the glTF `extras.targetNames` convention.
+    fn morph_glb_with_names(
+        node: &str,
+        times: &[f32],
+        values: &[f32],
+        interpolation: &str,
+        target_names: &[&str],
+    ) -> Vec<u8> {
         let mut binary = Vec::new();
         for time in times {
             binary.extend_from_slice(&time.to_le_bytes());
@@ -3368,8 +3398,23 @@ mod tests {
         for value in values {
             binary.extend_from_slice(&value.to_le_bytes());
         }
+        let (node_mesh, meshes) = if target_names.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let names = target_names
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                r#","mesh":0"#.to_string(),
+                format!(
+                    r#","meshes":[{{"extras":{{"targetNames":[{names}]}},"primitives":[{{"attributes":{{"POSITION":0}}}}]}}]"#
+                ),
+            )
+        };
         let json = format!(
-            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":{},"type":"SCALAR"}}],"nodes":[{{"name":"{node}"}}],"animations":[{{"samplers":[{{"input":0,"output":1,"interpolation":"{interpolation}"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}]}}]}}"#,
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":{},"type":"SCALAR"}}]{meshes},"nodes":[{{"name":"{node}"{node_mesh}}}],"animations":[{{"samplers":[{{"input":0,"output":1,"interpolation":"{interpolation}"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}]}}]}}"#,
             binary.len(),
             times.len() * 4,
             values_offset,
@@ -3398,7 +3443,56 @@ mod tests {
         // later one wins (documented replays for the same phoneme).
         assert_eq!(visemes.phonemes.len(), 1);
         assert_eq!(visemes.phonemes[0].target, "AA");
+        // No authored names: the documented ordinal fallback, and an identity
+        // map for the caller's facial-target table to re-map.
+        assert_eq!(wired.morphs[0].target, "FACE_AA_morph0");
         assert_eq!(visemes.visemes.target("AA"), Some("AA"));
+    }
+
+    #[test]
+    fn named_morph_targets_name_tracks_and_bind_visemes() {
+        let bytes = morph_glb_with_names(
+            "FACE",
+            &[0.0, 1.0],
+            &[0.0, 0.25, 0.5, 1.0],
+            "LINEAR",
+            &["FACIAL_JawOpen", "FACIAL_Viseme_AA"],
+        );
+        let wired = morph_tracks_from_glb(&bytes).expect("the fixture parses");
+        assert_eq!(
+            wired
+                .morphs
+                .iter()
+                .map(|track| track.target.as_str())
+                .collect::<Vec<_>>(),
+            ["FACIAL_JawOpen", "FACIAL_Viseme_AA"]
+        );
+        let visemes = wired.visemes.expect("AA is a conventional phoneme");
+        assert_eq!(visemes.phonemes.len(), 1);
+        assert_eq!(visemes.phonemes[0].target, "AA");
+        // The grouping uses the real target name: the map binds `AA` to the
+        // authored facial target instead of an identity placeholder.
+        assert_eq!(visemes.visemes.target("AA"), Some("FACIAL_Viseme_AA"));
+    }
+
+    #[test]
+    fn short_target_name_lists_keep_the_ordinal_fallback() {
+        let bytes = morph_glb_with_names(
+            "FACE",
+            &[0.0, 1.0],
+            &[0.0, 0.25, 0.5, 1.0],
+            "LINEAR",
+            &["FACIAL_JawOpen"],
+        );
+        let wired = morph_tracks_from_glb(&bytes).expect("the fixture parses");
+        assert_eq!(
+            wired
+                .morphs
+                .iter()
+                .map(|track| track.target.as_str())
+                .collect::<Vec<_>>(),
+            ["FACIAL_JawOpen", "FACE_morph1"]
+        );
     }
 
     #[test]

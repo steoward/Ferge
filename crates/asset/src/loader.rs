@@ -301,6 +301,7 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
             meshes.push(GltfMesh {
                 name: m.get_str("name").map(|s| s.to_string()),
                 primitives,
+                target_names: morph_target_names(m),
             });
         }
     }
@@ -460,6 +461,43 @@ fn parse_document(json: &str, binary: &[u8]) -> Result<GltfDocument, LoadError> 
         skins,
         animations,
     })
+}
+
+/// Morph-target names a mesh authors, in target order.
+///
+/// glTF 2.0 defines no core member for these names. The specification's
+/// morph-target implementation note documents the `mesh.extras.targetNames`
+/// convention (an array of strings, one per primitive target), which is what
+/// most tools export; some exporters put the same array on each primitive, so
+/// that is the fallback when the mesh authors none. Entries are kept
+/// positional: a non-string entry becomes an empty name instead of shifting
+/// the entries after it onto the wrong targets.
+fn morph_target_names(mesh: &JsonValue) -> Vec<String> {
+    fn read(owner: &JsonValue) -> Option<Vec<String>> {
+        let names = owner.get_object("extras")?.get_array("targetNames")?;
+        Some(
+            names
+                .iter()
+                .map(|name| name.as_str().unwrap_or_default().to_string())
+                .collect(),
+        )
+    }
+
+    if let Some(names) = read(mesh) {
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    if let Some(primitives) = mesh.get_array("primitives") {
+        for primitive in primitives {
+            if let Some(names) = read(primitive) {
+                if !names.is_empty() {
+                    return names;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn parse_asset(asset: Option<&JsonValue>) -> Result<GltfAsset, LoadError> {
@@ -802,6 +840,29 @@ impl AccessorLayout<'_> {
 }
 
 impl LoadedModel {
+    /// Morph-target names authored for mesh `mesh`, in target order.
+    ///
+    /// An unknown mesh, or a document that authored no names, yields an empty
+    /// slice. The list may be shorter than the mesh's morph-target count; use
+    /// [`LoadedModel::morph_target_name`] for the per-target policy.
+    pub fn morph_target_names(&self, mesh: usize) -> &[String] {
+        self.document
+            .meshes
+            .get(mesh)
+            .map(|mesh| mesh.target_names.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The usable authored name of morph target `target` of mesh `mesh`.
+    ///
+    /// `None` when the mesh is out of range or the authored list does not
+    /// provide an unambiguous name; the caller keeps its ordinal fallback.
+    /// The policy (short list, empty entry, repeated name) is documented on
+    /// [`GltfMesh::target_name`].
+    pub fn morph_target_name(&self, mesh: usize, target: usize) -> Option<&str> {
+        self.document.meshes.get(mesh)?.target_name(target)
+    }
+
     /// Resolves accessor `index` into a decodable element layout, or `None`
     /// when it cannot be read: no bufferView, a view into a buffer other than
     /// 0 (never fetched), an invalid stride, or an overflowing offset.
@@ -1197,6 +1258,92 @@ mod tests {
                 "wrinkle_strength authored from {extras}: {:?}",
                 parsed.wrinkle_strength
             );
+        }
+    }
+
+    /// One-mesh document; each argument is a raw JSON member fragment
+    /// (starting with a comma) spliced into the mesh or its first primitive.
+    fn mesh_document(mesh_extras: &str, primitive_extras: &str) -> String {
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}{primitive_extras}}}]{mesh_extras}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn mesh_extras_target_names_are_retained() {
+        // The glTF 2.0 morph-target note documents `mesh.extras.targetNames`.
+        let json = mesh_document(
+            r#","extras":{"targetNames":["FACIAL_JawOpen","FACIAL_Viseme_AA"]}"#,
+            "",
+        );
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("mesh names parse");
+        assert_eq!(
+            model
+                .morph_target_names(0)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["FACIAL_JawOpen", "FACIAL_Viseme_AA"]
+        );
+        assert_eq!(model.morph_target_name(0, 0), Some("FACIAL_JawOpen"));
+        assert_eq!(model.morph_target_name(0, 1), Some("FACIAL_Viseme_AA"));
+        // Short list: past the end is None, so the caller keeps its ordinal.
+        assert_eq!(model.morph_target_name(0, 2), None);
+        // Unknown mesh: no names at all.
+        assert!(model.morph_target_names(9).is_empty());
+        assert_eq!(model.morph_target_name(9, 0), None);
+    }
+
+    #[test]
+    fn primitive_target_names_are_the_fallback_and_mesh_names_win() {
+        let primitive = r#","extras":{"targetNames":["from_primitive"]}"#;
+        let json = mesh_document("", primitive);
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("primitive names parse");
+        assert_eq!(model.morph_target_name(0, 0), Some("from_primitive"));
+
+        // A non-empty mesh-level list wins over the primitive's ...
+        let json = mesh_document(r#","extras":{"targetNames":["from_mesh"]}"#, primitive);
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("mesh names win");
+        assert_eq!(model.morph_target_name(0, 0), Some("from_mesh"));
+
+        // ... and an empty one falls back instead of hiding the names.
+        let json = mesh_document(r#","extras":{"targetNames":[]}"#, primitive);
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("empty mesh list falls back");
+        assert_eq!(model.morph_target_name(0, 0), Some("from_primitive"));
+    }
+
+    #[test]
+    fn target_names_keep_positions_and_ignore_hostile_shapes() {
+        // A non-string entry keeps its slot: target 2 is still `C`.
+        let json = mesh_document(r#","extras":{"targetNames":["A",5,"C"]}"#, "");
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("mixed entries parse");
+        assert_eq!(
+            model
+                .morph_target_names(0)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["A", "", "C"]
+        );
+        assert_eq!(model.morph_target_name(0, 1), None);
+        assert_eq!(model.morph_target_name(0, 2), Some("C"));
+
+        // Duplicates: the first target keeps the name, the second falls back.
+        let json = mesh_document(r#","extras":{"targetNames":["A","A"]}"#, "");
+        let model = load_gltf_from_bytes(&json, Vec::new()).expect("duplicates parse");
+        assert_eq!(model.morph_target_name(0, 0), Some("A"));
+        assert_eq!(model.morph_target_name(0, 1), None);
+
+        // Malformed extras author nothing but never fail the load.
+        for extras in [
+            r#","extras":[]"#,
+            r#","extras":{"targetNames":"A"}"#,
+            r#","extras":{"targetNames":null}"#,
+            r#","extras":{}"#,
+        ] {
+            let json = mesh_document(extras, "");
+            let model = load_gltf_from_bytes(&json, Vec::new()).expect("hostile extras still load");
+            assert!(model.morph_target_names(0).is_empty(), "{extras}");
         }
     }
 

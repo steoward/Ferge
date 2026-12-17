@@ -431,6 +431,39 @@ impl GltfPrimitive {
 pub struct GltfMesh {
     pub name: Option<String>,
     pub primitives: Vec<GltfPrimitive>,
+    /// User-facing morph-target names, in target order.
+    ///
+    /// glTF 2.0 has no core member for these names: the specification's
+    /// morph-target implementation note documents the `mesh.extras.targetNames`
+    /// convention (an array of strings, one per primitive target), and some
+    /// exporters put the same array on the primitive instead. The mesh-level
+    /// array wins when it has entries; otherwise the first primitive that
+    /// authors one is used. Entries stay positional, so a non-string entry is
+    /// kept as an empty name rather than shifting every later name onto the
+    /// wrong target.
+    ///
+    /// The authored array may be absent, short or contain repeats; use
+    /// [`GltfMesh::target_name`], which applies the documented fallback
+    /// policy, rather than indexing it directly.
+    pub target_names: Vec<String>,
+}
+
+impl GltfMesh {
+    /// The usable authored name of morph target `index`.
+    ///
+    /// `None` means the caller keeps its ordinal fallback name. That happens
+    /// when the list is absent or shorter than `index`, when the entry is
+    /// empty (authored as `""` or as a non-string JSON value), and when an
+    /// earlier target already owns the same name: a name identifies one
+    /// target, and two tracks sharing a name would silently overwrite each
+    /// other. Matching is exact and case-sensitive.
+    pub fn target_name(&self, index: usize) -> Option<&str> {
+        let name = self.target_names.get(index)?.as_str();
+        if name.is_empty() || self.target_names[..index].iter().any(|earlier| earlier == name) {
+            return None;
+        }
+        Some(name)
+    }
 }
 
 /// TRS of a node, either decomposed or as a single matrix.
@@ -710,6 +743,39 @@ mod tests {
         assert_eq!(primitive.material, None);
     }
 
+    fn named_mesh(names: &[&str]) -> GltfMesh {
+        GltfMesh {
+            name: None,
+            primitives: Vec::new(),
+            target_names: names.iter().map(|name| name.to_string()).collect(),
+        }
+    }
+
+    /// `extras.targetNames` is author data with no schema: a missing, short,
+    /// empty or repeated entry must never put the wrong name on a target.
+    #[test]
+    fn mesh_target_names_follow_the_documented_fallback_policy() {
+        let named = named_mesh(&["FACIAL_JawOpen", "FACIAL_Viseme_AA"]);
+        assert_eq!(named.target_name(0), Some("FACIAL_JawOpen"));
+        assert_eq!(named.target_name(1), Some("FACIAL_Viseme_AA"));
+        // Short list: the target past the end has no name.
+        assert_eq!(named.target_name(2), None);
+        // Absent list.
+        assert_eq!(named_mesh(&[]).target_name(0), None);
+
+        // A repeated name belongs to its first target only; the later one
+        // must fall back instead of overwriting the first track.
+        let duplicate = named_mesh(&["FACIAL_AA", "FACIAL_AA"]);
+        assert_eq!(duplicate.target_name(0), Some("FACIAL_AA"));
+        assert_eq!(duplicate.target_name(1), None);
+
+        // An empty (non-string) entry is skipped positionally: target 2 keeps
+        // its own name.
+        let gapped = named_mesh(&["FACIAL_AA", "", "FACIAL_U"]);
+        assert_eq!(gapped.target_name(1), None);
+        assert_eq!(gapped.target_name(2), Some("FACIAL_U"));
+    }
+
     /// A quad sharing its four corners between two triangles.
     fn quad_document(mode: u32, indexed: bool) -> GltfDocument {
         GltfDocument {
@@ -725,6 +791,7 @@ mod tests {
                     material: None,
                     mode,
                 }],
+                target_names: Vec::new(),
             }],
             accessors: vec![
                 accessor(4, AccessorType::Vec3, ComponentType::Float),
