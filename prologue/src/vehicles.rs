@@ -1007,38 +1007,35 @@ impl Car {
 
     /// Draws the wheels of the silhouette.
     ///
-    /// Returns (half track, half wheelbase, axle height, wheel radius, mesh).
+    /// Returns (half track, half wheelbase, axle height, spin radius, drawn
+    /// radius).
     ///
-    /// The mesh cache key is the silhouette bucket, so the bucket owns the
-    /// drawn radius: a model that returns `SMALL` must return the small radius
-    /// (and likewise for `LARGE`), otherwise the shared mesh no longer matches
-    /// the radius its transforms assume. `the_shared_wheel_cache_matches_its_own_bucket`
-    /// pins that pairing, which is the invalidation condition for this cache.
+    /// The wheel mesh cache is keyed by the drawn radius (see
+    /// [`Car::wheel_mesh_cached`]), so a wheel always draws the mesh built for
+    /// its own radius while each distinct size is still built once per process.
+    /// `the_shared_wheel_cache_matches_its_own_key` pins that pairing.
     ///
     /// # Mounts follow the chassis
     ///
     /// When the car's [`ChassisGeometry`] is model-derived (anything but the
-    /// historical default), the drawn track and wheelbase are the simulation's
-    /// own half-track and half-wheelbase, so the overlay wheels sit over the
-    /// raycast contact patches instead of inside them. For the parsed SUV that
-    /// is a 2.005 m track / 2.902 m wheelbase against the simulation, versus
-    /// the 2.00 m / 2.90 m silhouette it was drawn at before.
-    ///
-    /// The drawn radius stays the silhouette bucket's (the shared mesh cannot
-    /// own a per-car radius), so the one remaining gap is the bounds estimate:
-    /// 0.42 m drawn against the parsed SUV's 0.4145 m simulated wheel, i.e.
-    /// 0.0055 m (1.3%), down from the 0.08 m (19%) of the historical fixed
-    /// chassis. The drawn tire's bottom still touches the contact-patch plane.
+    /// historical default), the drawn track, wheelbase, axle height and radius
+    /// are the simulation's own: the overlay wheels sit over the raycast
+    /// contact patches, and the tire's bottom touches the contact-patch plane
+    /// with no radius residual. For the parsed SUV that is a 2.005 m track /
+    /// 2.902 m wheelbase and a 0.4145 m wheel against the simulation, versus
+    /// the 2.00 m / 2.90 m silhouette and 0.42 m drawn radius before (a
+    /// 0.0055 m, 1.3% gap), and 0.08 m (19%) with the historical fixed
+    /// chassis.
     ///
     /// With no model geometry the historical silhouette numbers are kept
     /// exactly: they are deliberately wider than the default 1.70 m / 2.70 m
-    /// chassis so the overlay covers the wheels baked into the procedural body.
-    fn wheel_setup(&self) -> (f32, f32, f32, f32, &'static std::sync::OnceLock<MeshBuf>) {
-        static SMALL: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
-        static LARGE: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
-        let (silhouette_track, silhouette_wheelbase, axle_height, radius, mesh) = match self.model {
-            "policeold1" | "policeold2" => (0.92, 1.45, 0.36, 0.36, &SMALL),
-            _ => (1.0, 1.45, 0.42, 0.42, &LARGE),
+    /// chassis so the overlay covers the wheels baked into the procedural
+    /// body, and the drawn tire is 0.02 m larger than the spin radius for the
+    /// same reason.
+    fn wheel_setup(&self) -> (f32, f32, f32, f32, f32) {
+        let (silhouette_track, silhouette_wheelbase, axle_height, radius) = match self.model {
+            "policeold1" | "policeold2" => (0.92, 1.45, 0.36, 0.36),
+            _ => (1.0, 1.45, 0.42, 0.42),
         };
         let chassis = self.vehicle.handling.chassis;
         if chassis == ChassisGeometry::default() {
@@ -1047,15 +1044,15 @@ impl Car {
                 silhouette_wheelbase,
                 axle_height,
                 radius,
-                mesh,
+                radius + 0.02,
             );
         }
         (
             chassis.half_track(),
             chassis.half_wheelbase(),
-            axle_height,
-            radius,
-            mesh,
+            chassis.wheel_radius,
+            chassis.wheel_radius,
+            chassis.wheel_radius,
         )
     }
 
@@ -1118,14 +1115,36 @@ impl Car {
         wheel
     }
 
+    /// The wheel mesh for `draw_radius`, built once per distinct radius.
+    ///
+    /// The mesh shape is a pure function of the drawn radius (tread, sidewall
+    /// caps, hub and spokes all scale with it), so the radius bits are the
+    /// cache key: every wheel of a given size shares one mesh for the life of
+    /// the process, and no wheel can ever be handed a mesh built for another
+    /// size. The meshes are leaked deliberately - there are at most a handful
+    /// of distinct radii (the two silhouette buckets plus one per parsed
+    /// chassis) and they live as long as the process.
+    fn wheel_mesh_cached(draw_radius: f32) -> &'static MeshBuf {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        static CACHE: OnceLock<Mutex<HashMap<u32, &'static MeshBuf>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        // Canonical key: -0.0 and 0.0 describe the same mesh.
+        let key = (draw_radius + 0.0).to_bits();
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.entry(key).or_insert_with(|| -> &'static MeshBuf {
+            Box::leak(Box::new(Self::wheel_mesh(draw_radius)))
+        })
+    }
+
     /// Draws one steerable, rolling wheel per corner over the baked wheels of
     /// the procedural car. With `overlay_attached` false (real models), only
     /// wheels that have been torn off are drawn.
     fn append_wheels(&self, out: &mut MeshBuf, anchor: Vec3, overlay_attached: bool) {
-        let (half_track, wheelbase, axle_height, radius, mesh) = self.wheel_setup();
-        // Slightly larger than the baked silhouette wheel so the overlay
-        // covers it instead of z-fighting with it.
-        let draw_radius = radius + 0.02;
+        let (half_track, wheelbase, axle_height, radius, draw_radius) = self.wheel_setup();
         // Rolling angle from distance travelled (the axle points along +X and
         // +Z is forward, so rolling forward is a positive rotation about X).
         let spin = self.wheel_spin(radius);
@@ -1162,7 +1181,7 @@ impl Car {
                 .rotate(Quat::from_axis_angle(Vec3::UP, wheel_yaw))
                 .rotate(Quat::from_axis_angle(Vec3::RIGHT, spin))
                 .rotate(Quat::from_axis_angle(Vec3::FORWARD, visual.roll));
-            let wheel = mesh.get_or_init(|| Self::wheel_mesh(draw_radius));
+            let wheel = Self::wheel_mesh_cached(draw_radius);
             out.append_transformed(wheel, &transform, Vec4::ONE);
         }
     }
@@ -2261,29 +2280,44 @@ mod tests {
         car.append_wheels(&mut out, Vec3::ZERO, false);
         assert!(out.verts.is_empty());
         car.append_wheels(&mut out, Vec3::ZERO, true);
-        let large = car.wheel_setup().4.get().unwrap();
+        let large = Car::wheel_mesh_cached(car.wheel_setup().4);
         assert_eq!(out.verts.len(), large.verts.len() * 4);
         let other = Car::suv(Vec3::ZERO, 0.0);
-        assert!(std::ptr::eq(large, other.wheel_setup().4.get().unwrap()));
+        assert!(std::ptr::eq(
+            large,
+            Car::wheel_mesh_cached(other.wheel_setup().4)
+        ));
         car.model = "policeold1";
         car.append_wheels(&mut out, Vec3::ZERO, true);
-        assert!(!std::ptr::eq(large, car.wheel_setup().4.get().unwrap()));
+        assert!(!std::ptr::eq(
+            large,
+            Car::wheel_mesh_cached(car.wheel_setup().4)
+        ));
     }
 
     #[test]
-    fn the_shared_wheel_cache_matches_its_own_bucket() {
-        // The mesh is shared per silhouette bucket and never rebuilt, so the
-        // bucket's radius is part of the cache key: if a model ever took a
-        // bucket while reporting a different radius, every car of that bucket
-        // would draw wheels built for the wrong size. Pin both buckets.
+    fn the_shared_wheel_cache_matches_its_own_key() {
+        // The mesh is shared per drawn radius and never rebuilt, so the radius
+        // is the cache key: if a wheel ever asked for a radius while drawing a
+        // mesh built for another, the tread would not match the transforms.
+        // Pin both silhouette buckets and the parsed chassis radius.
+        let mut radii = Vec::new();
         for model in ["pursuit", "policeold1"] {
             let mut car = Car::suv(Vec3::ZERO, 0.0);
             car.model = model;
-            let (_, _, _, radius, mesh) = car.wheel_setup();
-            let draw_radius = radius + 0.02;
-            let mut out = MeshBuf::new();
-            car.append_wheels(&mut out, Vec3::ZERO, true);
-            let built = mesh.get().expect("a visible wheel initializes its bucket");
+            radii.push(car.wheel_setup().4);
+        }
+        let model = parsed_suv_model();
+        let parsed = Car::suv_with_model(
+            Vec3::ZERO,
+            0.0,
+            Car::suv_handling_for(Some(&model)),
+            Some(&model),
+        );
+        radii.push(parsed.wheel_setup().4);
+
+        for radius in radii {
+            let built = Car::wheel_mesh_cached(radius);
             // The wheel axis is X, so the tread radius lives in the YZ plane.
             let max_r = built
                 .verts
@@ -2291,10 +2325,23 @@ mod tests {
                 .map(|v| (v.position.y * v.position.y + v.position.z * v.position.z).sqrt())
                 .fold(0.0f32, f32::max);
             assert!(
-                (max_r - draw_radius).abs() < 1e-4,
-                "{model}: cached wheel radius {max_r} does not match its bucket radius {draw_radius}"
+                (max_r - radius).abs() < 1e-4,
+                "cached wheel radius {max_r} does not match its key {radius}"
+            );
+            assert!(
+                std::ptr::eq(built, Car::wheel_mesh_cached(radius)),
+                "one radius must map to exactly one shared mesh"
             );
         }
+        // Distinct radii must never share a mesh.
+        assert!(!std::ptr::eq(
+            Car::wheel_mesh_cached(0.38),
+            Car::wheel_mesh_cached(0.44)
+        ));
+        assert!(!std::ptr::eq(
+            Car::wheel_mesh_cached(0.44),
+            Car::wheel_mesh_cached(0.4145)
+        ));
     }
 
     /// Parsed body bounds of the prologue SUV, matching the gameplay chassis
@@ -2342,15 +2389,45 @@ mod tests {
                 (drawn_patch - simulated_patch).length() < 1e-3,
                 "drawn {drawn_patch:?} vs simulated {simulated_patch:?}"
             );
-            // The drawn centre sits one silhouette radius above the patch;
-            // the simulation's wheel centre differs only by the bounds
-            // estimate (0.42 drawn vs 0.4145 simulated, 1.3%).
+            // The drawn centre is exactly one chassis wheel radius above the
+            // patch: the drawn radius is the simulation's own.
             assert!(
-                (drawn_centre.y - wheel.wheel_radius).abs() < 0.01,
+                (drawn_centre.y - wheel.wheel_radius).abs() < 1e-6,
                 "radius gap {}",
                 drawn_centre.y - wheel.wheel_radius
             );
         }
+    }
+
+    #[test]
+    fn parsed_suv_wheels_are_drawn_at_the_chassis_radius() {
+        let model = parsed_suv_model();
+        let handling = Car::suv_handling_for(Some(&model));
+        let car = Car::suv_with_model(Vec3::ZERO, 0.0, handling, Some(&model));
+        let chassis = car.vehicle.handling.chassis;
+        assert_ne!(chassis, ChassisGeometry::default());
+
+        let (_, _, axle_height, spin_radius, draw_radius) = car.wheel_setup();
+        assert_eq!(draw_radius, chassis.wheel_radius);
+        assert_eq!(spin_radius, chassis.wheel_radius);
+        assert_eq!(axle_height, chassis.wheel_radius);
+
+        // The emitted wheel really is that mesh: four copies of the cached one,
+        // whose tread radius is the chassis radius (residual 0).
+        let mut out = MeshBuf::new();
+        car.append_wheels(&mut out, Vec3::ZERO, true);
+        let mesh = Car::wheel_mesh_cached(draw_radius);
+        assert_eq!(out.verts.len(), mesh.verts.len() * 4);
+        let max_r = mesh
+            .verts
+            .iter()
+            .map(|v| (v.position.y * v.position.y + v.position.z * v.position.z).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (max_r - chassis.wheel_radius).abs() < 1e-5,
+            "residual {}",
+            max_r - chassis.wheel_radius
+        );
     }
 
     #[test]
@@ -2359,12 +2436,13 @@ mod tests {
         assert_eq!(car.vehicle.handling.chassis, ChassisGeometry::default());
         car.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
 
-        let (half_track, half_wheelbase, axle_height, radius, _) = car.wheel_setup();
+        let (half_track, half_wheelbase, axle_height, radius, draw_radius) = car.wheel_setup();
         // The historical drawn silhouette is unchanged: the default path
-        // keeps its exact numbers (and therefore its feel).
+        // keeps its exact numbers (and therefore its feel). The drawn tire is
+        // still 0.02 m larger than the spin radius to cover the baked wheel.
         assert_eq!(
-            (half_track, half_wheelbase, axle_height, radius),
-            (1.0, 1.45, 0.42, 0.42)
+            (half_track, half_wheelbase, axle_height, radius, draw_radius),
+            (1.0, 1.45, 0.42, 0.42, 0.44)
         );
 
         for wheel in &car.vehicle.wheels {
