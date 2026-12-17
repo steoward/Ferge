@@ -469,22 +469,30 @@ mod tests {
     };
     use std::path::{Path, PathBuf};
 
-    /// Unique scratch directory removed on drop; `None` when the system temp
-    /// directory is unavailable so tests skip instead of failing.
+    /// Unique scratch directory removed on drop.
+    ///
+    /// Creation failure is fatal on purpose: a test that returned early when
+    /// the temp directory is unavailable would pass without exercising
+    /// anything, which is worse than a red run.
     struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Option<Self> {
+        fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "ferge-interiors-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
+                    .expect("the system clock is before the Unix epoch")
                     .as_nanos()
             ));
-            std::fs::create_dir_all(path.join("generated")).ok()?;
-            Some(Self(path))
+            std::fs::create_dir_all(path.join("generated")).unwrap_or_else(|error| {
+                panic!(
+                    "a temp dir is required for this test: cannot create {}: {error}",
+                    path.display()
+                )
+            });
+            Self(path)
         }
 
         fn path(&self) -> &Path {
@@ -572,9 +580,7 @@ mod tests {
     /// latched so the two-way cycle cannot bounce the player straight back.
     #[test]
     fn entering_each_interior_swaps_the_streamed_sectors() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let (district, mut session) = load(&dir, STREAMING_MANIFEST);
         let mut stream = WorldStream::new(tight_config(120.0), StreamingBudget::default());
         stream.register_level(&district.level);
@@ -717,9 +723,7 @@ mod tests {
     /// back room it seals becomes reachable - and sealed again when it closes.
     #[test]
     fn a_door_opening_updates_the_nav_grid() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let (mut district, mut session) = load(&dir, NAV_MANIFEST);
         let mut nav = Navigator::new(&district.level, nav_config());
         let front = Vec3::new(12.0, 0.0, -2.0);
@@ -772,9 +776,7 @@ mod tests {
     /// entrance portal and back out through the exit.
     #[test]
     fn a_smoke_run_walks_into_the_shop_and_back_out() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let (district, mut session) = load(&dir, NAV_MANIFEST);
         let mut nav = Navigator::new(&district.level, nav_config());
 
@@ -801,9 +803,7 @@ mod tests {
     /// leaves the current interior untouched.
     #[test]
     fn a_non_finite_position_never_crosses_or_changes_state() {
-        let Some(dir) = TempDir::new() else {
-            return;
-        };
+        let dir = TempDir::new();
         let (district, mut session) = load(&dir, NAV_MANIFEST);
         for position in [
             Vec3::new(f32::NAN, 0.0, 0.0),

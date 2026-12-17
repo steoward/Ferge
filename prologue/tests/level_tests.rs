@@ -35,6 +35,29 @@ fn assets_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")
 }
 
+/// The environment variable that opts a test into skipping when the generated
+/// assets are absent.
+const ALLOW_MISSING_ASSETS: &str = "FERGE_ALLOW_MISSING_ASSETS";
+
+/// Handles a test that needs `prologue/assets/generated/`, which is gitignored.
+///
+/// Returning silently would make the pin pass without testing anything, so the
+/// default is a failure naming the missing input. `FERGE_ALLOW_MISSING_ASSETS=1`
+/// opts into the skip and prints why.
+fn missing_assets(test: &str, what: &str) {
+    let opted_out = std::env::var(ALLOW_MISSING_ASSETS)
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if opted_out {
+        println!("SKIP: {test}: {what} is absent and {ALLOW_MISSING_ASSETS} is set");
+        return;
+    }
+    panic!(
+        "{test}: {what} is absent. Generate prologue/assets/generated, or set \
+         {ALLOW_MISSING_ASSETS}=1 to skip (a skip proves nothing)"
+    );
+}
+
 #[test]
 fn level_has_geometry_and_colliders() {
     let level = level();
@@ -551,7 +574,11 @@ fn shipped_manifest_bounds_are_fitted_to_its_own_geometry() {
     let Some(level) = ferge_prologue::level_data::load_from_json(&assets_root())
         .expect("the shipped manifest parses")
     else {
-        return; // assets not generated in this checkout
+        missing_assets(
+            "shipped_manifest_bounds_are_fitted_to_its_own_geometry",
+            "the shipped manifest",
+        );
+        return;
     };
 
     let mut min = Vec3::splat(f32::INFINITY);
@@ -887,13 +914,17 @@ fn the_checked_in_revision_two_fixture_loads() {
 /// endpoint are sampled every 0.25 m and must stand on ground with clear body
 /// space. This is the route the portals chain from the bank into the district.
 ///
-/// `prologue/assets/generated/` is gitignored, so this test skips when the
-/// district has not been generated instead of making the normal suite depend
-/// on a local artifact.
+/// `prologue/assets/generated/` is gitignored, so a checkout without the
+/// district fails here with a named reason unless `FERGE_ALLOW_MISSING_ASSETS`
+/// opts into a printed skip.
 #[test]
 fn the_generated_district_is_walkable_along_its_graphs() {
     let root = assets_root().join("generated").join("district");
     if !root.join("generated").join("level.json").exists() {
+        missing_assets(
+            "the_generated_district_is_walkable_along_its_graphs",
+            "the generated district",
+        );
         return;
     }
     let district = ferge_prologue::level_data::load_district_from_json(&root)
@@ -987,6 +1018,189 @@ fn revision_two_carries_every_v1_top_level_content_field() {
     assert_eq!(
         actual, expected,
         "an unclassified v1 top-level field appeared: revision 2 would silently lose it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Revision 2: the interiors extension
+// ---------------------------------------------------------------------------
+
+/// The `required` list of one schema definition.
+fn schema_required(definitions: &JsonValue, definition: &str) -> Vec<String> {
+    definitions
+        .get(definition)
+        .unwrap_or_else(|| panic!("the schema lost definition '{definition}'"))
+        .get_array("required")
+        .unwrap_or_else(|| panic!("'{definition}' lost its required list"))
+        .iter()
+        .map(|field| {
+            field
+                .as_str()
+                .unwrap_or_else(|| panic!("'{definition}.required' holds a non-string"))
+                .to_string()
+        })
+        .collect()
+}
+
+/// `level.schema.json` documents the `interiors` extension that
+/// `load_district_with_interiors_from_json` enforces. The schema is a separate
+/// artifact with no compile-time link to the loader, so this pin reads it off
+/// disk and holds the two vocabularies together: the property must exist under
+/// `manifest_v2`, reference the `interior` definition, and both definitions
+/// must still require exactly the fields the loader rejects a manifest for
+/// missing.
+#[test]
+fn the_schema_documents_the_interiors_extension() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/assets/schema/level.schema.json"
+    );
+    let text = std::fs::read_to_string(path).expect("level schema is missing");
+    let schema = parse_json(&text).expect("the schema is JSON");
+    let definitions = schema
+        .get("definitions")
+        .expect("the schema lost its definitions");
+
+    let interiors = definitions
+        .get("manifest_v2")
+        .and_then(|manifest| manifest.get("properties"))
+        .and_then(|properties| properties.get("interiors"))
+        .expect("manifest_v2 lost its interiors property");
+    assert_eq!(
+        interiors.get("type").and_then(|kind| kind.as_str()),
+        Some("array"),
+        "manifest_v2.interiors is no longer an array"
+    );
+    assert_eq!(
+        interiors
+            .get("items")
+            .and_then(|items| items.get("$ref"))
+            .and_then(|reference| reference.as_str()),
+        Some("#/definitions/interior"),
+        "manifest_v2.interiors no longer references the interior definition"
+    );
+
+    // `doors` is the only place `interior_door` is used, so pin that link too:
+    // a required-field check on an unreferenced definition proves nothing.
+    assert_eq!(
+        definitions
+            .get("interior")
+            .and_then(|interior| interior.get("properties"))
+            .and_then(|properties| properties.get("doors"))
+            .and_then(|doors| doors.get("items"))
+            .and_then(|items| items.get("$ref"))
+            .and_then(|reference| reference.as_str()),
+        Some("#/definitions/interior_door"),
+        "interior.doors no longer references the interior_door definition"
+    );
+
+    let mut interior = schema_required(definitions, "interior");
+    interior.sort_unstable();
+    assert_eq!(
+        interior,
+        ["id", "sectors"],
+        "interior.required drifted from what the loader enforces"
+    );
+    let mut door = schema_required(definitions, "interior_door");
+    door.sort_unstable();
+    assert_eq!(
+        door,
+        ["collider", "name", "sector"],
+        "interior_door.required drifted from what the loader enforces"
+    );
+}
+
+/// A minimal revision-2 district with one interior. `bank` holds a floor and a
+/// door collider; `vault` is the portal target that makes the interior
+/// reachable. No static objects, so no GLB is needed.
+fn interiors_manifest(interiors: &str) -> String {
+    format!(
+        r#"{{
+  "version": 2,
+  "sectors": [
+    {{
+      "name": "bank",
+      "colliders": [
+        {{"center": [0, 0.5, 0], "half_extents": [4, 0.5, 4], "tag": "floor"}},
+        {{"center": [0, 1, 4], "half_extents": [1, 1, 0.25], "tag": "door", "id": 1}}
+      ],
+      "portals": [
+        {{"name": "bank_gate", "from": [0, 0, -4], "to": [0, 0, 4], "target": "vault"}}
+      ]
+    }},
+    {{
+      "name": "vault",
+      "colliders": [
+        {{"center": [0, 0.5, 10], "half_extents": [4, 0.5, 4], "tag": "floor"}}
+      ],
+      "portals": [
+        {{"name": "vault_gate", "from": [0, 0, 6], "to": [0, 0, -4], "target": "bank"}}
+      ]
+    }}
+  ],
+  "interiors": {interiors}
+}}"#
+    )
+}
+
+/// The loader half of the schema pin: a valid `interiors` block loads beside
+/// the district and its door index (sector-local in the manifest) resolves to
+/// the flattened level's collider; an out-of-range index rejects the whole
+/// manifest instead of dropping the bad interior.
+#[test]
+fn interiors_load_beside_the_district_and_a_bad_door_index_rejects_the_whole_manifest() {
+    let assets = TempAssets::new("interiors_pin");
+    let generated = assets.root.join("generated");
+    std::fs::create_dir_all(&generated).expect("create the fixture directory");
+
+    std::fs::write(
+        generated.join("level.json"),
+        interiors_manifest(
+            r#"[{"id": "bank_hall", "sectors": ["bank"],
+                 "doors": [{"name": "vault", "sector": "bank", "collider": 1}]}]"#,
+        ),
+    )
+    .expect("write the valid fixture");
+    let (district, interiors) =
+        ferge_prologue::level_data::load_district_with_interiors_from_json(&assets.root)
+            .expect("the valid fixture parses")
+            .expect("the fixture exists");
+    let bank = interiors.get("bank_hall").expect("the interior loads");
+    assert!(bank.owns_sector("bank"));
+    assert_eq!(bank.doors.len(), 1);
+    // The manifest index is sector-local; the loader stores the global one.
+    assert_eq!(bank.doors[0].collider, 1);
+    assert_eq!(
+        district.level.colliders[bank.doors[0].collider].tag,
+        ColliderTag::Door
+    );
+
+    // Same district, but the door names collider 2 while 'bank' has two
+    // colliders (0 and 1): the index is out of range.
+    std::fs::write(
+        generated.join("level.json"),
+        interiors_manifest(
+            r#"[{"id": "bank_hall", "sectors": ["bank"],
+                 "doors": [{"name": "vault", "sector": "bank", "collider": 2}]}]"#,
+        ),
+    )
+    .expect("write the hostile fixture");
+    let error =
+        match ferge_prologue::level_data::load_district_with_interiors_from_json(&assets.root) {
+            Ok(_) => panic!("a door index outside its sector must reject the manifest"),
+            Err(error) => error,
+        };
+    assert!(
+        error.to_string().contains("outside sector"),
+        "unexpected error: {error}"
+    );
+    // The rejection is the interiors extension's, not a broken district: the
+    // district-only loader still accepts the same file (interiors are metadata
+    // to it), so a partial load would have been possible and was refused.
+    assert!(
+        ferge_prologue::level_data::load_district_from_json(&assets.root)
+            .expect("the district itself is valid")
+            .is_some()
     );
 }
 
@@ -1296,7 +1510,11 @@ fn assert_same_queries(v1: &Level, v2: &Level) {
 #[test]
 fn a_shipped_street_manifest_survives_a_v2_round_trip() {
     let Some(manifest) = shipped_manifest() else {
-        return; // assets not generated in this checkout
+        missing_assets(
+            "a_shipped_street_manifest_survives_a_v2_round_trip",
+            "the shipped manifest",
+        );
+        return;
     };
     let glbs: Vec<&str> = manifest
         .get_array("static_objects")
@@ -1308,7 +1526,12 @@ fn a_shipped_street_manifest_survives_a_v2_round_trip() {
         .iter()
         .any(|glb| !assets_root().join("generated").join(glb).exists())
     {
-        return; // a partial asset set would make revision 1 fall back
+        // A partial asset set would make revision 1 fall back.
+        missing_assets(
+            "a_shipped_street_manifest_survives_a_v2_round_trip",
+            "a GLB named by the shipped manifest",
+        );
+        return;
     }
 
     // The shipped street as revision 1 loads today; the district API wraps it
