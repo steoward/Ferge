@@ -279,6 +279,40 @@
         }
       }
     },
+    "interior_door": {
+      "type": "object",
+      "description": "One door of an interior. The collider index is local to the sector's own colliders array and must name a box tagged door or open_door.",
+      "required": ["name", "sector", "collider"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "sector": { "type": "string", "minLength": 1 },
+        "collider": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "interior": {
+      "type": "object",
+      "description": "A named, enterable space made of one or more sectors. The loader rejects a repeated id, a sector that is unknown or belongs to another interior, and an interior no portal leads into.",
+      "required": ["id", "sectors"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable name; defaults to the id when omitted."
+        },
+        "sectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "doors": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/interior_door" }
+        }
+      }
+    },
     "manifest_v1": {
       "type": "object",
       "description": "Revision 1: one street. Kept exactly as it was so existing manifests keep validating.",
@@ -343,6 +377,11 @@
           "type": "array",
           "minItems": 1,
           "items": { "$ref": "#/definitions/sector" }
+        },
+        "interiors": {
+          "type": "array",
+          "description": "Enterable interiors declared by this district. Read by the district-plus-interiors loader; the district-only loader keeps them as metadata it ignores.",
+          "items": { "$ref": "#/definitions/interior" }
         },
         "road_graph": { "$ref": "#/definitions/nav_graph" },
         "sidewalk_graph": { "$ref": "#/definitions/nav_graph" },

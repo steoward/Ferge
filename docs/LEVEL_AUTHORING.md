@@ -166,6 +166,14 @@ violation:
   positive.
 - Spawn-point and portal names are unique; a portal `target` must name a
   sector of the same manifest.
+- `interiors` (optional) groups sectors into enterable spaces:
+  `{ "id", "name"?, "sectors": [...], "doors": [{ "name", "sector", "collider" }] }`.
+  Ids are unique, a sector belongs to at most one interior, at least one portal
+  must target one of its sectors, and a door's `collider` is an index into that
+  sector's own `colliders` array naming a box tagged `door` or `open_door`.
+  `load_district_from_json` ignores the field;
+  `load_district_with_interiors_from_json` returns the parsed `InteriorSet`
+  (`prologue/src/interiors.rs`).
 - `road_graph` / `sidewalk_graph` edges name nodes that the same graph
   declares; no self loops; widths are positive.
 - A static object's `glb` must exist next to `level.json`; its optional
@@ -175,6 +183,18 @@ violation:
 - `bounds` is optional. Absent (the default) the level envelope is exactly the
   geometry union; present it must be finite, ordered and contain the geometry,
   and it is then honoured exactly as written.
+
+The `interiors` block is declared beside the sectors:
+
+```json
+"interiors": [
+  { "id": "bank", "name": "Bank interior", "sectors": ["bank_street"],
+    "doors": [{ "name": "vault", "sector": "bank_street", "collider": 3 }] }
+]
+```
+
+`collider` counts inside that sector's own `colliders` array; the loader
+resolves it to a global index in the flattened level.
 
 Revision 1 keeps its historical leniency (unknown fields ignored, duplicate
 marker names kept, procedural fallback for missing pieces) because old
@@ -251,8 +271,19 @@ cargo test -p ferge-prologue level_data -j 2
   shipped street's full round trip is pinned
   (`a_shipped_street_manifest_survives_a_v2_round_trip`, `366371c`). Converting
   the shipped `level.json` itself to revision 2 is still a separate decision.
-- Nothing consumes `Portal` at runtime yet (interiors and doors are a later
-  package), so the district portals are metadata plus the walking path.
+- ~~Nothing consumes `Portal` at runtime yet (interiors and doors are a later
+  package).~~ Fixed by `c71f69e`: `InteriorSession`
+  (`prologue/src/interiors.rs`) consumes the district portals. Crossings are
+  edge-triggered and latched - entering a portal radius crosses once, and the
+  arrival portal cannot re-trigger until the player leaves it, so cyclic
+  two-way doors do not ping-pong. A crossing swaps the streaming sector
+  (`WorldStream`) and makes the owning interior current; `set_door` retags a
+  door collider and calls `Navigator::sync`, which updates the baked
+  navigation grid incrementally. Pinned by
+  `entering_each_interior_swaps_the_streamed_sectors`,
+  `a_door_opening_updates_the_nav_grid` and
+  `a_smoke_run_walks_into_the_shop_and_back_out`
+  (`prologue/src/interiors.rs`).
 - The district's own render batching/LOD is `prologue/src/render.rs`'s
   `DistrictScene`; this document only covers authoring and loading.
 - Clean-room: the district is authored from primitives only. No GTA V asset is
