@@ -136,8 +136,33 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
 
 /// Scale is multiplicative, so its additive delta is `delta - 1`: at weight 0
 /// the base is untouched, at weight 1 the layer's scale applies.
+///
+/// The factor is evaluated in `f64` and the product saturates at the finite
+/// `f32` range, so a large finite weight still extrapolates (the documented
+/// contract) without overflowing to infinity; an infinite intermediate would
+/// make a nested additive `inf - inf = NaN`. Weight 0 is the exact identity
+/// overlay even when the layer's scale is non-finite.
 fn additive_scale(base: f32, delta: f32, weight: f32) -> f32 {
-    base * (1.0 + (delta - 1.0) * weight).max(0.0001)
+    if weight == 0.0 {
+        return base;
+    }
+    let factor = (1.0 + (delta as f64 - 1.0) * weight as f64).max(0.0001);
+    saturate_f32(base as f64 * factor)
+}
+
+/// Narrows an `f64` intermediate back into the finite `f32` range: overflow
+/// saturates at the largest finite magnitude instead of becoming infinity, and
+/// an indeterminate product (`0 * inf`) collapses to zero.
+fn saturate_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else if value >= f32::MAX as f64 {
+        f32::MAX
+    } else if value <= f32::MIN as f64 {
+        f32::MIN
+    } else {
+        value as f32
+    }
 }
 
 /// Keeps additive weights finite without changing finite extrapolation:
@@ -297,9 +322,15 @@ impl BlendMask {
 }
 
 /// Whether `node` is `ancestor` or lies beneath it.
+///
+/// The walk is bounded by the bone count, so a cyclic hierarchy (which
+/// [`Skeleton::is_valid`] reports) cannot hang it, and an out-of-range parent
+/// ends the walk like a root.
 fn is_descendant_of(skeleton: &Skeleton, node: usize, ancestor: usize) -> bool {
     let mut current = node;
-    loop {
+    // A valid chain visits each bone at most once, so `len` steps reach any
+    // ancestor or a root; a cycle repeats before that and falls out.
+    for _ in 0..=skeleton.len() {
         if current == ancestor {
             return true;
         }
@@ -308,7 +339,11 @@ fn is_descendant_of(skeleton: &Skeleton, node: usize, ancestor: usize) -> bool {
             return false;
         }
         current = parent as usize;
+        if current >= skeleton.len() {
+            return false;
+        }
     }
+    false
 }
 
 #[cfg(test)]
@@ -465,6 +500,66 @@ mod tests {
         let nan = pose_additive(&base, &layer, f32::NAN);
         assert_eq!(nan.locals[0].scale, Vec3::new(2.0, 2.0, 2.0));
         assert!((nan.morphs.get("A") - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn additive_scale_stays_finite_at_extreme_weights() {
+        let mut base = Pose::identity(1);
+        base.locals[0].scale = Vec3::splat(1.0);
+        let mut layer = Pose::identity(1);
+        layer.locals[0].scale = Vec3::splat(3.0);
+
+        // The largest finite weight extrapolates (documented) but must not
+        // overflow the bone scale to infinity.
+        let extreme = pose_additive(&base, &layer, f32::MAX);
+        assert!(
+            extreme.locals[0].scale.x.is_finite(),
+            "largest finite weight overflowed to {}",
+            extreme.locals[0].scale.x
+        );
+        assert!(extreme.locals[0].scale.x > 0.0);
+
+        // A nested additive feeds the previous result back in: with an
+        // infinite intermediate the next step is `inf - inf` territory.
+        let nested = pose_additive(&extreme, &layer, f32::MAX);
+        assert!(
+            nested.locals[0].scale.x.is_finite(),
+            "nested additive produced {}",
+            nested.locals[0].scale.x
+        );
+        assert!(nested.locals[0].scale.x > 0.0);
+
+        // A zero base times an overflowing factor used to be `0 * inf = NaN`.
+        let mut zero = Pose::identity(1);
+        zero.locals[0].scale = Vec3::splat(0.0);
+        let zero_extreme = pose_additive(&zero, &layer, f32::MAX);
+        assert_eq!(zero_extreme.locals[0].scale, Vec3::ZERO);
+    }
+
+    #[test]
+    fn blend_mask_from_subtree_terminates_on_a_cyclic_skeleton() {
+        // `bones` is public, so a malformed hierarchy can reach from_subtree.
+        // The descendant walk must be bounded; before the bound this hung.
+        let mut cycle = Skeleton::new();
+        cycle.add_root("root");
+        cycle.bones.push(crate::skeleton::Bone::new("a", 2));
+        cycle.bones.push(crate::skeleton::Bone::new("b", 1));
+        assert!(!cycle.is_valid(), "the fixture must be malformed");
+
+        let mask = BlendMask::from_subtree(&cycle, 0, 1);
+        // The root is the subtree; the two bones on the cycle are not its
+        // descendants, and the walk must terminate to say so.
+        assert_eq!(mask.weight(0), 1.0);
+        assert_eq!(mask.weight(1), 0.0);
+        assert_eq!(mask.weight(2), 0.0);
+
+        // An out-of-range parent ends the walk like a root instead of
+        // indexing past the bone array.
+        let mut dangling = Skeleton::new();
+        dangling.add_root("root");
+        dangling.bones.push(crate::skeleton::Bone::new("dangling", 9));
+        let mask = BlendMask::from_subtree(&dangling, 0, 1);
+        assert_eq!(mask.weight(1), 0.0);
     }
 
     #[test]

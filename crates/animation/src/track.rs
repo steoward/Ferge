@@ -120,6 +120,16 @@ fn finite_or_zero(value: f32) -> f32 {
     }
 }
 
+/// The span between two key times, or `None` when it is not finite.
+///
+/// Hermite tangents are slopes scaled by the span, so an infinite span turns
+/// the default zero tangent into `0 * inf = NaN`. Key times are public input;
+/// a non-finite span means there is no meaningful cubic segment.
+fn finite_span(a: f32, b: f32) -> Option<f32> {
+    let span = b - a;
+    span.is_finite().then_some(span)
+}
+
 fn finite_vec3(value: Vec3) -> Vec3 {
     Vec3::new(
         finite_or_zero(value.x),
@@ -234,7 +244,11 @@ fn sample_scalar(keys: &[Keyframe<f32>], interpolation: Interpolation, time: f32
             if t == 1.0 {
                 return b.value;
             }
-            let span = b.time - a.time;
+            let Some(span) = finite_span(a.time, b.time) else {
+                // Non-finite key times: hold the segment start rather than
+                // feeding NaN through the Hermite basis.
+                return a.value;
+            };
             hermite(
                 a.value,
                 b.value,
@@ -438,7 +452,9 @@ impl VectorTrack {
                 if t == 1.0 {
                     return b.value;
                 }
-                let span = b.time - a.time;
+                let Some(span) = finite_span(a.time, b.time) else {
+                    return a.value;
+                };
                 hermite_vec3(
                     a.value,
                     b.value,
@@ -663,6 +679,43 @@ mod tests {
         assert_eq!(vector.sample(1.0), Vec3::new(1.0, 0.0, 0.0));
         let mid = vector.sample(0.5);
         assert!(mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite());
+    }
+
+    #[test]
+    fn cubic_tracks_stay_finite_when_key_times_span_infinity() {
+        // `keys` is public, so hostile key times reach the sampler. An
+        // infinite span used to turn the default zero tangents into
+        // `0 * inf = NaN`.
+        let scalar = ScalarTrack::new(Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, 0.0),
+            Keyframe::new(0.0, 1.0),
+        ]);
+        assert!(
+            scalar.sample(-1.0).is_finite(),
+            "infinite span produced {}",
+            scalar.sample(-1.0)
+        );
+
+        let vector = VectorTrack::new(Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, Vec3::ZERO),
+            Keyframe::new(0.0, Vec3::ONE),
+        ]);
+        let sampled = vector.sample(-1.0);
+        assert!(
+            sampled.x.is_finite() && sampled.y.is_finite() && sampled.z.is_finite(),
+            "infinite span produced {sampled:?}"
+        );
+
+        // Finite times can still span to infinity by overflow.
+        let wide = ScalarTrack::new(Interpolation::Cubic).with_keys(vec![
+            Keyframe::new(-f32::MAX, 0.0),
+            Keyframe::new(f32::MAX, 1.0),
+        ]);
+        assert!(
+            wide.sample(1e38).is_finite(),
+            "overflowing span produced {}",
+            wide.sample(1e38)
+        );
     }
 
     #[test]
