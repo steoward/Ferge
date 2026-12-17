@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[cfg(windows)]
-use ferge_prologue::app::{self, parse_netplay_setting, Options};
+use ferge_prologue::app::{self, parse_netplay_setting, Options, SystemFlags, SystemId};
 
 /// Largest accepted window dimension.
 ///
@@ -77,13 +77,19 @@ fn main() -> ExitCode {
 ///               | "--gpu-skinning" | "--no-audio" | "--mute" | "--splash"
 /// value_option := "--width" | "--height" | "--frames" | "--assets"
 ///               | "--screenshot" | "--shot-every" | "--shot-prefix"
-///               | "--netplay"
+///               | "--netplay" | "--systems" | "--without"
 /// ```
 ///
 /// - `--netplay` takes `host:ADDR`, `join:ADDR` (`ADDR` is `IP:port`) or `off`,
 ///   parsed by [`parse_netplay_setting`]. When it is absent the
 ///   `FERGE_NETPLAY` environment variable is the fallback; an explicit
 ///   `--netplay off` still wins over it.
+/// - `--systems` and `--without` take a comma-separated module list
+///   (`stream,ambient,navigator,actors,wanted,mission,audio,hud,render,netplay`).
+///   All modules are on by default; `--without` turns some off and `--systems`
+///   runs only the listed ones. They apply left to right like every value
+///   option, and `--no-audio` still only mutes instead of disabling the audio
+///   module.
 /// - The space form takes the next argument as the value. It must be present,
 ///   non-empty, and must not start with `-`: a following flag
 ///   (`--assets --smoke`) or a negative number (`--frames -1`) is a usage
@@ -118,6 +124,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 opts.shot_prefix = Some(PathBuf::from(next_value(&mut it, "--shot-prefix")?));
             }
             "--netplay" => set_netplay(&mut opts, &next_value(&mut it, "--netplay")?)?,
+            "--systems" => only_systems(&mut opts, &next_value(&mut it, "--systems")?)?,
+            "--without" => without_systems(&mut opts, &next_value(&mut it, "--without")?)?,
             "--smoke" => opts.smoke = true,
             "--gpu-deferred" => opts.gpu_deferred = true,
             "--forward" => opts.gpu_deferred = false,
@@ -141,6 +149,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                     opts.shot_prefix = Some(inline_path("--shot-prefix", v)?);
                 } else if let Some(v) = other.strip_prefix("--netplay=") {
                     set_netplay(&mut opts, v)?;
+                } else if let Some(v) = other.strip_prefix("--systems=") {
+                    only_systems(&mut opts, v)?;
+                } else if let Some(v) = other.strip_prefix("--without=") {
+                    without_systems(&mut opts, v)?;
                 } else {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -173,6 +185,44 @@ fn set_netplay(opts: &mut Options, value: &str) -> Result<(), String> {
     }
     opts.netplay = parse_netplay_setting(value).map_err(|error| format!("--netplay: {error}"))?;
     opts.netplay_explicit = true;
+    Ok(())
+}
+
+/// Parses a comma-separated module list for `--systems` / `--without`.
+///
+/// Names are matched case-insensitively by [`SystemId::from_name`]; an empty
+/// entry or an unknown name is a usage error that lists the known modules.
+#[cfg(windows)]
+fn parse_system_list(flag: &str, list: &str) -> Result<Vec<SystemId>, String> {
+    let mut systems = Vec::new();
+    for name in list.split(',') {
+        let name = name.trim();
+        let system = SystemId::from_name(name).ok_or_else(|| {
+            let known: Vec<&str> = SystemId::ORDER.iter().map(|system| system.name()).collect();
+            format!("{flag}: unknown system `{name}` (known: {})", known.join(", "))
+        })?;
+        systems.push(system);
+    }
+    Ok(systems)
+}
+
+/// Applies `--without NAME[,NAME...]`: turns those modules off, keeps the rest.
+#[cfg(windows)]
+fn without_systems(opts: &mut Options, list: &str) -> Result<(), String> {
+    for system in parse_system_list("--without", list)? {
+        opts.systems.set(system, false);
+    }
+    Ok(())
+}
+
+/// Applies `--systems NAME[,NAME...]`: runs only those modules.
+#[cfg(windows)]
+fn only_systems(opts: &mut Options, list: &str) -> Result<(), String> {
+    let systems = parse_system_list("--systems", list)?;
+    opts.systems = SystemFlags::none();
+    for system in systems {
+        opts.systems.set(system, true);
+    }
     Ok(())
 }
 
@@ -249,6 +299,10 @@ OPTIONS:
     --shot-prefix PATH   Base path for periodic captures (PATH_00000.bmp)
     --netplay SPEC       Two-peer session: host:ADDR, join:ADDR or off
                          (FERGE_NETPLAY is the fallback when the flag is absent)
+    --systems LIST       Run only these modules (comma separated; default all):
+                         stream,ambient,navigator,actors,wanted,mission,audio,
+                         hud,render,netplay
+    --without LIST       Turn these modules off, keep the rest
     --gpu-deferred       Render the opaque scene through the GPU deferred path (default)
     --forward            Use the forward PBR renderer instead
     --gpu-skinning       Skin characters in the G-buffer shader (needs --gpu-deferred)
@@ -292,6 +346,64 @@ mod tests {
         assert!(!opts.splash);
         assert_eq!(opts.netplay.mode, NetplayMode::Disabled);
         assert!(!opts.netplay_explicit);
+        assert_eq!(opts.systems, SystemFlags::all());
+    }
+
+    #[test]
+    fn module_flags_default_on_and_can_be_bisected() {
+        let opts = parsed(&[]);
+        for system in SystemId::ORDER {
+            assert!(opts.systems.enabled(system), "{system:?} must default on");
+        }
+
+        // `--without` removes modules and keeps the rest.
+        let opts = parsed(&["--without", "ambient,wanted"]);
+        assert!(!opts.systems.enabled(SystemId::Ambient));
+        assert!(!opts.systems.enabled(SystemId::Wanted));
+        assert!(opts.systems.enabled(SystemId::Mission));
+
+        // The inline form is the same option.
+        let opts = parsed(&["--without=render"]);
+        assert!(!opts.systems.enabled(SystemId::Render));
+        assert!(opts.systems.enabled(SystemId::Hud));
+
+        // `--systems` is an allow-list, still scheduled in the fixed order.
+        let opts = parsed(&["--systems=audio,mission"]);
+        assert_eq!(
+            opts.systems.schedule(),
+            vec![SystemId::Mission, SystemId::Audio]
+        );
+
+        // Left to right like every value option: a later allow-list replaces an
+        // earlier exclusion, and vice versa.
+        let opts = parsed(&["--without", "mission", "--systems", "mission,audio"]);
+        assert!(opts.systems.enabled(SystemId::Mission));
+        let opts = parsed(&["--systems", "mission,audio", "--without", "audio"]);
+        assert!(!opts.systems.enabled(SystemId::Audio));
+        assert_eq!(opts.systems.schedule(), vec![SystemId::Mission]);
+
+        // `--no-audio` mutes the game; it does not disable the audio module.
+        let opts = parsed(&["--no-audio"]);
+        assert!(opts.no_audio);
+        assert!(opts.systems.enabled(SystemId::Audio));
+
+        // Every name is accepted in any case; unknown or empty names are usage
+        // errors for both options and both value forms.
+        let opts = parsed(&["--systems=HUD,Navigator"]);
+        assert_eq!(
+            opts.systems.schedule(),
+            vec![SystemId::Navigator, SystemId::Hud]
+        );
+        for flag in ["--systems", "--without"] {
+            for bad in ["bogus", "hud,bogus", "", "hud,", ","] {
+                assert!(
+                    parse(&[flag, bad]).is_err(),
+                    "{flag} {bad:?} must be rejected"
+                );
+                let inline = format!("{flag}={bad}");
+                assert!(parse(&[inline.as_str()]).is_err(), "{inline} must be rejected");
+            }
+        }
     }
 
     #[test]

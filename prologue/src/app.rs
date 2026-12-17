@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use ow_audio::EqBand;
 use ow_gameplay::save::{GameMode, SaveGame, VehicleSnapshot, MAX_SLOTS};
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
+use ow_net::secure::AuthenticatedTrust;
 use ow_net::state::EntityKind;
+use ow_net::{Ed25519Identity, TofuStore};
 use ow_platform::pacing::{FramePacer, PacerConfig};
 use ow_platform::settings::{
     default_settings_path, user_data_dir, EngineSettings, GameModePreference,
@@ -22,8 +24,9 @@ use ow_world::streaming::StreamRequest;
 
 use crate::{
     actors::ActorState,
+    ambient::{AmbientConfig, AmbientLife},
     assets::{AssetLibrary, AssetRoots},
-    audio::{Audio, Sound},
+    audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
     fx::Fx,
     geom::MeshBuf,
@@ -86,6 +89,8 @@ pub struct Options {
     /// `FERGE_NETPLAY=host:...` environment value: a disabled config alone
     /// cannot be told apart from "the flag was not given".
     pub netplay_explicit: bool,
+    /// One on/off flag per module of the frame pipeline (default: all on).
+    pub systems: SystemFlags,
 }
 
 impl Default for Options {
@@ -105,6 +110,158 @@ impl Default for Options {
             gpu_skinning: false,
             netplay: NetplayConfig::disabled(),
             netplay_explicit: false,
+            systems: SystemFlags::all(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System order and module flags
+// ---------------------------------------------------------------------------
+
+/// One module of the app's fixed frame order.
+///
+/// The discriminants are the bit positions [`SystemFlags`] uses; the order
+/// itself lives in [`SystemId::ORDER`] and is pinned by
+/// `the_system_order_is_the_documented_one`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SystemId {
+    Stream = 0,
+    Ambient = 1,
+    Navigator = 2,
+    Actors = 3,
+    Wanted = 4,
+    Mission = 5,
+    Audio = 6,
+    Hud = 7,
+    Render = 8,
+    Netplay = 9,
+}
+
+impl SystemId {
+    /// The one order the app runs its modules in: stream -> ambient ->
+    /// navigator -> actors -> wanted -> mission -> audio -> HUD -> render ->
+    /// netplay.
+    ///
+    /// This is the order from the wave-24 `app-wiring` package. Reordering the
+    /// list reorders the game: the schedule test fails, and every flag
+    /// combination is asserted to stay a subsequence of it.
+    pub const ORDER: [SystemId; 10] = [
+        SystemId::Stream,
+        SystemId::Ambient,
+        SystemId::Navigator,
+        SystemId::Actors,
+        SystemId::Wanted,
+        SystemId::Mission,
+        SystemId::Audio,
+        SystemId::Hud,
+        SystemId::Render,
+        SystemId::Netplay,
+    ];
+
+    /// Number of modules; also the width of [`SystemFlags`].
+    pub const COUNT: usize = Self::ORDER.len();
+
+    /// Stable name used by the CLI (`--systems`, `--without`) and tests.
+    pub fn name(self) -> &'static str {
+        match self {
+            SystemId::Stream => "stream",
+            SystemId::Ambient => "ambient",
+            SystemId::Navigator => "navigator",
+            SystemId::Actors => "actors",
+            SystemId::Wanted => "wanted",
+            SystemId::Mission => "mission",
+            SystemId::Audio => "audio",
+            SystemId::Hud => "hud",
+            SystemId::Render => "render",
+            SystemId::Netplay => "netplay",
+        }
+    }
+
+    /// Reverse of [`Self::name`], case-insensitive; unknown names are `None`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ORDER
+            .into_iter()
+            .find(|system| system.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    const fn bit(self) -> u16 {
+        1 << (self as u16)
+    }
+}
+
+/// One on/off flag per module, so a failing system can be bisected from the
+/// command line without a rebuild.
+///
+/// Every flag defaults ON for the shipped game; `--without NAME[,NAME...]`
+/// turns modules off and `--systems NAME[,NAME...]` runs only those. See
+/// [`Self::schedule`] for the fixed order the enabled ones run in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemFlags {
+    bits: u16,
+}
+
+impl SystemFlags {
+    /// Every module off (an empty schedule).
+    pub const fn none() -> Self {
+        Self { bits: 0 }
+    }
+
+    /// Every module on, the shipped default.
+    pub const fn all() -> Self {
+        Self {
+            bits: (1 << SystemId::COUNT) - 1,
+        }
+    }
+
+    /// Whether `system` runs.
+    pub const fn enabled(self, system: SystemId) -> bool {
+        self.bits & system.bit() != 0
+    }
+
+    /// Turns one module on or off.
+    pub fn set(&mut self, system: SystemId, enabled: bool) {
+        if enabled {
+            self.bits |= system.bit();
+        } else {
+            self.bits &= !system.bit();
+        }
+    }
+
+    /// [`Self::set`] as a builder step.
+    pub fn with(mut self, system: SystemId, enabled: bool) -> Self {
+        self.set(system, enabled);
+        self
+    }
+
+    /// The enabled modules in the fixed order.
+    ///
+    /// Pure over the flags: two frames with the same flags always visit the
+    /// same sequence, which is what keeps the smoke path deterministic.
+    pub fn schedule(self) -> Vec<SystemId> {
+        SystemId::ORDER
+            .into_iter()
+            .filter(|system| self.enabled(*system))
+            .collect()
+    }
+}
+
+impl Default for SystemFlags {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// Visits the enabled modules in the fixed order.
+///
+/// The single traversal shared by the app loop and the order tests: the app
+/// passes its dispatch closure, a test passes a recorder. Iterating the fixed
+/// array keeps a steady-state step allocation-free.
+fn run_schedule(flags: SystemFlags, mut visit: impl FnMut(SystemId)) {
+    for system in SystemId::ORDER {
+        if flags.enabled(system) {
+            visit(system);
         }
     }
 }
@@ -213,16 +370,40 @@ const PLAYER_NETPLAY_ID: u32 = 1;
 impl NetplayDriver {
     /// Builds the driver for `config`; a disabled configuration returns
     /// `Ok(None)` and never touches the network.
+    ///
+    /// The production path is the authenticated transport: the local endpoint
+    /// uses a fresh per-process Ed25519 identity, and a join trusts the host
+    /// on first use (there is no pinning UI yet). The plain constructors stay
+    /// for the deterministic in-process loopback.
     pub fn from_config(config: &NetplayConfig) -> Result<Option<Self>, NetplayError> {
         if !config.mode.is_enabled() {
             return Ok(None);
         }
-        Ok(Some(Self::with_session(NetplaySession::new(config)?)))
+        let identity = Ed25519Identity::generate().ok_or(NetplayError::InvalidConfig(
+            "no OS randomness for the netplay identity",
+        ))?;
+        let trust = match config.mode {
+            NetplayMode::Join => Some(AuthenticatedTrust::Tofu(TofuStore::new())),
+            _ => None,
+        };
+        Ok(Some(Self::with_session(NetplaySession::new_authenticated(
+            config, identity, trust,
+        )?)))
     }
 
     /// Two drivers wired together in-process, used by the loopback test.
     pub fn pair(tick_rate: f64, max_entities: usize) -> Result<(Self, Self), NetplayError> {
         let (host, join) = NetplaySession::pair(tick_rate, max_entities)?;
+        Ok((Self::with_session(host), Self::with_session(join)))
+    }
+
+    /// [`Self::pair`] over the authenticated transport (real handshake,
+    /// ChaCha20-Poly1305 header keys), used by the authenticated loopback test.
+    pub fn pair_authenticated(
+        tick_rate: f64,
+        max_entities: usize,
+    ) -> Result<(Self, Self), NetplayError> {
+        let (host, join) = NetplaySession::pair_authenticated(tick_rate, max_entities)?;
         Ok((Self::with_session(host), Self::with_session(join)))
     }
 
@@ -303,12 +484,19 @@ pub struct App {
     fx: Fx,
     audio: Audio,
     input: InputState,
-    /// Optional two-peer driver; `None` when netplay is disabled (default).
+    /// Module flags for this run: one per system, all on by default.
+    systems: SystemFlags,
+    /// Optional two-peer driver; `None` when netplay is disabled (default)
+    /// or its module flag is off.
     netplay: Option<NetplayDriver>,
     /// Camera-driven sector streaming for the loaded level.
     world_stream: WorldStream,
     /// Stream requests waiting for the renderer/collision adoption.
     stream_queue: StreamQueue,
+    /// Ambient crowd and traffic; `None` when the ambient module is off.
+    ambient: Option<AmbientLife>,
+    /// Last dynamic music/ambience state pushed to the audio director.
+    director_state: Option<(MusicState, Ambient)>,
 
     frames: u64,
     frame_time_sum: f64,
@@ -327,7 +515,10 @@ pub struct App {
     /// Inputs of the retained pause screen currently on the stack, so the
     /// screen is only rebuilt when something that shapes it changes.
     pause_key: Option<(MenuFingerprint, Vec2)>,
-    ui: ui::ScreenStack,
+    /// Retained UI shell: HUD layer, screen stack, notifications, transition.
+    ui: ui::UiShell,
+    /// Reused command buffer for one shell layout.
+    ui_commands: Vec<ui::UiCommand>,
     settings: EngineSettings,
     settings_path: PathBuf,
     /// TAA value last applied to the menu row and renderer, so a later save
@@ -693,15 +884,20 @@ impl App {
 
         // Netplay is opt-in: an explicit `--netplay` value wins (including
         // `off`), then the environment, then the disabled default. A disabled
-        // config builds no session and binds no socket.
+        // config builds no session and binds no socket, and the netplay module
+        // flag turns the whole driver off for bisection.
         let netplay_env = std::env::var(NETPLAY_ENV).ok();
         let netplay_config = resolve_netplay_config_explicit(
             &opts.netplay,
             opts.netplay_explicit,
             netplay_env.as_deref(),
         )?;
-        let netplay = NetplayDriver::from_config(&netplay_config)
-            .map_err(|error| format!("netplay: {error}"))?;
+        let netplay = if opts.systems.enabled(SystemId::Netplay) {
+            NetplayDriver::from_config(&netplay_config)
+                .map_err(|error| format!("netplay: {error}"))?
+        } else {
+            None
+        };
         if let Some(driver) = netplay.as_ref() {
             println!("[NETPLAY] mode {:?} enabled", driver.session().mode());
         }
@@ -731,6 +927,13 @@ impl App {
         // what is drawn until the renderer consumes the requests.
         let world_stream = WorldStream::for_level(&level);
 
+        // Ambient life bakes the street graph and a collision-only level
+        // snapshot at construction, so it is only built when its module runs.
+        let ambient = opts
+            .systems
+            .enabled(SystemId::Ambient)
+            .then(|| AmbientLife::from_level(&level, AmbientConfig::default()));
+
         Ok(Self {
             renderer,
             assets,
@@ -740,9 +943,12 @@ impl App {
             fx: Fx::new(0x9E37_79B9_7F4A_7C15),
             audio,
             input,
+            systems: opts.systems,
             netplay,
             world_stream,
             stream_queue: StreamQueue::default(),
+            ambient,
+            director_state: None,
             frames: 0,
             frame_time_sum: 0.0,
             smoke,            pending_shot: None,
@@ -754,7 +960,8 @@ impl App {
             menu_cursor: None,
             menu_click_held: false,
             pause_key: None,
-            ui: ui::ScreenStack::new(),
+            ui: ui::UiShell::new(),
+            ui_commands: Vec::new(),
             settings,
             settings_path,
             taa_row: taa,
@@ -974,33 +1181,103 @@ impl App {
             if self.mission.is_finished() && input.enter_exit {
                 self.exit_requested = true;
             }
+        }
 
-            // --- Simulation ---
-            let mut events = take_event_buffer(&mut self.sim_events);
-            step_mission(
-                &mut self.mission,
-                dt,
-                input,
-                &mut self.level,
-                &mut self.camera,
-                &mut events,
-            );
-            self.sim_events = self.apply_events(events);
+        // --- Simulation, in the fixed system order ---
+        self.run_step_schedule(dt, input);
 
-            // Sector streaming follows the camera the mission just moved.
-            self.drive_world_stream();
-
+        if !self.menu.open {
             let focus = self.camera.pivot;
             self.fx.update(dt, focus);
-            self.update_audio();
         }
 
         // The pause menu owns the screen and freezes the simulation, so the HUD
-        // behind it freezes too instead of ageing under the overlay.
-        feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
+        // behind it freezes too instead of ageing under the overlay; the shell
+        // still advances so notifications and the screen fade never stall.
+        self.ui.advance(dt);
         self.tick_toast(dt);
         self.tick_rumble(dt);
-        self.pump_netplay();
+    }
+
+    /// One fixed step through the fixed system order ([`SystemId::ORDER`]).
+    ///
+    /// Every enabled module is visited exactly once; a disabled one is skipped
+    /// without touching its state. The pause menu freezes the simulation
+    /// systems but not the ones in [`runs_while_paused`].
+    fn run_step_schedule(&mut self, dt: f32, input: &PlayerInput) {
+        let paused = self.menu.open;
+        let flags = self.systems;
+        run_schedule(flags, |system| {
+            if paused && !runs_while_paused(system) {
+                return;
+            }
+            match system {
+                SystemId::Stream => self.drive_world_stream(),
+                SystemId::Ambient => self.step_ambient(dt),
+                SystemId::Navigator => self.sync_navigator(),
+                // Actors and wanted simulate inside `Mission::update`; the app
+                // owns only their presentation adoption (actor geometry, HUD
+                // stars), which their flags gate in `present`/`hud_state`.
+                SystemId::Actors | SystemId::Wanted => {}
+                SystemId::Mission => self.step_mission_system(dt, input),
+                SystemId::Audio => self.update_audio(),
+                SystemId::Hud => self.step_hud(dt),
+                // The 3D frame is assembled in `present`; nothing to do here.
+                SystemId::Render => {}
+                SystemId::Netplay => self.pump_netplay(),
+            }
+        });
+    }
+
+    /// One mission step: the world update, the script beat and their events.
+    fn step_mission_system(&mut self, dt: f32, input: &PlayerInput) {
+        let mut events = take_event_buffer(&mut self.sim_events);
+        step_mission(
+            &mut self.mission,
+            dt,
+            input,
+            &mut self.level,
+            &mut self.camera,
+            &mut events,
+        );
+        self.sim_events = self.apply_events(events);
+    }
+
+    /// One fixed step of ambient life around the camera focus.
+    ///
+    /// The player position (the truck while driving) is the spawn focus and
+    /// the resolved camera view gives the street a facing, exactly like the
+    /// audio listener: a cinematic rail keeps the crowd around what is on
+    /// screen.
+    fn step_ambient(&mut self, dt: f32) {
+        let view = self.camera.view();
+        let forward = (view.look - view.pos).normalize();
+        let player = minimap_anchor(&self.mission);
+        if let Some(ambient) = self.ambient.as_mut() {
+            ambient.update(dt, player, forward);
+        }
+    }
+
+    /// Re-syncs the mission's shared navigator with the live level.
+    ///
+    /// The mission owns the one bake every agent reads and already re-syncs it
+    /// after it edits a collider; this entry is the app's scheduled owner, so a
+    /// level change made outside the mission (a restart, a streamed sector) is
+    /// adopted on the next step. `NavSync::Unchanged` is the steady state.
+    fn sync_navigator(&mut self) {
+        self.mission.navigator_mut().sync(&self.level);
+    }
+
+    /// Feeds the HUD widgets one step; the wanted flag gates the star reads.
+    ///
+    /// The level itself is decided by the mission's `Wanted` authority. With
+    /// the wanted system off the HUD shows no stars at all, so a wanted
+    /// failure and a HUD failure can be told apart.
+    fn step_hud(&mut self, dt: f32) {
+        feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
+        if !self.systems.enabled(SystemId::Wanted) {
+            self.hud_extras.wanted_exact = None;
+        }
     }
 
     /// Advances sector streaming from the live camera and records the
@@ -1073,46 +1350,54 @@ impl App {
         }
 
         // --- Frame assembly ---
-        self.renderer.begin_frame(sim_steps);
-        // Resolve the view once and reuse it: the rail/look-at/shake layers
-        // only exist in `view()`, so the dynamic-geometry LOD anchor must not
-        // read the pre-blend rig pose.
-        let view = self.camera.view();
-        self.build_dynamic_geometry(view.pos);
-        let (right, up) = camera_basis(&view);
-        {
-            let snow = self.fx.snow.packed();
-            self.renderer.build_snow(snow, right, up);
-        }
-        self.fx.build(&mut self.renderer.dyn_particles, right, up);
+        if self.systems.enabled(SystemId::Render) {
+            self.renderer.begin_frame(sim_steps);
+            // Resolve the view once and reuse it: the rail/look-at/shake layers
+            // only exist in `view()`, so the dynamic-geometry LOD anchor must
+            // not read the pre-blend rig pose.
+            let view = self.camera.view();
+            self.build_dynamic_geometry(view.pos);
+            let (right, up) = camera_basis(&view);
+            {
+                let snow = self.fx.snow.packed();
+                self.renderer.build_snow(snow, right, up);
+            }
+            self.fx.build(&mut self.renderer.dyn_particles, right, up);
 
-        let env = self.mission.env_for_player();
-        let bank_tex = self.assets.texture("bank").map(|t| t.gl_id).unwrap_or(0);
-        let snow_tex = self.assets.texture("snow").map(|t| t.gl_id).unwrap_or(0);
-        let realbank_tex = self
-            .assets
-            .texture("realbank")
-            .map(|t| t.gl_id)
-            .unwrap_or(bank_tex);
-        self.renderer
-            .render(&view, env, bank_tex, snow_tex, realbank_tex);
+            let env = self.mission.env_for_player();
+            let bank_tex = self.assets.texture("bank").map(|t| t.gl_id).unwrap_or(0);
+            let snow_tex = self.assets.texture("snow").map(|t| t.gl_id).unwrap_or(0);
+            let realbank_tex = self
+                .assets
+                .texture("realbank")
+                .map(|t| t.gl_id)
+                .unwrap_or(bank_tex);
+            self.renderer
+                .render(&view, env, bank_tex, snow_tex, realbank_tex);
+        }
 
         // --- Overlays ---
-        self.draw_overlays(w, h);
+        if self.systems.enabled(SystemId::Hud) {
+            self.draw_overlays(w, h);
+        }
         let viewport = Vec2::new(w as f32, h as f32);
         // Pointer first so a hovered row is rebuilt into the screen this frame.
         self.update_menu_pointer(viewport, input);
         self.sync_pause_screen(viewport);
-        if let Some(screen) = self.ui.current() {
-            let alpha = if screen.name == "pause" {
-                self.menu.fade_alpha()
-            } else {
-                1.0
-            };
-            let commands = screen.tree.layout_with_opacity(viewport, alpha);
-            unsafe {
-                ui::draw_commands(&commands, viewport);
-            }
+        // The shell layers the visible screen over the HUD trees, then
+        // notifications and the screen transition. Only the pause screen
+        // carries the menu's fade-out alpha; every other layer keeps its own.
+        let screen_opacity = match self.ui.current() {
+            Some(screen) if screen.name == "pause" => self.menu.fade_alpha(),
+            _ => 1.0,
+        };
+        self.ui.layout_into_with_screen_opacity(
+            viewport,
+            screen_opacity,
+            &mut self.ui_commands,
+        );
+        unsafe {
+            ui::draw_commands(&self.ui_commands, viewport);
         }
 
         // Screenshots must be read before the buffer swap.
@@ -1231,9 +1516,12 @@ impl App {
         let model = self.menu.model(restart_enabled);
         let screen = ui::pause_menu_screen(model, viewport);
         if pause_on_stack {
-            self.ui.pop();
+            // Replace in one stack operation: a pop+push would run two
+            // transitions for one logical screen change.
+            self.ui.replace(screen);
+        } else {
+            self.ui.push(screen);
         }
-        self.ui.push(screen);
         self.pause_key = Some((fingerprint, viewport));
     }
 
@@ -1292,7 +1580,7 @@ impl App {
     fn collect_shadow_casters(&mut self) {
         let casters = &mut self.shadow_casters;
         casters.clear();
-        {
+        if self.systems.enabled(SystemId::Actors) {
             let mut cast = |actor: &crate::actors::Actor| {
                 casters.push(ShadowCaster {
                     pos: actor.feet,
@@ -1345,13 +1633,18 @@ impl App {
     fn build_dynamic_geometry(&mut self, viewer: Vec3) {
         self.collect_shadow_casters();
         self.renderer.build_ground_shadows(&self.shadow_casters);
-        self.mission.build_actors(
-            &mut self.renderer.dyn_actors,
-            &mut self.renderer.dyn_textured,
-            Some(&mut self.assets),
-            viewer,
-            4,
-        );
+        if self.systems.enabled(SystemId::Actors) {
+            self.mission.build_actors(
+                &mut self.renderer.dyn_actors,
+                &mut self.renderer.dyn_textured,
+                Some(&mut self.assets),
+                viewer,
+                4,
+            );
+        }
+        if let Some(ambient) = self.ambient.as_ref() {
+            ambient.draw(&mut self.renderer.dyn_actors);
+        }
         let assets = &self.assets;
         self.mission
             .car
@@ -1493,10 +1786,16 @@ impl App {
             weapon: self.mission.hud_weapon(),
             cops_remaining: self.mission.cops_remaining(),
             // The scripted beat owns the wanted level; end screens show none.
-            wanted: hud::wanted_stars(
-                self.mission.stage.is_playing(),
-                self.mission.wanted.level(),
-            ),
+            // The wanted flag removes the row entirely so a wanted failure and
+            // a HUD failure can be bisected.
+            wanted: if self.systems.enabled(SystemId::Wanted) {
+                hud::wanted_stars(
+                    self.mission.stage.is_playing(),
+                    self.mission.wanted.level(),
+                )
+            } else {
+                0
+            },
             speed_kmh: self.mission.car.speed_kmh(),
             in_vehicle,
             fps: if self.frames > 0 {
@@ -1538,12 +1837,20 @@ impl App {
                 }
                 MissionEvent::StopLoop(s) => self.audio.stop_loop(s),
                 MissionEvent::Explosion(pos) => {
+                    if let Some(ambient) = self.ambient.as_mut() {
+                        ambient.on_gunshot(pos);
+                    }
                     self.fx.explosion(pos);
                     self.camera.add_shake(0.9);
                     self.rumble.kick(1.0, 1.0, 0.35);
                 }
                 MissionEvent::CashBurst(pos) => self.fx.cash_burst(pos),
-                MissionEvent::MuzzleFlash(origin, dir) => self.fx.muzzle_smoke(origin, dir),
+                MissionEvent::MuzzleFlash(origin, dir) => {
+                    if let Some(ambient) = self.ambient.as_mut() {
+                        ambient.on_gunshot(origin);
+                    }
+                    self.fx.muzzle_smoke(origin, dir);
+                }
                 MissionEvent::Blood(pos, dir) => {
                     self.fx.blood(pos, dir);
                     self.rumble.kick(0.20, 0.10, 0.08);
@@ -1562,8 +1869,11 @@ impl App {
                     self.renderer.upload_level(&self.level);
                     // The vault door left the level: the stream's payload
                     // handles index into the new batch list, so re-register
-                    // instead of keeping stale handles.
-                    self.world_stream.register_level(&self.level);
+                    // instead of keeping stale handles. With streaming off
+                    // nothing indexes them, so the registration is skipped.
+                    if self.systems.enabled(SystemId::Stream) {
+                        self.world_stream.register_level(&self.level);
+                    }
                 }
             }
         }
@@ -1606,7 +1916,8 @@ impl App {
     }
 
     /// Keeps the mixer's listener on the camera, moves the looping emitters to
-    /// where they are this frame and only then refreshes occlusion.
+    /// where they are this frame, only then refreshes occlusion, and finally
+    /// steers the music/ambience director.
     fn update_audio(&mut self) {
         // The listener follows the resolved view, not the pre-blend rig pose:
         // during a cinematic rail the rendered eye is `view()`, so the mixer
@@ -1623,6 +1934,29 @@ impl App {
             &self.level,
         );
         sync_radio(&mut self.audio, self.mission.stage);
+        self.sync_director();
+    }
+
+    /// Pushes the mission's dynamic music state and the ambient bed into the
+    /// audio director.
+    ///
+    /// Only on a change: the director re-opens a bed whenever it is asked for
+    /// a state that is not running, and the prologue loads no bed yet, so an
+    /// unconditional call would re-open them every frame.
+    fn sync_director(&mut self) {
+        let music = music_state_for(self.mission.stage);
+        // The interior blend is derived from the listener against the bank
+        // reverb zone, which `update_audio` just refreshed.
+        let ambient = if self.audio.interior_blend() > 0.5 {
+            Ambient::Interior
+        } else {
+            Ambient::Street
+        };
+        if self.director_state != Some((music, ambient)) {
+            self.audio.set_music_state(music);
+            self.audio.set_ambient(ambient);
+            self.director_state = Some((music, ambient));
+        }
     }
 
     /// World position for a one-shot sound, so gunfire, explosions and the
@@ -2188,6 +2522,31 @@ fn sync_radio(audio: &mut Audio, stage: Stage) {
     } else {
         audio.stop_radio();
     }
+}
+
+/// Dynamic music state for a mission stage.
+///
+/// The heist's police response is the combat bed, the chase and finale are the
+/// chase bed, and the end screens get their own; everything else is explore.
+/// The audio director cross-fades between them, so this is the whole mapping
+/// the app owns.
+fn music_state_for(stage: Stage) -> MusicState {
+    match stage {
+        Stage::PoliceArrival | Stage::StreetShootout => MusicState::Combat,
+        Stage::Getaway | Stage::TrainCrossing => MusicState::Chase,
+        Stage::Passed => MusicState::Pass,
+        Stage::Failed => MusicState::Fail,
+        _ => MusicState::Explore,
+    }
+}
+
+/// Whether a system still runs while the pause menu owns the screen.
+///
+/// The menu freezes the simulation, so only bookkeeping the menu itself needs
+/// keeps ticking: the HUD feed (which self-gates to freeze the widgets) and
+/// netplay (a network session must not stall on a local pause).
+fn runs_while_paused(system: SystemId) -> bool {
+    matches!(system, SystemId::Hud | SystemId::Netplay)
 }
 
 /// Asset base directory (the parent of `local/`), used for `level.json` + audio.
@@ -4449,5 +4808,160 @@ mod tests {
             queue.pending().first(),
             Some(&StreamRequest::Unload { id: sector(3) })
         );
+    }
+
+    /// The order the app loop runs its modules in is the documented one. A
+    /// reorder of [`SystemId::ORDER`] fails here before it can silently
+    /// reorder a frame.
+    #[test]
+    fn the_system_order_is_the_documented_one() {
+        let names: Vec<&str> = SystemId::ORDER.iter().map(|system| system.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "stream",
+                "ambient",
+                "navigator",
+                "actors",
+                "wanted",
+                "mission",
+                "audio",
+                "hud",
+                "render",
+                "netplay",
+            ]
+        );
+        assert_eq!(SystemId::ORDER.len(), SystemId::COUNT);
+    }
+
+    /// Every module flag defaults on, and turning one off removes exactly that
+    /// module while keeping the rest in the fixed order.
+    #[test]
+    fn every_module_flag_defaults_on_and_filters_without_reordering() {
+        let all = SystemFlags::default();
+        assert_eq!(all, SystemFlags::all());
+        for system in SystemId::ORDER {
+            assert!(all.enabled(system), "{system:?} must be on by default");
+        }
+
+        for off in SystemId::ORDER {
+            let flags = all.with(off, false);
+            assert!(!flags.enabled(off));
+            let expected: Vec<SystemId> = SystemId::ORDER
+                .into_iter()
+                .filter(|system| *system != off)
+                .collect();
+            assert_eq!(flags.schedule(), expected, "{off:?} off");
+
+            // Every remaining pair is still in the documented order.
+            let schedule = flags.schedule();
+            for pair in schedule.windows(2) {
+                let first = SystemId::ORDER.iter().position(|s| *s == pair[0]);
+                let second = SystemId::ORDER.iter().position(|s| *s == pair[1]);
+                assert!(first < second, "{pair:?} is out of order");
+            }
+        }
+
+        assert!(SystemFlags::none().schedule().is_empty());
+    }
+
+    /// The runner really visits the scheduled modules once each, in order -
+    /// not just the list the schedule returns.
+    #[test]
+    fn the_schedule_runner_visits_exactly_the_scheduled_systems() {
+        let mut visited = Vec::new();
+        run_schedule(SystemFlags::all(), |system| visited.push(system));
+        assert_eq!(visited, SystemId::ORDER);
+
+        let flags = SystemFlags::all()
+            .with(SystemId::Ambient, false)
+            .with(SystemId::Render, false);
+        visited.clear();
+        run_schedule(flags, |system| visited.push(system));
+        assert!(!visited.contains(&SystemId::Ambient));
+        assert!(!visited.contains(&SystemId::Render));
+        assert_eq!(visited.len(), SystemId::COUNT - 2);
+        assert_eq!(
+            visited,
+            SystemId::ORDER
+                .into_iter()
+                .filter(|s| !matches!(s, SystemId::Ambient | SystemId::Render))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn system_names_round_trip_and_unknown_names_are_rejected() {
+        for system in SystemId::ORDER {
+            assert_eq!(SystemId::from_name(system.name()), Some(system));
+            assert_eq!(
+                SystemId::from_name(&system.name().to_ascii_uppercase()),
+                Some(system),
+                "names are matched case-insensitively"
+            );
+        }
+        assert_eq!(SystemId::from_name("bogus"), None);
+        assert_eq!(SystemId::from_name(""), None);
+    }
+
+    /// Only the HUD feed and netplay keep running behind the pause menu; the
+    /// rest of the simulation freezes.
+    #[test]
+    fn only_hud_and_netplay_run_while_paused() {
+        for system in SystemId::ORDER {
+            assert_eq!(
+                runs_while_paused(system),
+                matches!(system, SystemId::Hud | SystemId::Netplay),
+                "{system:?}"
+            );
+        }
+    }
+
+    /// The audio director's music state follows the stage: combat for the
+    /// police response, chase for the getaway/finale and the end screens.
+    #[test]
+    fn music_director_follows_the_mission_stage() {
+        use crate::audio::MusicState;
+        for stage in [
+            Stage::ColdOpen,
+            Stage::FollowTrevor,
+            Stage::HostageControl,
+            Stage::PlantC4,
+            Stage::BlowVault,
+            Stage::CollectCash,
+        ] {
+            assert_eq!(music_state_for(stage), MusicState::Explore, "{stage:?}");
+        }
+        for stage in [Stage::PoliceArrival, Stage::StreetShootout] {
+            assert_eq!(music_state_for(stage), MusicState::Combat, "{stage:?}");
+        }
+        for stage in [Stage::Getaway, Stage::TrainCrossing] {
+            assert_eq!(music_state_for(stage), MusicState::Chase, "{stage:?}");
+        }
+        assert_eq!(music_state_for(Stage::Passed), MusicState::Pass);
+        assert_eq!(music_state_for(Stage::Failed), MusicState::Fail);
+    }
+
+    /// The app-level driver over the authenticated transport completes the real
+    /// handshake and replicates the host's world to the join.
+    #[test]
+    fn the_authenticated_netplay_driver_replicates_the_host_world() {
+        let (mut host, mut join) = NetplayDriver::pair_authenticated(30.0, 8).expect("pair");
+        let dt = FIXED_DT as f64;
+        let entity = NetplayEntity::new(1, Vec3::new(4.0, 1.0, -2.0), Vec3::ZERO, 0.0);
+
+        for _ in 0..4000 {
+            host.step(dt, Some(entity)).expect("host step");
+            join.step(dt, None).expect("join step");
+            if join.session().is_connected() && !join.remote_world().is_empty() {
+                break;
+            }
+        }
+
+        assert!(
+            join.session().is_connected(),
+            "the authenticated handshake never completed"
+        );
+        assert_eq!(join.remote_world(), std::slice::from_ref(&entity));
     }
 }
