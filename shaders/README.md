@@ -76,8 +76,10 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `SkyDomeFragment.glsl` | 3933 | `B5AE9254DA83D98C` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
-| `TaaFragment.glsl` | 6983 | `1CA7733A230DC13F` |
+| `TaaFragment.glsl` | 6988 | `37DAFD676902E2C0` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
+
+The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
 ## Eight traps this pipeline actually produced
 

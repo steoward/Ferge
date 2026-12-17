@@ -71,6 +71,17 @@ float3 sanitize3(float3 c, float3 fallback)
         : fallback;
 }
 
+// The world-position attachment is RGBA32F, so it only needs the non-finite
+// guard: clamping it to the HDR colour range would fold every negative world
+// coordinate to zero, and the next frame's rejection test would then discard
+// valid history for every pixel with a negative x/y/z.
+float3 sanitize_position3(float3 p)
+{
+    return finite3(p)
+        ? clamp(p, float3(-60000.0, -60000.0, -60000.0), float3(60000.0, 60000.0, 60000.0))
+        : float3(0.0, 0.0, 0.0);
+}
+
 PSOutput PSMain(PSInput input)
 {
     PSOutput output;
@@ -127,6 +138,6 @@ PSOutput PSMain(PSInput input)
 
     // gl_FragData[0] and [1], in attachment order.
     output.color = float4(sanitize3(resolved, current), current4.a);
-    output.next_position = float4(sanitize3(position4.xyz, float3(0.0, 0.0, 0.0)), position4.a);
+    output.next_position = float4(sanitize_position3(position4.xyz), position4.a);
     return output;
 }

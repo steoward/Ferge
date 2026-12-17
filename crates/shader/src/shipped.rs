@@ -58,7 +58,7 @@ pub const DOWNSAMPLE_FRAGMENT_GLSL_SHA256: &str =
     "fe84fc38942318b74b8f0ab8b61123c60e63d463995880e13be7f13a8d25d58e";
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
-    "1ca7733a230dc13f5d6e3973b15fdf999afb75b1ded2b2f5f7b3f7a74b97061e";
+    "37dafd676902e2c08a3c0e2b1165c36c23cd15ed8c48f511e3dbdde95fef58b9";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
