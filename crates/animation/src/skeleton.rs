@@ -6,6 +6,10 @@
 use ow_math::{Quat, Vec3, Transform};
 
 /// Bones are referenced by index; a parent of `u16::MAX` means "root".
+///
+/// The sentinel is also why a skeleton holds at most `u16::MAX` bones: index
+/// `u16::MAX` itself cannot be a bone without becoming indistinguishable from
+/// "no parent".
 pub const NO_PARENT: u16 = u16::MAX;
 
 /// Per-bone metadata.
@@ -41,9 +45,16 @@ impl Bone {
         self
     }
 
+    /// Sets the model-space bind transform and derives `inverse_bind` from it.
+    ///
+    /// The rotation is sanitised the same way [`Skeleton::recompute_bind_pose`]
+    /// does: a finite quaternion is normalised and a zero or non-finite one
+    /// becomes the identity, so `inverse_bind` is the inverse of a rigid
+    /// transform instead of a `|q|^2`-scaled one.
     pub fn with_bind_model(mut self, t: Transform) -> Self {
-        self.bind_model = t;
-        self.inverse_bind = t.inverse();
+        let rigid = Transform::new(t.position, sanitize_rotation(t.rotation), t.scale);
+        self.bind_model = rigid;
+        self.inverse_bind = rigid.inverse();
         self
     }
 
@@ -98,6 +109,9 @@ impl BoneFlags {
 
 /// A complete skeleton: an ordered list of bones where every parent precedes
 /// its children, so a single forward pass can compute model-space transforms.
+///
+/// A well-formed skeleton holds at most [`NO_PARENT`] bones: the parent field
+/// is a `u16` whose sentinel must not collide with a real bone index.
 #[derive(Debug, Clone)]
 pub struct Skeleton {
     pub bones: Vec<Bone>,
@@ -114,17 +128,33 @@ impl Skeleton {
     }
 
     /// Appends a child bone of `parent`.
+    ///
+    /// # Panics
+    /// If `parent` is not an existing bone, or if it is not representable in
+    /// the `u16` parent field (an index at or past [`NO_PARENT`]).
     pub fn add_child(&mut self, name: impl Into<String>, parent: usize) -> usize {
+        assert!(
+            parent < NO_PARENT as usize,
+            "parent index {parent} is not representable: NO_PARENT is the root sentinel"
+        );
         assert!(parent < self.bones.len(), "parent index out of range");
         self.add_bone(name, parent as u16)
     }
 
     fn add_bone(&mut self, name: impl Into<String>, parent: u16) -> usize {
+        assert!(
+            self.bones.len() < NO_PARENT as usize,
+            "a skeleton cannot hold more than NO_PARENT bones: the parent sentinel would alias a bone index"
+        );
         let index = self.bones.len();
         self.bones.push(Bone::new(name, parent));
         index
     }
 
+    /// The first bone with this name.
+    ///
+    /// Names are not required to be unique; a duplicate resolves to the
+    /// earliest bone, matching a linear search over the hierarchy order.
     pub fn bone_index(&self, name: &str) -> Option<usize> {
         self.bones.iter().position(|b| b.name == name)
     }
@@ -143,11 +173,25 @@ impl Skeleton {
 
     /// Recomputes every bone's `bind_model` and `inverse_bind` from the
     /// per-bone `bind_local` transforms, walking parents before children.
+    ///
+    /// A parent that does not precede its child (out of range, self-referential
+    /// or forward) is treated as a root, so the pass terminates on any
+    /// hierarchy and repeating it gives the same result; [`Skeleton::is_valid`]
+    /// is the check that reports such a hierarchy.
+    ///
+    /// Rotations are sanitised on the way: a finite quaternion is normalised
+    /// (a non-unit bind rotation would otherwise scale `inverse_bind` by
+    /// `|q|^2`) and a zero or non-finite one becomes the identity. Position and
+    /// scale are used as authored.
     pub fn recompute_bind_pose(&mut self) {
         for i in 0..self.bones.len() {
             let parent = self.bones[i].parent;
-            let local = self.bones[i].bind_local;
-            let model = if parent == NO_PARENT {
+            let local = Transform::new(
+                self.bones[i].bind_local.position,
+                sanitize_rotation(self.bones[i].bind_local.rotation),
+                self.bones[i].bind_local.scale,
+            );
+            let model = if parent == NO_PARENT || parent as usize >= i {
                 local
             } else {
                 self.bones[parent as usize].bind_model * local
@@ -157,8 +201,13 @@ impl Skeleton {
         }
     }
 
-    /// The rest-pose model-space transforms, which are the identity of the
-    /// skinning problem.
+    /// The bind-pose skinning matrices, `bind_model * inverse_bind` per bone.
+    ///
+    /// For a consistent bind pose this is the identity; a non-identity entry
+    /// is the residual between the skeleton's rest pose and the inverse binds
+    /// the skin carries. The product is composed as transforms, so it matches
+    /// [`compute_skinning_matrices`](crate::skinning::compute_skinning_matrices)
+    /// up to the `Transform::compose` approximation for non-uniform scale.
     pub fn bind_pose_matrices(&self) -> Vec<ow_math::Mat4> {
         self.bones
             .iter()
@@ -191,9 +240,13 @@ impl Skeleton {
     }
 
     /// Whether the hierarchy is a forest (no cycles, every parent precedes its
-    /// child). Malformed skeletons silently corrupt model-space transforms, so
+    /// child) and the parent sentinel is unambiguous (at most [`NO_PARENT`]
+    /// bones). Malformed skeletons silently corrupt model-space transforms, so
     /// this is worth validating after loading.
     pub fn is_valid(&self) -> bool {
+        if self.bones.len() > NO_PARENT as usize {
+            return false;
+        }
         for (i, bone) in self.bones.iter().enumerate() {
             if bone.parent == NO_PARENT {
                 continue;
@@ -206,7 +259,14 @@ impl Skeleton {
     }
 
     /// Direct child indices of bone `bone`.
+    ///
+    /// An index that is not a bone has no children; in particular
+    /// [`NO_PARENT`] is a marker, not an index, so the roots are not its
+    /// children.
     pub fn children(&self, bone: usize) -> Vec<usize> {
+        if bone >= self.bones.len() || bone == NO_PARENT as usize {
+            return Vec::new();
+        }
         self.bones
             .iter()
             .enumerate()
@@ -219,6 +279,22 @@ impl Skeleton {
 impl Default for Skeleton {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A rotation safe to store in a bind pose: a finite quaternion is normalised
+/// (rotation matrices assume unit length) and a zero or non-finite one falls
+/// back to the identity, so one bad bone cannot poison the pose.
+fn sanitize_rotation(rotation: Quat) -> Quat {
+    let normalized = rotation.normalize();
+    let finite = normalized.x.is_finite()
+        && normalized.y.is_finite()
+        && normalized.z.is_finite()
+        && normalized.w.is_finite();
+    if finite && normalized.length() > 0.0 {
+        normalized
+    } else {
+        Quat::IDENTITY
     }
 }
 
@@ -237,6 +313,10 @@ pub fn local_to_model(skeleton: &Skeleton, locals: &[Transform]) -> Vec<Transfor
 /// locals with no matching bone are ignored, and a skeleton longer than
 /// `locals` is truncated exactly like [`local_to_model`]. For a valid forest
 /// ([`Skeleton::is_valid`]) the result is a complete prefix.
+///
+/// Locals are used as supplied: composition normalises a child's rotation,
+/// while a root's local transform is copied verbatim, so callers should pass
+/// unit quaternions.
 ///
 /// # Panics
 /// Debug builds reject invalid skeletons. In release builds a parent that
@@ -270,6 +350,9 @@ pub fn local_to_model_into(
 /// past the end of any of the three inputs are dropped rather than panicking,
 /// the same truncation contract as [`local_to_model_into`]. A retargeted clip
 /// whose bone count differs from the rig's therefore degrades to a prefix.
+///
+/// Rotations are multiplied as supplied, with no normalisation: callers should
+/// pass unit quaternions.
 ///
 /// # Panics
 /// Debug builds reject invalid skeletons. In release builds a parent that does
@@ -404,5 +487,172 @@ mod tests {
         // Fewer rotations than positions: the result is the supplied prefix.
         let (out_pos, out_rot) = local_to_model_quat(&skeleton, &positions[..1], &[]);
         assert!(out_pos.is_empty() && out_rot.is_empty());
+    }
+
+    /// A skeleton with one bone more than the parent sentinel can represent:
+    /// bone `NO_PARENT` exists, so the sentinel is ambiguous.
+    fn skeleton_past_the_parent_sentinel() -> Skeleton {
+        let mut skeleton = Skeleton::new();
+        skeleton.bones.extend(
+            (0..=NO_PARENT as usize).map(|index| Bone::new(format!("bone_{index}"), NO_PARENT)),
+        );
+        skeleton
+    }
+
+    #[test]
+    fn is_valid_rejects_a_skeleton_past_the_parent_sentinel() {
+        let skeleton = skeleton_past_the_parent_sentinel();
+        assert_eq!(skeleton.len(), NO_PARENT as usize + 1);
+        assert!(
+            !skeleton.is_valid(),
+            "with a bone at index NO_PARENT, a root and its child are the same bits"
+        );
+    }
+
+    #[test]
+    fn the_root_sentinel_is_not_a_bone_index_for_children() {
+        let skeleton = skeleton_past_the_parent_sentinel();
+        assert!(
+            skeleton.children(NO_PARENT as usize).is_empty(),
+            "the roots must not be reported as children of the sentinel"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not representable")]
+    fn add_child_rejects_an_unrepresentable_parent() {
+        let mut skeleton = skeleton_past_the_parent_sentinel();
+        skeleton.add_child("aliased", NO_PARENT as usize);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot hold more than")]
+    fn constructors_stop_at_the_parent_sentinel() {
+        let mut skeleton = skeleton_past_the_parent_sentinel();
+        skeleton.add_root("one_too_many");
+    }
+
+    #[test]
+    fn recompute_bind_pose_treats_a_dangling_parent_as_a_root() {
+        let mut skeleton = Skeleton::new();
+        skeleton.bones.push(Bone::new("dangling", 9));
+        let local = Transform::new(
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::IDENTITY,
+            Vec3::new(2.0, 2.0, 2.0),
+        );
+        skeleton.bones[0].bind_local = local;
+        assert!(!skeleton.is_valid(), "the fixture must be malformed");
+
+        skeleton.recompute_bind_pose();
+
+        assert_eq!(skeleton.bones[0].bind_model, local);
+        assert_eq!(skeleton.bones[0].inverse_bind, local.inverse());
+    }
+
+    #[test]
+    fn recompute_bind_pose_is_idempotent_on_a_cyclic_hierarchy() {
+        let mut cycle = Skeleton::new();
+        cycle.bones.push(Bone::new("a", 1));
+        cycle.bones.push(Bone::new("b", 0));
+        cycle.bones[0].bind_local =
+            Transform::new(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE);
+        cycle.bones[1].bind_local =
+            Transform::new(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY, Vec3::ONE);
+        assert!(!cycle.is_valid(), "the fixture must be malformed");
+
+        cycle.recompute_bind_pose();
+        let first: Vec<Transform> = cycle.bones.iter().map(|bone| bone.bind_model).collect();
+        cycle.recompute_bind_pose();
+        let second: Vec<Transform> = cycle.bones.iter().map(|bone| bone.bind_model).collect();
+
+        assert_eq!(first, second, "a cycle must not inherit the previous pass");
+    }
+
+    #[test]
+    fn bind_pose_skinning_is_identity_for_a_non_unit_root_rotation() {
+        let mut skeleton = Skeleton::new();
+        let root = skeleton.add_root("root");
+        let child = skeleton.add_child("child", root);
+        skeleton.bones[root].bind_local = Transform::new(
+            Vec3::new(1.0, -2.0, 0.5),
+            Quat::from_axis_angle(Vec3::UP, 0.7) * 2.0,
+            Vec3::ONE,
+        );
+        skeleton.bones[child].bind_local = Transform::new(
+            Vec3::new(0.0, 1.0, 0.0),
+            Quat::from_axis_angle(Vec3::RIGHT, -0.3),
+            Vec3::ONE,
+        );
+
+        skeleton.recompute_bind_pose();
+
+        let root_rotation = skeleton.bones[root].bind_model.rotation;
+        assert!(
+            (root_rotation.length() - 1.0).abs() < 1e-5,
+            "a bind rotation must be unit length, got {}",
+            root_rotation.length()
+        );
+
+        let models: Vec<Transform> = skeleton.bones.iter().map(|bone| bone.bind_model).collect();
+        let inverses: Vec<Transform> = skeleton.bones.iter().map(|bone| bone.inverse_bind).collect();
+        let matrices = crate::skinning::compute_skinning_matrices(&models, &inverses);
+        for (bone, matrix) in matrices.iter().enumerate() {
+            for (element, expected) in matrix.m.iter().zip(ow_math::Mat4::identity().m.iter()) {
+                assert!(
+                    (element - expected).abs() < 1e-4,
+                    "bone {bone} is not rigid at bind pose: {element} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bind_pose_falls_back_to_identity_for_a_non_finite_rotation() {
+        let mut skeleton = Skeleton::new();
+        skeleton.add_root("root");
+        skeleton.bones[0].bind_local = Transform::new(
+            Vec3::new(1.0, 2.0, 3.0),
+            Quat::new(f32::NAN, 0.0, 0.0, 1.0),
+            Vec3::ONE,
+        );
+
+        skeleton.recompute_bind_pose();
+
+        let bone = &skeleton.bones[0];
+        let components = [
+            bone.bind_model.position.x,
+            bone.bind_model.position.y,
+            bone.bind_model.position.z,
+            bone.bind_model.rotation.x,
+            bone.bind_model.rotation.y,
+            bone.bind_model.rotation.z,
+            bone.bind_model.rotation.w,
+            bone.inverse_bind.position.x,
+            bone.inverse_bind.position.y,
+            bone.inverse_bind.position.z,
+            bone.inverse_bind.rotation.x,
+            bone.inverse_bind.rotation.y,
+            bone.inverse_bind.rotation.z,
+            bone.inverse_bind.rotation.w,
+        ];
+        assert!(
+            components.iter().all(|component| component.is_finite()),
+            "one bad rotation must not poison the bind pose"
+        );
+    }
+
+    #[test]
+    fn with_bind_model_stores_a_rigid_transform() {
+        let bone = Bone::new("b", NO_PARENT).with_bind_model(Transform::new(
+            Vec3::new(0.5, -1.0, 2.0),
+            Quat::from_axis_angle(Vec3::UP, -1.1) * 3.0,
+            Vec3::ONE,
+        ));
+        assert!((bone.bind_model.rotation.length() - 1.0).abs() < 1e-5);
+        let matrix = bone.bind_model.to_mat4() * bone.inverse_bind.to_mat4();
+        for (element, expected) in matrix.m.iter().zip(ow_math::Mat4::identity().m.iter()) {
+            assert!((element - expected).abs() < 1e-4, "{element} vs {expected}");
+        }
     }
 }
