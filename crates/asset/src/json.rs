@@ -49,6 +49,11 @@ impl std::error::Error for JsonError {}
 impl JsonValue {
     /// Reads a member from an object, returning `None` if this is not an object
     /// or the key is absent.
+    ///
+    /// glTF forbids duplicate keys, but a hostile document can still repeat
+    /// one; the first occurrence wins here and in
+    /// [`JsonValue::to_map`](JsonValue::to_map), so the two accessors never
+    /// disagree about which value a key names.
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         match self {
             JsonValue::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -158,9 +163,13 @@ impl JsonValue {
     }
 
     /// Object members as a map, for the rare case where order is irrelevant.
+    ///
+    /// A repeated key resolves to its first occurrence, matching
+    /// [`JsonValue::get`]: collecting in reverse order makes the first pair
+    /// the last insert, and a `HashMap` keeps the last insert.
     pub fn to_map(&self) -> HashMap<String, JsonValue> {
         match self {
-            JsonValue::Object(pairs) => pairs.iter().cloned().collect(),
+            JsonValue::Object(pairs) => pairs.iter().rev().cloned().collect(),
             _ => HashMap::new(),
         }
     }
@@ -543,5 +552,83 @@ mod tests {
             parse_json(r#""\uD800\uDE00""#).unwrap(),
             JsonValue::String('\u{10200}'.to_string())
         );
+    }
+
+    #[test]
+    fn the_nesting_limit_is_exact() {
+        let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+        assert!(parse_json(&nested(MAX_DEPTH)).is_ok());
+        let err = parse_json(&nested(MAX_DEPTH + 1)).unwrap_err();
+        assert!(err.message.contains("too deep"), "{}", err);
+
+        // An object consumes one level too: one object plus MAX_DEPTH - 1
+        // arrays is exactly at the limit.
+        let document = format!("{{\"a\":{}}}", nested(MAX_DEPTH - 1));
+        assert!(parse_json(&document).is_ok());
+        let document = format!("{{\"a\":{}}}", nested(MAX_DEPTH));
+        assert!(parse_json(&document).is_err());
+    }
+
+    #[test]
+    fn duplicate_object_keys_keep_the_first_value() {
+        // Invalid glTF, but a hostile document can do it; every accessor must
+        // agree on which occurrence wins.
+        let v = parse_json(r#"{"a":1,"a":2}"#).unwrap();
+        assert_eq!(v.get("a").and_then(JsonValue::as_f64), Some(1.0));
+        assert_eq!(v.to_map().get("a").and_then(JsonValue::as_f64), Some(1.0));
+    }
+
+    #[test]
+    fn a_huge_array_parses_element_by_element() {
+        // There is no count field to trust: every element costs at least one
+        // input byte, so the allocation follows the input.
+        let input = format!("[{}]", vec!["0"; 100_000].join(","));
+        let v = parse_json(&input).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 100_000);
+    }
+
+    #[test]
+    fn raw_multibyte_text_survives_the_byte_copy_path() {
+        let v = parse_json("{\"k\":\"é😀z\"}").unwrap();
+        assert_eq!(v.get_str("k"), Some("é😀z"));
+    }
+
+    /// Deterministic LCG, so the sweep is reproducible without a dependency.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    /// The parser may reject anything, but it must never panic or hang: the
+    /// module's promise is a `JsonError` for every input a `&str` can hold.
+    #[test]
+    fn arbitrary_input_never_panics() {
+        let alphabet: Vec<char> =
+            "{}[],:\"\\ubfnrt0123456789.eE+-truefalsnul \u{e9}\u{1F600}\u{0}"
+                .chars()
+                .collect();
+        let mut state = 0x2545F4914F6CDD1Du64;
+        for _ in 0..2_000 {
+            let len = (next_random(&mut state) % 64) as usize;
+            let text: String = (0..len)
+                .map(|_| alphabet[(next_random(&mut state) as usize) % alphabet.len()])
+                .collect();
+            let _ = parse_json(&text);
+        }
+
+        // Single-character mutations of a valid document reach deeper paths.
+        let valid: Vec<char> =
+            r#"{"asset":{"version":"2.0"},"nodes":[{"name":"a","mesh":0,"translation":[0,1,2]}],"extras":{"detail_scale":[4,2]}}"#
+                .chars()
+                .collect();
+        for _ in 0..1_000 {
+            let mut mutated = valid.clone();
+            let index = (next_random(&mut state) as usize) % mutated.len();
+            mutated[index] = alphabet[(next_random(&mut state) as usize) % alphabet.len()];
+            let text: String = mutated.into_iter().collect();
+            let _ = parse_json(&text);
+        }
     }
 }

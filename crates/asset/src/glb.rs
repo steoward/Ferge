@@ -395,4 +395,132 @@ mod tests {
         ));
         assert_eq!(bin_payload(&bytes, &[bin]), &[]);
     }
+
+    #[test]
+    fn a_truncated_bin_chunk_is_a_typed_truncation() {
+        let mut bytes = build(&[(CHUNK_TYPE_JSON, b"{}"), (CHUNK_TYPE_BIN, &[1, 2, 3, 4])]);
+        // The BIN chunk header starts after the 12-byte file header, the
+        // 8-byte JSON chunk header and its 4 padded payload bytes.
+        bytes[24..28].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(
+            read_glb_chunks(&bytes),
+            Err(GlbError::TruncatedChunk {
+                at: 32,
+                need: 100,
+                have: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn a_chunk_type_that_lies_is_reported_by_the_accessors() {
+        // The chunk says BIN but carries JSON text: the JSON accessor must
+        // report it missing rather than borrowing the wrong payload.
+        let bytes = build(&[(CHUNK_TYPE_BIN, b"{\"a\":1}")]);
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(
+            json_payload(&bytes, &chunks),
+            Err(GlbError::MissingChunk(CHUNK_TYPE_JSON))
+        );
+        assert_eq!(bin_payload(&bytes, &chunks), b"{\"a\":1}");
+    }
+
+    #[test]
+    fn the_first_bin_chunk_wins_and_extra_chunks_are_harmless() {
+        let bytes = build(&[
+            (CHUNK_TYPE_JSON, b"{}"),
+            (CHUNK_TYPE_BIN, &[1, 2, 3, 4]),
+            (CHUNK_TYPE_BIN, &[5, 6, 7, 8]),
+        ]);
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(bin_payload(&bytes, &chunks), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn unknown_chunk_types_are_rejected() {
+        let bytes = build(&[(CHUNK_TYPE_JSON, b"{}"), (0x1234_5678, &[0, 0, 0, 0])]);
+        assert_eq!(
+            read_glb_chunks(&bytes),
+            Err(GlbError::UnknownChunkType(0x1234_5678))
+        );
+    }
+
+    #[test]
+    fn an_empty_container_yields_no_chunks_and_no_payloads() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        let (header, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(header.length, 12);
+        assert!(chunks.is_empty());
+        assert_eq!(
+            json_payload(&bytes, &chunks),
+            Err(GlbError::MissingChunk(CHUNK_TYPE_JSON))
+        );
+        assert_eq!(bin_payload(&bytes, &chunks), &[]);
+    }
+
+    #[test]
+    fn an_unpadded_final_chunk_is_tolerated() {
+        // Real exporters write an unpadded `chunkLength` (QA-GTA-12); the
+        // reader rounds up and the payload still resolves.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&22u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
+        bytes.extend_from_slice(b"{}");
+        let (_, chunks) = read_glb_chunks(&bytes).unwrap();
+        assert_eq!(json_payload(&bytes, &chunks), Ok("{}"));
+    }
+
+    /// Deterministic LCG, so the sweep is reproducible without a dependency.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state
+    }
+
+    /// Mutated and random containers may be rejected, but never panic, and
+    /// every chunk the reader reports must lie inside the file it read.
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        let valid = build(&[
+            (CHUNK_TYPE_JSON, b"{\"asset\":{\"version\":\"2.0\"}}"),
+            (CHUNK_TYPE_BIN, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        ]);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2_000 {
+            let mut bytes = valid.clone();
+            for _ in 0..(next_random(&mut state) % 4) {
+                let index = (next_random(&mut state) as usize) % bytes.len();
+                bytes[index] ^= (next_random(&mut state) as u8) | 1;
+            }
+            let keep = (next_random(&mut state) as usize) % (bytes.len() + 1);
+            bytes.truncate(keep);
+            // Half the mutants get a self-consistent header length so the
+            // chunk loop is exercised instead of bailing out at the header.
+            if bytes.len() >= 12 && next_random(&mut state) & 1 == 0 {
+                let len = bytes.len() as u32;
+                bytes[8..12].copy_from_slice(&len.to_le_bytes());
+            }
+            if let Ok((_, chunks)) = read_glb_chunks(&bytes) {
+                for chunk in &chunks {
+                    assert!(chunk.offset + chunk.length <= bytes.len());
+                }
+                let _ = json_payload(&bytes, &chunks);
+                let _ = bin_payload(&bytes, &chunks);
+            }
+        }
+
+        for _ in 0..500 {
+            let len = (next_random(&mut state) % 128) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| next_random(&mut state) as u8).collect();
+            let _ = read_glb_chunks(&bytes);
+        }
+    }
 }

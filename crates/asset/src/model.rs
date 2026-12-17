@@ -306,15 +306,16 @@ impl GltfMaterialExtras {
             if let Some(uniform) = value.as_f32() {
                 return Some([uniform, uniform]);
             }
-            let axes = value.number_array();
-            // Exactly two axes: a longer array is ambiguous and a shorter one
-            // cannot express a per-axis factor (a single number is handled
-            // above as the uniform case).
+            // Exactly two numeric axes: a longer array is ambiguous, a shorter
+            // one cannot express a per-axis factor (a single number is handled
+            // above as the uniform case), and a non-number in an axis slot is a
+            // malformed value - not something to filter out and reinterpret.
+            let axes = value.as_array()?;
             if axes.len() != 2 {
                 return None;
             }
-            let x = axes[0];
-            let y = axes[1];
+            let x = axes[0].as_f64()?;
+            let y = axes[1].as_f64()?;
             let narrowed = [x as f32, y as f32];
             let finite = x.is_finite() && y.is_finite() && narrowed[0].is_finite() && narrowed[1].is_finite();
             finite.then_some(narrowed)
@@ -561,6 +562,10 @@ impl GltfDocument {
     /// [`crate::loader`] rejects non-triangle-list modes, so documents it
     /// produces only ever take the first branch; the others keep hand-built
     /// documents honest rather than silently over-reporting.
+    ///
+    /// An accessor's `count` is a `usize` straight from the document, so the
+    /// sum saturates at `usize::MAX` instead of overflowing on a hostile count
+    /// shared by many primitives.
     pub fn total_triangle_count(&self) -> usize {
         self.meshes
             .iter()
@@ -578,7 +583,7 @@ impl GltfDocument {
                     _ => 0,
                 }
             })
-            .sum()
+            .fold(0usize, usize::saturating_add)
     }
 }
 
@@ -705,5 +710,84 @@ mod tests {
         assert_eq!(quad_document(6, true).total_triangle_count(), 4);
         assert_eq!(quad_document(0, true).total_triangle_count(), 0);
         assert_eq!(quad_document(1, true).total_triangle_count(), 0);
+    }
+
+    /// Accessor counts live in `usize`, so summing per-primitive triangle
+    /// counts used to overflow: a debug panic / release wrap for a document
+    /// that merely declares a huge count on one shared accessor.
+    #[test]
+    fn triangle_count_saturates_instead_of_overflowing() {
+        let mut doc = quad_document(4, true);
+        doc.accessors[1] = accessor(usize::MAX, AccessorType::Scalar, ComponentType::UnsignedShort);
+        doc.meshes[0].primitives = (0..4).map(|_| doc.meshes[0].primitives[0].clone()).collect();
+        assert_eq!(doc.total_triangle_count(), usize::MAX);
+    }
+
+    /// The same overflow, reached the way a hostile file reaches it: through
+    /// the loader. `2^63` is below `usize::MAX as f64` so `as_usize` accepts
+    /// it, and SCALAR/u8 keeps `count * element size` inside `usize`.
+    #[test]
+    fn a_hostile_document_count_saturates_through_the_loader() {
+        let primitive = r#"{"attributes":{"POSITION":0}}"#;
+        let primitives = [primitive; 7].join(",");
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"accessors":[{{"componentType":5121,"count":9223372036854775808,"type":"SCALAR"}}],"meshes":[{{"primitives":[{primitives}]}}]}}"#
+        );
+        let model = crate::loader::load_gltf_from_bytes(&json, Vec::new())
+            .expect("the document is structurally valid");
+        assert_eq!(model.document.total_triangle_count(), usize::MAX);
+    }
+
+    fn extras(text: &str) -> GltfMaterialExtras {
+        GltfMaterialExtras::from_json(Some(&crate::json::parse_json(text).unwrap()))
+    }
+
+    /// `extras` is author data, so every wrong type must fall back to the
+    /// renderer default rather than being partially interpreted.
+    #[test]
+    fn material_extras_parse_only_finite_well_typed_values() {
+        assert_eq!(extras(r#"{"detail_scale":4}"#).detail_scale, Some([4.0, 4.0]));
+        assert_eq!(extras(r#"{"detail_scale":[4,2]}"#).detail_scale, Some([4.0, 2.0]));
+        assert_eq!(extras(r#"{"detail_scale":[4]}"#).detail_scale, None);
+        assert_eq!(extras(r#"{"detail_scale":[4,2,1]}"#).detail_scale, None);
+        assert_eq!(extras(r#"{"detail_scale":"4"}"#).detail_scale, None);
+        assert_eq!(extras(r#"{"detail_scale":true}"#).detail_scale, None);
+        // Finite as f64, but the f32 narrowing would be an infinity.
+        assert_eq!(extras(r#"{"detail_scale":1e300}"#).detail_scale, None);
+        assert_eq!(extras(r#"{"detail_scale":[1e300,1]}"#).detail_scale, None);
+
+        assert_eq!(extras(r#"{"wrinkle_strength":0.25}"#).wrinkle_strength, Some(0.25));
+        assert_eq!(extras(r#"{"wrinkle_strength":"0.25"}"#).wrinkle_strength, None);
+        assert_eq!(extras(r#"{"wrinkle_strength":1e300}"#).wrinkle_strength, None);
+        assert_eq!(extras(r#"{"wrinkle_strength":[0.25]}"#).wrinkle_strength, None);
+
+        assert_eq!(GltfMaterialExtras::from_json(None), GltfMaterialExtras::default());
+        // `extras` itself not an object: nothing to read.
+        let not_an_object = JsonValue::Array(vec![JsonValue::Number(1.0)]);
+        assert_eq!(GltfMaterialExtras::from_json(Some(&not_an_object)), GltfMaterialExtras::default());
+    }
+
+    /// A caller can hand-build a `JsonValue` with non-finite numbers even
+    /// though the parser never produces one; they must not enter a UV factor.
+    #[test]
+    fn material_extras_reject_non_finite_numbers_from_any_source() {
+        let nan_scale = JsonValue::Object(vec![(
+            "detail_scale".to_string(),
+            JsonValue::Array(vec![JsonValue::Number(f64::NAN), JsonValue::Number(1.0)]),
+        )]);
+        assert_eq!(GltfMaterialExtras::from_json(Some(&nan_scale)).detail_scale, None);
+
+        let inf_wrinkle = JsonValue::Object(vec![(
+            "wrinkle_strength".to_string(),
+            JsonValue::Number(f64::INFINITY),
+        )]);
+        assert_eq!(GltfMaterialExtras::from_json(Some(&inf_wrinkle)).wrinkle_strength, None);
+    }
+
+    /// An array with exactly two numbers but a non-number between them is
+    /// still a malformed value: the documented shape is `[x, y]`.
+    #[test]
+    fn material_extras_do_not_filter_junk_out_of_the_axis_array() {
+        assert_eq!(extras(r#"{"detail_scale":[4,"junk",2]}"#).detail_scale, None);
     }
 }
