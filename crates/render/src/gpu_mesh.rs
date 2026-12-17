@@ -17,6 +17,14 @@
 //!   kept on the mesh ([`GpuMesh::last_error`]) instead of being discarded;
 //! - the VAO and array-buffer bindings that were current before a call are restored;
 //! - releasing is idempotent, so a mesh can never be deleted twice.
+//!
+//! # Vertex layout
+//!
+//! The default layout is [`ENGINE_VERTEX_ATTRIBUTES`], the attributes the
+//! engine shaders bind (position, normal, colour, uv0, tangent, bitangent at
+//! locations 0..=5). [`VERTEX_FIELD_ATTRIBUTES`] is the complete
+//! `Vertex`-field-order alternative, kept for tooling that consumes the raw
+//! struct; it is not what engine draws use.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -47,12 +55,21 @@ const CREATE_OPERATION: &str = "GpuMesh::create";
 const UPDATE_VERTICES_OPERATION: &str = "GpuMesh::update_vertices";
 const UPDATE_INDICES_OPERATION: &str = "GpuMesh::update_indices";
 
-/// Vertex attribute layout uploaded for every mesh.
+/// Complete `Vertex`-field-order attribute layout: every field at its struct
+/// offset, in declaration order.
 ///
 /// `(location, components, byte offset)`. Offsets are derived from the
-/// `Vertex` struct itself so the uploaded layout cannot drift from the CPU
+/// `Vertex` struct itself so the layout cannot drift from the CPU
 /// representation.
-const VERTEX_ATTRIBUTES: [(u32, i32, usize); 9] = [
+///
+/// This is **not** the layout engine shaders bind - [`ENGINE_VERTEX_ATTRIBUTES`]
+/// is the default for that reason. It exists for tooling that consumes the raw
+/// [`Vertex`] struct (a debug/editor viewer, a generic vertex-inspection pass)
+/// with a shader that declares exactly these attributes in this order. Note
+/// that [`GpuMesh`] binds every attribute as `GL_FLOAT`, so the `[u32; 4]`
+/// `bone_indices` field is only meaningful to a shader that reinterprets it;
+/// skinned engine draws go through the deferred path's integer binding.
+pub const VERTEX_FIELD_ATTRIBUTES: [(u32, i32, usize); 9] = [
     (0, 3, offset_of!(Vertex, position)),
     (1, 3, offset_of!(Vertex, normal)),
     (2, 3, offset_of!(Vertex, tangent)),
@@ -64,14 +81,15 @@ const VERTEX_ATTRIBUTES: [(u32, i32, usize); 9] = [
     (8, 4, offset_of!(Vertex, bone_indices)),
 ];
 
-/// Attribute layout the engine's shaders actually bind: position, normal,
-/// colour, uv0, tangent, bitangent.
+/// Attribute layout the engine's shaders bind, and the default of
+/// [`GpuMesh::new_static`], [`GpuMesh::new_dynamic`], [`MeshBatch`] and
+/// [`InstancedMeshBatch`]: position, normal, colour, uv0, tangent, bitangent
+/// at locations 0..=5.
 ///
-/// This mirrors the layout uploaded by the deferred G-buffer and by the
-/// Prologue's forward PBR program. `GpuMesh`'s own default layout instead
-/// follows the field order of [`Vertex`] (tangent before colour, uv0 after
-/// colour), which no engine shader consumes; a batch that is really drawn must
-/// use this one.
+/// This is the float-typed prefix of the layout the deferred G-buffer binds in
+/// `gpu_deferred::bind_vertex_layout` (which additionally binds bone weights
+/// at 7 and bone indices at 8 as an integer attribute) and matches the
+/// Prologue's forward PBR program. `uv1` at location 6 is bound by neither.
 pub const ENGINE_VERTEX_ATTRIBUTES: [(u32, i32, usize); 6] = [
     (0, 3, offset_of!(Vertex, position)),
     (1, 3, offset_of!(Vertex, normal)),
@@ -83,11 +101,11 @@ pub const ENGINE_VERTEX_ATTRIBUTES: [(u32, i32, usize); 6] = [
 
 /// First attribute location of the per-instance matrix columns.
 ///
-/// [`VERTEX_ATTRIBUTES`] ends at location 8 and [`ENGINE_VERTEX_ATTRIBUTES`]
-/// at 5, so 9..=12 never collide with the per-vertex layout. Each instance
-/// matrix is uploaded as four `vec4` columns with a divisor of one, so a
-/// shader consuming them declares four `mat4`-style attribute columns at
-/// these locations.
+/// [`VERTEX_FIELD_ATTRIBUTES`] ends at location 8 and
+/// [`ENGINE_VERTEX_ATTRIBUTES`] at 5, so 9..=12 never collide with the
+/// per-vertex layout. Each instance matrix is uploaded as four `vec4` columns
+/// with a divisor of one, so a shader consuming them declares four
+/// `mat4`-style attribute columns at these locations.
 pub const INSTANCE_ATTRIBUTE_BASE: u32 = 9;
 
 /// The OpenGL entry points [`GpuMesh`] needs.
@@ -382,6 +400,8 @@ pub struct GpuMesh {
 impl GpuMesh {
     /// Creates a static GPU mesh loaded directly into dedicated VRAM (`GL_STATIC_DRAW`).
     ///
+    /// Attributes are bound with the engine layout
+    /// ([`ENGINE_VERTEX_ATTRIBUTES`]), the one the engine shaders consume.
     /// Non-finite vertex components are sanitised and indices that do not form a
     /// complete triangle inside the vertex range are dropped before upload.
     pub fn new_static(vertices: &[Vertex], indices: &[u32]) -> Self {
@@ -390,6 +410,8 @@ impl GpuMesh {
 
     /// Creates a dynamic GPU mesh that can be updated per-frame (`GL_DYNAMIC_DRAW`).
     ///
+    /// Attributes are bound with the engine layout
+    /// ([`ENGINE_VERTEX_ATTRIBUTES`]), the one the engine shaders consume.
     /// Non-finite vertex components are sanitised and indices that do not form a
     /// complete triangle inside the vertex range are dropped before upload.
     pub fn new_dynamic(vertices: &[Vertex], indices: &[u32]) -> Self {
@@ -417,7 +439,7 @@ impl GpuMesh {
         indices: &[u32],
         dynamic: bool,
     ) -> Self {
-        Self::create_with_layout(api, vertices, indices, dynamic, &VERTEX_ATTRIBUTES)
+        Self::create_with_layout(api, vertices, indices, dynamic, &ENGINE_VERTEX_ATTRIBUTES)
     }
 
     fn create_with_layout(
@@ -1543,17 +1565,10 @@ mod tests {
         let stride = size_of::<Vertex>() as i32;
         assert_eq!(
             fake.attribute_calls(),
-            vec![
-                (0, 3, stride, offset_of!(Vertex, position)),
-                (1, 3, stride, offset_of!(Vertex, normal)),
-                (2, 3, stride, offset_of!(Vertex, tangent)),
-                (3, 3, stride, offset_of!(Vertex, bitangent)),
-                (4, 4, stride, offset_of!(Vertex, color)),
-                (5, 2, stride, offset_of!(Vertex, uv0)),
-                (6, 2, stride, offset_of!(Vertex, uv1)),
-                (7, 4, stride, offset_of!(Vertex, bone_weights)),
-                (8, 4, stride, offset_of!(Vertex, bone_indices)),
-            ]
+            ENGINE_VERTEX_ATTRIBUTES
+                .iter()
+                .map(|&(index, size, offset)| (index, size, stride, offset))
+                .collect::<Vec<_>>()
         );
 
         let (vao, vbo, ebo) = (mesh.vao, mesh.vbo, mesh.ebo);
@@ -1571,6 +1586,94 @@ mod tests {
         let before = fake.deletes().len();
         mesh.release(&fake);
         assert_eq!(fake.deletes().len(), before);
+    }
+
+    /// The default layout must be exactly the float-typed attributes the
+    /// engine's deferred path binds, in the same order: a same-count swap
+    /// (colour vs tangent) has to fail here, so the arrays are compared, not
+    /// their lengths.
+    #[test]
+    fn default_layout_matches_bind_vertex_layout_exactly() {
+        // Mirrors `gpu_deferred::bind_vertex_layout` (private and GL-only):
+        // (location, components, byte offset) in binding order. It
+        // additionally binds bone weights at 7 and bone indices at 8 as an
+        // integer attribute; uv1 at 6 is bound by neither, and a `GpuMesh`
+        // binds every attribute it owns as `GL_FLOAT`.
+        const ENGINE_SHADER_LAYOUT: [(u32, i32, usize); 6] = [
+            (0, 3, 0),  // position
+            (1, 3, 12), // normal
+            (2, 4, 48), // color
+            (3, 2, 64), // uv0
+            (4, 3, 24), // tangent
+            (5, 3, 36), // bitangent
+        ];
+        let stride = size_of::<Vertex>() as i32;
+        let expected: Vec<_> = ENGINE_SHADER_LAYOUT
+            .iter()
+            .map(|&(index, size, offset)| (index, size, stride, offset))
+            .collect();
+
+        // Every production constructor: the plain mesh and both batches.
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
+        assert_eq!(fake.attribute_calls(), expected, "GpuMesh default layout");
+        mesh.release(&fake);
+
+        let fake = FakeGl::new();
+        let mut batch = MeshBatch::new();
+        assert!(batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2]));
+        assert_eq!(fake.attribute_calls(), expected, "MeshBatch layout");
+        if let Some(mut mesh) = batch.mesh.take() {
+            mesh.release(&fake);
+        }
+
+        let fake = FakeGl::new();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        let base: Vec<_> = fake
+            .attribute_calls()
+            .into_iter()
+            .filter(|(index, ..)| *index < INSTANCE_ATTRIBUTE_BASE)
+            .collect();
+        assert_eq!(base, expected, "InstancedMeshBatch base layout");
+        batch.release_with(&fake);
+    }
+
+    /// The named `Vertex`-field-order alternative stays usable and keeps
+    /// covering every field, so it cannot silently drift from the struct.
+    #[test]
+    fn vertex_field_layout_covers_every_field_in_struct_order() {
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with_layout(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            false,
+            &VERTEX_FIELD_ATTRIBUTES,
+        );
+
+        let stride = size_of::<Vertex>() as i32;
+        assert_eq!(
+            fake.attribute_calls(),
+            vec![
+                (0, 3, stride, offset_of!(Vertex, position)),
+                (1, 3, stride, offset_of!(Vertex, normal)),
+                (2, 3, stride, offset_of!(Vertex, tangent)),
+                (3, 3, stride, offset_of!(Vertex, bitangent)),
+                (4, 4, stride, offset_of!(Vertex, color)),
+                (5, 2, stride, offset_of!(Vertex, uv0)),
+                (6, 2, stride, offset_of!(Vertex, uv1)),
+                (7, 4, stride, offset_of!(Vertex, bone_weights)),
+                (8, 4, stride, offset_of!(Vertex, bone_indices)),
+            ]
+        );
+
+        mesh.release(&fake);
     }
 
     #[test]
@@ -2101,8 +2204,7 @@ mod tests {
             "the first frame creates both buffers"
         );
 
-        // The engine's shader layout reaches the VAO, not `GpuMesh`'s
-        // field-order one.
+        // The engine's shader layout - the default - reaches the VAO.
         assert_eq!(
             fake.attribute_calls(),
             ENGINE_VERTEX_ATTRIBUTES
