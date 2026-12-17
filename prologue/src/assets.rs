@@ -12,8 +12,11 @@ use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
 use ow_asset::ped_assembler::PedTextureMap;
 use ow_asset::rage::{RageDrawableDictionary, RageImage, RageTextureDictionary};
-use ow_asset::{load_glb, TextureRgba};
-use ow_animation::BoneMapping;
+use ow_asset::{load_glb, TargetPath, TextureRgba};
+use ow_animation::{
+    AnimationClip, BoneMapping, Interpolation as AnimInterpolation, Keyframe as AnimKeyframe,
+    MorphTrack, Pose, VisemeMap, VisemeTrack, WrapMode,
+};
 use ow_gameplay::handling::HandlingConfig;
 use ow_gameplay::handling_data::HandlingData;
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -288,6 +291,545 @@ impl AssetRoots {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ped animation bank
+// ---------------------------------------------------------------------------
+
+/// Every animation state the Prologue resolves clips for.
+///
+/// The first five are the states the layered ped machine
+/// ([`crate::skinned::PedAnimator`]) owns; the rest are bank states around it:
+/// reload, hit reaction, death, cover and vehicle transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PedClipState {
+    Idle,
+    Walk,
+    Run,
+    Sprint,
+    Aim,
+    Fire,
+    Reload,
+    Hit,
+    Death,
+    Cover,
+    VehicleEnter,
+    VehicleExit,
+}
+
+impl PedClipState {
+    /// Every state, in declaration order.
+    pub const ALL: [Self; 12] = [
+        Self::Idle,
+        Self::Walk,
+        Self::Run,
+        Self::Sprint,
+        Self::Aim,
+        Self::Fire,
+        Self::Reload,
+        Self::Hit,
+        Self::Death,
+        Self::Cover,
+        Self::VehicleEnter,
+        Self::VehicleExit,
+    ];
+
+    /// States the layered ped machine drives.
+    pub const MACHINE: [Self; 5] = [Self::Idle, Self::Walk, Self::Run, Self::Aim, Self::Fire];
+
+    /// Stable name, matching `PedAnimator`'s state names for machine states.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Walk => "walk",
+            Self::Run => "run",
+            Self::Sprint => "sprint",
+            Self::Aim => "aim",
+            Self::Fire => "fire",
+            Self::Reload => "reload",
+            Self::Hit => "hit",
+            Self::Death => "death",
+            Self::Cover => "cover",
+            Self::VehicleEnter => "vehicle_enter",
+            Self::VehicleExit => "vehicle_exit",
+        }
+    }
+
+    /// True when the layered ped machine owns this state.
+    pub fn is_machine_state(self) -> bool {
+        Self::MACHINE.contains(&self)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The ped roles the Prologue resolves animation for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PedRole {
+    /// The shipped player ped (the layered machine's owner).
+    Player,
+    /// Police foot units.
+    Cop,
+}
+
+impl PedRole {
+    pub const ALL: [Self; 2] = [Self::Player, Self::Cop];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Player => "player",
+            Self::Cop => "cop",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// How a bank slot's clip came to exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipOrigin {
+    /// Loaded from its own animation GLB.
+    Authored,
+    /// Procedurally derived from another clip in the pool.
+    Synthesised {
+        /// Clip the synthesis sampled.
+        source: String,
+        /// What the synthesis did.
+        method: &'static str,
+    },
+}
+
+impl ClipOrigin {
+    /// True when the clip was loaded from its own file.
+    pub fn is_authored(&self) -> bool {
+        matches!(self, Self::Authored)
+    }
+}
+
+/// One resolved `(role, state)` slot of the animation bank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipSlot {
+    /// Clip name, as looked up in the bank.
+    pub clip: String,
+    /// Where that clip came from.
+    pub origin: ClipOrigin,
+    /// Preferred names the pool lacked before `clip` resolved, in chain order.
+    /// Empty when the state's first preference resolved.
+    pub skipped: Vec<&'static str>,
+}
+
+impl ClipSlot {
+    /// True when the state's first preference resolved, i.e. this slot is not
+    /// a fallback.
+    pub fn is_preferred(&self) -> bool {
+        self.skipped.is_empty()
+    }
+}
+
+/// Role-resolved animation bank over the clips the Prologue loaded.
+///
+/// Resolution walks a documented preference chain per `(role, state)` and
+/// records every name it skipped, so a fallback is visible instead of silent
+/// ([`ClipSlot::skipped`]). The chains are:
+///
+/// | state | player | cop |
+/// |-------|--------|-----|
+/// | idle | `michael_idle` -> walk -> aim | `trooper_stance` -> idle -> walk |
+/// | walk | `michael_walk` -> run -> idle | same |
+/// | run, sprint | `michael_sprint` -> walk | same |
+/// | aim | `trooper_stance` -> fire -> walk | same |
+/// | fire | `trevor_combat` -> aim -> walk | same |
+/// | reload | fire -> aim -> walk | aim -> fire -> walk |
+/// | hit, death | `guard_react` -> aim -> walk | same |
+/// | cover | aim -> fire -> walk | same |
+/// | vehicle enter/exit | walk -> run -> idle | same |
+///
+/// The machine states use the same canonical names for both roles because
+/// there is one shared humanoid bank; a role only reorders the sources a state
+/// prefers (a cop stands and reloads from its stance, the player from idle and
+/// the fire pose). The layered machine itself always resolves the canonical
+/// `PED_CLIP_*` names, which [`complete_ped_bank`] guarantees exist. A `death`
+/// slot is a reaction clip: the consumer plays it once, the bank only names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PedClipBank {
+    role: PedRole,
+    slots: [Option<ClipSlot>; PedClipState::ALL.len()],
+}
+
+impl PedClipBank {
+    /// An unresolved bank for `role`.
+    pub fn empty(role: PedRole) -> Self {
+        Self {
+            role,
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub fn role(&self) -> PedRole {
+        self.role
+    }
+
+    /// Resolves every state against `available` clip names.
+    ///
+    /// `origins` labels clips that were synthesised instead of loaded; a clip
+    /// absent from the map is [`ClipOrigin::Authored`]. A non-empty pool never
+    /// leaves a state empty: the last resort is the first available clip,
+    /// exactly like the machine's own `clips[0]` fallback, with the whole
+    /// chain recorded as skipped.
+    pub fn resolve<'a>(
+        role: PedRole,
+        available: impl IntoIterator<Item = &'a str>,
+        origins: &HashMap<String, ClipOrigin>,
+    ) -> Self {
+        let names: Vec<&str> = available.into_iter().collect();
+        let mut slots: [Option<ClipSlot>; PedClipState::ALL.len()] =
+            std::array::from_fn(|_| None);
+        for state in PedClipState::ALL {
+            let mut skipped = Vec::new();
+            let mut chosen = None;
+            for preferred in clip_chain(role, state).iter().copied() {
+                match names.iter().copied().find(|name| *name == preferred) {
+                    Some(name) => {
+                        chosen = Some(name);
+                        break;
+                    }
+                    None => skipped.push(preferred),
+                }
+            }
+            let chosen = chosen.or_else(|| names.first().copied());
+            slots[state.index()] = chosen.map(|clip| ClipSlot {
+                clip: clip.to_string(),
+                origin: origins.get(clip).cloned().unwrap_or(ClipOrigin::Authored),
+                skipped,
+            });
+        }
+        Self { role, slots }
+    }
+
+    /// The slot of `state`, or `None` when the pool was empty.
+    pub fn slot(&self, state: PedClipState) -> Option<&ClipSlot> {
+        self.slots[state.index()].as_ref()
+    }
+
+    /// True when every state resolved to some clip.
+    pub fn is_complete(&self) -> bool {
+        self.slots.iter().all(Option::is_some)
+    }
+
+    /// States that resolved to nothing (empty pool only).
+    pub fn missing(&self) -> Vec<PedClipState> {
+        PedClipState::ALL
+            .into_iter()
+            .filter(|state| self.slots[state.index()].is_none())
+            .collect()
+    }
+
+    /// States that resolved through a fallback instead of their first
+    /// preference.
+    pub fn fallback_states(&self) -> Vec<PedClipState> {
+        PedClipState::ALL
+            .into_iter()
+            .filter(|state| {
+                self.slots[state.index()]
+                    .as_ref()
+                    .is_some_and(|slot| !slot.is_preferred())
+            })
+            .collect()
+    }
+}
+
+/// Preference chain for one `(role, state)`; the first entry is the
+/// non-fallback target.
+fn clip_chain(role: PedRole, state: PedClipState) -> &'static [&'static str] {
+    use PedClipState::*;
+    const IDLE: &str = skinned::PED_CLIP_IDLE;
+    const WALK: &str = skinned::PED_CLIP_WALK;
+    const RUN: &str = skinned::PED_CLIP_RUN;
+    const AIM: &str = skinned::PED_CLIP_AIM;
+    const FIRE: &str = skinned::PED_CLIP_FIRE;
+    match (role, state) {
+        (PedRole::Cop, Idle) => &[AIM, IDLE, WALK],
+        (_, Idle) => &[IDLE, WALK, AIM],
+        (_, Walk) => &[WALK, RUN, IDLE],
+        (_, Run | Sprint) => &[RUN, WALK],
+        (_, Aim) => &[AIM, FIRE, WALK],
+        (_, Fire) => &[FIRE, AIM, WALK],
+        (PedRole::Cop, Reload) => &[AIM, FIRE, WALK],
+        (PedRole::Player, Reload) => &[FIRE, AIM, WALK],
+        (_, Hit | Death) => &["guard_react", AIM, WALK],
+        (_, Cover) => &[AIM, FIRE, WALK],
+        (_, VehicleEnter | VehicleExit) => &[WALK, RUN, IDLE],
+    }
+}
+
+/// Samples averaged into a synthesised stance.
+const STANCE_SAMPLES: usize = 16;
+
+/// Constant stance clip holding `source`'s loop average.
+///
+/// Samples [`STANCE_SAMPLES`] evenly spaced phases and blends them with
+/// [`Pose::blend`] (slerp keeps rotations in one hemisphere), then bakes the
+/// result with [`crate::skinned::pose_as_clip`] so sampling any time returns
+/// the stance. Morph weights are averaged too and carried as constant tracks.
+fn loop_average_clip(source: &AnimationClip, name: &str, bone_count: usize) -> AnimationClip {
+    let average = loop_average_pose(source, bone_count);
+    let mut clip = crate::skinned::pose_as_clip(name, &average);
+    for (target, weight) in average.morphs.iter() {
+        clip.add_morph_channel(MorphTrack::constant(target, weight));
+    }
+    clip.wrap_mode = WrapMode::Loop;
+    clip
+}
+
+/// Incremental average of `source` over one loop.
+fn loop_average_pose(source: &AnimationClip, bone_count: usize) -> Pose {
+    let mut pose = Pose::identity(bone_count);
+    if bone_count == 0 {
+        return pose;
+    }
+    let duration = if source.duration.is_finite() && source.duration > 0.0 {
+        source.duration
+    } else {
+        0.0
+    };
+    for index in 0..STANCE_SAMPLES {
+        let time = duration * index as f32 / STANCE_SAMPLES as f32;
+        let sample = Pose::from_clip(&source.sample(time, bone_count));
+        pose = if index == 0 {
+            sample
+        } else {
+            pose.blend(&sample, 1.0 / (index as f32 + 1.0))
+        };
+    }
+    pose
+}
+
+/// `source` renamed and re-timed, keeping its bone and morph channels.
+fn derived_clip(source: &AnimationClip, name: &str, speed: f32, wrap: WrapMode) -> AnimationClip {
+    let mut clip = source.clone();
+    clip.name = name.to_string();
+    clip.speed = if source.speed.is_finite() { source.speed } else { 1.0 }
+        * if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    clip.wrap_mode = wrap;
+    clip
+}
+
+/// Ensures the layered ped machine's five named clips exist in `clips`,
+/// synthesising the missing ones from the closest state already present.
+///
+/// Idle is filled first with [`loop_average_clip`] (a held stance, not a
+/// marching walk cycle), then walk/run/aim/fire are re-timed or reused from
+/// their nearest state. Returns the `(name, origin)` pairs installed so callers
+/// can keep authored and synthesised clips apart. An empty pool installs
+/// nothing: there is nothing to derive from.
+pub fn complete_ped_bank(
+    clips: &mut HashMap<String, AnimationClip>,
+    bone_count: usize,
+) -> Vec<(String, ClipOrigin)> {
+    let mut installed = Vec::new();
+
+    if !clips.contains_key(skinned::PED_CLIP_IDLE) {
+        if let Some(source) = [
+            skinned::PED_CLIP_WALK,
+            skinned::PED_CLIP_RUN,
+            skinned::PED_CLIP_AIM,
+            skinned::PED_CLIP_FIRE,
+        ]
+        .into_iter()
+        .find(|name| clips.contains_key(*name))
+        .map(str::to_string)
+        {
+            let idle = loop_average_clip(&clips[&source], skinned::PED_CLIP_IDLE, bone_count);
+            clips.insert(skinned::PED_CLIP_IDLE.to_string(), idle);
+            installed.push((
+                skinned::PED_CLIP_IDLE.to_string(),
+                ClipOrigin::Synthesised {
+                    source,
+                    method: "held the loop-average stance",
+                },
+            ));
+        }
+    }
+
+    let steps: [(&str, &[&str], f32, &str); 4] = [
+        (
+            skinned::PED_CLIP_WALK,
+            &[skinned::PED_CLIP_IDLE, skinned::PED_CLIP_RUN],
+            0.75,
+            "re-timed the locomotion cycle",
+        ),
+        (
+            skinned::PED_CLIP_RUN,
+            &[skinned::PED_CLIP_WALK, skinned::PED_CLIP_IDLE],
+            1.6,
+            "sped up the locomotion cycle",
+        ),
+        (
+            skinned::PED_CLIP_AIM,
+            &[skinned::PED_CLIP_FIRE, skinned::PED_CLIP_WALK],
+            1.0,
+            "reused the upper-body stance",
+        ),
+        (
+            skinned::PED_CLIP_FIRE,
+            &[skinned::PED_CLIP_AIM, skinned::PED_CLIP_WALK],
+            1.0,
+            "reused the upper-body stance",
+        ),
+    ];
+    for (name, sources, speed, method) in steps {
+        if clips.contains_key(name) {
+            continue;
+        }
+        let Some(source) = sources
+            .iter()
+            .find(|candidate| clips.contains_key(**candidate))
+            .map(|candidate| candidate.to_string())
+        else {
+            continue;
+        };
+        let wrap = clips[&source].wrap_mode;
+        let derived = derived_clip(&clips[&source], name, speed, wrap);
+        clips.insert(name.to_string(), derived);
+        installed.push((
+            name.to_string(),
+            ClipOrigin::Synthesised { source, method },
+        ));
+    }
+    installed
+}
+
+/// Morph and viseme tracks recovered from one GLB animation.
+struct GlbMorphs {
+    morphs: Vec<MorphTrack>,
+    visemes: Option<VisemeTrack>,
+}
+
+/// Conventional viseme keys the animation crate documents.
+const PHONEME_KEYS: [&str; 5] = ["AA", "E", "IH", "OH", "U"];
+
+/// The conventional phoneme key a morph track name carries, if any.
+///
+/// The glTF parser drops the mesh's morph-target names, so the track name is
+/// derived from the animated node; a phoneme is recognised as a whole token
+/// (`FACE_AA_morph0` -> `AA`), never as a substring.
+fn phoneme_key(target: &str) -> Option<&'static str> {
+    target
+        .split(['_', '.', ':', '/'])
+        .find_map(|token| {
+            let token = token.to_ascii_uppercase();
+            PHONEME_KEYS.into_iter().find(|key| *key == token.as_str())
+        })
+}
+
+/// Extracts morph-target weight channels from a GLB animation.
+///
+/// Only `weights` channels are read; bone channels belong to
+/// [`SkinnedModel::add_clip_from_glb`]. A track is named
+/// `<node>_morph<index>` because the document's morph-target names are not
+/// retained by the parser. Cubic keys are read at their value offset
+/// (in-tangent, value, out-tangent). Non-finite times or weights are dropped,
+/// a channel whose output is not a whole multiple of its key count is
+/// ignored, and a document that does not parse yields `None`: hostile GLB
+/// input stays total. Phoneme-named tracks are also grouped into a viseme
+/// track with an identity phoneme map (a caller with a facial-target table
+/// re-maps it).
+fn morph_tracks_from_glb(bytes: &[u8]) -> Option<GlbMorphs> {
+    let loaded = load_glb(bytes).ok()?;
+    let animation = loaded.document.animations.first()?;
+    let mut morphs = Vec::new();
+    let mut phoneme_tracks = Vec::new();
+
+    for channel in &animation.channels {
+        if channel.target_path != TargetPath::Weights {
+            continue;
+        }
+        let Some(node) = channel.target_node else {
+            continue;
+        };
+        let Some(sampler) = animation.samplers.get(channel.sampler) else {
+            continue;
+        };
+        let Some(times) = loaded.accessor_f32(sampler.input) else {
+            continue;
+        };
+        let Some(values) = loaded.accessor_f32(sampler.output) else {
+            continue;
+        };
+        let cubic = matches!(
+            sampler.interpolation,
+            ow_asset::model::Interpolation::CubicSpline
+        );
+        // Cubic keys carry (in-tangent, value, out-tangent) per target.
+        let per_key = if cubic { 3 } else { 1 };
+        let Some(denominator) = times.len().checked_mul(per_key) else {
+            continue;
+        };
+        if denominator == 0 || !values.len().is_multiple_of(denominator) {
+            continue;
+        }
+        let stride = values.len() / denominator;
+        if stride == 0 {
+            continue;
+        }
+        let interpolation = match sampler.interpolation {
+            ow_asset::model::Interpolation::Step => AnimInterpolation::Step,
+            ow_asset::model::Interpolation::CubicSpline => AnimInterpolation::Cubic,
+            _ => AnimInterpolation::Linear,
+        };
+        let node_name = loaded
+            .document
+            .nodes
+            .get(node)
+            .and_then(|node| node.name.clone())
+            .unwrap_or_else(|| format!("node{node}"));
+
+        for target in 0..stride {
+            let mut keys = Vec::with_capacity(times.len());
+            for (key, time) in times.iter().enumerate() {
+                let slot = if cubic {
+                    (key * 3 + 1) * stride + target
+                } else {
+                    key * stride + target
+                };
+                let Some(value) = values.get(slot) else {
+                    continue;
+                };
+                if !time.is_finite() || !value.is_finite() {
+                    continue;
+                }
+                keys.push(AnimKeyframe::new(*time, *value));
+            }
+            if keys.is_empty() {
+                continue;
+            }
+            let track = MorphTrack::new(format!("{node_name}_morph{target}"), interpolation)
+                .with_keys(keys);
+            if let Some(phoneme) = phoneme_key(&track.target) {
+                let mut phoneme_track = track.clone();
+                phoneme_track.target = phoneme.to_string();
+                phoneme_tracks.push(phoneme_track);
+            }
+            morphs.push(track);
+        }
+    }
+
+    let visemes = if phoneme_tracks.is_empty() {
+        None
+    } else {
+        let map = VisemeMap::from_pairs(
+            phoneme_tracks
+                .iter()
+                .map(|track| (track.target.as_str(), track.target.as_str())),
+        );
+        Some(VisemeTrack::new(map).with_phonemes(phoneme_tracks))
+    };
+    Some(GlbMorphs { morphs, visemes })
+}
+
 pub struct AssetLibrary {
     pub roots: AssetRoots,
     models: HashMap<String, ModelAsset>,
@@ -306,6 +848,12 @@ pub struct AssetLibrary {
     pub gta_components: usize,
     /// Parsed `handling.dat` table, when a local copy exists.
     handling: Option<HandlingData>,
+    /// Role-resolved animation bank over the loaded clips.
+    ped_banks: [PedClipBank; 2],
+    /// Honest origin labels for loaded and synthesised clips.
+    clip_origins: HashMap<String, ClipOrigin>,
+    /// Viseme tracks recovered from GLB animation weights, per clip.
+    visemes: HashMap<String, VisemeTrack>,
     /// Counts for the startup report.
     pub real_models: usize,
     pub procedural_models: usize,
@@ -327,6 +875,9 @@ impl AssetLibrary {
             material_scratch: Vec::new(),
             gta_components: 0,
             handling: None,
+            ped_banks: [PedClipBank::empty(PedRole::Player), PedClipBank::empty(PedRole::Cop)],
+            clip_origins: HashMap::new(),
+            visemes: HashMap::new(),
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
@@ -465,14 +1016,64 @@ impl AssetLibrary {
                 },
             };
             match result {
-                Ok(()) => self.skinned_clips += 1,
+                Ok(()) => {
+                    self.skinned_clips += 1;
+                    self.clip_origins
+                        .insert(clip.to_string(), ClipOrigin::Authored);
+                    // Morph/viseme channels are the one part of a GLB
+                    // animation the bone clip builder does not carry.
+                    if let Some(morphs) = morph_tracks_from_glb(&bytes) {
+                        if let Some(model) = self.skinned_character.as_mut() {
+                            if let Some(loaded_clip) = model.clips.get_mut(clip) {
+                                for track in morphs.morphs {
+                                    loaded_clip.add_morph_channel(track);
+                                }
+                            }
+                        }
+                        if let Some(visemes) = morphs.visemes {
+                            self.visemes.insert(clip.to_string(), visemes);
+                        }
+                    }
+                }
                 Err(e) => eprintln!("[ASSETS] skinned {} rejected: {}", path.display(), e),
             }
+        }
+
+        // Fill the machine's named bank from what the pool has, then resolve
+        // the per-role view over the final pool. Without local clips there is
+        // nothing to derive and the banks stay empty.
+        if let Some(model) = self.skinned_character.as_mut() {
+            let bone_count = model.skeleton.len();
+            for (name, origin) in complete_ped_bank(&mut model.clips, bone_count) {
+                self.clip_origins.insert(name, origin);
+            }
+            let names: Vec<String> = model.clips.keys().cloned().collect();
+            self.ped_banks = PedRole::ALL
+                .map(|role| PedClipBank::resolve(role, names.iter().map(String::as_str), &self.clip_origins));
         }
     }
 
     pub fn skinned_character_mut(&mut self) -> Option<&mut SkinnedModel> {
         self.skinned_character.as_mut()
+    }
+
+    /// Role-resolved animation bank (player or cop).
+    ///
+    /// The bank is resolved once at load from the final clip pool; an empty
+    /// pool leaves every state unresolved.
+    pub fn ped_bank(&self, role: PedRole) -> &PedClipBank {
+        &self.ped_banks[role.index()]
+    }
+
+    /// Origin of a loaded or synthesised clip.
+    pub fn clip_origin(&self, clip: &str) -> Option<&ClipOrigin> {
+        self.clip_origins.get(clip)
+    }
+
+    /// Viseme track wired from a clip's morph-target weights, when the
+    /// document named its targets with conventional phoneme keys.
+    pub fn viseme_track(&self, clip: &str) -> Option<&VisemeTrack> {
+        self.visemes.get(clip)
     }
 
     /// Loads the most complete GTA ped available on disk.
@@ -1700,6 +2301,9 @@ mod tests {
             material_scratch: Vec::new(),
             gta_components: 0,
             handling: None,
+            ped_banks: [PedClipBank::empty(PedRole::Player), PedClipBank::empty(PedRole::Cop)],
+            clip_origins: HashMap::new(),
+            visemes: HashMap::new(),
             real_models: 0,
             procedural_models: 0,
             real_textures: 0,
@@ -2548,5 +3152,383 @@ mod tests {
             Ok(_) => panic!("undecodable indices must be rejected"),
             Err(error) => assert!(error.contains("index accessor"), "{error}"),
         }
+    }
+
+    // -- Ped animation bank ------------------------------------------------
+
+    /// A one-second linear ramp on bone 0, from zero to `(1, 0, 0)`.
+    fn one_bone_ramp(name: &str) -> AnimationClip {
+        let mut clip = AnimationClip::new(name);
+        clip.add_channel(
+            0,
+            ow_animation::TransformTrack::new(AnimInterpolation::Linear).with_translation_keys(
+                vec![
+                    AnimKeyframe::new(0.0, Vec3::ZERO),
+                    AnimKeyframe::new(1.0, Vec3::new(1.0, 0.0, 0.0)),
+                ],
+            ),
+        );
+        clip
+    }
+
+    fn machine_clip(state: PedClipState) -> &'static str {
+        match state {
+            PedClipState::Idle => skinned::PED_CLIP_IDLE,
+            PedClipState::Walk => skinned::PED_CLIP_WALK,
+            PedClipState::Run => skinned::PED_CLIP_RUN,
+            PedClipState::Aim => skinned::PED_CLIP_AIM,
+            PedClipState::Fire => skinned::PED_CLIP_FIRE,
+            other => panic!("{} is not a machine state", other.name()),
+        }
+    }
+
+    #[test]
+    fn ped_bank_covers_every_machine_state_for_both_roles() {
+        let available = [
+            skinned::PED_CLIP_IDLE,
+            skinned::PED_CLIP_WALK,
+            skinned::PED_CLIP_RUN,
+            skinned::PED_CLIP_AIM,
+            skinned::PED_CLIP_FIRE,
+            "guard_react",
+        ];
+        let origins = HashMap::new();
+        for role in PedRole::ALL {
+            let bank = PedClipBank::resolve(role, available, &origins);
+            assert_eq!(bank.role(), role);
+            assert!(bank.is_complete(), "{role:?} missing {:?}", bank.missing());
+            assert!(
+                bank.fallback_states().is_empty(),
+                "{role:?} fell back on {:?}",
+                bank.fallback_states()
+            );
+            for state in PedClipState::MACHINE {
+                let slot = bank.slot(state).expect("machine state resolves");
+                assert!(
+                    slot.is_preferred(),
+                    "{role:?}/{} skipped {:?}",
+                    state.name(),
+                    slot.skipped
+                );
+                if role == PedRole::Cop && state == PedClipState::Idle {
+                    // A cop stands on its shoot stance, like `clip_for_actor`.
+                    assert_eq!(slot.clip, "trooper_stance");
+                } else {
+                    assert_eq!(slot.clip, machine_clip(state));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ped_bank_records_fallbacks_instead_of_hiding_them() {
+        let bank = PedClipBank::resolve(PedRole::Player, ["michael_walk"], &HashMap::new());
+        let idle = bank.slot(PedClipState::Idle).expect("walk stands in for idle");
+        assert_eq!(idle.clip, "michael_walk");
+        assert_eq!(idle.skipped, vec![skinned::PED_CLIP_IDLE]);
+        assert!(!idle.is_preferred());
+        assert!(idle.origin.is_authored());
+        assert!(bank.slot(PedClipState::Walk).expect("walk").is_preferred());
+
+        // Even a clip the chains never name fills every state (the machine's
+        // own clips[0] last resort), and every skipped name is recorded.
+        let foreign = PedClipBank::resolve(PedRole::Cop, ["some_clip"], &HashMap::new());
+        let death = foreign.slot(PedClipState::Death).expect("last resort");
+        assert_eq!(death.clip, "some_clip");
+        assert_eq!(
+            death.skipped,
+            vec!["guard_react", skinned::PED_CLIP_AIM, skinned::PED_CLIP_WALK]
+        );
+
+        let empty =
+            PedClipBank::resolve(PedRole::Player, std::iter::empty::<&str>(), &HashMap::new());
+        assert!(!empty.is_complete());
+        assert_eq!(empty.missing().len(), PedClipState::ALL.len());
+    }
+
+    #[test]
+    fn ped_bank_roles_reorder_role_specific_sources() {
+        let available = [
+            "michael_idle",
+            "trevor_combat",
+            "trooper_stance",
+        ];
+        let origins = HashMap::new();
+        let player = PedClipBank::resolve(PedRole::Player, available, &origins);
+        let cop = PedClipBank::resolve(PedRole::Cop, available, &origins);
+        assert_eq!(
+            player.slot(PedClipState::Idle).unwrap().clip,
+            "michael_idle"
+        );
+        assert_eq!(cop.slot(PedClipState::Idle).unwrap().clip, "trooper_stance");
+        assert_eq!(
+            player.slot(PedClipState::Reload).unwrap().clip,
+            "trevor_combat"
+        );
+        assert_eq!(cop.slot(PedClipState::Reload).unwrap().clip, "trooper_stance");
+    }
+
+    #[test]
+    fn complete_ped_bank_synthesises_the_missing_idle_from_walk() {
+        let mut clips = HashMap::new();
+        clips.insert("michael_walk".to_string(), one_bone_ramp("michael_walk"));
+        let installed = complete_ped_bank(&mut clips, 1);
+
+        let idle_origin = installed
+            .iter()
+            .find(|(name, _)| name == skinned::PED_CLIP_IDLE)
+            .map(|(_, origin)| origin)
+            .expect("idle is installed");
+        assert!(
+            matches!(idle_origin, ClipOrigin::Synthesised { source, .. } if source == "michael_walk")
+        );
+        for name in [
+            skinned::PED_CLIP_IDLE,
+            skinned::PED_CLIP_WALK,
+            skinned::PED_CLIP_RUN,
+            skinned::PED_CLIP_AIM,
+            skinned::PED_CLIP_FIRE,
+        ] {
+            assert!(clips.contains_key(name), "{name} missing");
+        }
+
+        // The idle is a held stance, not a marching walk: the loop average of
+        // a uniform ramp is 15/32 at every playback time.
+        let idle = &clips[skinned::PED_CLIP_IDLE];
+        let held = idle.sample(0.0, 1).locals[0];
+        assert!(
+            (held.position.x - 15.0 / 32.0).abs() < 1.0e-3,
+            "idle holds {}",
+            held.position.x
+        );
+        assert_eq!(held, idle.sample(0.7, 1).locals[0]);
+
+        // The machine now resolves all five states without its fallback chains.
+        let mut skeleton = ow_animation::Skeleton::new();
+        skeleton.add_root("mixamorig:Hips");
+        let animator =
+            crate::skinned::PedAnimator::from_clips(clips.values().cloned().collect(), &skeleton);
+        assert!(
+            animator.missing_required_clips().is_empty(),
+            "{:?}",
+            animator.missing_required_clips()
+        );
+        for state in ["idle", "walk", "run", "aim", "fire"] {
+            assert!(animator.clip_name_for_state(state).is_some(), "{state}");
+        }
+    }
+
+    #[test]
+    fn synthesised_clips_keep_their_honest_origin_label() {
+        let mut clips = HashMap::new();
+        clips.insert("michael_walk".to_string(), one_bone_ramp("michael_walk"));
+        let origins: HashMap<String, ClipOrigin> =
+            complete_ped_bank(&mut clips, 1).into_iter().collect();
+        let names: Vec<&str> = clips.keys().map(String::as_str).collect();
+        let bank = PedClipBank::resolve(PedRole::Player, names, &origins);
+        assert!(matches!(
+            bank.slot(PedClipState::Idle).unwrap().origin,
+            ClipOrigin::Synthesised { .. }
+        ));
+        assert!(bank.slot(PedClipState::Walk).unwrap().origin.is_authored());
+    }
+
+    #[test]
+    fn complete_ped_bank_keeps_an_authored_clip() {
+        let mut clips = HashMap::new();
+        clips.insert(
+            skinned::PED_CLIP_IDLE.to_string(),
+            one_bone_ramp(skinned::PED_CLIP_IDLE),
+        );
+        clips.insert("michael_walk".to_string(), one_bone_ramp("michael_walk"));
+        let installed = complete_ped_bank(&mut clips, 1);
+        assert!(!installed
+            .iter()
+            .any(|(name, _)| name == skinned::PED_CLIP_IDLE));
+        assert!(!installed
+            .iter()
+            .any(|(name, _)| name == skinned::PED_CLIP_WALK));
+        assert_eq!(clips[skinned::PED_CLIP_IDLE].name, skinned::PED_CLIP_IDLE);
+    }
+
+    #[test]
+    fn complete_ped_bank_installs_nothing_from_an_empty_pool() {
+        let mut clips = HashMap::new();
+        assert!(complete_ped_bank(&mut clips, 0).is_empty());
+        assert!(clips.is_empty());
+    }
+
+    /// GLB carrying one animation `weights` channel on `node`.
+    fn morph_glb(node: &str, times: &[f32], values: &[f32], interpolation: &str) -> Vec<u8> {
+        let mut binary = Vec::new();
+        for time in times {
+            binary.extend_from_slice(&time.to_le_bytes());
+        }
+        let values_offset = binary.len();
+        for value in values {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}},{{"buffer":0,"byteOffset":{},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":{},"type":"SCALAR"}},{{"bufferView":1,"componentType":5126,"count":{},"type":"SCALAR"}}],"nodes":[{{"name":"{node}"}}],"animations":[{{"samplers":[{{"input":0,"output":1,"interpolation":"{interpolation}"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"weights"}}}}]}}]}}"#,
+            binary.len(),
+            times.len() * 4,
+            values_offset,
+            values.len() * 4,
+            times.len(),
+            values.len(),
+        );
+        glb(&json, &binary)
+    }
+
+    #[test]
+    fn morph_weight_channels_are_wired_as_morph_and_viseme_tracks() {
+        // Two keys, two morph targets on a phoneme-named node.
+        let bytes = morph_glb("FACE_AA", &[0.0, 1.0], &[0.0, 0.25, 0.5, 1.0], "LINEAR");
+        let wired = morph_tracks_from_glb(&bytes).expect("the fixture parses");
+        assert_eq!(wired.morphs.len(), 2);
+        let second = wired
+            .morphs
+            .iter()
+            .find(|track| track.target == "FACE_AA_morph1")
+            .expect("second target");
+        assert_eq!(second.sample(0.0), 0.25);
+        assert_eq!(second.sample(1.0), 1.0);
+        let visemes = wired.visemes.expect("AA is a conventional phoneme");
+        // One viseme track per phoneme: both morph tracks map to `AA`, so the
+        // later one wins (documented replays for the same phoneme).
+        assert_eq!(visemes.phonemes.len(), 1);
+        assert_eq!(visemes.phonemes[0].target, "AA");
+        assert_eq!(visemes.visemes.target("AA"), Some("AA"));
+    }
+
+    #[test]
+    fn cubic_weight_channels_read_the_value_not_the_tangents() {
+        // Per key the output is [in-tangents, values, out-tangents], each
+        // group holding one entry per target: target 1's values are 0.1 and
+        // 0.4; its tangents (0.2, 7.0, 9.0) must never be sampled.
+        let values = [
+            0.0, 0.0, 0.0, 0.1, 0.0, 0.2, // key 0: in, value, out
+            7.0, 0.0, 0.8, 0.4, 9.0, 0.0, // key 1: in, value, out
+        ];
+        let bytes = morph_glb("JAW", &[0.0, 1.0], &values, "CUBICSPLINE");
+        let wired = morph_tracks_from_glb(&bytes).expect("the fixture parses");
+        assert_eq!(wired.morphs.len(), 2);
+        let second = wired
+            .morphs
+            .iter()
+            .find(|track| track.target == "JAW_morph1")
+            .expect("second target");
+        assert!((second.sample(0.0) - 0.1).abs() < 1.0e-6);
+        assert!((second.sample(1.0) - 0.4).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn morph_extraction_skips_malformed_and_non_finite_channels() {
+        // Output shorter than one value per key: no whole stride exists.
+        let ragged = morph_glb("FACE", &[0.0, 1.0], &[0.5], "LINEAR");
+        let wired = morph_tracks_from_glb(&ragged).expect("document parses");
+        assert!(wired.morphs.is_empty());
+
+        // Non-finite keys and weights are dropped, the finite remainder stays.
+        let hostile = morph_glb("FACE", &[f32::NAN, 1.0], &[f32::INFINITY, 0.5], "LINEAR");
+        let wired = morph_tracks_from_glb(&hostile).expect("document parses");
+        assert_eq!(wired.morphs.len(), 1);
+        assert!(wired.morphs[0].sample(1.0).is_finite());
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[test]
+    fn morph_extraction_is_total_on_mutated_glbs() {
+        let bytes = morph_glb("FACE_AA", &[0.0, 1.0], &[0.0, 0.25, 0.5, 1.0], "LINEAR");
+        let mut rng = XorShift(0x5EED_5EED);
+        let mut corpus = vec![
+            Vec::new(),
+            bytes[..4.min(bytes.len())].to_vec(),
+            bytes[..12.min(bytes.len())].to_vec(),
+            bytes[..bytes.len() / 2].to_vec(),
+            bytes[..bytes.len() - 1].to_vec(),
+        ];
+        for _ in 0..64 {
+            let mut mutated = bytes.clone();
+            for _ in 0..1 + (rng.next() % 6) {
+                let index = (rng.next() as usize) % mutated.len();
+                mutated[index] = (rng.next() & 0xFF) as u8;
+            }
+            corpus.push(mutated);
+        }
+        for candidate in &corpus {
+            if let Some(wired) = morph_tracks_from_glb(candidate) {
+                for track in wired.morphs {
+                    for key in track.keys {
+                        assert!(key.time.is_finite() && key.value.is_finite());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shipped_bank_resolves_every_machine_state_for_player_and_cop() {
+        let roots = AssetRoots::resolve(None);
+        let animations = roots.legacy.join("animations");
+        // The strict audit needs the full authored roster; a partial local
+        // pool still exercises the fallback chains in the unit tests above.
+        let complete_roster = [
+            "michael_walk_mixamo.glb",
+            "michael_snow_sprint.glb",
+            "trevor_combat_advance.glb",
+            "brad_snow_march.glb",
+            "guard_hostage_reaction.glb",
+            "trooper_shoot_stance.glb",
+        ]
+        .iter()
+        .all(|file| animations.join(file).is_file());
+        if !complete_roster {
+            return;
+        }
+        let library = AssetLibrary::load(roots);
+        let Some(model) = library.skinned_character.as_ref() else {
+            return;
+        };
+        for role in PedRole::ALL {
+            let bank = library.ped_bank(role);
+            assert!(bank.is_complete(), "{role:?}: {:?}", bank.missing());
+            for state in PedClipState::MACHINE {
+                let slot = bank.slot(state).expect("machine state");
+                assert!(
+                    slot.is_preferred(),
+                    "{role:?}/{} skipped {:?}",
+                    state.name(),
+                    slot.skipped
+                );
+            }
+        }
+        let animator = crate::skinned::PedAnimator::from_model(model);
+        assert!(
+            animator.missing_required_clips().is_empty(),
+            "{:?}",
+            animator.missing_required_clips()
+        );
+        assert_eq!(
+            animator.clip_name_for_state("idle"),
+            Some(skinned::PED_CLIP_IDLE)
+        );
+        // The idle is synthesised from the pool, never claimed as authored.
+        assert!(matches!(
+            library.clip_origin(skinned::PED_CLIP_IDLE),
+            Some(ClipOrigin::Synthesised { .. })
+        ));
     }
 }
