@@ -336,12 +336,12 @@ void main() {
         //
         // Byte-texture decode: the wrinkle map is a tangent-space normal map,
         // so its texels are encoded 0..1 and decode with *2-1 exactly like
-        // u_normal_map above. The software path clamps the raw texel instead
-        // (TexelSource::sample has no decode); that is the divergent decode,
-        // tracked as a cross-scope fix in deferred.rs - a byte texture read raw
-        // can never produce a negative wrinkle component, so it cannot
-        // represent the -1..1 range the property documents. Do not drop the
-        // decode here to match it.
+        // u_normal_map above. This is the one canonical decode for byte
+        // textures: the software reference decodes them the same way
+        // (TexelSource::sample_normal in deferred.rs), so a byte texture can
+        // reach the full -1..1 range in both paths. A constant Vec3/Vec4
+        // property is already authored in that range and passes through
+        // undecoded. Do not drop the decode here.
         vec3 wrinkle = texture(u_wrinkle_map, v_uv * u_detail_scale).rgb * 2.0 - 1.0;
         normal = perturb_wrinkle(
             normal, v_tangent, v_bitangent, wrinkle, u_wrinkle_strength);
@@ -371,11 +371,10 @@ void main() {
 /// ([`crate::deferred::DetailBinding::sample`] and its `perturb_normal`): both
 /// maps resolve `uv * detail_scale`, a degenerate tangent frame synthesizes an
 /// orthonormal basis around the normal, and a cancelling blend restores the
-/// pre-wrinkle normal. The one deliberate exception is the byte-texture
-/// decode: the wrinkle map is a normal map, so texels decode `* 2 - 1` like
-/// `u_normal_map`; the software path clamps the raw texel and cannot represent
-/// negative components of a byte texture, so it is the divergent side
-/// (cross-scope fix in `deferred.rs`, see the comment in the shader).
+/// pre-wrinkle normal. Byte textures decode `* 2 - 1` like `u_normal_map` in
+/// both paths - the software twin is `TexelSource::sample_normal` in
+/// `deferred.rs` - while constant `Vec3`/`Vec4` properties keep their
+/// documented `-1..=1` range undecoded. See the comment in the shader.
 fn geometry_fragment() -> String {
     GEOMETRY_FRAGMENT.replace(
         "uniform sampler2D u_surface_map;",
