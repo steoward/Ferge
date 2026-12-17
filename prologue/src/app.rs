@@ -40,7 +40,7 @@ use crate::{
     netplay::{
         NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
     },
-    render::{self, CameraView, Renderer, ShadowCaster, ShadowKind},
+    render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
@@ -578,15 +578,12 @@ impl Toast {
     }
 }
 
-/// Bounded record of stream requests the app cannot apply itself yet.
+/// Bounded record of stream requests between the streamer and their consumers.
 ///
 /// The streaming manager decides which sectors must load, unload or change
-/// LOD; mirroring that decision needs the renderer's static-batch upload path
-/// (`render.rs`) and the collision world's collider queries (`collision.rs`).
-/// Both files belong to other packages in this wave, so the app records the
-/// requests here instead of editing them. The queue is the seam: once those
-/// packages expose an apply path, this is the single place that repeats each
-/// request into the renderer and the collision world.
+/// LOD; the renderer mirrors that decision in its static-batch residency
+/// ([`Renderer::apply_stream_requests`]). The app drains this queue into that
+/// path once per fixed step, inside the `stream` system.
 ///
 /// Bounded so a consumer that never drains cannot grow it forever; the oldest
 /// request is dropped first and counted.
@@ -597,10 +594,18 @@ struct StreamQueue {
     total: u64,
     /// Requests dropped because the backlog was full.
     dropped: u64,
+    /// Requests whose outcome changed the renderer (load/unload/LOD).
+    applied: u64,
+    /// Requests the renderer answered as typed no-ops (already resident,
+    /// unknown sector, unchanged LOD). Expected after a level swap, never an
+    /// error.
+    no_ops: u64,
+    /// Pending requests discarded because their level was replaced.
+    discarded: u64,
 }
 
 impl StreamQueue {
-    /// Maximum backlog kept for the future consumer.
+    /// Maximum backlog kept for the consumer.
     const CAPACITY: usize = 256;
 
     fn push(&mut self, request: StreamRequest) {
@@ -616,6 +621,58 @@ impl StreamQueue {
     fn pending(&self) -> &[StreamRequest] {
         &self.pending
     }
+
+    /// Drops the requests still pending because the level they were planned
+    /// against is being replaced.
+    ///
+    /// The renderer's mirror is reset by [`Renderer::upload_level`] at the
+    /// same moment (the `LevelDirty` arm of [`App::apply_events`]), so
+    /// replaying them afterwards could only create phantom residency: a Load
+    /// for a sector the new level does not have would mark it resident with
+    /// no batches, and its later real Load would be an `AlreadyResident`
+    /// no-op that never uploads. The stream re-registers and re-decides from
+    /// scratch, so nothing is lost.
+    fn discard_pending(&mut self) {
+        self.discarded = self.discarded.saturating_add(self.pending.len() as u64);
+        self.pending.clear();
+    }
+}
+
+/// Hands every queued stream request to `apply` once, oldest first.
+///
+/// This is the app's single hand-off from the streaming manager's decisions
+/// to the consumers that mirror them (the renderer's static-batch residency).
+/// An empty queue is a true no-op: `apply` is not called, so a steady-state
+/// frame neither allocates nor touches renderer state.
+///
+/// [`StreamApply`] is a total outcome type - a stale or duplicate request is
+/// `UnknownSector`, `AlreadyResident` or `LodUnchanged`, never an error - so
+/// every outcome is matched and counted instead of panicking. The request
+/// buffer keeps its capacity for the next drain.
+fn apply_stream_queue(
+    queue: &mut StreamQueue,
+    mut apply: impl FnMut(&[StreamRequest]) -> Vec<StreamApply>,
+) {
+    if queue.pending.is_empty() {
+        return;
+    }
+    let mut requests = std::mem::take(&mut queue.pending);
+    for outcome in apply(&requests) {
+        match outcome {
+            StreamApply::Loaded { .. }
+            | StreamApply::Unloaded { .. }
+            | StreamApply::LodChanged { .. } => {
+                queue.applied = queue.applied.saturating_add(1);
+            }
+            StreamApply::AlreadyResident
+            | StreamApply::UnknownSector
+            | StreamApply::LodUnchanged => {
+                queue.no_ops = queue.no_ops.saturating_add(1);
+            }
+        }
+    }
+    requests.clear();
+    queue.pending = requests;
 }
 
 /// Advances sector streaming from one camera pose and records its requests.
@@ -1280,8 +1337,8 @@ impl App {
         }
     }
 
-    /// Advances sector streaming from the live camera and records the
-    /// requests the app cannot apply yet (see [`StreamQueue`]).
+    /// Advances sector streaming from the live camera, then drains the
+    /// resulting requests into the renderer's static-batch mirror.
     fn drive_world_stream(&mut self) {
         let velocity = if self.mission.in_vehicle {
             let car = &self.mission.car;
@@ -1296,6 +1353,26 @@ impl App {
             velocity,
             self.frames,
         );
+        self.drain_stream_requests();
+    }
+
+    /// Applies the queued stream requests to the renderer.
+    ///
+    /// Runs right after the stream update that filled the queue, so a sector
+    /// transition takes effect in the same fixed step it was decided. The
+    /// renderer reports one typed outcome per request; stale or duplicate
+    /// requests are counted no-ops, never a panic (see
+    /// [`apply_stream_queue`]). An empty queue leaves the renderer untouched.
+    fn drain_stream_requests(&mut self) {
+        let App {
+            renderer,
+            world_stream,
+            stream_queue,
+            ..
+        } = self;
+        apply_stream_queue(stream_queue, |requests| {
+            renderer.apply_stream_requests(requests, &*world_stream)
+        });
     }
 
     /// One fixed step of the optional netplay driver.
@@ -1874,6 +1951,11 @@ impl App {
                     if self.systems.enabled(SystemId::Stream) {
                         self.world_stream.register_level(&self.level);
                     }
+                    // `upload_level` just reset the renderer's mirror to the
+                    // full upload, so requests still queued against the old
+                    // batch list must not replay into the new one; the
+                    // re-registered stream decides from scratch.
+                    self.stream_queue.discard_pending();
                 }
             }
         }
@@ -3135,8 +3217,11 @@ mod tests {
     use super::*;
     use crate::actors::Cop;
     use crate::camera::Ease;
-    use crate::level::{CameraKey, CameraPath, Level};
+    use crate::level::{CameraKey, CameraPath, Level, StaticBatch, TextureSlot};
+    use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
+    use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
+    use std::collections::BTreeMap;
 
     #[test]
     fn stage_indices_round_trip() {
@@ -4808,6 +4893,327 @@ mod tests {
             queue.pending().first(),
             Some(&StreamRequest::Unload { id: sector(3) })
         );
+    }
+
+    /// An empty queue must not reach the renderer at all: no request, no
+    /// allocation, no state touched.
+    #[test]
+    fn an_empty_stream_queue_is_a_no_op() {
+        let mut queue = StreamQueue::default();
+        let mut calls = 0;
+        apply_stream_queue(&mut queue, |_| {
+            calls += 1;
+            Vec::new()
+        });
+        assert_eq!(calls, 0, "an empty queue must not call the applier");
+        assert_eq!((queue.applied, queue.no_ops), (0, 0));
+        assert!(queue.pending().is_empty());
+    }
+
+    /// A level swap discards requests planned against the old batch list: the
+    /// renderer is reset by the same `LevelDirty`, so replaying them could
+    /// mark a sector resident with no batches and make its later real Load a
+    /// no-op.
+    #[test]
+    fn a_level_swap_discards_pending_stream_requests() {
+        let mut queue = StreamQueue::default();
+        let sector = SectorId::new(0, 0);
+        queue.push(StreamRequest::Load {
+            id: sector,
+            lod: ChunkLod::High,
+        });
+        queue.push(StreamRequest::Unload { id: sector });
+        queue.discard_pending();
+        assert!(queue.pending().is_empty());
+        assert_eq!(queue.discarded, 2);
+        // The lifetime counter still records what the stream decided.
+        assert_eq!(queue.total, 2);
+    }
+
+    /// One static quad batch centred at `at`, small enough to live in one
+    /// 100 m sector.
+    fn static_quad(name: &str, at: Vec3) -> StaticBatch {
+        let mut mesh = MeshBuf::new();
+        mesh.quad(
+            at + Vec3::new(-1.0, 0.0, -1.0),
+            at + Vec3::new(1.0, 0.0, -1.0),
+            at + Vec3::new(1.0, 0.0, 1.0),
+            at + Vec3::new(-1.0, 0.0, 1.0),
+            Vec3::UP,
+            Vec4::ONE,
+        );
+        StaticBatch {
+            name: name.to_string(),
+            texture: TextureSlot::Bank,
+            mesh,
+            metallic: 0.0,
+            roughness: 1.0,
+            env_mode: 0,
+        }
+    }
+
+    /// A stream whose only desired sector is the one containing the camera,
+    /// so a camera move produces exactly one Unload followed by one Load.
+    fn tight_stream(level: &Level) -> WorldStream {
+        let mut stream = WorldStream::new(
+            StreamingConfig {
+                sector_size: 100.0,
+                high_lod_radius: 80.0,
+                medium_lod_radius: 80.0,
+                low_lod_radius: 80.0,
+                max_streaming_radius: 80.0,
+                velocity_anticipation_seconds: 0.0,
+            },
+            StreamingBudget {
+                max_memory_bytes: usize::MAX,
+                current_memory_bytes: 0,
+                max_loading_per_frame: 4,
+            },
+        );
+        stream.register_level(level);
+        stream
+    }
+
+    /// Headless stand-in for the renderer's static-batch mirror.
+    ///
+    /// The real mirror (`StreamedLevel<MeshBatch>`) is private to `render.rs`
+    /// and only reachable through a GL-backed `Renderer`, which cannot be built
+    /// without a window; its own tests pin buffer lifecycle and draw runs
+    /// there. This one consumes the same typed requests and keeps the same two
+    /// invariants observable at the app level: one owned buffer per referenced
+    /// batch while any resident sector holds it (deleted exactly once on the
+    /// last release), and the draw run rebuilt from the resident set only.
+    #[derive(Default)]
+    struct CountedBatches {
+        /// Sector -> (tier, deduplicated handles captured at load).
+        sectors: BTreeMap<SectorId, (ChunkLod, Vec<u32>)>,
+        /// Resident sectors per batch.
+        refs: Vec<u32>,
+        /// Live buffer id per batch, `None` exactly while `refs == 0`.
+        buffers: Vec<Option<u32>>,
+        next_buffer: u32,
+        created: Vec<u32>,
+        deleted: Vec<u32>,
+        /// The streamer's sector -> batch plan, as `SectorBatches` reports it.
+        plan: BTreeMap<SectorId, Vec<u32>>,
+        /// Resident batches, sorted: the draw selection a group would use.
+        draw_run: Vec<u32>,
+    }
+
+    impl CountedBatches {
+        fn new(
+            plan: impl IntoIterator<Item = (SectorId, Vec<u32>)>,
+            batch_count: usize,
+        ) -> Self {
+            Self {
+                refs: vec![0; batch_count],
+                buffers: vec![None; batch_count],
+                plan: plan.into_iter().collect(),
+                ..Self::default()
+            }
+        }
+
+        fn apply(&mut self, requests: &[StreamRequest]) -> Vec<StreamApply> {
+            requests.iter().copied().map(|r| self.apply_one(r)).collect()
+        }
+
+        fn apply_one(&mut self, request: StreamRequest) -> StreamApply {
+            match request {
+                StreamRequest::Load { id, lod } => self.load(id, lod),
+                StreamRequest::Unload { id } => self.unload(id),
+                StreamRequest::SetLod { id, lod } => self.set_lod(id, lod),
+            }
+        }
+
+        fn load(&mut self, id: SectorId, lod: ChunkLod) -> StreamApply {
+            if self.sectors.contains_key(&id) {
+                return StreamApply::AlreadyResident;
+            }
+            let mut handles = self.plan.get(&id).cloned().unwrap_or_default();
+            handles.sort_unstable();
+            handles.dedup();
+            let mut uploaded = 0;
+            for handle in &handles {
+                let index = *handle as usize;
+                let Some(slot_refs) = self.refs.get_mut(index) else {
+                    continue;
+                };
+                if *slot_refs == 0 {
+                    let buffer = self.next_buffer;
+                    self.next_buffer += 1;
+                    self.created.push(buffer);
+                    self.buffers[index] = Some(buffer);
+                    uploaded += 1;
+                }
+                *slot_refs += 1;
+            }
+            self.sectors.insert(id, (lod, handles));
+            self.rebuild_draw_run();
+            StreamApply::Loaded { batches: uploaded }
+        }
+
+        fn unload(&mut self, id: SectorId) -> StreamApply {
+            let Some((_, handles)) = self.sectors.remove(&id) else {
+                return StreamApply::UnknownSector;
+            };
+            let mut released = 0;
+            for handle in handles {
+                let index = handle as usize;
+                let Some(slot_refs) = self.refs.get_mut(index) else {
+                    continue;
+                };
+                if *slot_refs == 0 {
+                    continue;
+                }
+                *slot_refs -= 1;
+                if *slot_refs == 0 {
+                    if let Some(buffer) = self.buffers[index].take() {
+                        self.deleted.push(buffer);
+                        released += 1;
+                    }
+                }
+            }
+            self.rebuild_draw_run();
+            StreamApply::Unloaded { batches: released }
+        }
+
+        fn set_lod(&mut self, id: SectorId, lod: ChunkLod) -> StreamApply {
+            let Some((current, _)) = self.sectors.get_mut(&id) else {
+                return StreamApply::UnknownSector;
+            };
+            if *current == lod {
+                return StreamApply::LodUnchanged;
+            }
+            let from = *current;
+            *current = lod;
+            StreamApply::LodChanged { from, to: lod }
+        }
+
+        fn rebuild_draw_run(&mut self) {
+            self.draw_run.clear();
+            for (_, handles) in self.sectors.values() {
+                self.draw_run.extend_from_slice(handles);
+            }
+            self.draw_run.sort_unstable();
+            self.draw_run.dedup();
+        }
+
+        fn live_buffers(&self) -> usize {
+            self.buffers.iter().filter(|buffer| buffer.is_some()).count()
+        }
+    }
+
+    /// The app's stream drain, end to end over a real [`WorldStream`]: a
+    /// far-sector unload removes the left-behind sector's draw run and its GL
+    /// buffer exactly once, a Load restores it, a repeated Unload is a typed
+    /// no-op and an empty queue is a no-op.
+    #[test]
+    fn a_far_sector_unload_removes_its_draw_run_and_buffers_exactly_once() {
+        let mut level = Level::procedural();
+        level.batches.clear();
+        level.colliders.clear();
+        level.bounds_min = Vec3::new(-500.0, -50.0, -500.0);
+        level.bounds_max = Vec3::new(500.0, 50.0, 500.0);
+        let near_pos = Vec3::new(50.0, 0.0, 50.0);
+        let far_pos = Vec3::new(450.0, 0.0, 50.0);
+        level.batches.push(static_quad("near", near_pos));
+        level.batches.push(static_quad("far", far_pos));
+
+        let mut stream = tight_stream(&level);
+        let near = stream.sector_of(near_pos);
+        let far = stream.sector_of(far_pos);
+        assert_ne!(near, far, "the fixture needs two distinct sectors");
+        // Room for exactly one sector: moving evicts the old one.
+        let cost = stream
+            .chunk(near)
+            .expect("near sector")
+            .memory_size_bytes
+            .max(stream.chunk(far).expect("far sector").memory_size_bytes);
+        stream.set_memory_budget(cost);
+
+        let near_batches = stream.sector_batches(near);
+        let far_batches = stream.sector_batches(far);
+        assert_eq!(near_batches, vec![0], "near sector owns its batch");
+        assert_eq!(far_batches, vec![1], "far sector owns its batch");
+        let mut backend = CountedBatches::new(
+            [(near, near_batches), (far, far_batches)],
+            2,
+        );
+        let mut queue = StreamQueue::default();
+        let mut camera = CameraRig {
+            pos: near_pos,
+            ..CameraRig::default()
+        };
+
+        // First step: the camera sector loads and draws.
+        drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 1);
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        assert_eq!(backend.draw_run, vec![0]);
+        assert_eq!(backend.created, vec![0]);
+        assert_eq!(backend.live_buffers(), 1);
+        assert_eq!((queue.applied, queue.no_ops), (1, 0));
+        assert!(queue.pending().is_empty(), "the drain empties the queue");
+
+        // Moving 400 m away unloads the sector left behind and loads the far
+        // one. The unload deletes the near buffer exactly once.
+        camera.pos = far_pos;
+        drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 2);
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        assert_eq!(backend.draw_run, vec![1], "only the far sector draws");
+        assert_eq!(backend.created, vec![0, 1]);
+        assert_eq!(backend.deleted, vec![0], "the near buffer is deleted once");
+        assert_eq!(backend.live_buffers(), 1);
+        assert_eq!((queue.applied, queue.no_ops), (3, 0));
+
+        // A stale Unload (the sector is already gone) is a typed no-op: it
+        // must not delete anything a second time.
+        queue.push(StreamRequest::Unload { id: near });
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        assert_eq!(queue.no_ops, 1, "the stale unload is counted, not a panic");
+        assert_eq!(backend.deleted, vec![0]);
+        assert_eq!(backend.live_buffers(), 1);
+
+        // A Load puts the sector back: its draw run returns and it owns a
+        // fresh buffer.
+        stream.set_memory_budget(usize::MAX);
+        camera.pos = near_pos;
+        drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 3);
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        assert_eq!(backend.draw_run, vec![0]);
+        assert_eq!(backend.created, vec![0, 1, 2]);
+        assert_eq!(backend.deleted, vec![0, 1]);
+        assert_eq!(backend.live_buffers(), 1);
+        assert!(backend.buffers[0].is_some(), "the near batch is resident again");
+
+        // Every buffer ever created was deleted at most once, and nothing
+        // still live was already deleted.
+        let mut deleted = backend.deleted.clone();
+        deleted.sort_unstable();
+        deleted.dedup();
+        assert_eq!(deleted.len(), backend.deleted.len(), "a buffer was deleted twice");
+        for buffer in backend.buffers.iter().flatten() {
+            assert!(
+                !backend.deleted.contains(buffer),
+                "batch owns a buffer that was already deleted"
+            );
+        }
+
+        // Every request the stream produced was delivered exactly once:
+        // applied, answered as a no-op, or still pending (nothing was lost or
+        // replayed).
+        assert_eq!(
+            queue.total,
+            queue.applied
+                + queue.no_ops
+                + queue.dropped
+                + queue.discarded
+                + queue.pending().len() as u64,
+        );
+
+        // An empty queue after all that touches nothing.
+        let created = backend.created.len();
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        assert_eq!(backend.created.len(), created);
     }
 
     /// The order the app loop runs its modules in is the documented one. A
