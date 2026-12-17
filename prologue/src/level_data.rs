@@ -23,11 +23,13 @@
 //! portal/graph-node names, a portal or graph edge that references something
 //! absent, and a non-finite (or non-positive) static-object transform are all
 //! [`LevelDataError::Manifest`]; an unusable `bounds` envelope is
-//! [`LevelDataError::Bounds`]. Revision 1 keeps its historical leniency
+//! [`LevelDataError::Bounds`]; a static-object `glb` path that is absolute,
+//! escapes the assets directory with `..`, or aliases a Windows device/stream
+//! is [`LevelDataError::Path`]. Revision 1 keeps its historical leniency
 //! (unknown fields are ignored, duplicate marker names are kept) because v1
 //! manifests must keep loading exactly as before.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ow_asset::json::{parse_json, JsonValue};
 use ow_math::{Vec3, Vec4};
@@ -45,6 +47,8 @@ use crate::level::{
 pub enum LevelDataError {
     /// The manifest declared a `bounds` envelope that cannot be used.
     Bounds(BoundsError),
+    /// A manifest-supplied asset path would leave (or alias) the assets root.
+    Path(ManifestPathError),
     /// Any other malformed manifest content, with the loader's message.
     Manifest(String),
 }
@@ -59,6 +63,7 @@ impl std::fmt::Display for LevelDataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bounds(error) => error.fmt(f),
+            Self::Path(error) => error.fmt(f),
             Self::Manifest(message) => f.write_str(message),
         }
     }
@@ -68,6 +73,7 @@ impl std::error::Error for LevelDataError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bounds(error) => Some(error),
+            Self::Path(error) => Some(error),
             Self::Manifest(_) => None,
         }
     }
@@ -119,6 +125,63 @@ impl std::fmt::Display for BoundsError {
 }
 
 impl std::error::Error for BoundsError {}
+
+/// A manifest-supplied asset path that cannot be opened safely.
+///
+/// Kept typed (rather than folded into a message) so a caller can tell a
+/// hostile path apart from other manifest errors and inspect the field and the
+/// exact value that was rejected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestPathError {
+    /// The manifest field that carried the path, e.g. `static_objects[0].glb`.
+    pub field: String,
+    /// The offending value exactly as the manifest wrote it.
+    pub value: String,
+    /// Which rule the value broke.
+    pub reason: PathErrorReason,
+}
+
+/// Why a manifest-supplied asset path was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathErrorReason {
+    /// The value names no file (empty, or only `.` components).
+    Empty,
+    /// Rooted (`/x`, `\x`), drive-qualified (`C:x`) or a UNC/device prefix.
+    Absolute,
+    /// A `..` component would leave the assets directory.
+    ParentTraversal,
+    /// A component Windows would reinterpret: an alternate data stream
+    /// (`file.glb:stream`), a reserved device name (`NUL`, `COM1`) or a
+    /// trailing dot/space that Win32 strips.
+    WindowsAlias,
+}
+
+impl std::fmt::Display for PathErrorReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "names no file",
+            Self::Absolute => "is absolute (rooted, drive-qualified or UNC)",
+            Self::ParentTraversal => "contains a '..' parent component",
+            Self::WindowsAlias => {
+                "has a component Windows would alias (stream, device or trailing dot/space)"
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for ManifestPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: '{}' {}", self.field, self.value, self.reason)
+    }
+}
+
+impl std::error::Error for ManifestPathError {}
+
+impl From<ManifestPathError> for LevelDataError {
+    fn from(error: ManifestPathError) -> Self {
+        Self::Path(error)
+    }
+}
 
 /// Loads the Blender-authored manifest at `<assets_root>/generated/level.json`.
 ///
@@ -189,6 +252,109 @@ fn manifest_version(root: &JsonValue) -> Result<u32, LevelDataError> {
     }
 }
 
+/// Validates a manifest-supplied asset path and resolves it under
+/// `<assets_root>/generated`.
+///
+/// Every path the manifest feeds to the filesystem goes through here, in both
+/// revisions, before anything is opened: [`validate_manifest_path`] rejects
+/// absolute/UNC/drive paths, `..` traversal and Windows alias components, and
+/// the joined result is then checked lexically against the base directory as a
+/// second line of defence. The manifest is data, so this runs on every host:
+/// a manifest authored on Windows (`..\..\x`) must be rejected when a Unix
+/// host loads it too, and vice versa.
+fn resolve_manifest_asset(
+    field: &str,
+    value: &str,
+    assets_root: &Path,
+) -> Result<PathBuf, ManifestPathError> {
+    validate_manifest_path(field, value)?;
+    let base = assets_root.join("generated");
+    let path = base.join(value);
+    if !path.starts_with(&base) {
+        return Err(ManifestPathError {
+            field: field.to_string(),
+            value: value.to_string(),
+            reason: PathErrorReason::ParentTraversal,
+        });
+    }
+    Ok(path)
+}
+
+/// Rejects any manifest path that is not a plain relative path inside the
+/// assets directory.
+///
+/// Both separators are treated as separators on every host, matching how the
+/// value is later joined (`\` is a separator on Windows, the target platform of
+/// the game). A single leading separator is rooted, two are a UNC/device
+/// prefix, and a `letter:` pair is a drive prefix even without a separator
+/// after it (`C:foo` is drive-relative). Each remaining component must be a
+/// normal name: `..` escapes, and a colon, reserved DOS device name or trailing
+/// dot/space would be reinterpreted by Win32 into a different file.
+fn validate_manifest_path(field: &str, value: &str) -> Result<(), ManifestPathError> {
+    let fail = |reason| ManifestPathError {
+        field: field.to_string(),
+        value: value.to_string(),
+        reason,
+    };
+    if value.is_empty() {
+        return Err(fail(PathErrorReason::Empty));
+    }
+    if value.starts_with('/') || value.starts_with('\\') {
+        return Err(fail(PathErrorReason::Absolute));
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(fail(PathErrorReason::Absolute));
+    }
+    let mut saw_name = false;
+    for component in value.split(['/', '\\']) {
+        match component {
+            // Redundant separators and current-directory components are
+            // harmless once the value is joined.
+            "" | "." => continue,
+            ".." => return Err(fail(PathErrorReason::ParentTraversal)),
+            _ => {}
+        }
+        // Win32 strips trailing dots and spaces, so `foo.` aliases `foo` and
+        // `.. ` aliases `..`; reject the written form rather than resolve a
+        // different name than the manifest asked for.
+        if component.ends_with('.') || component.ends_with(' ') {
+            return Err(fail(PathErrorReason::WindowsAlias));
+        }
+        // Any colon left is an NTFS alternate-data-stream separator
+        // (`file.glb:stream`), which addresses data attached to a file.
+        if component.contains(':') {
+            return Err(fail(PathErrorReason::WindowsAlias));
+        }
+        if is_windows_device_name(component) {
+            return Err(fail(PathErrorReason::WindowsAlias));
+        }
+        saw_name = true;
+    }
+    if !saw_name {
+        return Err(fail(PathErrorReason::Empty));
+    }
+    Ok(())
+}
+
+/// `true` for names Windows maps to a DOS device no matter which directory
+/// prefixes them (`C:\any\nul` is the null device). The stem before the first
+/// dot decides, so `CON.txt` is still `CON`.
+fn is_windows_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
 /// Loads a revision-1 manifest: one street.
 ///
 /// Historically the loader starts from [`Level::procedural`] and lets the
@@ -208,7 +374,8 @@ fn load_v1(root: &JsonValue, assets_root: &Path) -> Result<Level, LevelDataError
             if glb.is_empty() {
                 continue;
             }
-            let path = assets_root.join("generated").join(glb);
+            let path =
+                resolve_manifest_asset(&format!("static_objects[{i}].glb"), glb, assets_root)?;
             if !path.exists() {
                 eprintln!("[LEVEL] missing static mesh {}", path.display());
                 continue;
@@ -512,7 +679,7 @@ fn append_v2_static_object(
     assets_root: &Path,
     sector: &str,
     index: usize,
-) -> Result<(), String> {
+) -> Result<(), LevelDataError> {
     let label = format!("sectors[{sector}].static_objects[{index}]");
     let name = object
         .get_str("name")
@@ -522,9 +689,9 @@ fn append_v2_static_object(
         .get_str("glb")
         .filter(|glb| !glb.is_empty())
         .ok_or_else(|| format!("{label}: missing 'glb'"))?;
-    let path = assets_root.join("generated").join(glb);
+    let path = resolve_manifest_asset(&format!("{label}.glb"), glb, assets_root)?;
     if !path.exists() {
-        return Err(format!("{label}: missing static mesh {}", path.display()));
+        return Err(format!("{label}: missing static mesh {}", path.display()).into());
     }
     let mesh = read_glb_mesh(&path).map_err(|e| format!("{label}: {e}"))?;
     let transform = parse_transform(object).map_err(|e| format!("{label}: {e}"))?;
@@ -537,7 +704,8 @@ fn append_v2_static_object(
         return Err(format!(
             "{label}: transform produced a non-finite vertex at {:?}",
             vertex.position
-        ));
+        )
+        .into());
     }
 
     level.batches.push(StaticBatch {
@@ -2059,6 +2227,185 @@ mod tests {
         assert_eq!(district.sectors[0].markers, 0..2);
         assert!(district.road_graph.is_empty());
         assert_eq!(district.spawn_points().count(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Manifest path containment
+    // -----------------------------------------------------------------------
+
+    /// Minimal JSON string encoding for the path pins: the hostile values are
+    /// written raw in Rust, but JSON would read `\` as an escape.
+    fn json_str(value: &str) -> String {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    fn v1_manifest_with_glb(glb: &str) -> String {
+        format!(
+            r#"{{"version": 1, "static_objects": [{{"name": "x", "glb": {}}}],
+                "colliders": [], "markers": []}}"#,
+            json_str(glb)
+        )
+    }
+
+    fn v2_manifest_with_glb(glb: &str) -> String {
+        format!(
+            r#"{{"version": 2, "sectors": [{{"name": "s",
+                "static_objects": [{{"name": "x", "glb": {}}}]}}]}}"#,
+            json_str(glb)
+        )
+    }
+
+    /// Writes `manifest` and loads it, expecting a typed path rejection.
+    fn rejected_manifest_path(dir: &TempDir, manifest: &str, district: bool) -> ManifestPathError {
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+        let error = if district {
+            match load_district_from_json(dir.path()) {
+                Ok(_) => panic!("a hostile path must be rejected, not loaded"),
+                Err(error) => error,
+            }
+        } else {
+            match load_from_json(dir.path()) {
+                Ok(_) => panic!("a hostile path must be rejected, not loaded"),
+                Err(error) => error,
+            }
+        };
+        match error {
+            LevelDataError::Path(path) => path,
+            other => panic!("expected a typed path error, got {other}"),
+        }
+    }
+
+    /// A manifest `glb` can never read outside `<assets_root>/generated`: both
+    /// revisions reject traversal, absolute/drive and UNC values before
+    /// opening anything, with a typed error naming the field and the value.
+    #[test]
+    fn manifest_glb_paths_are_contained_in_both_revisions() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let cases = [
+            (r"..\..\secret", PathErrorReason::ParentTraversal),
+            (
+                r"..\..\..\Windows\win.ini",
+                PathErrorReason::ParentTraversal,
+            ),
+            (r"nested\..\..\secret", PathErrorReason::ParentTraversal),
+            ("nested/../../secret", PathErrorReason::ParentTraversal),
+            (r"C:\Windows\win.ini", PathErrorReason::Absolute),
+            (r"C:secret.glb", PathErrorReason::Absolute),
+            (r"\\server\share\secret.glb", PathErrorReason::Absolute),
+            ("//server/share/secret.glb", PathErrorReason::Absolute),
+            ("/etc/passwd", PathErrorReason::Absolute),
+            (r"stream.glb:hidden", PathErrorReason::WindowsAlias),
+            (r"nested\NUL", PathErrorReason::WindowsAlias),
+            ("nested/COM1.glb", PathErrorReason::WindowsAlias),
+            ("nested/trailing. ", PathErrorReason::WindowsAlias),
+            (r".. \secret", PathErrorReason::WindowsAlias),
+        ];
+        for (value, reason) in cases {
+            for district in [false, true] {
+                let manifest = if district {
+                    v2_manifest_with_glb(value)
+                } else {
+                    v1_manifest_with_glb(value)
+                };
+                let path = rejected_manifest_path(&dir, &manifest, district);
+                assert!(path.field.contains("glb"), "field: {}", path.field);
+                assert_eq!(path.value, value);
+                assert_eq!(path.reason, reason, "{value}");
+                // The rendered error names both the field and the value.
+                let message = path.to_string();
+                assert!(message.contains("glb"), "{message}");
+                assert!(message.contains(value), "{message}");
+            }
+        }
+
+        // A value that names no file at all is rejected too.
+        assert_eq!(
+            validate_manifest_path("glb", ".").unwrap_err().reason,
+            PathErrorReason::Empty
+        );
+        assert_eq!(
+            validate_manifest_path("glb", "").unwrap_err().reason,
+            PathErrorReason::Empty
+        );
+        // The plain case is accepted.
+        assert!(validate_manifest_path("glb", "nested/deep/tiny.glb").is_ok());
+    }
+
+    /// The containment check is not a blanket rejection: a nested relative
+    /// path under `generated/` still loads in both revisions.
+    #[test]
+    fn nested_relative_glb_paths_still_load_in_both_revisions() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let nested = dir.path().join("generated").join("nested").join("deep");
+        std::fs::create_dir_all(&nested).unwrap();
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let binary = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        std::fs::write(nested.join("tiny.glb"), glb(json, &binary)).unwrap();
+
+        let glb_path = "nested/deep/tiny.glb";
+        std::fs::write(
+            dir.path().join("generated").join("level.json"),
+            v1_manifest_with_glb(glb_path),
+        )
+        .unwrap();
+        let level = load_from_json(dir.path())
+            .unwrap()
+            .expect("v1 nested path loads");
+        assert_eq!(level.batches.len(), 1);
+        assert_eq!(level.batches[0].name, "x_0");
+
+        std::fs::write(
+            dir.path().join("generated").join("level.json"),
+            v2_manifest_with_glb(glb_path),
+        )
+        .unwrap();
+        let district = load_district_from_json(dir.path())
+            .unwrap()
+            .expect("v2 nested path loads");
+        assert_eq!(district.level.batches.len(), 1);
+        assert_eq!(district.level.batches[0].name, "x_0");
+    }
+
+    /// A nested relative path that names a missing file reaches the normal
+    /// not-found handling, not a traversal rejection.
+    #[test]
+    fn missing_nested_glb_paths_are_not_mistaken_for_traversal() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let glb_path = "nested/deep/missing.glb";
+        // Revision 1 historically skips a missing mesh and keeps the
+        // procedural build; the point is that the path is not rejected.
+        std::fs::write(
+            dir.path().join("generated").join("level.json"),
+            v1_manifest_with_glb(glb_path),
+        )
+        .unwrap();
+        assert!(
+            load_from_json(dir.path()).is_ok(),
+            "v1 must not reject a nested relative path as traversal"
+        );
+
+        // Revision 2 requires every declared mesh, so it reports the file.
+        std::fs::write(
+            dir.path().join("generated").join("level.json"),
+            v2_manifest_with_glb(glb_path),
+        )
+        .unwrap();
+        let error = match load_district_from_json(dir.path()) {
+            Ok(_) => panic!("a missing v2 mesh must be reported"),
+            Err(error) => error,
+        };
+        match error {
+            LevelDataError::Manifest(message) => {
+                assert!(message.contains("missing static mesh"), "{message}");
+            }
+            other => panic!("expected a missing-mesh error, got {other}"),
+        }
     }
 
     /// The schema is a separate artifact with no compile-time link to the
