@@ -10,8 +10,10 @@ use ferge_prologue::camera::CameraRig;
 use ferge_prologue::input::PlayerInput;
 use ferge_prologue::level::{ColliderTag, Level, VAULT_DOOR_Z};
 use ferge_prologue::mission::{
-    BeatEnd, Checkpoint, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+    BeatEnd, Checkpoint, DirectorError, InventorySnapshot, Mission, MissionEvent, Stage,
+    WeaponSnapshot, HEIST_MISSION_ID,
 };
+use ferge_prologue::missions::{MissionDef, ObjectiveDef, Record, Reward, Status, Step};
 use ferge_prologue::smoke::{SmokeReport, SmokeRun};
 use ferge_prologue::weapons::{Inventory, WeaponKind, WeaponSlot};
 use ferge_prologue::FIXED_DT;
@@ -1358,4 +1360,157 @@ fn pursuit_cruisers_spawn_with_the_missions_configured_handling() {
             "default cruiser {i} chassis"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mission director
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_smoke_run_drives_every_heist_objective() {
+    let (mission, _level, _frames) = play(4_000);
+    assert_eq!(mission.stage, Stage::Passed);
+
+    let director = mission.director();
+    assert_eq!(director.active_id(), Some(HEIST_MISSION_ID));
+    assert_eq!(director.status(), Some(&Status::Passed));
+
+    // The run entered each playable stage in the canonical order. A death and
+    // its checkpoint retry re-enters the checkpoint objective, so consecutive
+    // repeats are collapsed before comparing.
+    let mut entered: Vec<&str> = director
+        .run()
+        .expect("the heist run is active")
+        .history()
+        .iter()
+        .filter_map(|record| match record {
+            Record::Entered { objective } => Some(*objective),
+            _ => None,
+        })
+        .collect();
+    entered.dedup();
+    let expected: Vec<&str> = SmokeReport::EXPECTED[..SmokeReport::EXPECTED.len() - 1]
+        .iter()
+        .map(|stage| stage.name())
+        .collect();
+    assert_eq!(entered, expected, "the director skipped or reordered a stage");
+}
+
+#[test]
+fn a_second_registered_mission_runs_through_the_mission_director() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission
+        .director_mut()
+        .register("synthetic-two-step", || {
+            MissionDef::new(
+                "synthetic-two-step",
+                "Synthetic two-step",
+                vec![
+                    ObjectiveDef::new("reach-the-vault", |mission: &mut Mission, _dt| {
+                        if mission.vault_open {
+                            Step::Complete
+                        } else {
+                            Step::Continue
+                        }
+                    })
+                    .checkpoint("VAULT"),
+                    ObjectiveDef::new("collect-the-cash", |mission: &mut Mission, _dt| {
+                        if mission.cash >= ferge_prologue::level::CASH_REQUIRED {
+                            Step::Complete
+                        } else {
+                            Step::Continue
+                        }
+                    })
+                    .reward(Reward::cash(250)),
+                ],
+            )
+            .reward(Reward::cash(500))
+        })
+        .expect("the synthetic mission registers once");
+    mission
+        .start_mission("synthetic-two-step")
+        .expect("the synthetic mission starts");
+
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    let input = PlayerInput::default();
+
+    mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.director().current_id(), Some("reach-the-vault"));
+
+    mission.vault_open = true;
+    mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.director().current_id(), Some("collect-the-cash"));
+
+    mission.cash = ferge_prologue::level::CASH_REQUIRED;
+    mission.update(FIXED_DT, &input, &mut level, &mut camera, &mut events);
+    assert_eq!(mission.director().status(), Some(&Status::Passed));
+    assert_eq!(
+        mission
+            .director()
+            .run()
+            .expect("the synthetic run is active")
+            .banked_cash(),
+        750,
+        "the objective and mission rewards are both banked"
+    );
+}
+
+#[test]
+fn a_checkpoint_restore_re_aligns_the_director_with_the_stage() {
+    let mut level = level();
+    let mut mission = Mission::new(&level);
+    mission.checkpoint = Some(restore_point(Stage::Getaway, 4));
+    let _ = mission.restart_from_checkpoint(&mut level);
+
+    assert_eq!(mission.stage, Stage::Getaway);
+    assert_eq!(mission.wanted.level(), 4, "the checkpoint carries the stars");
+    let director = mission.director();
+    assert_eq!(
+        director.current_id(),
+        Some(Stage::Getaway.name()),
+        "the loaded run must sit on the restored stage"
+    );
+    assert_eq!(director.status(), Some(&Status::Running));
+
+    // One frame enters the restored objective; a retry from here returns to
+    // exactly the restored stage instead of the one before it.
+    let mut camera = CameraRig::new();
+    let mut events = Vec::new();
+    mission.update(
+        FIXED_DT,
+        &PlayerInput::default(),
+        &mut level,
+        &mut camera,
+        &mut events,
+    );
+    assert_eq!(
+        mission
+            .director()
+            .run()
+            .expect("the heist run is active")
+            .checkpoint_index(),
+        8,
+        "the Getaway objective is the eighth playable stage"
+    );
+}
+
+#[test]
+fn the_director_reports_unknown_and_duplicate_missions() {
+    let level = level();
+    let mut mission = Mission::new(&level);
+
+    assert_eq!(
+        mission.start_mission("not-a-mission"),
+        Err(DirectorError::UnknownMission("not-a-mission".to_string()))
+    );
+    assert_eq!(
+        mission
+            .director_mut()
+            .register(HEIST_MISSION_ID, || unreachable!("never built")),
+        Err(DirectorError::DuplicateMission(HEIST_MISSION_ID))
+    );
+    // The refused start left the heist active.
+    assert_eq!(mission.director().active_id(), Some(HEIST_MISSION_ID));
 }

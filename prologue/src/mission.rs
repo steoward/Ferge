@@ -30,6 +30,10 @@ use crate::level::{
     PLAYER_SPAWN_YAW, SUV_SPAWN, SUV_SPAWN_YAW, TELLER_POS, TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS,
     VAULT_DOOR_Z,
 };
+use crate::missions::{
+    DefError, FailurePolicy, Marker as MissionMarker, MarkerKind as MissionMarkerKind, MissionDef,
+    MissionRun, ObjectiveDef, ObjectiveHooks, Reward, Status, Step, HEIST_STAGES,
+};
 use crate::navigator::Navigator;
 use crate::wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent};
 use crate::vehicles::{Car, PursuitCar, Train};
@@ -250,6 +254,12 @@ impl InventorySnapshot {
     }
 }
 
+/// Restore state of the mission at a stage entry.
+///
+/// The mission library run is not stored here: its position is exactly the
+/// checkpoint's [`stage`](Self::stage), and
+/// [`Mission::restart_from_checkpoint`] re-aligns the run from it, so a
+/// checkpoint written by the save layer or by an older build stays valid.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub stage: Stage,
@@ -290,6 +300,300 @@ pub struct Checkpoint {
     /// file: the payload carries the shot statistics, not the transient
     /// reload timer, so a loaded mission starts its reloads fresh.
     pub reloads: [f32; WeaponSlot::COUNT],
+}
+
+// ---------------------------------------------------------------------------
+// Mission director
+// ---------------------------------------------------------------------------
+
+/// Id of the heist on the mission director.
+pub const HEIST_MISSION_ID: &str = "prologue-heist";
+
+/// Why the director refused to register or start a mission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectorError {
+    /// No mission is registered under that id.
+    UnknownMission(String),
+    /// Another mission already uses the id.
+    DuplicateMission(&'static str),
+    /// The definition is structurally invalid ([`MissionDef::validate`]).
+    Invalid(DefError),
+}
+
+impl std::fmt::Display for DirectorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownMission(id) => write!(f, "mission '{id}' is not registered"),
+            Self::DuplicateMission(id) => write!(f, "mission '{id}' is already registered"),
+            Self::Invalid(error) => write!(f, "invalid mission definition: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DirectorError {}
+
+/// Builds a fresh definition for a registered mission.
+///
+/// A [`MissionDef`] owns stateful hooks and is not cloneable, so the registry
+/// stores factories: every start (and every restart after a save load) gets
+/// new hooks instead of resuming whatever a previous run left in them.
+type MissionFactory<H> = Box<dyn Fn() -> MissionDef<H>>;
+
+/// One mission the director can run.
+struct RegisteredMission<H> {
+    id: &'static str,
+    build: MissionFactory<H>,
+}
+
+/// The mission the director is currently running.
+struct ActiveMission<H> {
+    id: &'static str,
+    run: MissionRun<H>,
+}
+
+/// Runs one of a set of registered missions against a host.
+///
+/// The director is the progress authority of a mission: it owns the ordered
+/// objectives with their checkpoints and rewards, and decides when the mission
+/// passes or fails. It is generic over the host `H`, so the same type runs the
+/// heist against [`Mission`] and any other mission against whatever state its
+/// hooks expect.
+///
+/// Definitions are registered as factories (see [`MissionFactory`]) and
+/// validated when started, not when registered: a broken factory is reported
+/// where the mission runs, with [`DirectorError::Invalid`].
+pub struct MissionDirector<H> {
+    missions: Vec<RegisteredMission<H>>,
+    active: Option<ActiveMission<H>>,
+}
+
+impl<H> Default for MissionDirector<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H> MissionDirector<H> {
+    /// An empty director with no missions registered.
+    pub fn new() -> Self {
+        Self {
+            missions: Vec::new(),
+            active: None,
+        }
+    }
+
+    /// Registers `build` under `id`.
+    ///
+    /// Registering the same id twice is refused; nothing else is checked here
+    /// (see the type docs for why validation waits for [`Self::start`]).
+    pub fn register(
+        &mut self,
+        id: &'static str,
+        build: impl Fn() -> MissionDef<H> + 'static,
+    ) -> Result<(), DirectorError> {
+        if self.missions.iter().any(|mission| mission.id == id) {
+            return Err(DirectorError::DuplicateMission(id));
+        }
+        self.missions.push(RegisteredMission {
+            id,
+            build: Box::new(build),
+        });
+        Ok(())
+    }
+
+    /// Ids of every registered mission, in registration order.
+    pub fn mission_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.missions.iter().map(|mission| mission.id)
+    }
+
+    /// Whether a mission is registered under `id`.
+    pub fn has_mission(&self, id: &str) -> bool {
+        self.missions.iter().any(|mission| mission.id == id)
+    }
+
+    /// Starts the mission registered under `id`, replacing any active run.
+    ///
+    /// The definition is built fresh and validated by [`MissionRun::start`];
+    /// an unknown id or an invalid definition leaves the previous run active.
+    pub fn start(&mut self, id: &str) -> Result<(), DirectorError> {
+        let (id, def) = {
+            let mission = self
+                .missions
+                .iter()
+                .find(|mission| mission.id == id)
+                .ok_or_else(|| DirectorError::UnknownMission(id.to_string()))?;
+            (mission.id, (mission.build)())
+        };
+        let run = MissionRun::start(def).map_err(DirectorError::Invalid)?;
+        self.active = Some(ActiveMission { id, run });
+        Ok(())
+    }
+
+    /// Id of the active mission, if any.
+    pub fn active_id(&self) -> Option<&'static str> {
+        self.active.as_ref().map(|active| active.id)
+    }
+
+    /// The active run, if any.
+    pub fn run(&self) -> Option<&MissionRun<H>> {
+        self.active.as_ref().map(|active| &active.run)
+    }
+
+    /// Status of the active run, if any.
+    pub fn status(&self) -> Option<&Status> {
+        self.active.as_ref().map(|active| active.run.status())
+    }
+
+    /// Id of the active run's current objective, while it is running.
+    pub fn current_id(&self) -> Option<&'static str> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.run.current_id())
+    }
+
+    /// Whether the active run is still running.
+    pub fn is_running(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.run.is_running())
+    }
+
+    /// Ticks the active run one step; inert with no active mission or after a
+    /// terminal outcome.
+    pub fn update(&mut self, host: &mut H, dt: f32) -> Option<&Status> {
+        self.active
+            .as_mut()
+            .map(|active| active.run.update(host, dt))
+    }
+
+    /// Retries the active run from its last checkpoint, keeping its history
+    /// and banked rewards. Returns false unless the run failed.
+    pub fn retry(&mut self) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|active| active.run.retry_from_checkpoint())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The heist as a mission definition
+// ---------------------------------------------------------------------------
+
+/// One heist objective: a stage of the existing stage machine.
+///
+/// The stage machine stays the mission's simulation body (the per-stage update
+/// bodies in [`Mission::update`]); the objective is the mission library's view
+/// of it. It is current while its stage is current, completes when the machine
+/// moves past it and fails when the machine fails.
+///
+/// The enter hook is also the definition's scripted beat and wanted system:
+/// when the director has to move the stage itself (the stage body always moves
+/// first in the running game, but a restored checkpoint or a future mission
+/// select can leave the run ahead), entering the stage runs the same
+/// [`Mission::enter_stage`] a live transition does, starting the stage's OWSC
+/// beat and seeding the wanted level.
+struct HeistObjective {
+    stage: Stage,
+}
+
+impl ObjectiveHooks<Mission> for HeistObjective {
+    fn enter(&mut self, host: &mut Mission) -> Step {
+        host.director_enter_stage(self.stage);
+        Step::Continue
+    }
+
+    fn update(&mut self, host: &mut Mission, _dt: f32) -> Step {
+        if host.stage == Stage::Failed {
+            let reason = if host.failed_reason.is_empty() {
+                "the heist failed".to_string()
+            } else {
+                host.failed_reason.clone()
+            };
+            return Step::Fail(reason);
+        }
+        if host.stage > self.stage {
+            Step::Complete
+        } else {
+            Step::Continue
+        }
+    }
+}
+
+/// The heist as the mission library's definition, hosted by [`Mission`].
+///
+/// The ten playable stages are the objectives (the terminal `Passed` is the
+/// mission's end, not an objective); each carries its objective line, its
+/// checkpoint label and the marker the HUD points at, exactly like the
+/// hard-coded stage machine. The mission reward is the pass banner.
+pub fn heist_mission() -> MissionDef<Mission> {
+    let objectives = HEIST_STAGES.iter().copied().map(heist_objective).collect();
+    MissionDef::new(HEIST_MISSION_ID, "Prologue: Ludendorff 2004", objectives)
+        .failure(FailurePolicy::FailMission)
+        .reward(Reward::text("MISSION PASSED"))
+}
+
+fn heist_objective(stage: Stage) -> ObjectiveDef<Mission> {
+    let mut objective = ObjectiveDef::with_hooks(stage.name(), HeistObjective { stage })
+        .text(objective_text(stage))
+        .checkpoint(stage.checkpoint());
+    if let Some(marker) = stage_marker(stage) {
+        objective = objective.marker(marker);
+    }
+    objective
+}
+
+/// Marker the HUD/minimap points at for `stage`.
+///
+/// Matches `objective_position` in `app.rs`: the teller counter, the vault,
+/// the getaway truck and the train crossing.
+fn stage_marker(stage: Stage) -> Option<MissionMarker> {
+    match stage {
+        Stage::FollowTrevor | Stage::HostageControl => {
+            Some(MissionMarker::new("teller", MissionMarkerKind::Objective))
+        }
+        Stage::PlantC4 | Stage::BlowVault | Stage::CollectCash => {
+            Some(MissionMarker::new("vault", MissionMarkerKind::Objective))
+        }
+        Stage::StreetShootout => Some(MissionMarker::new("suv", MissionMarkerKind::Vehicle)),
+        Stage::Getaway => Some(MissionMarker::new(
+            "train_trigger",
+            MissionMarkerKind::Objective,
+        )),
+        _ => None,
+    }
+}
+
+/// Index of `stage` in the canonical heist order, if it is a playable stage.
+fn heist_stage_index(stage: Stage) -> Option<usize> {
+    HEIST_STAGES.iter().position(|candidate| *candidate == stage)
+}
+
+/// Index of the heist stage named `name`, if it is a playable stage.
+fn heist_stage_index_of_name(name: &str) -> Option<usize> {
+    HEIST_STAGES
+        .iter()
+        .position(|candidate| candidate.name() == name)
+}
+
+/// Objective line shown for `stage`.
+///
+/// The one source for both the stage machine ([`Mission::enter_stage`]) and
+/// the mission definition ([`heist_mission`]), so the two cannot drift.
+fn objective_text(stage: Stage) -> &'static str {
+    match stage {
+        Stage::ColdOpen => "LUDENDORFF, NORTH YANKTON - 2004",
+        Stage::FollowTrevor => "Follow Trevor to the counter",
+        Stage::HostageControl => "Keep the hostages covered",
+        Stage::PlantC4 => "Plant the C4 on the vault door",
+        Stage::BlowVault => "Get clear and detonate the C4",
+        Stage::CollectCash => "Collect the cash - at least $170,000",
+        Stage::PoliceArrival => "Police are arriving",
+        Stage::StreetShootout => "Fight your way to the getaway truck",
+        Stage::Getaway => "Lose the police - head for the crossing",
+        Stage::TrainCrossing => "Survive",
+        Stage::Passed => "MISSION PASSED",
+        Stage::Failed => "MISSION FAILED",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +687,13 @@ pub struct Mission {
     /// a level, and the HUD, the checkpoint and the police response all read
     /// what it decided. See [`Self::wanted_display`] for the star fill.
     pub wanted: Wanted,
+    /// The mission library run driving this mission's stage sequence.
+    ///
+    /// The stage machine is the simulation body; the director is the progress
+    /// authority (ordered objectives, checkpoints, pass/fail). It is taken out
+    /// of the mission while a hook runs (a hook receives `&mut Mission`) and
+    /// re-aligned from [`Checkpoint::stage`] on every restore.
+    director: MissionDirector<Mission>,
     /// How the last OWSC beat ended, if one ended since the mission started.
     ///
     /// The manager drops a finished fiber together with a faulted VM's error,
@@ -490,6 +801,16 @@ impl Mission {
         // Baked once: every agent shares one navigation grid, and a later door
         // or collider change is applied by `Navigator::sync` instead.
         let navigator = Navigator::from_level(level);
+        // The heist is the first mission on the director: one registered
+        // definition, started before the first stage so the run is already on
+        // objective 0 when the first frame ticks it.
+        let mut director = MissionDirector::new();
+        director
+            .register(HEIST_MISSION_ID, heist_mission)
+            .expect("the heist is the only mission registered at construction");
+        director
+            .start(HEIST_MISSION_ID)
+            .expect("the heist definition is valid");
 
         let mut m = Self {
             stage: Stage::ColdOpen,
@@ -536,6 +857,7 @@ impl Mission {
             crash_done: false,
             stage_log: Vec::new(),
             wanted: Wanted::new(),
+            director,
             last_beat_end: None,
             script_beat: None,
             navigator,
@@ -643,7 +965,7 @@ impl Mission {
             self.script_beat = None;
         }
 
-        self.objective = self.objective_for(stage).to_string();
+        self.objective = objective_text(stage).to_string();
         self.interact_prompt = None;
 
         match stage {
@@ -717,23 +1039,6 @@ impl Mission {
         }
     }
 
-    fn objective_for(&self, stage: Stage) -> &'static str {
-        match stage {
-            Stage::ColdOpen => "LUDENDORFF, NORTH YANKTON - 2004",
-            Stage::FollowTrevor => "Follow Trevor to the counter",
-            Stage::HostageControl => "Keep the hostages covered",
-            Stage::PlantC4 => "Plant the C4 on the vault door",
-            Stage::BlowVault => "Get clear and detonate the C4",
-            Stage::CollectCash => "Collect the cash - at least $170,000",
-            Stage::PoliceArrival => "Police are arriving",
-            Stage::StreetShootout => "Fight your way to the getaway truck",
-            Stage::Getaway => "Lose the police - head for the crossing",
-            Stage::TrainCrossing => "Survive",
-            Stage::Passed => "MISSION PASSED",
-            Stage::Failed => "MISSION FAILED",
-        }
-    }
-
     fn say(&mut self, text: &str, seconds: f32) {
         self.subtitle = text.to_string();
         self.subtitle_time = seconds;
@@ -770,6 +1075,101 @@ impl Mission {
             shots_hit,
             reloads,
         });
+    }
+
+    /// Lets the definition's enter hook move the stage when the director is
+    /// ahead of it.
+    ///
+    /// Forward only: a failed or passed mission never moves back, and a stage
+    /// the machine already reached is never re-entered (that would replay its
+    /// checkpoint and its scripted beat).
+    fn director_enter_stage(&mut self, stage: Stage) {
+        if self.stage.is_playing() && self.stage < stage {
+            self.enter_stage(stage);
+        }
+    }
+
+    /// Ticks the mission library run one frame.
+    ///
+    /// Called after the stage dispatch, so a transition a stage body made is
+    /// seen by the run in the same frame. The director is taken out of the
+    /// mission while a hook runs - a hook receives `&mut Mission`, which
+    /// includes the director field - and put back afterwards; the heist hooks
+    /// therefore only read the stage and never call back into the director.
+    fn tick_director(&mut self, dt: f32) {
+        let mut director = std::mem::take(&mut self.director);
+        if Self::director_is_ahead(&director, self.stage) {
+            Self::resync_run(&mut director, self, self.stage);
+        }
+        director.update(self, dt);
+        self.director = director;
+    }
+
+    /// Re-aligns the director with `stage` after a checkpoint restore.
+    fn resync_director(&mut self, stage: Stage) {
+        let mut director = std::mem::take(&mut self.director);
+        Self::resync_run(&mut director, self, stage);
+        self.director = director;
+    }
+
+    /// Whether the run sits on an objective the stage machine already left.
+    fn director_is_ahead(director: &MissionDirector<Mission>, stage: Stage) -> bool {
+        let (Some(current), Some(rank)) = (
+            director.current_id().and_then(heist_stage_index_of_name),
+            heist_stage_index(stage),
+        ) else {
+            return false;
+        };
+        current > rank
+    }
+
+    /// Re-aligns `director` with `stage`.
+    ///
+    /// A failed run is rewound through the library's own checkpoint retry
+    /// first, which keeps its history and banked rewards. It is then
+    /// fast-forwarded with zero-time updates: every objective before the
+    /// target sees the host already past it and completes, and the target's
+    /// enter hook is a no-op because the host is already there. A run already
+    /// past the target is restarted, because the retry is the library's only
+    /// rewind.
+    fn resync_run(director: &mut MissionDirector<Mission>, mission: &mut Mission, stage: Stage) {
+        let target = match stage {
+            Stage::Failed => None,
+            Stage::Passed => Some(HEIST_STAGES.len()),
+            playing => heist_stage_index(playing),
+        };
+        let Some(target) = target else {
+            // A failed restore: let the run observe the failure at its
+            // objective (a no-op if it already did).
+            for _ in 0..=HEIST_STAGES.len() {
+                if !director.is_running() {
+                    break;
+                }
+                director.update(mission, 0.0);
+            }
+            return;
+        };
+
+        let _ = director.retry();
+        let rank = match director.status() {
+            Some(Status::Passed) => Some(HEIST_STAGES.len()),
+            _ => director.current_id().and_then(heist_stage_index_of_name),
+        };
+        if rank.is_some_and(|rank| rank > target) || director.active_id().is_none() {
+            if let Some(id) = director.active_id() {
+                let _ = director.start(id);
+            }
+        }
+
+        for _ in 0..=HEIST_STAGES.len() {
+            let Some(current) = director.current_id().and_then(heist_stage_index_of_name) else {
+                break;
+            };
+            if current >= target {
+                break;
+            }
+            director.update(mission, 0.0);
+        }
     }
 
     /// Restores the last checkpoint (R on the fail screen).
@@ -917,6 +1317,10 @@ impl Mission {
         events.push(MissionEvent::LevelDirty);
 
         self.enter_stage(cp.stage);
+        // The mission library run is re-aligned with the restored stage: its
+        // progress is derived from the stage, so a fail-screen retry or a
+        // loaded save cannot leave the run on another objective.
+        self.resync_director(cp.stage);
 
         // The fail screen stops the siren bed, and only the police-arrival
         // frame (or a live pursuit during the getaway) starts it again. A
@@ -1055,6 +1459,10 @@ impl Mission {
         self.update_companions(scaled, level, events);
         self.update_cops(scaled, level, events);
         self.check_death(events);
+        // The mission library run follows the stage machine last, so a
+        // transition or a death from this frame is recorded (or failed) in the
+        // same frame instead of waiting for the next one.
+        self.tick_director(scaled);
 
         // Headlights follow the time of day: on at dusk and for the night
         // chase/finale, off in the flat daylight street scenes.
@@ -2408,6 +2816,24 @@ impl Mission {
     /// edited the level (call [`Navigator::sync`] after the edit).
     pub fn navigator_mut(&mut self) -> &mut Navigator {
         &mut self.navigator
+    }
+
+    /// The mission library director running this mission.
+    pub fn director(&self) -> &MissionDirector<Mission> {
+        &self.director
+    }
+
+    /// Mutable director access, for registering another mission.
+    pub fn director_mut(&mut self) -> &mut MissionDirector<Mission> {
+        &mut self.director
+    }
+
+    /// Starts the registered mission `id`, replacing the active run.
+    ///
+    /// The heist is registered at construction; another mission has to be
+    /// registered through [`Self::director_mut`] first.
+    pub fn start_mission(&mut self, id: &str) -> Result<(), DirectorError> {
+        self.director.start(id)
     }
 
     /// True while the level should render the bank interior lighting.
