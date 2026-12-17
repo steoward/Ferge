@@ -3,6 +3,7 @@
 //! The binary in `main.rs` only parses arguments and calls [`run`]; everything
 //! else lives here so the loop can be exercised without duplicating setup.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,9 @@ use crate::{
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+    },
+    netplay::{
+        NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
     },
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
@@ -68,6 +72,10 @@ pub struct Options {
     pub gpu_deferred: bool,
     /// Skin characters in the G-buffer vertex shader instead of on the CPU.
     pub gpu_skinning: bool,
+    /// Optional two-peer netplay session. Disabled by default, so
+    /// single-player is untouched; [`NETPLAY_ENV`] can enable it from the
+    /// binary without a CLI flag (see [`resolve_netplay_config`]).
+    pub netplay: NetplayConfig,
 }
 
 impl Default for Options {
@@ -85,7 +93,158 @@ impl Default for Options {
             shot_prefix: None,
             gpu_deferred: true,
             gpu_skinning: false,
+            netplay: NetplayConfig::disabled(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Netplay opt-in
+// ---------------------------------------------------------------------------
+
+/// Environment variable that enables netplay when [`Options::netplay`] is
+/// left disabled: `host:ADDR`, `join:ADDR` (`ADDR` is `IP:port`) or `off`.
+///
+/// It exists because `main.rs` owns CLI parsing and the app owns the session:
+/// the binary can opt in without a new flag, and a future flag only has to
+/// fill [`Options::netplay`].
+pub const NETPLAY_ENV: &str = "FERGE_NETPLAY";
+
+/// Parses one [`NETPLAY_ENV`] value.
+///
+/// `off` (and an empty value) is the disabled default. Anything else names a
+/// role and the other peer's socket address; the local socket binds to an
+/// ephemeral port.
+pub fn parse_netplay_setting(value: &str) -> Result<NetplayConfig, String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("off") {
+        return Ok(NetplayConfig::disabled());
+    }
+    let split = value
+        .find([':', '='])
+        .ok_or_else(|| format!("{NETPLAY_ENV} must be `host:ADDR`, `join:ADDR` or `off`"))?;
+    let (role, address) = (&value[..split], &value[split + 1..]);
+    let peer: SocketAddr = address
+        .parse()
+        .map_err(|_| format!("{NETPLAY_ENV}: `{address}` is not an IP:port address"))?;
+    let config = match role.to_ascii_lowercase().as_str() {
+        "host" => NetplayConfig::host(peer),
+        "join" => NetplayConfig::join(peer),
+        other => {
+            return Err(format!(
+                "{NETPLAY_ENV}: unknown mode `{other}` (use host or join)"
+            ))
+        }
+    };
+    config.validate().map_err(|error| error.to_string())?;
+    Ok(config)
+}
+
+/// Resolves the session configuration: an explicit enabled [`Options`] value
+/// wins, otherwise the environment opt-in is parsed, otherwise netplay is
+/// disabled.
+pub fn resolve_netplay_config(
+    explicit: &NetplayConfig,
+    env: Option<&str>,
+) -> Result<NetplayConfig, String> {
+    if explicit.mode.is_enabled() {
+        explicit.validate().map_err(|error| error.to_string())?;
+        return Ok(explicit.clone());
+    }
+    match env {
+        Some(value) => parse_netplay_setting(value),
+        None => Ok(NetplayConfig::disabled()),
+    }
+}
+
+/// App-level netplay composition.
+///
+/// Owns one [`NetplaySession`] plus the app-side state around it: the
+/// simulation clock that drives the tick counter, the world a joining peer
+/// accumulates, and the events of the last step. [`App::new`] builds it from
+/// [`Options`] (or [`NETPLAY_ENV`]) so the driver is constructed by production
+/// code, not only by tests; [`NetplayDriver::pair`] is the same composition
+/// over the in-process transport for the loopback integration test.
+pub struct NetplayDriver {
+    session: NetplaySession,
+    /// World received from the host, applied on a joining peer. Empty on the
+    /// host, which owns the authoritative state instead.
+    remote_world: Vec<NetplayEntity>,
+    /// Simulation seconds handed to the session's tick clock.
+    now: f64,
+    /// Events produced by the last [`Self::step`].
+    events: Vec<NetplayEvent>,
+}
+
+/// Entity id the prologue replicates for its player.
+const PLAYER_NETPLAY_ID: u32 = 1;
+
+impl NetplayDriver {
+    /// Builds the driver for `config`; a disabled configuration returns
+    /// `Ok(None)` and never touches the network.
+    pub fn from_config(config: &NetplayConfig) -> Result<Option<Self>, NetplayError> {
+        if !config.mode.is_enabled() {
+            return Ok(None);
+        }
+        Ok(Some(Self::with_session(NetplaySession::new(config)?)))
+    }
+
+    /// Two drivers wired together in-process, used by the loopback test.
+    pub fn pair(tick_rate: f64, max_entities: usize) -> Result<(Self, Self), NetplayError> {
+        let (host, join) = NetplaySession::pair(tick_rate, max_entities)?;
+        Ok((Self::with_session(host), Self::with_session(join)))
+    }
+
+    fn with_session(session: NetplaySession) -> Self {
+        Self {
+            session,
+            remote_world: Vec::new(),
+            now: 0.0,
+            events: Vec::new(),
+        }
+    }
+
+    pub fn session(&self) -> &NetplaySession {
+        &self.session
+    }
+
+    /// The host world as a join has applied it.
+    pub fn remote_world(&self) -> &[NetplayEntity] {
+        &self.remote_world
+    }
+
+    /// Events from the most recent [`Self::step`].
+    pub fn events(&self) -> &[NetplayEvent] {
+        &self.events
+    }
+
+    /// One fixed step: advance the tick clock by `dt`, pump the transport,
+    /// apply received state on a join and publish `local` on a host.
+    ///
+    /// A host sends only when `local` differs from the last baseline, so
+    /// calling this every fixed step is cheap. Returns the events observed
+    /// this step.
+    pub fn step(
+        &mut self,
+        dt: f64,
+        local: Option<NetplayEntity>,
+    ) -> Result<&[NetplayEvent], NetplayError> {
+        if dt.is_finite() && dt > 0.0 {
+            self.now += dt;
+        }
+        self.session.advance(self.now)?;
+        let events = self.session.poll(self.now)?;
+        self.events.clear();
+        self.events.extend(events);
+        if self.session.mode() == NetplayMode::Join {
+            self.session.apply_remote(&mut self.remote_world);
+        }
+        if self.session.mode() == NetplayMode::Host {
+            if let Some(local) = local {
+                self.session.snapshot(std::slice::from_ref(&local))?;
+            }
+        }
+        Ok(&self.events)
     }
 }
 
@@ -109,6 +268,8 @@ pub struct App {
     fx: Fx,
     audio: Audio,
     input: InputState,
+    /// Optional two-peer driver; `None` when netplay is disabled (default).
+    netplay: Option<NetplayDriver>,
 
     frames: u64,
     frame_time_sum: f64,
@@ -375,6 +536,17 @@ impl App {
         input.set_sensitivity(0.0022 * settings.input.mouse_sensitivity);
         input.set_invert_y(settings.input.invert_y);
 
+        // Netplay is opt-in: the explicit option wins, then the environment,
+        // then the disabled default. A disabled config builds no session and
+        // binds no socket.
+        let netplay_env = std::env::var(NETPLAY_ENV).ok();
+        let netplay_config = resolve_netplay_config(&opts.netplay, netplay_env.as_deref())?;
+        let netplay = NetplayDriver::from_config(&netplay_config)
+            .map_err(|error| format!("netplay: {error}"))?;
+        if let Some(driver) = netplay.as_ref() {
+            println!("[NETPLAY] mode {:?} enabled", driver.session().mode());
+        }
+
         let mission = Mission::with_suv_handling(&level, assets.vehicle_handling("rancherxl"));
         let camera = CameraRig::new();
 
@@ -404,6 +576,7 @@ impl App {
             fx: Fx::new(0x9E37_79B9_7F4A_7C15),
             audio,
             input,
+            netplay,
             frames: 0,
             frame_time_sum: 0.0,
             smoke,            pending_shot: None,
@@ -645,11 +818,14 @@ impl App {
 
             // --- Simulation ---
             let mut events = take_event_buffer(&mut self.sim_events);
-            if !self.mission.is_failed() {
-                self.mission
-                    .update(dt, input, &mut self.level, &mut self.camera, &mut events);
-            }
-            self.mission.tick_script(dt, &mut events);
+            step_mission(
+                &mut self.mission,
+                dt,
+                input,
+                &mut self.level,
+                &mut self.camera,
+                &mut events,
+            );
             self.sim_events = self.apply_events(events);
 
             let focus = self.camera.pivot;
@@ -662,6 +838,45 @@ impl App {
         feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
         self.tick_toast(dt);
         self.tick_rumble(dt);
+        self.pump_netplay();
+    }
+
+    /// One fixed step of the optional netplay driver.
+    ///
+    /// The host publishes the local player's pose; a join accumulates the
+    /// host's state in the driver's replicated world. A transport error is
+    /// terminal for the session, so it is reported once and the driver is
+    /// dropped while the rest of the game keeps running.
+    fn pump_netplay(&mut self) {
+        let local = NetplayEntity::new(
+            PLAYER_NETPLAY_ID,
+            self.mission.player.position(),
+            self.mission.player.actor.vel,
+            self.mission.player.actor.yaw,
+        );
+        let mut ended = false;
+        if let Some(netplay) = self.netplay.as_mut() {
+            match netplay.step(FIXED_DT as f64, Some(local)) {
+                Ok(events) => {
+                    for event in events {
+                        match event {
+                            NetplayEvent::Connected => println!("[NETPLAY] peer connected"),
+                            NetplayEvent::Disconnected => {
+                                println!("[NETPLAY] peer disconnected")
+                            }
+                            NetplayEvent::Delta { .. } => {}
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[NETPLAY] session ended: {error}");
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            self.netplay = None;
+        }
     }
 
     /// Renders the current state and presents one frame.
@@ -1313,6 +1528,10 @@ impl App {
 
     /// Writes the current mission to the active slot of the active mode.
     fn quick_save(&mut self) {
+        if !quick_save_allowed(self.mission.stage) {
+            self.flash("CANNOT SAVE ON THE FAIL SCREEN".to_string());
+            return;
+        }
         let (mode, slot) = quick_slot(&self.settings);
         let save = save_from_mission(&self.mission, mode, slot);
         match save.write_slot(&self.save_dir) {
@@ -1583,6 +1802,29 @@ fn take_event_buffer(buffer: &mut Vec<MissionEvent>) -> Vec<MissionEvent> {
     events
 }
 
+/// One fixed mission step in the app's order: the world update, then the
+/// script beat, sharing one event buffer.
+///
+/// The update is deliberately not gated on the stage. [`Mission::update`]'s
+/// `Failed` branch is narrow (player tick, headlight latch, scripted-camera
+/// release) and the fade/subtitle clocks at its top keep decaying there.
+/// Skipping it while failed left a checkpoint-restart fade stuck dark, the
+/// fail screen's headlights frozen at their last value and a cinematic rail
+/// (death during the police-arrival cutscene) active forever. `tick_script`
+/// still runs after the update so a same-frame death pre-empts the beat and
+/// beat events append after the update's in the shared buffer.
+fn step_mission(
+    mission: &mut Mission,
+    dt: f32,
+    input: &PlayerInput,
+    level: &mut Level,
+    camera: &mut CameraRig,
+    events: &mut Vec<MissionEvent>,
+) {
+    mission.update(dt, input, level, camera, events);
+    mission.tick_script(dt, events);
+}
+
 /// Routes one landed-shot feedback into the HUD hit markers. Headshots draw
 /// their distinct (longer, red) marker.
 fn note_hit_feedback(extras: &mut HudExtras, feedback: HitFeedback) {
@@ -1846,6 +2088,17 @@ fn quick_slot(settings: &EngineSettings) -> (GameMode, u8) {
         game_mode(settings.last_mode),
         settings.last_slot.clamp(1, MAX_SLOTS),
     )
+}
+
+/// Whether the live mission state can be written to a quick-save slot.
+///
+/// A save taken on the fail screen records `Stage::Failed`, and restoring it
+/// enters that stage again: `enter_stage(Failed)` rebuilds nothing, so the
+/// checkpoint stays failed and a restart can never leave the end screen. The
+/// pass screen is fine: the mission is complete and the player can still
+/// leave it.
+fn quick_save_allowed(stage: Stage) -> bool {
+    stage != Stage::Failed
 }
 
 fn game_mode(preference: GameModePreference) -> GameMode {
@@ -2231,6 +2484,101 @@ mod tests {
         // A minimised window reports 0x0; `Renderer::resize` clamps it to
         // 1x1, so it still counts as a change.
         assert!(client_size_changed((1280, 720), (0, 0)));
+    }
+
+    #[test]
+    fn netplay_is_disabled_by_default_and_the_env_is_only_a_fallback() {
+        assert_eq!(Options::default().netplay.mode, NetplayMode::Disabled);
+        assert!(NetplayDriver::from_config(&NetplayConfig::disabled())
+            .expect("a disabled config is inert")
+            .is_none());
+
+        assert_eq!(
+            resolve_netplay_config(&NetplayConfig::disabled(), None)
+                .expect("default")
+                .mode,
+            NetplayMode::Disabled
+        );
+        let from_env =
+            resolve_netplay_config(&NetplayConfig::disabled(), Some("host:127.0.0.1:9000"))
+                .expect("the env opt-in parses");
+        assert_eq!(from_env.mode, NetplayMode::Host);
+        assert_eq!(from_env.peer, Some(SocketAddr::from(([127, 0, 0, 1], 9000))));
+
+        // An explicit enabled option wins over the environment.
+        let explicit = NetplayConfig::join(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let resolved =
+            resolve_netplay_config(&explicit, Some("host:127.0.0.1:2")).expect("explicit");
+        assert_eq!(resolved.mode, NetplayMode::Join);
+        assert_eq!(resolved.peer, explicit.peer);
+    }
+
+    #[test]
+    fn netplay_setting_parses_roles_and_rejects_garbage() {
+        assert_eq!(
+            parse_netplay_setting("off").unwrap().mode,
+            NetplayMode::Disabled
+        );
+        assert_eq!(
+            parse_netplay_setting("  ").unwrap().mode,
+            NetplayMode::Disabled
+        );
+        assert_eq!(
+            parse_netplay_setting("join=127.0.0.1:9001").unwrap().mode,
+            NetplayMode::Join
+        );
+        for bad in [
+            "host",
+            "peer:127.0.0.1:1",
+            "host:not-an-address",
+            "host:127.0.0.1",
+        ] {
+            assert!(parse_netplay_setting(bad).is_err(), "{bad} must be rejected");
+        }
+    }
+
+    /// The app-level composition point end to end: two drivers built the way
+    /// the app builds one, over the in-process transport, with the join
+    /// converging on the host's last published pose.
+    #[test]
+    fn app_netplay_drivers_converge_over_the_loopback() {
+        let (mut host, mut join) = NetplayDriver::pair(30.0, 8).expect("pair");
+        assert_eq!(host.session().mode(), NetplayMode::Host);
+        assert_eq!(join.session().mode(), NetplayMode::Join);
+        assert!(join.remote_world().is_empty());
+
+        let dt = FIXED_DT as f64;
+        let mut last = None;
+        // Values chosen to survive the wire quantizers exactly (1/32 m
+        // position, 1/64 m/s velocity, zero heading), so convergence can be
+        // asserted whole instead of with an epsilon.
+        for index in 0..120u32 {
+            let entity = NetplayEntity::new(
+                1,
+                Vec3::new(index as f32 * 0.5, 1.0, -2.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                0.0,
+            );
+            host.step(dt, Some(entity)).expect("host step");
+            join.step(dt, None).expect("join step");
+            last = Some(entity);
+        }
+        // Drain the tail: the host stops changing and the last delta lands.
+        let last = last.expect("at least one step");
+        for _ in 0..120 {
+            host.step(dt, Some(last)).expect("host step");
+            join.step(dt, None).expect("join step");
+        }
+
+        assert!(
+            join.session().is_connected(),
+            "the join never received a delta"
+        );
+        assert_eq!(join.remote_world(), std::slice::from_ref(&last));
+        assert!(
+            host.remote_world().is_empty(),
+            "the host has no remote world"
+        );
     }
 
     /// `App` owns the GL context through `window`, and Rust drops struct
@@ -3205,6 +3553,95 @@ mod tests {
             exact > 3.0 && exact < 4.0,
             "the star fills fractionally while the beat runs: {exact}"
         );
+    }
+
+    /// A death during a cutscene (police arrival) or right after a checkpoint
+    /// restart leaves a live rail, a not-yet-decayed fade and stale lights.
+    /// `Mission::update` has a narrow `Failed` branch that settles exactly
+    /// those, so the app's fixed step must keep calling it after failure.
+    #[test]
+    fn a_failed_mission_still_settles_its_fade_lights_and_rail() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut camera = CameraRig::default();
+        let path = CameraPath {
+            name: "fail-rail".to_string(),
+            keys: vec![
+                CameraKey {
+                    t: 0.0,
+                    pos: Vec3::new(0.0, 4.0, -8.0),
+                    look: Vec3::ZERO,
+                    fov: 50.0,
+                },
+                CameraKey {
+                    t: 1.0,
+                    pos: Vec3::new(0.0, 6.0, -12.0),
+                    look: Vec3::ZERO,
+                    fov: 50.0,
+                },
+            ],
+        };
+        camera.play_rail(&path.name, 0.0, false, Ease::Linear);
+        assert!(camera.update_rail(0.5, &path), "the rail is blending in");
+
+        mission.stage = Stage::Failed;
+        mission.fade = 1.0;
+        mission.car.headlights_on = true;
+        let mut events = Vec::new();
+
+        // One step starts the rail release instead of cutting it.
+        step_mission(
+            &mut mission,
+            FIXED_DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert!(
+            camera
+                .rail
+                .as_ref()
+                .is_some_and(|rail| rail.release.is_some()),
+            "the fail screen must release the rail"
+        );
+
+        // A second of steps finishes the fade, the rail blend and the latch.
+        for _ in 0..120 {
+            step_mission(
+                &mut mission,
+                FIXED_DT,
+                &PlayerInput::default(),
+                &mut level,
+                &mut camera,
+                &mut events,
+            );
+        }
+        assert_eq!(mission.fade, 0.0, "the fail screen must finish fading");
+        assert!(
+            !mission.car.headlights_on,
+            "the fail screen must latch the headlights"
+        );
+        assert!(
+            camera.rail.is_none(),
+            "the released rail must be dropped after its blend"
+        );
+    }
+
+    #[test]
+    fn a_fail_screen_quick_save_is_refused() {
+        assert!(
+            !quick_save_allowed(Stage::Failed),
+            "a failed save restores into a stage that can never resume"
+        );
+        for stage in [
+            Stage::ColdOpen,
+            Stage::PoliceArrival,
+            Stage::StreetShootout,
+            Stage::Passed,
+        ] {
+            assert!(quick_save_allowed(stage), "{stage:?}");
+        }
     }
 
     #[test]
