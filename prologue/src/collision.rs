@@ -6,10 +6,24 @@
 //!
 //! Level-wide queries ([`move_capsule`], [`ground_below`], [`raycast_level`])
 //! go through a bucketed XZ index of the colliders. The index is cached per
-//! thread and validated against a fingerprint of `Level::colliders`, so it
-//! rebuilds automatically when the collider list changes (count, geometry or
-//! tags, including the vault-door tag flip). When the index cannot be built
+//! thread and validated against a fingerprint of `Level::colliders` plus the
+//! resident collider set, so it rebuilds automatically when the collider list
+//! changes (count, geometry or tags, including the vault-door tag flip) or
+//! when streaming loads or unloads a sector. When the index cannot be built
 //! every query falls back to a linear scan.
+//!
+//! # Resident colliders
+//!
+//! A streaming owner can hide the colliders of unloaded sectors with
+//! [`set_resident`] (or [`install_colliders`], which also validates the index
+//! immediately) and restore the whole level with [`clear_resident`]. The API
+//! takes plain `u32` indices into `Level::colliders` -- the handles a streamer
+//! reports -- so this module never depends on the streaming implementation.
+//! While a set is installed every collider query answers from it (an empty set
+//! hides all colliders); terrain queries are unaffected because the heightfield
+//! is not sectorized. Residency is part of the LOS memo fingerprint
+//! ([`collision_revision`]), so a cached line-of-sight answer cannot survive a
+//! sector change.
 
 use std::cell::{Cell, RefCell};
 
@@ -82,7 +96,7 @@ pub struct MoveResult {
 // Spatial index
 // ---------------------------------------------------------------------------
 
-/// Bucketed XZ index over `Level::colliders`, stored as a compressed grid:
+/// Bucketed XZ index over the visible colliders, stored as a compressed grid:
 /// `starts[cell]..starts[cell + 1]` slices `items` for that cell.
 #[derive(Default)]
 struct ColliderGrid {
@@ -92,36 +106,52 @@ struct ColliderGrid {
     nz: usize,
     starts: Vec<u32>,
     items: Vec<u32>,
-    collider_count: usize,
-    /// Fingerprint of the collider list this grid was built from.
+    /// Indices into `Level::colliders` covered by this grid, ascending. The
+    /// empty-grid fallback scans exactly this list, so it also carries the
+    /// resident filter (the whole level when no filter is installed).
+    visible: Vec<u32>,
+    /// Fingerprint of the collision state this grid was built from.
     fingerprint: u64,
 }
 
 impl ColliderGrid {
     /// An empty grid means "no acceleration available": every query falls
-    /// back to iterating all colliders.
+    /// back to iterating the visible colliders.
     fn is_empty(&self) -> bool {
         self.nx == 0 || self.nz == 0
     }
 
+    /// Index over the whole level (unfiltered callers and tests).
+    #[cfg(test)]
     fn build(level: &Level, fingerprint: u64) -> Self {
-        let count = level.colliders.len();
+        Self::build_from(level, None, fingerprint)
+    }
+
+    /// Index over `resident` (`None` = the whole level), a list of indices
+    /// into `level.colliders`.
+    ///
+    /// Items are stored as level indices and inserted in ascending order, so
+    /// for the full set the bounds, cells and item lists are identical to the
+    /// unfiltered build (only the fingerprint can differ).
+    fn build_from(level: &Level, resident: Option<&[u32]>, fingerprint: u64) -> Self {
+        let visible = visible_indices(level, resident);
         let mut min_x = f32::INFINITY;
         let mut min_z = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_z = f32::NEG_INFINITY;
-        for c in &level.colliders {
+        for &index in &visible {
+            let c = &level.colliders[index as usize];
             let (cmin, cmax) = (c.min(), c.max());
             min_x = min_x.min(cmin.x);
             min_z = min_z.min(cmin.z);
             max_x = max_x.max(cmax.x);
             max_z = max_z.max(cmax.z);
         }
-        if count == 0
+        if visible.is_empty()
             || !(min_x.is_finite() && min_z.is_finite() && max_x.is_finite() && max_z.is_finite())
         {
             return Self {
-                collider_count: count,
+                visible,
                 fingerprint,
                 ..Self::default()
             };
@@ -139,7 +169,8 @@ impl ColliderGrid {
 
         // Count, prefix-sum, then fill: no per-cell Vec allocations.
         let mut counts = vec![0u32; cells];
-        for c in &level.colliders {
+        for &index in &visible {
+            let c = &level.colliders[index as usize];
             let (cmin, cmax) = (c.min(), c.max());
             let (x0, x1) = cell_span(cmin.x - GRID_PAD, cmax.x + GRID_PAD, min_x, nx);
             let (z0, z1) = cell_span(cmin.z - GRID_PAD, cmax.z + GRID_PAD, min_z, nz);
@@ -158,14 +189,15 @@ impl ColliderGrid {
         }
         let mut cursor = starts[..cells].to_vec();
         let mut items = vec![0u32; total as usize];
-        for (index, c) in level.colliders.iter().enumerate() {
+        for &index in &visible {
+            let c = &level.colliders[index as usize];
             let (cmin, cmax) = (c.min(), c.max());
             let (x0, x1) = cell_span(cmin.x - GRID_PAD, cmax.x + GRID_PAD, min_x, nx);
             let (z0, z1) = cell_span(cmin.z - GRID_PAD, cmax.z + GRID_PAD, min_z, nz);
             for z in z0..=z1 {
                 for x in x0..=x1 {
                     let slot = &mut cursor[z * nx + x];
-                    items[*slot as usize] = index as u32;
+                    items[*slot as usize] = index;
                     *slot += 1;
                 }
             }
@@ -178,7 +210,7 @@ impl ColliderGrid {
             nz,
             starts,
             items,
-            collider_count: count,
+            visible,
             fingerprint,
         }
     }
@@ -212,10 +244,10 @@ impl ColliderGrid {
         self.collect_box(x, x, z, z, out);
     }
 
-    /// Collects every collider in the grid.
+    /// Collects every visible collider in the grid.
     fn collect_all(&self, out: &mut Vec<u32>) {
         out.clear();
-        out.extend(0..self.collider_count as u32);
+        out.extend_from_slice(&self.visible);
     }
 
     /// Collects the colliders in every cell crossed by the XZ projection of
@@ -338,6 +370,29 @@ fn cell_span(lo: f32, hi: f32, origin: f32, cells: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
+/// Level indices visible to collision queries, ascending.
+///
+/// `None` is the whole level. A resident list is sanitised here rather than at
+/// install time because only the level knows how many colliders exist:
+/// duplicates are removed and ids past the end are ignored, so a stale or
+/// hostile streaming report cannot panic a query or index a missing collider.
+fn visible_indices(level: &Level, resident: Option<&[u32]>) -> Vec<u32> {
+    let count = level.colliders.len();
+    match resident {
+        None => (0..count as u32).collect(),
+        Some(ids) => {
+            let mut visible: Vec<u32> = ids
+                .iter()
+                .copied()
+                .filter(|&id| (id as usize) < count)
+                .collect();
+            visible.sort_unstable();
+            visible.dedup();
+            visible
+        }
+    }
+}
+
 thread_local! {
     /// One grid per thread; the mission runs all collision on one thread.
     static COLLIDER_CACHE: RefCell<Option<ColliderGrid>> = const { RefCell::new(None) };
@@ -345,6 +400,22 @@ thread_local! {
     static GRID_REVISION: Cell<u64> = const { Cell::new(0) };
     /// Reused candidate buffer so queries stay allocation-free after warm-up.
     static QUERY_SCRATCH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// Resident collider subset installed by the streaming owner, or `None`
+    /// when every collider is visible. Sorted and deduplicated.
+    static RESIDENT_COLLIDERS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+}
+
+/// FNV-1a offset basis, shared by the collision fingerprints.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a prime, shared by the collision fingerprints.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Domain separator mixed before the resident ids so an installed set can
+/// never produce the unfiltered fingerprint.
+const RESIDENT_DOMAIN: u64 = 0x5245_5349_4445_4e54;
+
+/// One FNV-1a step.
+fn fnv_mix(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FNV_PRIME)
 }
 
 /// FNV-1a over everything that can affect collision: collider order, count,
@@ -352,12 +423,9 @@ thread_local! {
 /// signature. Equal fingerprints guarantee an identical grid and identical
 /// raycast/capsule/ground results.
 fn collider_fingerprint(level: &Level) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET;
     let mut mix = |value: u64| {
-        hash ^= value;
-        hash = hash.wrapping_mul(FNV_PRIME);
+        hash = fnv_mix(hash, value);
     };
     mix(level.colliders.len() as u64);
     for c in &level.colliders {
@@ -387,19 +455,42 @@ fn collider_fingerprint(level: &Level) -> u64 {
     hash
 }
 
+/// [`collider_fingerprint`] plus the resident set, when one is installed.
+///
+/// Residency is collision state: hiding a collider must change the cached
+/// index key and the LOS memo key ([`collision_revision`]), or a cached answer
+/// from before the sector unloaded would be served as if it were fresh.
+fn effective_fingerprint(level: &Level) -> u64 {
+    let mut hash = collider_fingerprint(level);
+    RESIDENT_COLLIDERS.with(|resident| {
+        if let Some(ids) = resident.borrow().as_deref() {
+            hash = fnv_mix(hash, RESIDENT_DOMAIN);
+            hash = fnv_mix(hash, ids.len() as u64);
+            for &id in ids {
+                hash = fnv_mix(hash, id as u64);
+            }
+        }
+    });
+    hash
+}
+
 /// Runs `f` with the up-to-date spatial index for `level` and a scratch buffer.
 ///
-/// The index is rebuilt only when the collider fingerprint changed, so the
-/// expensive bucketing happens once per level version.
+/// The index is rebuilt only when the collision fingerprint (level content
+/// plus the resident set) changed, so the expensive bucketing happens once per
+/// level version.
 fn with_index<R>(level: &Level, f: impl FnOnce(&ColliderGrid, &mut Vec<u32>) -> R) -> R {
-    let fingerprint = collider_fingerprint(level);
+    let fingerprint = effective_fingerprint(level);
     COLLIDER_CACHE.with(|cache| {
         let stale = cache
             .borrow()
             .as_ref()
             .is_none_or(|grid| grid.fingerprint != fingerprint);
         if stale {
-            *cache.borrow_mut() = Some(ColliderGrid::build(level, fingerprint));
+            let grid = RESIDENT_COLLIDERS.with(|resident| {
+                ColliderGrid::build_from(level, resident.borrow().as_deref(), fingerprint)
+            });
+            *cache.borrow_mut() = Some(grid);
             GRID_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
         }
         let cached = cache.borrow();
@@ -410,9 +501,10 @@ fn with_index<R>(level: &Level, f: impl FnOnce(&ColliderGrid, &mut Vec<u32>) -> 
 
 /// Monotonic revision of this thread's collision index.
 ///
-/// Changes whenever the cached index is rebuilt because the collider set
-/// changed, or when [`invalidate_collision_index`] is called. Actor AI uses it
-/// to key line-of-sight caches without inspecting the level.
+/// Changes whenever the cached index is rebuilt because the collider set (or
+/// the resident collider set) changed, or when [`invalidate_collision_index`]
+/// is called. Actor AI uses it to key line-of-sight caches without inspecting
+/// the level.
 pub fn collision_revision() -> u64 {
     GRID_REVISION.with(|revision| revision.get())
 }
@@ -432,6 +524,81 @@ pub fn invalidate_collision_index() {
     COLLIDER_CACHE.with(|cache| *cache.borrow_mut() = None);
     GRID_REVISION.with(|revision| revision.set(revision.get().wrapping_add(1)));
 }
+
+// ---------------------------------------------------------------------------
+// Resident collider set
+// ---------------------------------------------------------------------------
+
+/// Restricts every collider query in this module to a resident subset.
+///
+/// `ids` are indices into `Level::colliders` -- the handles a streaming layer
+/// reports for the sectors it keeps loaded (`WorldStream::resident_collider_ids`
+/// returns exactly this shape). The set is sorted and deduplicated; duplicates,
+/// unknown ids and ids past the end of the level are harmless. Calling it again
+/// with the same set is a no-op.
+///
+/// The cached spatial index is dropped and [`collision_revision`] advances
+/// immediately, so a line-of-sight memo keyed on the revision cannot serve an
+/// answer from before the change; the next query rebuilds the index from the
+/// new set. An empty slice hides every collider (terrain queries still
+/// answer); [`clear_resident`] restores the whole level.
+///
+/// The filter is per thread (like the index cache) and applies to every level
+/// queried on that thread.
+pub fn set_resident(ids: &[u32]) {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let changed = RESIDENT_COLLIDERS.with(|resident| {
+        let mut resident = resident.borrow_mut();
+        if resident.as_deref() == Some(sorted.as_slice()) {
+            return false;
+        }
+        *resident = Some(sorted);
+        true
+    });
+    if changed {
+        invalidate_collision_index();
+    }
+}
+
+/// [`set_resident`] plus an immediate index rebuild for `level`.
+///
+/// A streaming caller pays the rebuild at the load/unload edge instead of on
+/// the next frame's first query. Ids that do not name a collider of `level`
+/// are ignored.
+pub fn install_colliders(level: &Level, ids: &[u32]) {
+    set_resident(ids);
+    with_index(level, |_, _| ());
+}
+
+/// Removes the resident filter: every collider of the level participates again.
+pub fn clear_resident() {
+    let changed = RESIDENT_COLLIDERS.with(|resident| {
+        let mut resident = resident.borrow_mut();
+        if resident.is_none() {
+            return false;
+        }
+        *resident = None;
+        true
+    });
+    if changed {
+        invalidate_collision_index();
+    }
+}
+
+/// Whether collider `index` is visible under the installed resident set.
+///
+/// Direct-scan queries ([`point_in_solid`], [`resolve_spawn`]) use this so
+/// they answer from the same set as the indexed ones. `set_resident` stores
+/// sorted ids, so the lookup is a binary search.
+fn collider_visible(index: usize) -> bool {
+    RESIDENT_COLLIDERS.with(|resident| match resident.borrow().as_deref() {
+        None => true,
+        Some(ids) => ids.binary_search(&(index as u32)).is_ok(),
+    })
+}
+
 
 // ---------------------------------------------------------------------------
 // Capsule movement
@@ -1352,23 +1519,32 @@ pub fn ray_capsule(origin: Vec3, dir: Vec3, feet: Vec3, radius: f32, height: f32
     best
 }
 
-/// True when `point` is inside any solid collider or below the terrain.
+/// True when `point` is inside any visible solid collider or below the terrain.
+///
+/// Visibility follows the resident set: a collider in an unloaded sector does
+/// not answer here either (terrain is not sectorized and always answers).
 pub fn point_in_solid(level: &Level, point: Vec3) -> bool {
     level
         .colliders
         .iter()
-        .any(|c| c.tag == ColliderTag::Solid && c.contains(point, 0.0))
+        .enumerate()
+        .any(|(index, c)| {
+            collider_visible(index) && c.tag == ColliderTag::Solid && c.contains(point, 0.0)
+        })
         || level
             .terrain_height(point.x, point.z)
             .is_some_and(|h| point.y < h)
 }
 
-/// Pushes a point out of the nearest solid (or up out of the terrain).
+/// Pushes a point out of the nearest visible solid (or up out of the terrain).
 /// Used for actor spawns.
 pub fn resolve_spawn(level: &Level, mut p: Vec3) -> Vec3 {
     for _ in 0..4 {
         let mut moved = false;
-        for c in level.colliders.iter().filter(|c| c.tag == ColliderTag::Solid) {
+        for (index, c) in level.colliders.iter().enumerate() {
+            if !collider_visible(index) || c.tag != ColliderTag::Solid {
+                continue;
+            }
             if !c.contains(p, 0.3) {
                 continue;
             }
@@ -3067,5 +3243,266 @@ mod tests {
         // The wall case is unchanged.
         level.colliders[0].tag = ColliderTag::Solid;
         assert!(raycast_level(&level, from, dir, 20.0).is_some());
+    }
+
+    // -- residency ----------------------------------------------------------
+
+    /// Restores the unfiltered view when dropped (even on a panic), so a
+    /// failing test cannot leak its resident set into later tests that happen
+    /// to run on the same thread.
+    struct ResidentGuard;
+
+    impl ResidentGuard {
+        fn new() -> Self {
+            clear_resident();
+            Self
+        }
+    }
+
+    impl Drop for ResidentGuard {
+        fn drop(&mut self) {
+            clear_resident();
+        }
+    }
+
+    fn all_ids(level: &Level) -> Vec<u32> {
+        (0..level.colliders.len() as u32).collect()
+    }
+
+    /// One round of every query as raw bits, so restored answers are compared
+    /// exactly instead of with a tolerance.
+    fn probe_scene(level: &Level) -> Vec<u64> {
+        let mut rng = Rng::new(0x0A11CE);
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            let at = Vec3::new(
+                rng.range(-20.0, 20.0),
+                rng.range(-1.0, 4.0),
+                rng.range(-20.0, 20.0),
+            );
+            match ground_below(level, at + Vec3::new(0.0, 3.0, 0.0), 5.0) {
+                Some(h) => {
+                    out.push(1);
+                    out.push(h.to_bits() as u64);
+                }
+                None => out.push(0),
+            }
+            match raycast_level(level, at, Vec3::new(1.0, 0.2, 0.3), 30.0) {
+                Some(hit) => {
+                    out.push(1);
+                    for v in [
+                        hit.t,
+                        hit.point.x,
+                        hit.point.y,
+                        hit.point.z,
+                        hit.normal.x,
+                        hit.normal.y,
+                        hit.normal.z,
+                    ] {
+                        out.push(v.to_bits() as u64);
+                    }
+                }
+                None => out.push(0),
+            }
+            let mut cap = Capsule::new(at, 0.35, 1.8);
+            let res = move_capsule(level, &mut cap, Vec3::new(0.1, -0.2, 0.15));
+            for v in [cap.feet.x, cap.feet.y, cap.feet.z] {
+                out.push(v.to_bits() as u64);
+            }
+            out.push(res.hit_wall as u64);
+            out.push(res.hit_ceiling as u64);
+            out.push(res.grounded as u64);
+            match res.ground {
+                Some(g) => {
+                    out.push(1);
+                    out.push(g.to_bits() as u64);
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    /// A collider in a non-resident sector is not swept into, not raycast and
+    /// not probed; a resident one is, and re-installing it restores the answer.
+    #[test]
+    fn resident_filter_gates_capsule_raycast_and_ground() {
+        let near = BoxCollider::solid(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let far = BoxCollider::solid(Vec3::new(50.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let level = test_level(vec![near, far]);
+        let _guard = ResidentGuard::new();
+
+        let probe = |x: f32| ground_below(&level, Vec3::new(x, 5.0, 0.0), 10.0);
+        let ray = || raycast_level(&level, Vec3::new(-10.0, 1.0, 0.0), Vec3::RIGHT, 100.0);
+        let walk = |x: f32| {
+            let mut cap = Capsule::new(Vec3::new(x, 0.0, 0.0), 0.35, 1.8);
+            let res = move_capsule(&level, &mut cap, Vec3::new(4.5, 0.0, 0.0));
+            (cap.feet.x, res.hit_wall)
+        };
+
+        install_colliders(&level, &[0, 1]);
+        assert_eq!(probe(0.0), Some(2.0));
+        assert_eq!(probe(50.0), Some(2.0));
+        approx(ray().expect("near wall blocks").t, 9.0);
+        let (x, hit) = walk(-5.0);
+        approx(x, -1.35);
+        assert!(hit);
+
+        // Only the far collider resident: the near one disappears everywhere.
+        install_colliders(&level, &[1]);
+        assert_eq!(probe(0.0), None);
+        assert_eq!(probe(50.0), Some(2.0));
+        approx(ray().expect("far wall blocks").t, 59.0);
+        let (x, hit) = walk(-5.0);
+        approx(x, -0.5);
+        assert!(!hit);
+
+        // No collider resident: no collider answers at all.
+        install_colliders(&level, &[]);
+        assert_eq!(probe(50.0), None);
+        assert!(ray().is_none());
+        let (x, _) = walk(-5.0);
+        approx(x, -0.5);
+
+        // Re-installing the collider restores the original answers.
+        install_colliders(&level, &[0, 1]);
+        assert_eq!(probe(0.0), Some(2.0));
+        approx(ray().expect("near wall blocks").t, 9.0);
+        let (x, hit) = walk(-5.0);
+        approx(x, -1.35);
+        assert!(hit);
+    }
+
+    /// Several residency transitions on a random scene always restore the exact
+    /// unfiltered answers (raw bits), and a full install matches the unfiltered
+    /// index field for field.
+    #[test]
+    fn re_residency_restores_the_old_answers_exactly() {
+        let mut rng = Rng::new(0x51DE5E7);
+        let level = random_scene(&mut rng, 48, 20.0);
+        let _guard = ResidentGuard::new();
+
+        let baseline = probe_scene(&level);
+        install_colliders(&level, &[0, 1, 2, 3]);
+        probe_scene(&level);
+        install_colliders(&level, &[0]);
+        probe_scene(&level);
+        install_colliders(&level, &all_ids(&level));
+        assert_eq!(
+            probe_scene(&level),
+            baseline,
+            "the full set must restore the unfiltered answers bit for bit"
+        );
+
+        let plain = ColliderGrid::build(&level, collider_fingerprint(&level));
+        let all = all_ids(&level);
+        let filtered =
+            ColliderGrid::build_from(&level, Some(all.as_slice()), collider_fingerprint(&level));
+        assert_eq!(plain.min_x.to_bits(), filtered.min_x.to_bits());
+        assert_eq!(plain.min_z.to_bits(), filtered.min_z.to_bits());
+        assert_eq!(plain.nx, filtered.nx);
+        assert_eq!(plain.nz, filtered.nz);
+        assert_eq!(plain.starts, filtered.starts);
+        assert_eq!(plain.items, filtered.items);
+        assert_eq!(plain.visible, filtered.visible);
+    }
+
+    /// Residency is part of the LOS memo key: hiding or restoring a collider
+    /// changes `level_collision_revision`, even when the LOS answer happens to
+    /// stay the same, so a memo can never serve an answer from before the
+    /// sector change.
+    #[test]
+    fn residency_changes_invalidate_the_los_memo() {
+        let from = Vec3::new(0.0, 1.0, 0.0);
+        let to = Vec3::new(0.0, 1.0, 10.0);
+        let wall = BoxCollider::solid(Vec3::new(0.0, 1.0, 5.0), Vec3::new(2.0, 1.0, 0.5));
+        let floor = BoxCollider::floor(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.1, 5.0));
+        let level = test_level(vec![wall, floor]);
+        let _guard = ResidentGuard::new();
+
+        install_colliders(&level, &[0, 1]);
+        let both = level_collision_revision(&level);
+        assert!(!crate::weapons::has_los(&level, from, to));
+
+        // Hiding the wall flips the answer and the key.
+        install_colliders(&level, &[1]);
+        let no_wall = level_collision_revision(&level);
+        assert_ne!(both, no_wall, "hiding a collider must change the LOS key");
+        assert!(crate::weapons::has_los(&level, from, to));
+
+        // Restoring it restores both.
+        install_colliders(&level, &[0, 1]);
+        let restored = level_collision_revision(&level);
+        assert_ne!(no_wall, restored);
+        assert!(!crate::weapons::has_los(&level, from, to));
+
+        // Hiding the floor keeps the answer but must still change the key.
+        install_colliders(&level, &[0]);
+        let no_floor = level_collision_revision(&level);
+        assert_ne!(
+            restored, no_floor,
+            "a non-cover collider still changes residency"
+        );
+        assert!(!crate::weapons::has_los(&level, from, to));
+
+        // `set_resident` advances the revision immediately, before any query.
+        let before = collision_revision();
+        set_resident(&[1]);
+        assert_ne!(before, collision_revision());
+    }
+
+    /// Duplicate and out-of-range handles are harmless, an empty resident set
+    /// hides every collider while terrain still answers, and clearing restores
+    /// the level.
+    #[test]
+    fn resident_ids_are_sanitized_and_an_empty_set_still_answers_terrain() {
+        let mut level = test_level(vec![
+            BoxCollider::floor(Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.5, 1.0)),
+            BoxCollider::floor(Vec3::new(5.0, 1.0, 0.0), Vec3::new(1.0, 0.5, 1.0)),
+        ]);
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            11,
+            1.0,
+            0.25,
+        ))));
+        let _guard = ResidentGuard::new();
+
+        // Duplicates and ids past the end are harmless.
+        install_colliders(&level, &[0, 0, 99]);
+        assert_eq!(ground_below(&level, Vec3::new(0.0, 5.0, 0.0), 10.0), Some(1.5));
+        assert_eq!(ground_below(&level, Vec3::new(5.0, 5.0, 0.0), 10.0), Some(0.25));
+
+        // An empty resident set hides every collider; terrain still answers.
+        install_colliders(&level, &[]);
+        assert_eq!(ground_below(&level, Vec3::new(0.0, 5.0, 0.0), 10.0), Some(0.25));
+        let mut cap = Capsule::new(Vec3::new(8.0, 0.3, 8.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut cap, Vec3::new(0.0, -0.1, 0.0));
+        assert!(res.grounded, "terrain must still carry the capsule");
+        approx(cap.feet.y, 0.25);
+
+        // Clearing restores every collider.
+        clear_resident();
+        assert_eq!(ground_below(&level, Vec3::new(5.0, 5.0, 0.0), 10.0), Some(1.5));
+    }
+
+    /// The direct scans answer from the same resident set as the indexed
+    /// queries.
+    #[test]
+    fn resident_filter_applies_to_direct_scans_too() {
+        let level = test_level(vec![BoxCollider::solid(Vec3::ZERO, Vec3::splat(1.0))]);
+        let _guard = ResidentGuard::new();
+        let inside = Vec3::new(0.5, 0.0, 0.0);
+
+        install_colliders(&level, &[0]);
+        assert!(point_in_solid(&level, inside));
+        assert_ne!(resolve_spawn(&level, inside), inside);
+
+        install_colliders(&level, &[]);
+        assert!(!point_in_solid(&level, inside));
+        assert_eq!(resolve_spawn(&level, inside), inside);
+
+        install_colliders(&level, &[0]);
+        assert!(point_in_solid(&level, inside));
     }
 }
