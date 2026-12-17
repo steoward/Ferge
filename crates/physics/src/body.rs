@@ -140,15 +140,33 @@ impl RigidBody {
     /// slow for longer than half a second before it sleeps; a sleeping body is
     /// frozen (velocity is cleared) until [`wake_up`](Self::wake_up) or an
     /// applied force/impulse/torque.
+    ///
+    /// This is the standalone body contract. [`PhysicsWorld`] does not use it:
+    /// the world integrates motion with [`integrate_motion`](Self::integrate_motion)
+    /// and decides sleep island-wide in the solver, so a body supported by a
+    /// stack cannot sleep on its own.
+    ///
+    /// [`PhysicsWorld`]: crate::world::PhysicsWorld
     pub fn integrate(&mut self, dt: f32, gravity: Vec3) {
         if self.body_type != BodyType::Dynamic || self.is_sleeping {
             return;
         }
 
         if self.settle(dt) {
-            self.is_sleeping = true;
-            self.velocity = Vec3::ZERO;
-            self.angular_velocity = Vec3::ZERO;
+            self.put_to_sleep();
+            return;
+        }
+
+        self.integrate_motion(dt, gravity);
+    }
+
+    /// Moves an awake dynamic body by one step (gravity, damping, position,
+    /// rotation) without touching sleep state.
+    ///
+    /// The world uses this instead of [`integrate`](Self::integrate) so that
+    /// sleep stays a solver-wide island decision.
+    pub(crate) fn integrate_motion(&mut self, dt: f32, gravity: Vec3) {
+        if self.body_type != BodyType::Dynamic || self.is_sleeping {
             return;
         }
 
@@ -174,6 +192,13 @@ impl RigidBody {
     /// Accumulates how long the body has been slow and reports whether that
     /// has lasted longer than [`SLEEP_TIME`].
     fn settle(&mut self, dt: f32) -> bool {
+        self.update_sleep_timer(dt);
+        self.sleep_timer > SLEEP_TIME
+    }
+
+    /// Adds `dt` to the sleep timer while the body is below its threshold and
+    /// resets it otherwise.
+    pub(crate) fn update_sleep_timer(&mut self, dt: f32) {
         let threshold = self.sleep_threshold;
         let slow =
             self.velocity.length() < threshold && self.angular_velocity.length() < threshold;
@@ -182,7 +207,18 @@ impl RigidBody {
         } else {
             self.sleep_timer = 0.0;
         }
+    }
+
+    /// True when the body has been slow long enough to join a sleeping island.
+    pub(crate) fn sleep_ready(&self) -> bool {
         self.sleep_timer > SLEEP_TIME
+    }
+
+    /// Freezes the body: clears its velocities and marks it sleeping.
+    pub(crate) fn put_to_sleep(&mut self) {
+        self.is_sleeping = true;
+        self.velocity = Vec3::ZERO;
+        self.angular_velocity = Vec3::ZERO;
     }
 
     pub fn wake_up(&mut self) {

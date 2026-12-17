@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ow_math::Vec3;
 
@@ -126,6 +126,10 @@ pub struct PhysicsWorld {
     collision_callbacks: Vec<CollisionCallback>,
     broadphase: SpatialHash,
     candidate_pairs: Vec<(u32, u32)>,
+    /// Contact pairs seen so far in the current step, sorted and unique.
+    contact_pairs: Vec<(u32, u32)>,
+    /// Contact pairs of the previous step, used to recognise a new contact.
+    previous_contact_pairs: Vec<(u32, u32)>,
 }
 
 impl PhysicsWorld {
@@ -140,6 +144,8 @@ impl PhysicsWorld {
             collision_callbacks: Vec::new(),
             broadphase,
             candidate_pairs: Vec::new(),
+            contact_pairs: Vec::new(),
+            previous_contact_pairs: Vec::new(),
         }
     }
 
@@ -193,12 +199,19 @@ impl PhysicsWorld {
         let sub_steps = self.substep_count(dt, time_step);
         let sub_dt = dt / sub_steps as f32;
 
+        self.contact_pairs.clear();
         for _ in 0..sub_steps {
             self.integrate(sub_dt);
             self.broad_phase();
             self.narrow_phase();
             self.resolve_contacts();
+            // Sleep is a property of the whole contact island, so it is
+            // decided after the solver has produced this substep's velocities.
+            self.update_sleep_state(sub_dt);
         }
+        self.previous_contact_pairs.clear();
+        self.previous_contact_pairs
+            .extend_from_slice(&self.contact_pairs);
 
         // One physical touch can be seen by every substep; report it once,
         // keeping the deepest contact.
@@ -367,7 +380,8 @@ impl PhysicsWorld {
 
     fn integrate(&mut self, dt: f32) {
         for body in self.bodies.iter_mut() {
-            body.integrate(dt, self.config.gravity);
+            // Motion only: sleep is decided island-wide after the solve.
+            body.integrate_motion(dt, self.config.gravity);
         }
     }
 
@@ -449,10 +463,15 @@ impl PhysicsWorld {
             }
         }
         self.wake_impacted_sleepers(first_new_contact);
+        self.record_contact_pairs(first_new_contact);
     }
 
     /// Wakes sleeping bodies hit by an awake mover so impacts propagate
     /// through sleeping islands instead of treating them as immovable walls.
+    ///
+    /// A contact wakes a sleeper when it is a hard hit (closing speed or deep
+    /// penetration) or when the pair is new this step; a persistent resting
+    /// contact does not keep waking the body it supports.
     fn wake_impacted_sleepers(&mut self, first_contact: usize) {
         let mut wake: Vec<u32> = Vec::new();
         for contact in &self.contacts[first_contact..] {
@@ -461,8 +480,11 @@ impl PhysicsWorld {
             else {
                 continue;
             };
+            let pair = ordered_pair(a.id, b.id);
+            let new_pair = self.contact_pairs.binary_search(&pair).is_err()
+                && self.previous_contact_pairs.binary_search(&pair).is_err();
             let closing = (a.velocity - b.velocity).dot(&contact.normal);
-            let impactful = closing < -0.01 || contact.penetration > 0.05;
+            let impactful = new_pair || closing < -0.01 || contact.penetration > 0.05;
             if !impactful {
                 continue;
             }
@@ -479,6 +501,136 @@ impl PhysicsWorld {
         for id in wake {
             if let Some(body) = self.bodies.get_mut(id) {
                 body.wake_up();
+            }
+        }
+    }
+
+    /// Records the pairs of the contacts added since `first_contact`, so the
+    /// next substeps and the next step know they are no longer new.
+    fn record_contact_pairs(&mut self, first_contact: usize) {
+        for contact in &self.contacts[first_contact..] {
+            let pair = ordered_pair(contact.body_a, contact.body_b);
+            if let Err(index) = self.contact_pairs.binary_search(&pair) {
+                self.contact_pairs.insert(index, pair);
+            }
+        }
+    }
+
+    /// Settles sleep island-wide after the solver has run.
+    ///
+    /// Dynamic bodies connected by contacts form an island (union-find). An
+    /// island sleeps only when every member has been slow for the settle
+    /// window and at least one member is supported by a static or kinematic
+    /// body; a member that is still settling keeps the whole island awake, and
+    /// waking any member (impulse, new contact, external [`RigidBody::wake_up`])
+    /// therefore wakes the island. The union-find always keeps the smallest id
+    /// as root and islands are visited in root order, so the outcome does not
+    /// depend on contact order.
+    fn update_sleep_state(&mut self, dt: f32) {
+        // Timers depend only on each body's own post-solve velocity.
+        for body in self.bodies.iter_mut() {
+            if body.body_type == BodyType::Dynamic && !body.is_sleeping {
+                body.update_sleep_timer(dt);
+            }
+        }
+
+        // Union dynamic bodies that share a contact, seeded with singletons so
+        // a body resting on a static surface is still an island of one.
+        let mut parent: HashMap<u32, u32> = HashMap::new();
+        for contact in &self.contacts {
+            for id in [contact.body_a, contact.body_b] {
+                if self.bodies.get(id).map(|body| body.body_type)
+                    == Some(BodyType::Dynamic)
+                {
+                    parent.entry(id).or_insert(id);
+                }
+            }
+        }
+        for contact in &self.contacts {
+            let both_dynamic = self
+                .bodies
+                .get(contact.body_a)
+                .map(|body| body.body_type)
+                == Some(BodyType::Dynamic)
+                && self
+                    .bodies
+                    .get(contact.body_b)
+                    .map(|body| body.body_type)
+                    == Some(BodyType::Dynamic);
+            if both_dynamic {
+                union_ids(&mut parent, contact.body_a, contact.body_b);
+            }
+        }
+
+        // An island is supported when one of its members touches a non-dynamic
+        // body (ground, wall, kinematic platform).
+        let mut supported: HashMap<u32, ()> = HashMap::new();
+        for contact in &self.contacts {
+            let type_a = self.bodies.get(contact.body_a).map(|body| body.body_type);
+            let type_b = self.bodies.get(contact.body_b).map(|body| body.body_type);
+            let dynamic_id = match (type_a, type_b) {
+                (Some(BodyType::Dynamic), Some(other)) if other != BodyType::Dynamic => {
+                    Some(contact.body_a)
+                }
+                (Some(other), Some(BodyType::Dynamic)) if other != BodyType::Dynamic => {
+                    Some(contact.body_b)
+                }
+                _ => None,
+            };
+            if let Some(id) = dynamic_id {
+                let root = find_root(&mut parent, id);
+                supported.insert(root, ());
+            }
+        }
+
+        // Group members per island deterministically (BTreeMap on the root,
+        // then sorted members).
+        let ids: Vec<u32> = parent.keys().copied().collect();
+        let mut islands: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for id in ids {
+            let root = find_root(&mut parent, id);
+            islands.entry(root).or_default().push(id);
+        }
+
+        for (root, mut members) in islands {
+            members.sort_unstable();
+            let island_supported = supported.contains_key(&root);
+            let mut all_settled = true;
+            let mut any_awake = false;
+            for &id in &members {
+                let Some(body) = self.bodies.get(id) else {
+                    continue;
+                };
+                if body.is_sleeping {
+                    continue;
+                }
+                any_awake = true;
+                if !body.sleep_ready() {
+                    all_settled = false;
+                    break;
+                }
+            }
+
+            if !all_settled {
+                // A moving member keeps its whole island awake.
+                for &id in &members {
+                    if let Some(body) = self.bodies.get_mut(id) {
+                        if body.is_sleeping {
+                            body.wake_up();
+                        }
+                    }
+                }
+            } else if any_awake && island_supported {
+                // Every member has settled and the island is held up: sleep
+                // together so no member is left floating once its support
+                // freezes.
+                for &id in &members {
+                    if let Some(body) = self.bodies.get_mut(id) {
+                        if !body.is_sleeping {
+                            body.put_to_sleep();
+                        }
+                    }
+                }
             }
         }
     }
@@ -638,6 +790,49 @@ impl PhysicsWorld {
     pub fn body_count(&self) -> usize {
         self.bodies.len()
     }
+}
+
+/// Unordered identity of a contact pair.
+fn ordered_pair(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Root of `id`'s union-find set, compressing the path on the way out.
+fn find_root(parent: &mut HashMap<u32, u32>, id: u32) -> u32 {
+    let mut root = id;
+    while let Some(&next) = parent.get(&root) {
+        if next == root {
+            break;
+        }
+        root = next;
+    }
+    let mut current = id;
+    while current != root {
+        let next = parent[&current];
+        parent.insert(current, root);
+        current = next;
+    }
+    root
+}
+
+/// Merges two sets, always keeping the smaller id as root so the islands do
+/// not depend on the order contacts are visited.
+fn union_ids(parent: &mut HashMap<u32, u32>, a: u32, b: u32) {
+    let root_a = find_root(parent, a);
+    let root_b = find_root(parent, b);
+    if root_a == root_b {
+        return;
+    }
+    let (root, child) = if root_a < root_b {
+        (root_a, root_b)
+    } else {
+        (root_b, root_a)
+    };
+    parent.insert(child, root);
 }
 
 /// Inverse mass the solver may actually use: kinematic/static and sleeping
@@ -1368,6 +1563,249 @@ mod tests {
         }
 
         assert_eq!(world.substep_count(1.0 / 60.0, 1.0 / 60.0), 1);
+    }
+
+    /// Builds a ground plane plus a vertical stack of `count` dynamic bodies
+    /// (alternating boxes and spheres so both narrowphase paths are used).
+    fn stack_scene(count: usize) -> (PhysicsWorld, Vec<u32>) {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let id = world.create_body(BodyType::Dynamic);
+            let body = world.get_body_mut(id).unwrap();
+            body.collider_shape = Some(if i % 2 == 0 {
+                ColliderShape::Box(Vec3::new(1.0, 1.0, 1.0))
+            } else {
+                ColliderShape::Sphere(1.0)
+            });
+            body.position = Vec3::new(0.0, 1.0 + 2.0 * i as f32, 0.0);
+            ids.push(id);
+        }
+        (world, ids)
+    }
+
+    fn sleeping_flags(world: &PhysicsWorld, ids: &[u32]) -> Vec<bool> {
+        ids.iter()
+            .map(|&id| world.get_body(id).unwrap().is_sleeping)
+            .collect()
+    }
+
+    /// Island sleep (a): a 3-body stack sleeps as one island. No member may
+    /// sleep while another is still settling, and all three must eventually
+    /// sleep in the same step.
+    #[test]
+    fn stack_sleeps_as_one_island() {
+        let (mut world, ids) = stack_scene(3);
+        let mut slept_at = None;
+        for step in 0..600 {
+            world.step(1.0 / 60.0);
+            let flags = sleeping_flags(&world, &ids);
+            if flags.iter().any(|flag| *flag) {
+                assert!(
+                    flags.iter().all(|flag| *flag),
+                    "step {step}: member slept while another was still moving: {flags:?}"
+                );
+            }
+            if flags.iter().all(|flag| *flag) {
+                slept_at = Some(step);
+                break;
+            }
+        }
+        assert!(
+            slept_at.is_some(),
+            "the stack never slept: flags {:?}",
+            sleeping_flags(&world, &ids)
+        );
+
+        // Sleeping bodies stay put and stay asleep while nothing touches them.
+        let before: Vec<Vec3> = ids
+            .iter()
+            .map(|&id| world.get_body(id).unwrap().position)
+            .collect();
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        for (index, &id) in ids.iter().enumerate() {
+            let body = world.get_body(id).unwrap();
+            assert!(body.is_sleeping, "stack member {index} woke on its own");
+            assert_eq!(body.position, before[index], "sleeping member {index} moved");
+        }
+    }
+
+    /// Island sleep (b): nudging the bottom body wakes the whole stack, and
+    /// the island settles again together.
+    #[test]
+    fn nudging_the_bottom_wakes_the_whole_stack() {
+        let (mut world, ids) = stack_scene(3);
+        for _ in 0..600 {
+            world.step(1.0 / 60.0);
+            if sleeping_flags(&world, &ids).iter().all(|flag| *flag) {
+                break;
+            }
+        }
+        assert!(
+            sleeping_flags(&world, &ids).iter().all(|flag| *flag),
+            "stack never slept before the nudge"
+        );
+        let bottom_before = world.get_body(ids[0]).unwrap().position;
+
+        world
+            .get_body_mut(ids[0])
+            .unwrap()
+            .apply_impulse(Vec3::new(1.0, 0.0, 0.0));
+        world.step(1.0 / 60.0);
+        let flags = sleeping_flags(&world, &ids);
+        assert!(
+            flags.iter().all(|flag| !*flag),
+            "nudge did not wake the whole island: {flags:?}"
+        );
+
+        let mut reslept = false;
+        for step in 0..900 {
+            world.step(1.0 / 60.0);
+            let flags = sleeping_flags(&world, &ids);
+            if flags.iter().any(|flag| *flag) {
+                assert!(
+                    flags.iter().all(|flag| *flag),
+                    "resettle step {step}: partial sleep {flags:?}"
+                );
+            }
+            if flags.iter().all(|flag| *flag) {
+                reslept = true;
+                break;
+            }
+        }
+        assert!(reslept, "nudged stack never settled again");
+        assert!(
+            world.get_body(ids[0]).unwrap().position != bottom_before,
+            "the nudge did not move the bottom body"
+        );
+    }
+
+    /// Island sleep (c): a body with no support never sleeps, even at the
+    /// apex of a throw where its speed is briefly below the threshold.
+    #[test]
+    fn free_falling_body_never_sleeps() {
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let ball = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(ball).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 100.0, 0.0);
+            body.velocity = Vec3::new(0.0, 20.0, 0.0);
+        }
+
+        let mut min_speed = f32::INFINITY;
+        let mut highest = 100.0f32;
+        for step in 0..360 {
+            world.step(1.0 / 60.0);
+            let body = world.get_body(ball).unwrap();
+            min_speed = min_speed.min(body.velocity.length());
+            highest = highest.max(body.position.y);
+            assert!(
+                !body.is_sleeping,
+                "free-falling body slept at step {step} (y = {})",
+                body.position.y
+            );
+        }
+        assert!(
+            min_speed < 0.1,
+            "the test never crossed the sleep threshold: min speed {min_speed}"
+        );
+        assert!(highest > 110.0, "the body never rose: apex {highest}");
+        assert!(
+            world.get_body(ball).unwrap().position.y < 100.0,
+            "the body should have fallen back below its start"
+        );
+    }
+
+    /// Island sleep (d): the island decision is a set operation, so permuting
+    /// the contact order must not change which bodies sleep (or which wake).
+    #[test]
+    fn island_sleep_decision_is_independent_of_contact_order() {
+        fn contact(a: u32, b: u32) -> Contact {
+            Contact {
+                body_a: a,
+                body_b: b,
+                point: Vec3::ZERO,
+                normal: Vec3::UP,
+                penetration: 0.01,
+                restitution: 0.0,
+                friction: 0.5,
+            }
+        }
+
+        // plane - bottom - middle - top
+        let base = [contact(0, 1), contact(1, 2), contact(2, 3)];
+        let orders = [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+
+        for order in orders {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let plane = world.create_body(BodyType::Static);
+            let ids: Vec<u32> = (0..3)
+                .map(|_| world.create_body(BodyType::Dynamic))
+                .collect();
+            assert_eq!((plane, ids[0], ids[1], ids[2]), (0, 1, 2, 3));
+
+            world.contacts = order.iter().map(|&i| base[i].clone()).collect();
+            for &id in &ids {
+                let body = world.get_body_mut(id).unwrap();
+                body.sleep_timer = 1.0;
+                body.velocity = Vec3::ZERO;
+            }
+
+            world.update_sleep_state(1.0 / 60.0);
+            let flags = sleeping_flags(&world, &ids);
+            assert!(
+                flags.iter().all(|flag| *flag),
+                "settled stack did not sleep with contact order {order:?}: {flags:?}"
+            );
+        }
+
+        // One member still settling keeps the island awake in every order,
+        // and a sleeping member is woken when its island moves.
+        for order in orders {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            world.create_body(BodyType::Static);
+            let ids: Vec<u32> = (0..3)
+                .map(|_| world.create_body(BodyType::Dynamic))
+                .collect();
+            world.contacts = order.iter().map(|&i| base[i].clone()).collect();
+            for &id in &ids {
+                let body = world.get_body_mut(id).unwrap();
+                body.sleep_timer = 1.0;
+                body.velocity = Vec3::ZERO;
+            }
+            // Middle is freshly woken and still moving; the other two are asleep.
+            for &id in &[ids[0], ids[2]] {
+                let body = world.get_body_mut(id).unwrap();
+                body.is_sleeping = true;
+                body.sleep_timer = 0.0;
+                body.velocity = Vec3::ZERO;
+            }
+            {
+                let body = world.get_body_mut(ids[1]).unwrap();
+                body.sleep_timer = 0.0;
+                body.velocity = Vec3::new(1.0, 0.0, 0.0);
+            }
+
+            world.update_sleep_state(1.0 / 60.0);
+            let flags = sleeping_flags(&world, &ids);
+            assert!(
+                flags.iter().all(|flag| !*flag),
+                "moving member did not keep the island awake with order {order:?}: {flags:?}"
+            );
+        }
     }
 
     /// V2-10: thin geometry actually in a fast body's path still forces
