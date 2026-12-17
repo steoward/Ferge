@@ -945,17 +945,33 @@ fn build_seed_polytope<A: SupportGeometry, B: SupportGeometry>(
 /// Contact for a flat (zero-volume) Minkowski difference, which EPA cannot
 /// seed with a tetrahedron.
 ///
-/// Two coplanar overlapping shapes separate with zero depth along the plane
-/// normal, so depth is `0`; the in-plane boundary of the sampled support
-/// polygon supplies a contact point. Returns `None` when the sampled supports
-/// are not actually flat (or not finite), so ordinary degenerate 3D cases keep
-/// their previous `None`.
-fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<Contact> {
-    let samples: Vec<SupportPoint> = SEED_SPREAD
-        .iter()
-        .take(SEED_SPREAD_LEN)
-        .map(|d| minkowski_support(a, b, *d))
-        .collect();
+/// A flat overlap separates with zero depth along the plane normal, so depth
+/// is `0` and the normal is that plane normal. The witness pair is the closest
+/// boundary point of the sampled Minkowski polygon to the origin, interpolated
+/// back onto each shape: `point_a` lies on A, `point_b` on B, and
+/// `point_a - point_b` is that closest point.
+///
+/// Returns `None` when the sampled supports are not flat, are not finite, or
+/// the origin is outside the sampled polygon: separated shapes must never be
+/// reported as a contact. The sampled polygon is a subset of the true
+/// Minkowski difference, so a positive answer is always a real overlap.
+fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(
+    a: &A,
+    b: &B,
+    seed: &Simplex,
+) -> Option<Contact> {
+    // Fold the GJK seed into the sample set: every simplex point is already a
+    // point of the Minkowski difference, and when GJK reported `Intersecting`
+    // the reduced simplex contains the origin, which keeps the containment
+    // check below from rejecting a genuine overlap.
+    let mut samples: Vec<SupportPoint> = Vec::with_capacity(SEED_SPREAD_LEN + seed.count());
+    samples.extend((0..seed.count()).map(|i| seed.points[i]));
+    samples.extend(
+        SEED_SPREAD
+            .iter()
+            .take(SEED_SPREAD_LEN)
+            .map(|d| minkowski_support(a, b, *d)),
+    );
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
     if samples
         .iter()
@@ -1001,6 +1017,14 @@ fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Op
         // Not flat: this helper has no answer, and the caller's `None` stands.
         return None;
     }
+    // The fitted plane must also pass through the origin. A flat Minkowski
+    // difference that misses it means the shapes are separated along the
+    // plane normal (e.g. two parallel coplanar-in-projection squares with a
+    // gap between their planes).
+    let tolerance = 1.0e-6 * extent;
+    if centroid.dot(&normal).abs() > tolerance {
+        return None;
+    }
 
     // Project to the plane and find the closest point of the sampled
     // polygon's convex hull boundary to the origin.
@@ -1017,6 +1041,11 @@ fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Op
         let d = v - centroid;
         (d.dot(&u), d.dot(&w))
     };
+    // The projection is centroid-relative, so the Minkowski origin is not
+    // `(0, 0)` in these coordinates. Everything below (containment and the
+    // closest boundary point) is measured from the origin, which is what the
+    // contact witnesses must encode.
+    let origin = project(Vec3::ZERO);
     let pts: Vec<(f32, f32)> = samples.iter().map(|p| project(p.vertex)).collect();
 
     // Monotone-chain convex hull over the projected points.
@@ -1047,6 +1076,24 @@ fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Op
     }
     hull.pop();
 
+    // Overlap check: the origin must lie inside (or on) the projected hull.
+    // The hull is counter-clockwise, so every edge must see the origin on its
+    // left. Touching shapes put the origin exactly on an edge, hence the
+    // inclusive tolerance; separated shapes put it strictly outside. `side` is
+    // a cross product, so its tolerance scales with extent squared.
+    let side_tolerance = tolerance * extent;
+    let (ox, oy) = origin;
+    for k in 0..hull.len() {
+        let i = hull[k];
+        let j = hull[(k + 1) % hull.len()];
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[j];
+        let side = (bx - ax) * (oy - ay) - (by - ay) * (ox - ax);
+        if side < -side_tolerance {
+            return None;
+        }
+    }
+
     let mut best_edge = (f32::INFINITY, 0usize, 0usize, 0.0f32);
     for k in 0..hull.len() {
         let i = hull[k];
@@ -1056,26 +1103,34 @@ fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Op
         let (ex, ey) = (bx - ax, by - ay);
         let denom = ex * ex + ey * ey;
         let t = if denom > 0.0 {
-            (-(ax * ex + ay * ey) / denom).clamp(0.0, 1.0)
+            (((ox - ax) * ex + (oy - ay) * ey) / denom).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let (cx, cy) = (ax + ex * t, ay + ey * t);
-        let d = (cx * cx + cy * cy).sqrt();
+        let d = ((cx - ox) * (cx - ox) + (cy - oy) * (cy - oy)).sqrt();
         if d < best_edge.0 {
             best_edge = (d, i, j, t);
         }
     }
     let (_, i, j, t) = best_edge;
-    // Depth is zero, so the witness pair must coincide instead of encoding
-    // the in-plane separation measured above.
-    let point = (samples[i].support_a.lerp(&samples[j].support_a, t)
-        + samples[i].support_b.lerp(&samples[j].support_b, t))
-        * 0.5;
+    // Interpolate each witness on its own shape: the closest Minkowski point
+    // is `point_a - point_b`, and averaging the two witnesses produced a
+    // point that lies on neither shape.
+    let point_a = samples[i].support_a.lerp(&samples[j].support_a, t);
+    let point_b = samples[i].support_b.lerp(&samples[j].support_b, t);
+    // The plane normal's sign is arbitrary; align it with the witness
+    // separation so `normal` points from A toward B. An exactly flat contact
+    // has its separation in the plane, where this is a no-op.
+    if normal.dot(&(point_b - point_a)) < 0.0 {
+        normal = -normal;
+    }
     Some(Contact {
-        point_a: point,
-        point_b: point,
+        point_a,
+        point_b,
         normal,
+        // Zero thickness along the plane normal: the witness separation is
+        // in-plane, so `(point_a - point_b)·normal` is zero too.
         depth: 0.0,
     })
 }
@@ -1084,14 +1139,18 @@ fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Op
 /// closest to the origin is found. That face yields the penetration depth and
 /// contact normal.
 ///
-/// Returns `None` if a non-degenerate seed cannot be built.
+/// Returns `None` if the seed is degenerate and the sampled supports do not
+/// describe a flat overlap either. A flat (coplanar) Minkowski difference has
+/// no tetrahedral seed, so it is handled by `flat_seed_contact`, which reports
+/// a zero-depth contact at the plane normal -- but only when the origin is
+/// actually inside the sampled Minkowski polygon.
 pub fn epa_penetration<A: SupportGeometry, B: SupportGeometry>(
     a: &A,
     b: &B,
     seed: &Simplex,
 ) -> Option<Contact> {
     let Some(mut polytope) = build_seed_polytope(a, b, seed) else {
-        return flat_seed_contact(a, b);
+        return flat_seed_contact(a, b, seed);
     };
 
     // Growth phase: the origin must be strictly inside the polytope, otherwise
@@ -1180,6 +1239,10 @@ pub struct Contact {
     /// Contact normal, pointing from A toward B.
     pub normal: Vec3,
     /// Penetration depth along the normal (>= 0).
+    ///
+    /// For a flat (coplanar) contact this is zero, and the witnesses can still
+    /// differ within the contact plane: they encode the in-plane minimum
+    /// translation, not thickness along the normal.
     pub depth: f32,
 }
 
@@ -1849,6 +1912,103 @@ mod tests {
         );
         let point = c.point();
         assert!(point.x.is_finite() && point.y.is_finite() && point.z.is_finite());
+    }
+
+    /// A unit square in the `z = 0` plane centred at `offset`.
+    fn flat_square(offset: Vec3) -> ConvexHull {
+        ConvexHull::new(vec![
+            offset + Vec3::new(-1.0, -1.0, 0.0),
+            offset + Vec3::new(1.0, -1.0, 0.0),
+            offset + Vec3::new(1.0, 1.0, 0.0),
+            offset + Vec3::new(-1.0, 1.0, 0.0),
+        ])
+    }
+
+    /// Whether `p` lies within `g`, checked against its support function on
+    /// the six axis directions. Exact for the axis-aligned flat squares used
+    /// here: their support planes are the axes, and a point is inside a convex
+    /// set only if no support plane separates it.
+    fn within_supports(g: &impl SupportGeometry, p: Vec3) -> bool {
+        let eps = 1e-4;
+        [Vec3::RIGHT, Vec3::UP, Vec3::FORWARD].into_iter().all(|d| {
+            p.dot(&d) <= g.support(d).dot(&d) + eps
+                && p.dot(&(-d)) <= g.support(-d).dot(&(-d)) + eps
+        })
+    }
+
+    /// The flat-seed fallback must not invent a contact: `epa_penetration` is
+    /// public, so it can be called with an empty seed on separated shapes,
+    /// bypassing GJK's intersection test.
+    #[test]
+    fn flat_seed_contact_rejects_separated_coplanar_squares() {
+        let a = flat_square(Vec3::ZERO);
+        let b = flat_square(Vec3::new(2.5, 0.0, 0.0));
+        assert!(!gjk_intersects(&a, &b));
+        assert!(epa_penetration(&a, &b, &Simplex::new()).is_none());
+
+        // Projections overlap but the shapes are separated along the plane
+        // normal: the sampled Minkowski plane does not pass through the origin.
+        let above = flat_square(Vec3::new(0.0, 0.0, 0.5));
+        assert!(!gjk_intersects(&a, &above));
+        assert!(epa_penetration(&a, &above, &Simplex::new()).is_none());
+    }
+
+    /// Edge-touching coplanar squares are a zero-depth contact: the origin is
+    /// on the boundary of the Minkowski polygon, and both witnesses meet on
+    /// the shared edge.
+    #[test]
+    fn flat_seed_contact_touching_coplanar_squares() {
+        let a = flat_square(Vec3::ZERO);
+        let b = flat_square(Vec3::new(2.0, 0.0, 0.0));
+        assert!(gjk_intersects(&a, &b));
+        let c = epa_penetration(&a, &b, &Simplex::new()).expect("touching contact");
+        assert_eq!(c.depth, 0.0);
+        assert!(
+            within_supports(&a, c.point_a),
+            "point_a {:?} not on A",
+            c.point_a
+        );
+        assert!(
+            within_supports(&b, c.point_b),
+            "point_b {:?} not on B",
+            c.point_b
+        );
+        assert!(c.normal.dot(&(c.point_b - c.point_a)) >= 0.0);
+        assert!(((c.point_a - c.point_b).dot(&c.normal) - c.depth).abs() <= 1e-5);
+        assert!(
+            (c.point_a - c.point_b).length() <= 1e-4,
+            "touching witnesses must coincide"
+        );
+    }
+
+    /// Overlapping coplanar squares: each witness is a real point of its own
+    /// shape (they used to be the same averaged midpoint, on neither shape)
+    /// and the pair encodes the closest Minkowski boundary point.
+    #[test]
+    fn flat_seed_contact_witnesses_stay_on_each_shape() {
+        let a = flat_square(Vec3::ZERO);
+        let b = flat_square(Vec3::new(0.5, 0.0, 0.0));
+        let c = collide(&a, &b).expect("coplanar overlap contact");
+        assert_eq!(c.depth, 0.0);
+        assert!(
+            within_supports(&a, c.point_a),
+            "point_a {:?} not on A",
+            c.point_a
+        );
+        assert!(
+            within_supports(&b, c.point_b),
+            "point_b {:?} not on B",
+            c.point_b
+        );
+        assert!(c.normal.dot(&(c.point_b - c.point_a)) >= 0.0);
+        assert!(((c.point_a - c.point_b).dot(&c.normal) - c.depth).abs() <= 1e-4);
+        // A - B is the square [-2.5, 1.5] x [-2, 2]; the closest boundary
+        // point to the origin is (1.5, 0, 0).
+        let separation = c.point_a - c.point_b;
+        assert!(
+            (separation - Vec3::new(1.5, 0.0, 0.0)).length() <= 1e-4,
+            "witness separation {separation:?} should be the closest Minkowski point"
+        );
     }
 
     /// Hostile input: an empty/non-finite seed must fail closed, not panic.
