@@ -320,24 +320,30 @@ pub const PAUSE_PANEL_MARGIN: f32 = 8.0;
 /// and fails when a row is added, so the constant cannot quietly become a lie.
 pub const PAUSE_CONTENT_H: f32 = 404.8;
 
-/// Smallest window height the pause menu is laid out for, including the
+/// Smallest window height the full pause panel is laid out for, including the
 /// panel's edge margin.
+///
+/// Below it the pause surface is not refused: it switches to the scrolling
+/// compact layout in [`crate::ui`], which keeps the selected row visible in a
+/// whole-item window instead of clipping the menu.
 pub const PAUSE_MIN_VIEWPORT_H: f32 = PAUSE_CONTENT_H + 2.0 * PAUSE_PANEL_MARGIN;
 
-/// Whether the pause surface can be shown honestly in `viewport`.
+/// Whether the full pause panel fits `viewport`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseFit {
-    /// The menu fits: every row and the footer are inside the window.
+    /// The menu fits: every row and the footer are inside the full panel.
     Fits,
-    /// The window is shorter than [`PAUSE_MIN_VIEWPORT_H`], so the menu is
-    /// refused and [`pause_too_small_tree`] is drawn instead of a clipped menu.
+    /// The window is shorter than [`PAUSE_MIN_VIEWPORT_H`], so the pause
+    /// surface is drawn as the scrolling compact layout in [`crate::ui`]
+    /// instead of a clipped full panel.
     TooSmall,
 }
 
 /// See [`PauseFit`].
 ///
-/// The check is on height only: the panel clamps its own width and wraps its
-/// refusal text, so a narrow window is still readable.
+/// The check is on height only: the panel clamps its own width and the compact
+/// layout fits its rows and text to that width, so a narrow window is still
+/// readable.
 pub fn pause_menu_fit(viewport: Vec2) -> PauseFit {
     if sanitize_extent(viewport.y) >= PAUSE_MIN_VIEWPORT_H {
         PauseFit::Fits
@@ -365,50 +371,6 @@ pub fn pause_panel_rect(viewport: Vec2) -> Rect {
         w,
         h,
     )
-}
-
-/// The refusal card drawn instead of the pause menu when the window is too
-/// short for it ([`PauseFit::TooSmall`]).
-///
-/// It says what is wrong and what to do, and it is the one pause-surface layout
-/// that any window height can hold: its text is a wrapped paragraph, so it
-/// stays readable down to a sliver of a window instead of clipping silently.
-pub const PAUSE_TOO_SMALL_TEXT: &str = "THIS WINDOW IS TOO SHORT TO SHOW THE PAUSE MENU. MAKE THE WINDOW AT LEAST 421 PIXELS TALL. ESC RESUMES THE GAME.";
-
-pub fn pause_too_small_tree(viewport: Vec2) -> crate::ui::UiTree {
-    use crate::ui::{Align, Direction, StackLayout, Widget};
-
-    let panel = pause_panel_rect(viewport);
-    let text_w = (panel.w - 48.0).max(1.0);
-    let children = vec![
-        Widget::Label {
-            text: "PAUSED".to_string(),
-            scale: 1.6,
-            color: GOLD,
-        },
-        Widget::Spacer { height: 8.0 },
-        Widget::Paragraph {
-            // The number is the contract's floor; `the_refusal_says_the_real_floor`
-            // keeps these two from drifting apart.
-            text: PAUSE_TOO_SMALL_TEXT.to_string(),
-            scale: 1.0,
-            color: DIM,
-            max_width: text_w,
-        },
-    ];
-    let root = Widget::Panel {
-        color: [0.035, 0.04, 0.05, 0.94],
-        accent: Some(GOLD),
-        size: Some(Vec2::new(panel.w, panel.h)),
-        layout: StackLayout {
-            direction: Direction::Column,
-            gap: 8.0,
-            padding: 24.0,
-            align: Align::Start,
-        },
-        children,
-    };
-    crate::ui::UiTree::new(root).with_anchor(crate::ui::Anchor::TopLeft, Vec2::new(panel.x, panel.y))
 }
 
 // ---------------------------------------------------------------------------
@@ -5018,23 +4980,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The refusal card quotes the real floor: a player resizing the window has
-    /// to be told a height that the layout actually accepts, so the number in
-    /// the text and the contract in code must be the same number.
-    #[test]
-    fn the_refusal_says_the_real_floor() {
-        let floor = PAUSE_MIN_VIEWPORT_H.ceil() as u32;
-        assert!(
-            PAUSE_TOO_SMALL_TEXT.contains(&floor.to_string()),
-            "the refusal says {:?} but the floor is {floor} px",
-            PAUSE_TOO_SMALL_TEXT
-        );
-        assert!(
-            PAUSE_TOO_SMALL_TEXT.contains("ESC RESUMES"),
-            "the refusal must tell the player how to get out: {PAUSE_TOO_SMALL_TEXT:?}"
-        );
     }
 
     /// [`PAUSE_CONTENT_H`] is measured, not guessed: this pin re-measures the
