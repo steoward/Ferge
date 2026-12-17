@@ -40,6 +40,8 @@ pub const DOWNSAMPLE_FRAGMENT_GLSL: &str =
 pub const FXAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/FxaaFragment.glsl");
 /// HLSL-derived GLSL for the TAA resolve stage (two render targets, four samplers).
 pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
+/// HLSL-derived GLSL for the post composite (three samplers, Reinhard + gamma).
+pub const POST_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PostFragment.glsl");
 
 /// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
 pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
@@ -55,13 +57,13 @@ pub const PBR_FRAGMENT_GLSL_SHA256: &str =
     "eb43639e817886e42af69986523fa6b28f3d66c73c15916603fdcbdb702a260d";
 /// SHA-256 of [`PBR_VERTEX_GLSL`].
 pub const PBR_VERTEX_GLSL_SHA256: &str =
-    "0d1d4efd2bb9a22aae200fb3825b4b1b15e027d801f5913accda89d5f91abcfd";
+    "6f1b8e4dd77aa8cbe8c760c05973f7f64f209cd44119bc764a28591e42bf3490";
 /// SHA-256 of [`SKY_DOME_VERTEX_GLSL`].
 pub const SKY_DOME_VERTEX_GLSL_SHA256: &str =
     "6bd106a8c36e4c3991966be5dbc0b2872dbddc73bc5e698db7e8286e457e34a4";
 /// SHA-256 of [`SKY_DOME_FRAGMENT_GLSL`].
 pub const SKY_DOME_FRAGMENT_GLSL_SHA256: &str =
-    "b5ae9254da83d98c7244886d40dc422e8b36158c4b37f1aaa7723fc977a39673";
+    "bd2704c25b30aa619814b7983a8e74f757046525b15312fc4d5f3ffd34ed2087";
 /// SHA-256 of [`QUAD_VERTEX_GLSL`].
 pub const QUAD_VERTEX_GLSL_SHA256: &str =
     "93071b17cd0eedee83f2d6899e5e962203c00453904357550408455063443ce8";
@@ -74,6 +76,9 @@ pub const FXAA_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
     "37dafd676902e2c08a3c0e2b1165c36c23cd15ed8c48f511e3dbdde95fef58b9";
+/// SHA-256 of [`POST_FRAGMENT_GLSL`].
+pub const POST_FRAGMENT_GLSL_SHA256: &str =
+    "43ff2561d7aca280e90f3a0ac5e7bc31d44dd22d20127cc1405f71143b7d8301";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +136,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Vertex,
         glsl: PBR_VERTEX_GLSL,
         sha256: PBR_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "PostFragment",
+        stage: Stage::Fragment,
+        glsl: POST_FRAGMENT_GLSL,
+        sha256: POST_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "QuadVertex",
@@ -258,9 +269,34 @@ mod tests {
                  would alias or the program would fail to link"
             );
         }
-        // Only stages of the *same program* may not share a point: the sky,
-        // quad and downsample programs link their own pairs, and each starts at
+        // Only stages of the *same program* may not share a point: the quad
+        // and downsample programs link their own pairs, and each starts at
         // binding 0, which is legal because binding points are per program.
+        // The sky-dome pair is checked by
+        // `sky_dome_stages_do_not_share_a_uniform_block_binding`.
+    }
+
+    #[test]
+    fn sky_dome_stages_do_not_share_a_uniform_block_binding() {
+        // The same program-global binding-point rule as ground shadow: the sky
+        // vertex and fragment stages are linked into one program, so
+        // `register(b0)` in both would make the two blocks alias one point (or
+        // fail the link). SkyFrame is binding 0, SkyParams is binding 1.
+        let vertex = block_bindings(SKY_DOME_VERTEX_GLSL);
+        let fragment = block_bindings(SKY_DOME_FRAGMENT_GLSL);
+        assert_eq!(vertex, vec![0], "SkyFrame keeps binding point 0");
+        assert_eq!(
+            fragment,
+            vec![1],
+            "SkyParams must sit on its own binding point"
+        );
+        for binding in &vertex {
+            assert!(
+                !fragment.contains(binding),
+                "both sky-dome stages declare binding = {binding}: the blocks \
+                 would alias or the program would fail to link"
+            );
+        }
     }
 
     #[test]

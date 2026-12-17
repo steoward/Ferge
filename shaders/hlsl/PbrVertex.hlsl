@@ -19,9 +19,11 @@
 //   * `column_major` + `mul(M, v)` is the correct lowering of the GLSL
 //     column-major `M * v` (shaders/README.md trap 2). The multiplication order
 //     mirrors the original expression left to right.
-//   * `in_bone_weights.x * u_bones[i0]` is kept in the original operand order:
-//     HLSL `*` on a scalar and a matrix is component-wise, and the sum is
-//     order-sensitive in floating point.
+//   * `bone_weight(in_bone_weights.x) * u_bones[i0]` is kept in the original
+//     operand order: HLSL `*` on a scalar and a matrix is component-wise, and
+//     the sum is order-sensitive in floating point. The weight is clamped in
+//     float space exactly like the index, because a NaN or infinite weight
+//     poisons the whole skin matrix.
 //   * `mat3(skin_mat)` is the upper-left 3x3, which HLSL spells as a cast,
 //     `(float3x3)skin_mat`. Same for `mat3(u_model)`.
 //   * `safe_normalize` is copied verbatim in behaviour (length bound
@@ -94,6 +96,14 @@ int bone_index(float x)
     return (int)((x > 0.0) ? min(x, 127.0) : 0.0);
 }
 
+// Bone weight clamped to [0, 1] in float space, for the same reason: NaN fails
+// the comparison and becomes 0, +inf saturates at 1, and a negative weight
+// cannot subtract from the skin matrix. Finite weights in range are unchanged.
+float bone_weight(float x)
+{
+    return (x > 0.0) ? min(x, 1.0) : 0.0;
+}
+
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
@@ -110,10 +120,10 @@ VSOutput VSMain(VSInput input)
         int i2 = bone_index(input.in_bone_indices.z);
         int i3 = bone_index(input.in_bone_indices.w);
 
-        float4x4 skin_mat = input.in_bone_weights.x * u_bones[i0]
-                          + input.in_bone_weights.y * u_bones[i1]
-                          + input.in_bone_weights.z * u_bones[i2]
-                          + input.in_bone_weights.w * u_bones[i3];
+        float4x4 skin_mat = bone_weight(input.in_bone_weights.x) * u_bones[i0]
+                          + bone_weight(input.in_bone_weights.y) * u_bones[i1]
+                          + bone_weight(input.in_bone_weights.z) * u_bones[i2]
+                          + bone_weight(input.in_bone_weights.w) * u_bones[i3];
 
         local_pos = mul(skin_mat, local_pos);
         float3x3 skin_rot = (float3x3)skin_mat;

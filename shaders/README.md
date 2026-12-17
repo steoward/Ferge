@@ -73,14 +73,15 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `GroundShadowVertex.glsl` | 682 | `F1B7D6B441FF8A76` |
 | `GroundShadowFragment.glsl` | 2263 | `A17EFAD730DB0196` |
 | `SkyDomeVertex.glsl` | 531 | `6BD106A8C36E4C39` |
-| `SkyDomeFragment.glsl` | 3933 | `B5AE9254DA83D98C` |
+| `SkyDomeFragment.glsl` | 3933 | `BD2704C25B30AA61` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
 | `TaaFragment.glsl` | 6988 | `37DAFD676902E2C0` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
-| `PbrVertex.glsl` | 5522 | `0D1D4EFD2BB9A22A` |
+| `PbrVertex.glsl` | 6506 | `6F1B8E4DD77AA8CB` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
+| `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
@@ -358,8 +359,8 @@ for a `#version 130` constant on a driver at the version floor.
 
 - the dynamic index selects a matrix *element* and the row-major workaround wraps that element, not the array: `spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_84)])` (the lighting port showed the same for six cube-face matrices; here the index comes from an attribute, not a helper).
 - the clamp-then-convert order survives the round trip. The source's `(x > 0.0) ? min(x, 127.0) : 0.0` becomes the NaN-aware min chain inside the ternary (`_84`), and only then `int(_84)`. Declaring the indices as `uint4`/`int4` attributes would move the conversion to the input load, where a negative or NaN index takes a different path - the golden is the evidence that the conversion stayed in the shader.
-- the weighted matrix sum is exploded per column, in source operand order: `mat4 _113 = spvWorkaroundRowMajor(...) * in_var_BLENDWEIGHT.x;` ... `vec4 _147 = ((_113[0] + _117[0]) + _133[0]) + _145[0];`. The 4th column is summed separately and the position transform rebuilds the matrix from all four: `_166 = _72 * mat4(_147, _149, _151, ((_113[3] + _117[3]) + _133[3]) + _145[3]);`.
-- `mat3(m)` casts keep only the upper-left 3x3. `mat3(skin_mat)` is `mat3(_147.xyz, _149.xyz, _151.xyz)` - the translation column is dropped for the normal basis but kept for the position above - and `mat3(u_model)` is `mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, ...)` with the workaround applied to the source matrix once per column before the cast. A rewrite that transposes the 3x3, reuses it for the position, or drops the workaround still compiles, validates and rotates every normal wrongly.
+- the weight and the matrix product are lowered separately, in source operand order: the clamp is its own NaN-aware min chain (`_118 = isnan(1.0) ? in_var_BLENDWEIGHT.x : (isnan(in_var_BLENDWEIGHT.x) ? 1.0 : min(in_var_BLENDWEIGHT.x, 1.0));`, the same lowering `bone_index` gets), then `mat4 _119 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_84)]) * _118;`. The weighted matrix sum is exploded per column: `vec4 _171 = ((_119[0] + _129[0]) + _151[0]) + _169[0];`. The 4th column is summed separately and the position transform rebuilds the matrix from all four: `_190 = _72 * mat4(_171, _173, _175, ((_119[3] + _129[3]) + _151[3]) + _169[3]);`. The clamp is the Rust `bone_weight` rule ported to HLSL: a raw `in_var_BLENDWEIGHT.x` would let a NaN or infinite weight poison every skinned vertex.
+- `mat3(m)` casts keep only the upper-left 3x3. `mat3(skin_mat)` is `mat3(_171.xyz, _173.xyz, _175.xyz)` - the translation column is dropped for the normal basis but kept for the position above - and `mat3(u_model)` is `mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, ...)` with the workaround applied to the source matrix once per column before the cast. A rewrite that transposes the 3x3, reuses it for the position, or drops the workaround still compiles, validates and rotates every normal wrongly.
 
 ### 10. A GLSL matrix built from vectors is the transpose of the HLSL constructor
 

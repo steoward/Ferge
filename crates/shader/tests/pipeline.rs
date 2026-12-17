@@ -91,6 +91,7 @@ fn goldens_regenerate_byte_for_byte() {
             "LightingFragment",
             "PbrFragment",
             "PbrVertex",
+            "PostFragment",
             "QuadVertex",
             "SkyDomeFragment",
             "SkyDomeVertex",
@@ -283,6 +284,11 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
     ("PbrFragment", "lerp(256.0, 8.0, roughness)", "lerp(255.0, 8.0, roughness)"),
     ("PbrVertex", "min(x, 127.0) : 0.0);", "min(x, 126.0) : 0.0);"),
+    (
+        "PostFragment",
+        "color / (color + float3(1.0, 1.0, 1.0))",
+        "color / (color + float3(1.1, 1.0, 1.0))",
+    ),
     ("QuadVertex", "input.in_position * 0.5 + 0.5", "input.in_position * 0.6 + 0.5"),
     ("SkyDomeFragment", "float a = 2.51;", "float a = 2.61;"),
     (
@@ -522,4 +528,871 @@ fn combined_sampler_names_are_reconstructed_from_the_hlsl() {
         checked >= 1,
         "at least one port samples a texture, so this pin is not vacuous"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Per-port interface pins
+//
+// The ground-shadow port has an interface comparison in `ow-render`
+// (`hlsl_derived_ground_shadow_declares_the_same_interface`), but every other
+// port was guarded only by a digest and by regeneration - and regeneration is a
+// self-consistency check: a golden regenerated from a wrong HLSL still matches
+// itself. These pins extract the declared interface from all three texts of a
+// port (the HLSL source, the checked-in golden and the Rust constant it
+// mirrors) and compare them, so a renamed uniform, a moved attribute location
+// or a dropped sampler fails here instead of at a driver.
+//
+// The Rust constant is read out of its source file rather than imported:
+// `ow-shader` deliberately has no dependencies, so it cannot depend on
+// `ow-render`, and the raw-string literal is exactly the text the engine
+// compiles. A renamed or restructured constant fails the lookup loudly.
+// ---------------------------------------------------------------------------
+
+/// One port and the Rust constant its HLSL header says it mirrors.
+struct PortPin {
+    /// File stem shared by `shaders/hlsl/<name>.hlsl` and the golden.
+    name: &'static str,
+    /// Rust source file, relative to the repository root.
+    rust_file: &'static str,
+    /// The `&str` constant in that file.
+    rust_constant: &'static str,
+}
+
+/// Every port whose Rust source is stable, mapped to the constant it mirrors.
+///
+/// `PbrVertex` mirrors `MODERN_PBR_VERTEX_SHADER` in `pbr_pipeline.rs`, not the
+/// older `PBR_VERTEX_SHADER` in `shader.rs`; `PbrFragment` is the other way
+/// round - its seven varyings are `PBR_FRAGMENT_SHADER`'s, not the modern
+/// pipeline's eight.
+const PORT_INTERFACE_PINS: &[PortPin] = &[
+    PortPin {
+        name: "GroundShadowVertex",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "GROUND_SHADOW_VERTEX_SHADER",
+    },
+    PortPin {
+        name: "GroundShadowFragment",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "GROUND_SHADOW_FRAGMENT_SHADER",
+    },
+    PortPin {
+        name: "SkyDomeVertex",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "SKY_DOME_VERTEX_SHADER",
+    },
+    PortPin {
+        name: "SkyDomeFragment",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "SKY_DOME_FRAGMENT_SHADER",
+    },
+    PortPin {
+        name: "QuadVertex",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "QUAD_VERTEX",
+    },
+    PortPin {
+        name: "DownsampleFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "DOWNSAMPLE_FRAGMENT",
+    },
+    PortPin {
+        name: "FxaaFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "FXAA_FRAGMENT",
+    },
+    PortPin {
+        name: "TaaFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "TAA_FRAGMENT",
+    },
+    PortPin {
+        name: "LightingFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "LIGHTING_FRAGMENT",
+    },
+    PortPin {
+        name: "PbrVertex",
+        rust_file: "crates/render/src/pbr_pipeline.rs",
+        rust_constant: "MODERN_PBR_VERTEX_SHADER",
+    },
+    PortPin {
+        name: "PbrFragment",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "PBR_FRAGMENT_SHADER",
+    },
+    PortPin {
+        name: "PostFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "POST_FRAGMENT",
+    },
+];
+
+/// One stage's declared interface, canonicalised to GLSL type names so the
+/// HLSL, the golden and the Rust constant are comparable.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Interface {
+    /// Vertex attributes as `(location, name, type)`. Only the HLSL and the
+    /// Rust constant share names; `spirv-cross` derives `in_var_<SEMANTIC>`.
+    attributes: Vec<(u32, String, String)>,
+    /// Block members and loose uniforms as `(name, type)`, in declaration
+    /// order. Names survive the HLSL -> GLSL lowering, so they are comparable.
+    uniforms: Vec<(String, String)>,
+    /// Samplers as `(texture name, combined name, type)`. The texture name is
+    /// the HLSL/Rust variable, the combined name exists only in the golden, and
+    /// each source fills only the fields it has.
+    samplers: Vec<(String, String, String)>,
+    /// Non-attribute stage inputs (varyings) as `(location, type)`.
+    inputs: Vec<(u32, String)>,
+    /// Stage outputs as `(location, type)`: varyings for a vertex stage,
+    /// render targets for a fragment stage.
+    outputs: Vec<(u32, String)>,
+    /// Uniform blocks as `(instance, binding)`.
+    blocks: Vec<(String, u32)>,
+}
+
+/// The GLSL spelling of a type, with its array suffix kept.
+///
+/// HLSL and GLSL name the same types differently (`float4x4`/`mat4`,
+/// `float3`/`vec3`); the golden is already GLSL, so HLSL is mapped onto it.
+fn canonical_type(raw: &str) -> String {
+    let raw = raw.trim();
+    let (base, suffix) = match raw.find('[') {
+        Some(open) => (&raw[..open], &raw[open..]),
+        None => (raw, ""),
+    };
+    let base = match base {
+        "float" => "float",
+        "int" => "int",
+        "uint" => "uint",
+        "bool" => "bool",
+        "float2" => "vec2",
+        "float3" => "vec3",
+        "float4" => "vec4",
+        "int2" => "ivec2",
+        "int3" => "ivec3",
+        "int4" => "ivec4",
+        "uint2" => "uvec2",
+        "uint3" => "uvec3",
+        "uint4" => "uvec4",
+        "float2x2" => "mat2",
+        "float3x3" => "mat3",
+        "float4x4" => "mat4",
+        other => other,
+    };
+    format!("{base}{suffix}")
+}
+
+/// Removes `//` comments (the sources have no block comments or strings).
+fn strip_line_comments(source: &str) -> String {
+    source
+        .lines()
+        .map(|line| match line.find("//") {
+            Some(start) => &line[..start],
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The last identifier in a declaration (`Texture2D<float4> u_source` ->
+/// `u_source`).
+fn last_identifier(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && !(bytes[end - 1].is_ascii_alphanumeric() || bytes[end - 1] == b'_') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    if start == end {
+        None
+    } else {
+        Some(text[start..end].to_string())
+    }
+}
+
+/// The `N` of `register(tN)` / `register(bN)` when the register class matches.
+fn register_index(text: &str, kind: char) -> Option<u32> {
+    let open = text.find("register(")?;
+    let rest = &text[open + "register(".len()..];
+    let mut characters = rest.chars();
+    if characters.next()? != kind {
+        return None;
+    }
+    let digits: String = characters.take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Splits `name[4]` into `("name", "[4]")`.
+fn split_array(declarator: &str) -> Option<(String, String)> {
+    let declarator = declarator.trim();
+    match declarator.find('[') {
+        Some(open) => {
+            let close = declarator[open..].find(']')? + open;
+            Some((
+                declarator[..open].trim().to_string(),
+                declarator[open..=close].to_string(),
+            ))
+        }
+        None => {
+            if declarator.is_empty() {
+                None
+            } else {
+                Some((declarator.to_string(), String::new()))
+            }
+        }
+    }
+}
+
+/// A `logical type name;` member line inside a cbuffer or a uniform block.
+fn parse_member(line: &str) -> Option<(String, String)> {
+    let line = strip_layout_prefix(line).trim_end_matches(';').trim();
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut start = 0;
+    while start < tokens.len()
+        && matches!(
+            tokens[start],
+            "column_major" | "row_major" | "static" | "const" | "uniform" | "highp" | "mediump" | "lowp"
+        )
+    {
+        start += 1;
+    }
+    if tokens.len() < start + 2 {
+        return None;
+    }
+    let (name, array) = split_array(&tokens[start + 1..].join(" "))?;
+    Some((name, canonical_type(&format!("{}{array}", tokens[start]))))
+}
+
+/// One field of an HLSL struct.
+struct HlslField {
+    location: Option<u32>,
+    name: String,
+    ty: String,
+    semantic: String,
+}
+
+fn parse_hlsl_field(line: &str) -> Option<HlslField> {
+    let mut rest = line;
+    let mut location = None;
+    while let Some(start) = rest.find("[[") {
+        let end = rest[start..].find("]]")? + start + 2;
+        let annotation = &rest[start + 2..end - 2];
+        if let Some(inner) = annotation.strip_prefix("vk::location(") {
+            location = inner.trim_end_matches(')').trim().parse().ok();
+        }
+        rest = &rest[end..];
+    }
+    let (declaration, semantic) = rest.split_once(':')?;
+    let tokens: Vec<&str> = declaration.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    Some(HlslField {
+        location,
+        name: tokens[tokens.len() - 1].to_string(),
+        ty: canonical_type(tokens[0]),
+        semantic: semantic.trim().trim_end_matches(';').trim().to_string(),
+    })
+}
+
+/// The location a varying semantic occupies after the lowering.
+fn semantic_index(semantic: &str) -> u32 {
+    semantic
+        .strip_prefix("TEXCOORD")
+        .and_then(|index| index.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The location an output semantic occupies, or `None` for builtins.
+fn output_location(semantic: &str) -> Option<u32> {
+    if semantic == "SV_Target" {
+        return Some(0);
+    }
+    if let Some(index) = semantic.strip_prefix("SV_Target") {
+        return index.parse().ok();
+    }
+    if let Some(index) = semantic.strip_prefix("TEXCOORD") {
+        return index.parse().ok();
+    }
+    None
+}
+
+/// The interface of one HLSL stage.
+fn parse_hlsl(source: &str) -> Interface {
+    enum Block {
+        Cbuffer,
+        Struct { input: bool },
+    }
+
+    let text = strip_line_comments(source);
+    let mut interface = Interface::default();
+    let mut textures: Vec<(u32, String, String)> = Vec::new();
+    let mut sampler_states: Vec<(u32, String)> = Vec::new();
+    let mut block: Option<Block> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(current) = block.as_ref() {
+            if line.starts_with('}') {
+                block = None;
+                continue;
+            }
+            if line.starts_with('{') {
+                continue;
+            }
+            match current {
+                Block::Cbuffer => {
+                    if let Some((name, ty)) = parse_member(line) {
+                        interface.uniforms.push((name, ty));
+                    }
+                }
+                Block::Struct { input } => {
+                    if let Some(field) = parse_hlsl_field(line) {
+                        if let Some(location) = field.location {
+                            interface.attributes.push((location, field.name, field.ty));
+                        } else if *input {
+                            interface.inputs.push((semantic_index(&field.semantic), field.ty));
+                        } else if let Some(location) = output_location(&field.semantic) {
+                            interface.outputs.push((location, field.ty));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("cbuffer ") {
+            let name = rest.split_whitespace().next().unwrap_or_default().to_string();
+            let binding = register_index(rest, 'b').unwrap_or(0);
+            interface.blocks.push((name, binding));
+            block = Some(Block::Cbuffer);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("struct ") {
+            let name = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            block = Some(Block::Struct {
+                input: name.contains("input"),
+            });
+            continue;
+        }
+        if line.starts_with("Texture2D") || line.starts_with("TextureCube") {
+            let ty = if line.starts_with("TextureCube") {
+                "samplerCube"
+            } else {
+                "sampler2D"
+            };
+            let declaration = line.split_once(':').map(|(d, _)| d).unwrap_or(line);
+            if let (Some(name), Some(slot)) = (last_identifier(declaration), register_index(line, 't'))
+            {
+                textures.push((slot, name, ty.to_string()));
+            }
+            continue;
+        }
+        if line.starts_with("SamplerState") {
+            let declaration = line.split_once(':').map(|(d, _)| d).unwrap_or(line);
+            if let Some(name) = last_identifier(declaration) {
+                if let Some(slot) = register_index(line, 's') {
+                    sampler_states.push((slot, name));
+                }
+            }
+            continue;
+        }
+        // `float4 PSMain(...) : SV_Target` - a scalar return target. A struct
+        // return carries its targets on the struct fields instead.
+        if let Some((declaration, semantic)) = line.split_once(':') {
+            if declaration.contains("PSMain(") {
+                if let (Some(ty), Some(location)) = (
+                    declaration.split_whitespace().next().map(canonical_type),
+                    output_location(semantic.trim().trim_end_matches(';').trim()),
+                ) {
+                    interface.outputs.push((location, ty));
+                }
+            }
+        }
+    }
+
+    for (slot, texture, ty) in textures {
+        if let Some((_, sampler)) = sampler_states.iter().find(|(index, _)| *index == slot) {
+            let combined = combined_sampler_name(&texture, sampler);
+            interface.samplers.push((texture, combined, ty));
+        }
+    }
+    interface.attributes.sort_by_key(|(location, _, _)| *location);
+    interface.inputs.sort_by_key(|(location, _)| *location);
+    interface.outputs.sort_by_key(|(location, _)| *location);
+    interface
+}
+
+/// The kind of a GLSL interface declaration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclKind {
+    In,
+    Out,
+    Attribute,
+    Varying,
+}
+
+/// One `in`/`out` declaration, before locations are assigned.
+struct GlslDecl {
+    name: String,
+    ty: String,
+    location: Option<u32>,
+}
+
+/// Merges a declaration into a list keyed by name.
+///
+/// The Rust constants declare the same attribute twice, once per `#ifdef`
+/// branch (`layout(location = 0) in ...` and `in ...`); the located form wins
+/// and the type must agree.
+fn merge_decl(declarations: &mut Vec<GlslDecl>, declaration: GlslDecl) {
+    if let Some(existing) = declarations
+        .iter_mut()
+        .find(|existing| existing.name == declaration.name)
+    {
+        assert_eq!(
+            existing.ty, declaration.ty,
+            "{} is declared with two types",
+            declaration.name
+        );
+        if existing.location.is_none() {
+            existing.location = declaration.location;
+        }
+    } else {
+        declarations.push(declaration);
+    }
+}
+
+/// The `N` of `key = N` inside a `layout(...)` qualifier.
+fn layout_value(line: &str, key: &str) -> Option<u32> {
+    let open = line.find("layout(")?;
+    let close = line[open..].find(')')? + open;
+    let group = &line[open + "layout(".len()..close];
+    for part in group.split(',') {
+        if let Some((name, value)) = part.split_once('=') {
+            if name.trim() == key {
+                return value.trim().parse().ok();
+            }
+        }
+    }
+    None
+}
+
+/// Drops a leading `layout(...)` qualifier.
+fn strip_layout_prefix(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    while rest.starts_with("layout") {
+        match rest.find(')') {
+            Some(close) => rest = rest[close + 1..].trim_start(),
+            None => return rest,
+        }
+    }
+    rest
+}
+
+/// Net `{` minus `}` on one line.
+fn brace_delta(line: &str) -> i32 {
+    line.chars().fold(0, |depth, character| match character {
+        '{' => depth + 1,
+        '}' => depth - 1,
+        _ => depth,
+    })
+}
+
+/// The uniform block being scanned: instance name, binding point and members.
+type UniformBlockState = (String, Option<u32>, Vec<(String, String)>);
+
+/// The interface of one GLSL text (a golden or a Rust constant).
+fn parse_glsl(source: &str, stage: Stage) -> Interface {
+    let text = strip_line_comments(source);
+    let mut interface = Interface::default();
+    let mut block: Option<UniformBlockState> = None;
+    let mut declarations: Vec<(DeclKind, GlslDecl)> = Vec::new();
+    let mut depth = 0i32;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((instance, binding, members)) = block.as_mut() {
+            if line.starts_with('}') {
+                let closed = line
+                    .trim_start_matches('}')
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim();
+                if !closed.is_empty() {
+                    *instance = closed.to_string();
+                }
+                interface.blocks.push((instance.clone(), binding.unwrap_or(0)));
+                interface.uniforms.append(members);
+                block = None;
+            } else if !line.starts_with('{') {
+                if let Some(member) = parse_member(line) {
+                    members.push(member);
+                }
+            }
+            continue;
+        }
+        if depth > 0 {
+            depth += brace_delta(line);
+            continue;
+        }
+        if line.contains("uniform type_") {
+            block = Some((String::new(), layout_value(line, "binding"), Vec::new()));
+            continue;
+        }
+        let location = layout_value(line, "location");
+        let declaration = strip_layout_prefix(line);
+        if let Some(rest) = declaration.strip_prefix("uniform ") {
+            if let Some((ty, declarator)) = rest.trim_end_matches(';').trim().split_once(' ') {
+                if let Some((name, array)) = split_array(declarator) {
+                    let ty = canonical_type(&format!("{ty}{array}"));
+                    if ty.starts_with("sampler") {
+                        // In a golden this name is already the combined
+                        // `spirv-cross` name; in a Rust constant it is the
+                        // texture variable. Both fields carry it so each
+                        // comparison reads the one that is meaningful there.
+                        interface.samplers.push((name.clone(), name, ty));
+                    } else {
+                        interface.uniforms.push((name, ty));
+                    }
+                }
+            }
+        } else if let Some((kind, declaration)) = parse_glsl_declaration(declaration, location) {
+            declarations.push((kind, declaration));
+        }
+        depth += brace_delta(line);
+        depth = depth.max(0);
+    }
+
+    let mut attributes: Vec<GlslDecl> = Vec::new();
+    let mut inputs: Vec<GlslDecl> = Vec::new();
+    let mut outputs: Vec<GlslDecl> = Vec::new();
+    for (kind, declaration) in declarations {
+        match kind {
+            DeclKind::Attribute => merge_decl(&mut attributes, declaration),
+            DeclKind::In => match stage {
+                Stage::Vertex => merge_decl(&mut attributes, declaration),
+                _ => merge_decl(&mut inputs, declaration),
+            },
+            DeclKind::Out => merge_decl(&mut outputs, declaration),
+            DeclKind::Varying => match stage {
+                Stage::Vertex => merge_decl(&mut outputs, declaration),
+                _ => merge_decl(&mut inputs, declaration),
+            },
+        }
+    }
+
+    // Without an explicit location, the declaration order is the contract: the
+    // GLSL 130 host links by name, and the HLSL port assigns TEXCOORDn in the
+    // same order.
+    let located = |declarations: Vec<GlslDecl>| -> Vec<(u32, String)> {
+        let mut located: Vec<(u32, String)> = declarations
+            .into_iter()
+            .enumerate()
+            .map(|(index, declaration)| {
+                (declaration.location.unwrap_or(index as u32), declaration.ty)
+            })
+            .collect();
+        located.sort_by_key(|(location, _)| *location);
+        located
+    };
+    interface.attributes = {
+        let mut attributes: Vec<(u32, String, String)> = attributes
+            .into_iter()
+            .enumerate()
+            .map(|(index, declaration)| {
+                (
+                    declaration.location.unwrap_or(index as u32),
+                    declaration.name,
+                    declaration.ty,
+                )
+            })
+            .collect();
+        attributes.sort_by_key(|(location, _, _)| *location);
+        attributes
+    };
+    interface.inputs = located(inputs);
+    interface.outputs = located(outputs);
+
+    // `#version 130` has no `out` declarations for a multi-target fragment
+    // shader: TAA writes gl_FragData[0] and [1], and the attachment index lives
+    // only in the write. Recover it so the set is still comparable.
+    if stage == Stage::Fragment && interface.outputs.is_empty() {
+        let mut indices: Vec<u32> = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(open) = rest.find("gl_FragData[") {
+            let after = &rest[open + "gl_FragData[".len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(index) = digits.parse() {
+                indices.push(index);
+            }
+            rest = after;
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        interface.outputs = indices
+            .into_iter()
+            .map(|index| (index, "vec4".to_string()))
+            .collect();
+    }
+
+    interface
+}
+
+/// Parses `in vec3 name;` / `out vec4 name;` / `attribute ...` / `varying ...`.
+fn parse_glsl_declaration(line: &str, location: Option<u32>) -> Option<(DeclKind, GlslDecl)> {
+    let line = line.trim_end_matches(';').trim();
+    let (kind, rest) = if let Some(rest) = line.strip_prefix("in ") {
+        (DeclKind::In, rest)
+    } else if let Some(rest) = line.strip_prefix("attribute ") {
+        (DeclKind::Attribute, rest)
+    } else if let Some(rest) = line.strip_prefix("out ") {
+        (DeclKind::Out, rest)
+    } else {
+        (DeclKind::Varying, line.strip_prefix("varying ")?)
+    };
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let (name, array) = split_array(&tokens[1..].join(" "))?;
+    Some((
+        kind,
+        GlslDecl {
+            name,
+            ty: canonical_type(&format!("{}{array}", canonical_type(tokens[0]))),
+            location,
+        },
+    ))
+}
+
+/// Reads one `&str` constant out of a Rust source file.
+fn rust_constant(relative_path: &str, name: &str) -> String {
+    let path = repo_root().join(relative_path);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let marker = format!("const {name}: &str = r#\"");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{name} is not a raw string literal in {}", path.display()))
+        + marker.len();
+    let end = text[start..]
+        .find("\"#;")
+        .unwrap_or_else(|| panic!("{name} has no closing raw-string delimiter"))
+        + start;
+    text[start..end].to_string()
+}
+
+/// `true` for an HLSL packing member (`_sky_pad0`, `_downsample_pad0`), which
+/// exists to round a cbuffer to a multiple of 16 bytes and has no Rust twin.
+fn is_padding(name: &str) -> bool {
+    name.starts_with('_') && name.contains("pad")
+}
+
+/// Compares the three texts of one port.
+fn assert_port_interface(port: &str, stage: Stage, hlsl_source: &str, golden: &str, rust: &str) {
+    let hlsl = parse_hlsl(hlsl_source);
+    let golden = parse_glsl(golden, stage);
+    let rust = parse_glsl(rust, stage);
+
+    // Vertex attributes: the HLSL and the Rust constant use the engine's
+    // names, the golden's are derived from semantics.
+    let hlsl_attributes: Vec<(u32, String)> = hlsl
+        .attributes
+        .iter()
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
+    let rust_attributes: Vec<(u32, String)> = rust
+        .attributes
+        .iter()
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
+    assert_eq!(
+        hlsl_attributes, rust_attributes,
+        "{port}: the HLSL attribute locations/types must be the Rust constant's"
+    );
+    let hlsl_attribute_names: Vec<&str> = hlsl
+        .attributes
+        .iter()
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    let rust_attribute_names: Vec<&str> = rust
+        .attributes
+        .iter()
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        hlsl_attribute_names, rust_attribute_names,
+        "{port}: a renamed attribute breaks the VBO binding"
+    );
+    // dxc drops an input the HLSL never reads outside its declaration, so the
+    // golden is the HLSL set minus exactly those.
+    let stripped = strip_line_comments(hlsl_source);
+    let used_attributes: Vec<(u32, String)> = hlsl
+        .attributes
+        .iter()
+        .filter(|(_, name, _)| stripped.matches(name.as_str()).count() > 1)
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
+    let golden_attributes: Vec<(u32, String)> = golden
+        .attributes
+        .iter()
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
+    assert_eq!(
+        golden_attributes, used_attributes,
+        "{port}: the golden must carry every attribute the HLSL uses, at its location"
+    );
+
+    // Varyings in.
+    assert_eq!(
+        hlsl.inputs, golden.inputs,
+        "{port}: the HLSL input semantics must lower to the golden's locations/types"
+    );
+    assert_eq!(
+        golden.inputs, rust.inputs,
+        "{port}: the Rust constant's input declaration order is the location contract"
+    );
+
+    // Outputs: varyings out for a vertex stage, render targets for a fragment.
+    assert_eq!(
+        hlsl.outputs, golden.outputs,
+        "{port}: the HLSL output semantics must lower to the golden's locations/types"
+    );
+    assert_eq!(
+        golden.outputs, rust.outputs,
+        "{port}: the Rust constant's output set must match the golden"
+    );
+
+    // Uniforms: names survive the lowering, so they are compared exactly, in
+    // order (the order is the std140 byte layout). Padding members are the one
+    // HLSL-only addition.
+    let without_padding = |uniforms: &[(String, String)]| -> Vec<(String, String)> {
+        uniforms
+            .iter()
+            .filter(|(name, _)| !is_padding(name))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        without_padding(&hlsl.uniforms),
+        without_padding(&rust.uniforms),
+        "{port}: the HLSL cbuffer members must be the Rust constant's uniforms, in order"
+    );
+    assert_eq!(
+        without_padding(&golden.uniforms),
+        without_padding(&hlsl.uniforms),
+        "{port}: the golden's block members must be the HLSL cbuffer's, in order"
+    );
+
+    // Samplers: the HLSL texture/sampler pair is renamed by spirv-cross; the
+    // Rust constant keeps the texture name.
+    let mut hlsl_textures: Vec<(String, String)> = hlsl
+        .samplers
+        .iter()
+        .map(|(texture, _, ty)| (texture.clone(), ty.clone()))
+        .collect();
+    let mut rust_textures: Vec<(String, String)> = rust
+        .samplers
+        .iter()
+        .map(|(texture, _, ty)| (texture.clone(), ty.clone()))
+        .collect();
+    hlsl_textures.sort();
+    rust_textures.sort();
+    assert_eq!(
+        hlsl_textures, rust_textures,
+        "{port}: every Rust sampler must be a declared HLSL texture of the same type"
+    );
+    let mut hlsl_combined: Vec<(String, String)> = hlsl
+        .samplers
+        .iter()
+        .map(|(_, combined, ty)| (combined.clone(), ty.clone()))
+        .collect();
+    let mut golden_samplers: Vec<(String, String)> = golden
+        .samplers
+        .iter()
+        .map(|(_, combined, ty)| (combined.clone(), ty.clone()))
+        .collect();
+    hlsl_combined.sort();
+    golden_samplers.sort();
+    assert_eq!(
+        hlsl_combined, golden_samplers,
+        "{port}: the golden's combined samplers must be exactly the HLSL pairs"
+    );
+
+    // Binding points: `register(bN)` must survive as `layout(binding = N)`,
+    // the program-global point the upload binds.
+    let mut hlsl_blocks = hlsl.blocks.clone();
+    let mut golden_blocks = golden.blocks.clone();
+    hlsl_blocks.sort();
+    golden_blocks.sort();
+    assert_eq!(
+        hlsl_blocks, golden_blocks,
+        "{port}: a cbuffer register must lower to the same block binding"
+    );
+}
+
+#[test]
+fn every_port_declares_the_interface_of_the_rust_constant_it_mirrors() {
+    let set = GoldenSet::discover(shader_root()).expect("discover shader sources");
+    for pin in PORT_INTERFACE_PINS {
+        let job = set
+            .job(pin.name)
+            .unwrap_or_else(|| panic!("{} is a port with a golden", pin.name));
+        let hlsl_source = read_source(job);
+        let golden = set
+            .read_golden(job)
+            .expect("read golden")
+            .unwrap_or_else(|| panic!("{} has no checked-in golden", pin.name));
+        let rust = rust_constant(pin.rust_file, pin.rust_constant);
+        assert_port_interface(pin.name, job.stage, &hlsl_source, &golden, &rust);
+    }
+}
+
+/// W22-HLSL-1: the bone weights are clamped like the bone indices.
+///
+/// The Rust PBR vertex shader clamps each weight to `[0, 1]` in float space
+/// (NaN -> 0, +inf -> 1) before it reaches the skin matrix; the HLSL port was
+/// written before that clamp landed and multiplied the raw attribute. A golden
+/// cannot catch this on its own - it is regenerated from the HLSL, right or
+/// wrong - so the clamp is pinned in both sources, and every weight use in the
+/// HLSL must go through the helper.
+#[test]
+fn pbr_vertex_clamps_bone_weights_like_the_rust_source() {
+    let set = GoldenSet::discover(shader_root()).expect("discover shader sources");
+    let job = set.job("PbrVertex").expect("PbrVertex is a port");
+    let hlsl = read_source(job);
+    let rust = rust_constant("crates/render/src/pbr_pipeline.rs", "MODERN_PBR_VERTEX_SHADER");
+    let clamp = "return (x > 0.0) ? min(x, 1.0) : 0.0;";
+    for (name, source) in [("HLSL", &hlsl), ("Rust", &rust)] {
+        assert!(
+            source.contains("float bone_weight(float x)"),
+            "{name} must declare the weight clamp"
+        );
+        assert!(
+            source.contains(clamp),
+            "{name} must clamp in float space before the int/float use"
+        );
+    }
+    for axis in ["x", "y", "z", "w"] {
+        assert!(
+            hlsl.contains(&format!("bone_weight(input.in_bone_weights.{axis})")),
+            "HLSL bone weight {axis} is not sanitised"
+        );
+        assert!(
+            !hlsl.contains(&format!("in_bone_weights.{axis} *")),
+            "HLSL raw bone weight {axis} reaches the skin matrix"
+        );
+    }
 }

@@ -18,7 +18,11 @@
 //     generated GLSL much harder to read than the HLSL — that is a review
 //     signal, not a correctness problem.
 
-cbuffer SkyParams : register(b0)
+// HLSL registers are per stage, but a GL uniform block's binding point is
+// program-global: the sky-dome vertex and fragment stages are linked into ONE
+// program, so this block must not claim the vertex block's point.
+// register(b1) is what makes spirv-cross emit layout(binding = 1).
+cbuffer SkyParams : register(b1)
 {
     float3 u_sun_dir;
     float3 u_sun_color;

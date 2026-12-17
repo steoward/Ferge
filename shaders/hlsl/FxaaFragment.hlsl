@@ -23,8 +23,10 @@
 cbuffer FxaaParams : register(b0)
 {
     float2 u_inv_resolution;
-    // No explicit pad: 8 bytes of payload round up to the 16-byte block size
-    // under both std140 and D3D constant-buffer packing.
+    // No explicit pad: std140 rounds the block up to the largest member
+    // alignment, which is 8 for a single vec2, so the block is 8 bytes. (A D3D
+    // constant buffer would round to 16, but this source is compiled to
+    // SPIR-V/GLSL std140, not to a D3D cbuffer.)
 };
 
 Texture2D<float4>    u_source         : register(t0);

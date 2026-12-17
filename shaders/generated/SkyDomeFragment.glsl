@@ -1,6 +1,6 @@
 #version 450
 
-layout(binding = 0, std140) uniform type_SkyParams
+layout(binding = 1, std140) uniform type_SkyParams
 {
     vec3 u_sun_dir;
     vec3 u_sun_color;

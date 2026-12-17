@@ -68,14 +68,16 @@ What a passing test suite means:
    with the existing `GlslInterface`/`UniformAudit` machinery rather than a new
    parser.
 
-   This check exists for **one port so far** (ground shadow: attribute
-   locations `{0, 3}`, the varying, the two cbuffer instances and all five
-   block-qualified uniform names, in
-   `hlsl_derived_ground_shadow_declares_the_same_interface`). For the other
-   five the wave proves conditions 1-4 only, so their goldens are guarded by a
-   digest and by regeneration, not by an interface comparison. Write the
-   comparison before switching a pass to its derived source; do not read this
-   list as "all six are interface-checked".
+   This check now covers **every ported stage**: the generic
+   `every_port_declares_the_interface_of_the_rust_constant_it_mirrors` extracts
+   the attribute/uniform/sampler/input/output/binding sets from each HLSL, each
+   golden and the Rust constant (read from its source file, since `ow-shader`
+   does not depend on `ow-render`), and eleven independent mutation proofs
+   (a renamed uniform or a changed attribute location per port) each failed and
+   named its port. The earlier ground-shadow-specific
+   `hlsl_derived_ground_shadow_declares_the_same_interface` remains as the
+   first instance. A port added later must be added to that pin; a new port
+   that is not listed there is guarded only by its digest and regeneration.
 
    Also note what the machinery cannot see: `validate_program` audits
    `interface.uniforms` and ignores `uniform_blocks`, so on a derived program it
