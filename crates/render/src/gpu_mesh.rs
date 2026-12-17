@@ -13,6 +13,8 @@
 //! - buffer sizes and draw counts that do not fit the GL integer types are rejected;
 //! - a failed upload releases every object it created and leaves an inert mesh
 //!   whose [`GpuMesh::draw`] is a no-op;
+//! - the GL error queue is drained in bounded batches and the first error is
+//!   kept on the mesh ([`GpuMesh::last_error`]) instead of being discarded;
 //! - the VAO and array-buffer bindings that were current before a call are restored;
 //! - releasing is idempotent, so a mesh can never be deleted twice.
 
@@ -31,6 +33,18 @@ const GL_ARRAY_BUFFER_BINDING: u32 = 0x8894;
 const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 /// `GL_NO_ERROR`.
 const GL_NO_ERROR: u32 = 0;
+
+/// Upper bound on the GL errors one drain reads.
+///
+/// A conforming driver queues at most one error per failed command and clears
+/// it when read, so real workloads stop far below this; the cap only keeps a
+/// broken driver that reports errors forever from spinning the thread.
+const MAX_GL_ERRORS_PER_DRAIN: usize = 32;
+
+/// Operation names reported in [`GlError::operation`].
+const CREATE_OPERATION: &str = "GpuMesh::create";
+const UPDATE_VERTICES_OPERATION: &str = "GpuMesh::update_vertices";
+const UPDATE_INDICES_OPERATION: &str = "GpuMesh::update_indices";
 
 /// Vertex attribute layout uploaded for every mesh.
 ///
@@ -165,6 +179,90 @@ impl MeshGl for RealGl {
     }
 }
 
+/// A GL error observed by a [`GpuMesh`] operation.
+///
+/// GL keeps errors in a queue and clears each one only when it is read, so the
+/// upload paths drain the whole queue (bounded) and keep the first error here
+/// instead of discarding it. Errors that were already queued before an
+/// operation are attributed to it as well: GL cannot tell where they came
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlError {
+    /// The operation that observed the error, e.g. `"GpuMesh::create"`.
+    pub operation: &'static str,
+    /// The first GL error code read from the queue.
+    pub code: u32,
+    /// How many further errors were drained after the first.
+    pub additional: usize,
+    /// Whether the drain hit its cap, leaving errors queued for the next check.
+    pub truncated: bool,
+}
+
+/// Errors read from the GL queue by one bounded drain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GlErrorDrain {
+    /// First error code read, or `GL_NO_ERROR` when the queue was clean.
+    first: u32,
+    /// Further errors read after the first.
+    additional: usize,
+    /// Whether the cap was reached; the queue may still hold errors.
+    truncated: bool,
+}
+
+impl GlErrorDrain {
+    fn is_clean(self) -> bool {
+        self.first == GL_NO_ERROR
+    }
+
+    /// Folds a later drain into this one, keeping the earlier first error.
+    fn absorb(&mut self, later: Self) {
+        if !later.is_clean() {
+            if self.is_clean() {
+                self.first = later.first;
+            } else {
+                self.additional += 1;
+            }
+            self.additional += later.additional;
+        }
+        self.truncated |= later.truncated;
+    }
+
+    /// The public report for `operation`, or `None` when nothing was read.
+    fn report(self, operation: &'static str) -> Option<GlError> {
+        if self.is_clean() {
+            return None;
+        }
+        Some(GlError {
+            operation,
+            code: self.first,
+            additional: self.additional,
+            truncated: self.truncated,
+        })
+    }
+}
+
+/// Reads the GL error queue up to [`MAX_GL_ERRORS_PER_DRAIN`] entries.
+///
+/// The queue is drained so a later check cannot attribute an old failure to a
+/// new operation, and the first error is kept for [`GlError`] instead of being
+/// thrown away.
+fn drain_gl_errors(api: &impl MeshGl) -> GlErrorDrain {
+    let mut drain = GlErrorDrain::default();
+    for _ in 0..MAX_GL_ERRORS_PER_DRAIN {
+        let error = api.get_error();
+        if error == GL_NO_ERROR {
+            return drain;
+        }
+        if drain.is_clean() {
+            drain.first = error;
+        } else {
+            drain.additional += 1;
+        }
+    }
+    drain.truncated = true;
+    drain
+}
+
 /// A GPU-resident geometry mesh with a Vertex Array Object and VRAM buffers.
 #[derive(Debug)]
 pub struct GpuMesh {
@@ -174,6 +272,8 @@ pub struct GpuMesh {
     pub index_count: usize,
     pub vertex_count: usize,
     pub is_dynamic: bool,
+    /// Most recent GL error observed by this mesh, if any.
+    last_error: Option<GlError>,
 }
 
 impl GpuMesh {
@@ -191,6 +291,17 @@ impl GpuMesh {
     /// complete triangle inside the vertex range are dropped before upload.
     pub fn new_dynamic(vertices: &[Vertex], indices: &[u32]) -> Self {
         Self::create(vertices, indices, true)
+    }
+
+    /// The most recent GL error observed by an upload or update on this mesh.
+    ///
+    /// The upload paths drain the GL error queue in bounded batches and keep
+    /// the first error instead of discarding it. The value is a diagnostic
+    /// breadcrumb that is only replaced by a newer error: a later successful
+    /// operation does not clear it, and an inert mesh keeps the error that
+    /// made it inert. `None` means no error has been observed.
+    pub fn last_error(&self) -> Option<GlError> {
+        self.last_error
     }
 
     fn create(vertices: &[Vertex], indices: &[u32], dynamic: bool) -> Self {
@@ -225,13 +336,14 @@ impl GpuMesh {
         // No usable context or VAO extension: stay inert instead of
         // configuring attribute state on the default vertex array.
         let vao = api.gen_vertex_array();
+        // Errors left behind by earlier code are drained and reported rather
+        // than discarded, so the upload's own failures stay attributable.
+        let mut errors = drain_gl_errors(api);
         if vao == 0 {
-            return Self::inert(dynamic);
+            let mut mesh = Self::inert(dynamic);
+            mesh.last_error = errors.report(CREATE_OPERATION);
+            return mesh;
         }
-
-        // Ignore errors left behind by earlier code so the check below only
-        // reports failures from this upload.
-        while api.get_error() != GL_NO_ERROR {}
 
         let previous_vao = api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
         let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
@@ -265,6 +377,9 @@ impl GpuMesh {
         api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
         api.bind_vertex_array(previous_vao);
 
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+
         let mut mesh = Self {
             vao,
             vbo,
@@ -272,8 +387,9 @@ impl GpuMesh {
             index_count: indices.len(),
             vertex_count: vertices.len(),
             is_dynamic: dynamic,
+            last_error: errors.report(CREATE_OPERATION),
         };
-        if vbo == 0 || ebo == 0 || api.get_error() != GL_NO_ERROR {
+        if vbo == 0 || ebo == 0 || !after.is_clean() {
             mesh.release(api);
         }
         mesh
@@ -297,7 +413,7 @@ impl GpuMesh {
             return;
         };
 
-        while api.get_error() != GL_NO_ERROR {}
+        let mut errors = drain_gl_errors(api);
 
         let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
         api.bind_buffer(gl::GL_ARRAY_BUFFER, self.vbo);
@@ -308,7 +424,13 @@ impl GpuMesh {
         }
         api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
 
-        if api.get_error() == GL_NO_ERROR && vertices.len() > self.vertex_count {
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+        if let Some(error) = errors.report(UPDATE_VERTICES_OPERATION) {
+            self.last_error = Some(error);
+        }
+
+        if after.is_clean() && vertices.len() > self.vertex_count {
             self.vertex_count = vertices.len();
         }
     }
@@ -337,7 +459,7 @@ impl GpuMesh {
             return;
         };
 
-        while api.get_error() != GL_NO_ERROR {}
+        let mut errors = drain_gl_errors(api);
 
         let previous_vao = api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
         api.bind_vertex_array(self.vao);
@@ -353,7 +475,13 @@ impl GpuMesh {
         }
         api.bind_vertex_array(previous_vao);
 
-        if api.get_error() == GL_NO_ERROR {
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+        if let Some(error) = errors.report(UPDATE_INDICES_OPERATION) {
+            self.last_error = Some(error);
+        }
+
+        if after.is_clean() {
             self.index_count = indices.len();
         }
     }
@@ -396,6 +524,7 @@ impl GpuMesh {
             index_count: 0,
             vertex_count: 0,
             is_dynamic: dynamic,
+            last_error: None,
         }
     }
 
@@ -493,6 +622,13 @@ impl MeshBatch {
     /// The GPU mesh, once created.
     pub fn mesh(&self) -> Option<&GpuMesh> {
         self.mesh.as_ref()
+    }
+
+    /// The most recent GL error observed by the batch's mesh, if any.
+    ///
+    /// See [`GpuMesh::last_error`] for the semantics.
+    pub fn last_error(&self) -> Option<GlError> {
+        self.mesh.as_ref().and_then(GpuMesh::last_error)
     }
 }
 
@@ -623,9 +759,11 @@ mod tests {
     use super::*;
 
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
 
     const GL_ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
+    const GL_INVALID_ENUM: u32 = 0x0500;
+    const GL_INVALID_VALUE: u32 = 0x0501;
     const GL_OUT_OF_MEMORY: u32 = 0x0505;
 
     #[derive(Debug, PartialEq, Clone)]
@@ -672,8 +810,10 @@ mod tests {
         array_binding: Cell<u32>,
         element_binding: RefCell<HashMap<u32, u32>>,
         calls: RefCell<Vec<Call>>,
-        fail_next_buffer_data: Cell<bool>,
-        pending_error: Cell<bool>,
+        /// How many upcoming buffer uploads fail with `GL_OUT_OF_MEMORY`.
+        fail_next_buffer_data: Cell<u32>,
+        /// GL's error queue, oldest error first.
+        pending_errors: RefCell<VecDeque<u32>>,
         uploaded_vertices: RefCell<Vec<Vertex>>,
         uploaded_indices: RefCell<Vec<u32>>,
     }
@@ -709,7 +849,17 @@ mod tests {
         }
 
         fn inject_failure(&self) {
-            self.fail_next_buffer_data.set(true);
+            self.fail_next_buffer_data
+                .set(self.fail_next_buffer_data.get() + 1);
+        }
+
+        /// Queues a GL error as if an earlier GL call had failed.
+        fn inject_error(&self, code: u32) {
+            self.pending_errors.borrow_mut().push_back(code);
+        }
+
+        fn pending_error_count(&self) -> usize {
+            self.pending_errors.borrow().len()
         }
 
         fn buffer_data_calls(&self) -> Vec<(u32, isize, u32, bool)> {
@@ -798,8 +948,12 @@ mod tests {
                 null: data.is_null(),
             });
             self.record_upload(target, size, data);
-            if self.fail_next_buffer_data.replace(false) {
-                self.pending_error.set(true);
+            if self.fail_next_buffer_data.get() > 0 {
+                self.fail_next_buffer_data
+                    .set(self.fail_next_buffer_data.get() - 1);
+                self.pending_errors
+                    .borrow_mut()
+                    .push_back(GL_OUT_OF_MEMORY);
             }
         }
 
@@ -810,8 +964,12 @@ mod tests {
                 size,
             });
             self.record_upload(target, size, data);
-            if self.fail_next_buffer_data.replace(false) {
-                self.pending_error.set(true);
+            if self.fail_next_buffer_data.get() > 0 {
+                self.fail_next_buffer_data
+                    .set(self.fail_next_buffer_data.get() - 1);
+                self.pending_errors
+                    .borrow_mut()
+                    .push_back(GL_OUT_OF_MEMORY);
             }
         }
 
@@ -857,11 +1015,10 @@ mod tests {
         }
 
         fn get_error(&self) -> u32 {
-            if self.pending_error.replace(false) {
-                GL_OUT_OF_MEMORY
-            } else {
-                GL_NO_ERROR
-            }
+            self.pending_errors
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(GL_NO_ERROR)
         }
 
         fn get_integer(&self, pname: u32) -> i32 {
@@ -1188,6 +1345,157 @@ mod tests {
         fake.calls.borrow_mut().clear();
         mesh.draw_with(&fake);
         assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn clean_upload_reports_no_gl_error() {
+        let fake = FakeGl::new();
+        let mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
+
+        assert!(mesh.last_error().is_none());
+        assert_eq!(fake.pending_error_count(), 0);
+    }
+
+    #[test]
+    fn queued_gl_errors_are_reported_by_create_and_the_queue_is_emptied() {
+        let fake = FakeGl::new();
+        fake.inject_error(GL_INVALID_ENUM);
+        fake.inject_error(GL_OUT_OF_MEMORY);
+
+        let mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
+
+        // The upload itself succeeded ...
+        assert_ne!(mesh.vao, 0);
+        // ... but the errors queued before it are surfaced, not discarded.
+        let error = mesh.last_error().expect("queued GL errors must be reported");
+        assert_eq!(error.operation, "GpuMesh::create");
+        assert_eq!(error.code, GL_INVALID_ENUM);
+        assert_eq!(error.additional, 1);
+        assert!(!error.truncated);
+        assert_eq!(fake.pending_error_count(), 0, "the queue is clean afterwards");
+    }
+
+    #[test]
+    fn create_failure_reports_the_gl_error_with_the_operation_name() {
+        let fake = FakeGl::new();
+        fake.inject_failure();
+
+        let mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
+
+        assert_eq!(mesh.vao, 0);
+        let error = mesh.last_error().expect("a failed upload must not be silent");
+        assert_eq!(error.operation, "GpuMesh::create");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0);
+    }
+
+    #[test]
+    fn multiple_upload_errors_are_all_drained_and_only_the_first_is_kept() {
+        let fake = FakeGl::new();
+        fake.inject_failure();
+        fake.inject_failure();
+
+        let mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], false);
+
+        assert_eq!(mesh.vao, 0);
+        let error = mesh.last_error().expect("upload errors must be reported");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(error.additional, 1, "both failures were drained");
+        assert_eq!(fake.pending_error_count(), 0, "no residue for the next caller");
+    }
+
+    #[test]
+    fn update_vertices_reports_queued_errors_with_the_operation_name() {
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], true);
+        fake.inject_error(GL_INVALID_VALUE);
+
+        let larger = vec![Vertex::new(Vec3::new(2.0, 0.0, 0.0)); 5];
+        mesh.update_vertices_with(&fake, &larger);
+
+        let error = mesh.last_error().expect("queued error must be reported");
+        assert_eq!(error.operation, "GpuMesh::update_vertices");
+        assert_eq!(error.code, GL_INVALID_VALUE);
+        assert_eq!(fake.pending_error_count(), 0);
+
+        mesh.release(&fake);
+    }
+
+    #[test]
+    fn update_indices_reports_queued_errors_with_the_operation_name() {
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], true);
+        fake.inject_error(GL_INVALID_ENUM);
+
+        mesh.update_indices_with(&fake, &[0, 1, 2, 2, 1, 0]);
+
+        let error = mesh.last_error().expect("queued error must be reported");
+        assert_eq!(error.operation, "GpuMesh::update_indices");
+        assert_eq!(error.code, GL_INVALID_ENUM);
+        assert_eq!(fake.pending_error_count(), 0);
+
+        mesh.release(&fake);
+    }
+
+    #[test]
+    fn update_failure_is_reported_and_does_not_grow_the_counts() {
+        let fake = FakeGl::new();
+        let mut mesh = GpuMesh::create_with(&fake, &triangle_vertices(), &[0, 1, 2], true);
+        fake.inject_failure();
+
+        let larger = vec![Vertex::new(Vec3::new(1.0, 0.0, 0.0)); 5];
+        mesh.update_vertices_with(&fake, &larger);
+
+        assert_eq!(mesh.vertex_count, 3, "a failed reallocation keeps the old count");
+        let error = mesh.last_error().expect("the update failure must be reported");
+        assert_eq!(error.operation, "GpuMesh::update_vertices");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0);
+
+        mesh.release(&fake);
+    }
+
+    #[test]
+    fn error_drain_is_bounded_so_a_stuck_driver_cannot_loop_forever() {
+        let fake = FakeGl::new();
+        for _ in 0..(MAX_GL_ERRORS_PER_DRAIN + 5) {
+            fake.inject_error(GL_OUT_OF_MEMORY);
+        }
+
+        let drain = drain_gl_errors(&fake);
+
+        assert_eq!(drain.first, GL_OUT_OF_MEMORY);
+        assert_eq!(drain.additional, MAX_GL_ERRORS_PER_DRAIN - 1);
+        assert!(drain.truncated, "the cap must be reported");
+        assert_eq!(
+            fake.pending_error_count(),
+            5,
+            "one drain reads at most the cap"
+        );
+
+        // A second check finishes the queue once the driver behaves again.
+        let drain = drain_gl_errors(&fake);
+        assert!(!drain.truncated);
+        assert_eq!(fake.pending_error_count(), 0);
+    }
+
+    #[test]
+    fn mesh_batch_exposes_the_gl_error_of_a_failed_update() {
+        let fake = FakeGl::new();
+        let mut batch = MeshBatch::new();
+        assert!(batch.submit_with(&fake, &triangle_vertices(), &[0, 1, 2]));
+        assert!(batch.last_error().is_none());
+
+        fake.inject_failure();
+        let larger = vec![Vertex::new(Vec3::new(1.0, 0.0, 0.0)); 5];
+        batch.submit_with(&fake, &larger, &[0, 1, 2]);
+
+        // The index update that follows is clean, but it must not hide the
+        // vertex-buffer failure.
+        let error = batch.last_error().expect("the batch keeps the mesh error");
+        assert_eq!(error.operation, "GpuMesh::update_vertices");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0);
     }
 
     #[test]
