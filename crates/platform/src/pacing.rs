@@ -121,6 +121,18 @@ impl std::fmt::Display for FrameCap {
     }
 }
 
+/// Smallest rolling statistics window the pacer uses, even when the config
+/// asks for fewer samples.
+pub const MIN_STATS_WINDOW: usize = 8;
+
+/// Hard upper bound on the rolling statistics window.
+///
+/// [`PacerConfig::stats_window`] is caller-controlled and may be
+/// `usize::MAX`. The window backs a `VecDeque` that [`FramePacer::stats`]
+/// sorts on every call, so [`FramePacer::with_config`] clamps it to this value:
+/// memory and `stats()` cost stay bounded no matter what the config says.
+pub const MAX_STATS_WINDOW: usize = 4096;
+
 /// Tunables for [`FramePacer`].
 #[derive(Debug, Clone)]
 pub struct PacerConfig {
@@ -134,6 +146,10 @@ pub struct PacerConfig {
     /// When a frame deadline is closer than this, spin instead of sleeping.
     pub spin_margin: Duration,
     /// Rolling window used for average / 1% low statistics.
+    ///
+    /// Clamped to [`MIN_STATS_WINDOW`]..=[`MAX_STATS_WINDOW`] by
+    /// [`FramePacer::with_config`], which stores the effective value; an
+    /// absurd request cannot grow the sample deque without bound.
     pub stats_window: usize,
 }
 
@@ -209,11 +225,17 @@ impl FramePacer {
 
     pub fn with_config(config: PacerConfig) -> Self {
         let hz = config.simulation_hz.clamp(10, 480);
+        // The window is the only bound on the sample deque and on the sort in
+        // `stats()`; store the capped value so every later use is bounded.
+        let stats_window = config
+            .stats_window
+            .clamp(MIN_STATS_WINDOW, MAX_STATS_WINDOW);
         let config = PacerConfig {
             simulation_hz: hz,
             // A zero budget would freeze the simulation and silently drop
             // every frame; treat it as the smallest useful budget.
             max_steps_per_frame: config.max_steps_per_frame.max(1),
+            stats_window,
             ..config
         };
         Self {
@@ -223,11 +245,7 @@ impl FramePacer {
             deadline: Deadline {
                 next: Instant::now(),
             },
-            // The window length is only a comparison; pre-allocating the
-            // caller's value would panic with "capacity overflow" (or abort
-            // on an impossible allocation) for an absurd `stats_window`
-            // before a single frame was measured. Cap the reservation.
-            frame_times_ms: VecDeque::with_capacity(config.stats_window.clamp(8, 4096)),
+            frame_times_ms: VecDeque::with_capacity(config.stats_window),
             frames: 0,
             simulation_steps: 0,
             late_frames: 0,
@@ -327,8 +345,8 @@ impl FramePacer {
                 self.late_frames += 1;
             }
         }
-        let window = self.config.stats_window.max(8);
-        if self.frame_times_ms.len() == window {
+        let window = self.config.stats_window;
+        if self.frame_times_ms.len() >= window {
             self.frame_times_ms.pop_front();
         }
         self.frame_times_ms.push_back(ms);
@@ -382,12 +400,21 @@ impl FramePacer {
 
     /// Derived statistics; sorting happens here, not in the hot path.
     pub fn stats(&self) -> PacerStats {
-        let count = self.frame_times_ms.len();
+        // `record_frame_time` never lets the deque exceed the capped window;
+        // apply the same bound here so the sort stays bounded even if that
+        // invariant is ever broken.
+        let len = self.frame_times_ms.len();
+        let count = len.min(self.config.stats_window);
         if count == 0 {
             return PacerStats::default();
         }
 
-        let mut samples: Vec<f32> = self.frame_times_ms.iter().copied().collect();
+        let mut samples: Vec<f32> = self
+            .frame_times_ms
+            .iter()
+            .skip(len - count)
+            .copied()
+            .collect();
         samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let total: f32 = samples.iter().sum();
         let average_ms = total / count as f32;
@@ -580,6 +607,57 @@ mod tests {
         let stats = pacer.stats();
         assert!(stats.average_frame_ms.is_finite());
         assert!(stats.average_frame_ms > 0.0);
+    }
+
+    #[test]
+    fn stats_window_is_clamped_to_the_supported_range() {
+        for (requested, expected) in [
+            (0, MIN_STATS_WINDOW),
+            (1, MIN_STATS_WINDOW),
+            (240, 240),
+            (MAX_STATS_WINDOW, MAX_STATS_WINDOW),
+            (MAX_STATS_WINDOW + 1, MAX_STATS_WINDOW),
+            (usize::MAX, MAX_STATS_WINDOW),
+        ] {
+            let pacer = FramePacer::with_config(PacerConfig {
+                stats_window: requested,
+                ..Default::default()
+            });
+            assert_eq!(
+                pacer.config.stats_window, expected,
+                "requested {requested}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absurd_stats_window_stays_capped_through_a_long_run() {
+        // The single-frame pin above cannot see the deque grow: run far past
+        // the cap and inspect the deque and the derived statistics.
+        let mut pacer = FramePacer::with_config(PacerConfig {
+            stats_window: usize::MAX,
+            cap: FrameCap::Unlimited,
+            ..Default::default()
+        });
+        assert_eq!(pacer.config.stats_window, MAX_STATS_WINDOW);
+
+        let frames = 100_000usize;
+        for i in 0..frames {
+            // Alternate 10 ms / 20 ms so the expected window stats are exact.
+            let ms = if i % 2 == 0 { 10 } else { 20 };
+            pacer.advance(Duration::from_millis(ms));
+        }
+
+        assert_eq!(pacer.frame_times_ms.len(), MAX_STATS_WINDOW);
+        let stats = pacer.stats();
+        assert_eq!(stats.frames, frames as u64);
+        // The window holds the last MAX_STATS_WINDOW (even) frames: half
+        // 10 ms, half 20 ms. The average is 15 ms and the slowest 1% are all
+        // 20 ms frames.
+        assert!((stats.average_frame_ms - 15.0).abs() < 1e-3);
+        assert!((stats.one_percent_low_fps - 50.0).abs() < 1e-3);
+        assert!((stats.worst_frame_ms - 20.0).abs() < 1e-3);
+        assert_eq!(stats.late_frames, 0);
     }
 
     #[test]
