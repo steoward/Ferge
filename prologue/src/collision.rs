@@ -444,6 +444,17 @@ pub fn invalidate_collision_index() {
 /// speeds (max ~9 m/s at 60 Hz = 15 cm per step). The broad phase runs once
 /// for the whole move; the three axis passes then share that candidate list.
 pub fn move_capsule(level: &Level, capsule: &mut Capsule, delta: Vec3) -> MoveResult {
+    // A poisoned capsule or delta has no meaningful resolution: the axis
+    // passes would compare NaN and write a half-updated pose (e.g. a finite Y
+    // with a NaN X). Reject the move and leave the capsule untouched so the
+    // caller can sanitise and retry.
+    if !vec3_finite(capsule.feet)
+        || !vec3_finite(delta)
+        || !capsule.radius.is_finite()
+        || !capsule.height.is_finite()
+    {
+        return MoveResult::default();
+    }
     with_index(level, |grid, candidates| {
         move_capsule_with_grid(level, grid, candidates, capsule, delta)
     })
@@ -480,6 +491,13 @@ fn move_capsule_with_grid(
         res = MoveResult::default();
         span = Span::around(&cap);
         resolve_axes(level, candidates, &mut cap, delta, &mut res, &mut span);
+    }
+
+    if !vec3_finite(cap.feet) {
+        // A huge finite delta can overflow the position sum inside the sweep.
+        // Keep the last good pose (the capsule is only written at the end)
+        // instead of storing ∞/NaN; callers treat this like a blocked move.
+        return MoveResult::default();
     }
 
     // Short probe used to report "standing on something". Bounded below and
@@ -552,6 +570,7 @@ fn resolve_axes(
     // Floors carry the vertical support; walls are Solid so they block here too,
     // which is what stops a jump from passing through a ledge.
     let feet_before_y = capsule.feet.y;
+    let head_before_y = feet_before_y + capsule.height;
     capsule.feet.y += delta.y;
     for &index in candidates {
         let c = &level.colliders[index as usize];
@@ -566,15 +585,30 @@ fn resolve_axes(
         if cmax_y <= cmin.y || cmin_y >= cmax.y {
             continue;
         }
+        // A `Solid` is a wall as much as it is a floor: it may only carry or
+        // stop the capsule when the capsule actually reached it this step
+        // (crossed its face) or when the overlap is no deeper than one
+        // climbable step. Without this, merely standing next to a tall wall
+        // while falling teleported the capsule onto its top, and jumping
+        // beside it yanked the capsule down to below its bottom. `Floor` and
+        // `OpenDoor` keep the historical snap (see `ColliderTag`), the vault
+        // doorway being the documented case.
+        let solid = c.tag == ColliderTag::Solid;
+        let reached_top = !solid
+            || feet_before_y >= cmax.y - 1.0e-4
+            || cmax.y - feet_before_y <= MAX_STEP;
+        let reached_bottom = !solid
+            || head_before_y <= cmin.y + 1.0e-4
+            || cmax_y - cmin.y <= MAX_STEP;
         if delta.y <= 0.0 {
             // Landing on top
-            if cmin_y < cmax.y && cmin_y > cmin.y {
+            if cmin_y < cmax.y && cmin_y > cmin.y && reached_top {
                 capsule.feet.y = cmax.y;
                 res.grounded = true;
             }
         } else {
             // Head bump
-            if cmax_y > cmin.y && cmax_y < cmax.y + 0.5 {
+            if cmax_y > cmin.y && cmax_y < cmax.y + 0.5 && reached_bottom {
                 capsule.feet.y = cmin.y - capsule.height;
                 res.hit_ceiling = true;
             }
@@ -978,8 +1012,21 @@ fn raycast_terrain(
 /// bounds and the geometry that paints coverage are written in different places
 /// (a hand-authored literal versus `Level`'s own colliders), so any drift
 /// between them made a terrain ray report ground in the band where the matching
-/// point query reports "no ground". [`Level::fit_bounds_to_geometry`] removes
-/// the drift; clipping here makes one rectangle the only rule.
+/// point query reports "no ground". There is deliberately one rule for both
+/// halves, whichever way the bounds were produced:
+///
+/// - [`Level::procedural`] widens a literal envelope with
+///   [`Level::fit_bounds_to_geometry`], so the rectangle follows the geometry;
+/// - [`crate::level_data::load_from_json`] fits the bounds to the manifest
+///   geometry by default, but a manifest may declare an explicit
+///   `bounds { min, max }` envelope, which the loader validates (finite,
+///   ordered, containing the geometry) and then honours exactly as written --
+///   margins included, never unioned with the geometry.
+///
+/// A declared-envelope level can therefore have a rectangle that follows the
+/// declaration exactly (margins included) rather than the square footprint's
+/// overshoot, and clipping here is what keeps the ray and the point query
+/// answering over exactly the same region in every case.
 fn terrain_query_rect(
     field: &Heightfield,
     bounds: (Vec3, Vec3),
@@ -1063,6 +1110,24 @@ fn raycast_terrain_cell(
     })
 }
 
+/// True when every component is finite (not NaN and not ±∞).
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Cross product whose magnitude stays representable whenever the geometric
+/// result is non-zero: each operand is divided by its largest component
+/// first. A plain `a.cross(b)` underflows to the zero vector for edges below
+/// ~1e-19 m, which would hand back a zero surface normal for a valid hit.
+fn scale_free_cross(a: Vec3, b: Vec3) -> Vec3 {
+    let sa = a.x.abs().max(a.y.abs()).max(a.z.abs());
+    let sb = b.x.abs().max(b.y.abs()).max(b.z.abs());
+    if sa == 0.0 || sb == 0.0 || !sa.is_finite() || !sb.is_finite() {
+        return Vec3::ZERO;
+    }
+    (a / sa).cross(b / sb)
+}
+
 /// Möller–Trumbore ray/triangle intersection with the normal oriented against
 /// the ray (the same semantics as the heightfield raycast in `ow_physics`).
 fn ray_triangle(
@@ -1079,26 +1144,32 @@ fn ray_triangle(
     let pvec = dir.cross(edge2);
     let det = edge1.dot(&pvec);
     // Scale-relative epsilon: an absolute one rejects tiny cells entirely.
-    let det_epsilon = 1.0e-12 * edge1.length() * edge2.length();
-    if det.abs() <= det_epsilon {
+    // Evaluated in f64 because the f32 product underflows to zero for
+    // sub-metre cells (a 1e-20 m triangle has |det| ~ 1e-40), which would
+    // silently accept degenerate triangles instead of rejecting them.
+    let det_epsilon = 1.0e-12 * edge1.length() as f64 * edge2.length() as f64;
+    if (det as f64).abs() <= det_epsilon {
         return None;
     }
-    let inv_det = 1.0 / det;
+    // The reciprocal of a tiny determinant overflows f32 (1/1e-40 > f32::MAX)
+    // even though every quotient below is representable, so a valid hit on a
+    // tiny cell was lost. Divide in f64 and narrow the results back to f32.
+    let inv_det = 1.0f64 / det as f64;
     let tvec = origin - a;
-    let u = tvec.dot(&pvec) * inv_det;
+    let u = (tvec.dot(&pvec) as f64 * inv_det) as f32;
     if !(-EPS..=1.0 + EPS).contains(&u) {
         return None;
     }
     let qvec = tvec.cross(edge1);
-    let v = dir.dot(&qvec) * inv_det;
+    let v = (dir.dot(&qvec) as f64 * inv_det) as f32;
     if v < -EPS || u + v > 1.0 + EPS {
         return None;
     }
-    let t = edge2.dot(&qvec) * inv_det;
+    let t = (edge2.dot(&qvec) as f64 * inv_det) as f32;
     if t < 0.0 || t > max_t {
         return None;
     }
-    let mut normal = edge1.cross(edge2).normalize();
+    let mut normal = scale_free_cross(edge1, edge2).normalize();
     if normal.dot(&dir) > 0.0 {
         normal = -normal;
     }
@@ -1151,7 +1222,14 @@ fn reciprocal(dir: Vec3) -> Vec3 {
 }
 
 /// Standard slab intersection. Returns `(t, face_normal)`.
+///
+/// Non-finite origins/directions and a NaN range are not a query: the slab
+/// test's `min`/`max` chain silently drops a NaN axis, which could otherwise
+/// fabricate a `t = 0` hit with a meaningless normal.
 pub fn ray_aabb(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_dist: f32) -> Option<(f32, Vec3)> {
+    if !vec3_finite(origin) || !vec3_finite(dir) || max_dist.is_nan() || max_dist < 0.0 {
+        return None;
+    }
     ray_aabb_inv(origin, dir, reciprocal(dir), bmin, bmax, max_dist)
 }
 
@@ -1328,8 +1406,14 @@ pub fn resolve_spawn(level: &Level, mut p: Vec3) -> Vec3 {
 }
 
 /// Simple 2D distance helper used by trigger volumes.
+///
+/// Computed in `f64` (like [`Vec3::length`]) so coordinate differences near
+/// `f32::MAX` do not square to infinity: the naive f32 sum overflowed for any
+/// pair more than ~1.8e19 apart and returned `∞` for a finite distance.
 pub fn dist_xz(a: Vec3, b: Vec3) -> f32 {
-    ((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)).sqrt()
+    let dx = a.x as f64 - b.x as f64;
+    let dz = a.z as f64 - b.z as f64;
+    dx.hypot(dz) as f32
 }
 
 #[cfg(test)]
@@ -1391,6 +1475,8 @@ mod tests {
     fn move_capsule_reference(level: &Level, capsule: &mut Capsule, delta: Vec3) -> MoveResult {
         let mut res = MoveResult::default();
 
+        let feet_before_y = capsule.feet.y;
+        let head_before_y = feet_before_y + capsule.height;
         capsule.feet.y += delta.y;
         // The reference restates the stance rule on purpose (the pre-fix capsule
         // code and ground_below were the two places it was stated): if the
@@ -1408,12 +1494,21 @@ mod tests {
             if cmax_y <= cmin.y || cmin_y >= cmax.y {
                 continue;
             }
+            // Same Solid reach rule as the implementation: a wall is only
+            // support/ceiling when it was reached this step.
+            let solid = c.tag == ColliderTag::Solid;
+            let reached_top = !solid
+                || feet_before_y >= cmax.y - 1.0e-4
+                || cmax.y - feet_before_y <= MAX_STEP;
+            let reached_bottom = !solid
+                || head_before_y <= cmin.y + 1.0e-4
+                || cmax_y - cmin.y <= MAX_STEP;
             if delta.y <= 0.0 {
-                if cmin_y < cmax.y && cmin_y > cmin.y {
+                if cmin_y < cmax.y && cmin_y > cmin.y && reached_top {
                     capsule.feet.y = cmax.y;
                     res.grounded = true;
                 }
-            } else if cmax_y > cmin.y && cmax_y < cmax.y + 0.5 {
+            } else if cmax_y > cmin.y && cmax_y < cmax.y + 0.5 && reached_bottom {
                 capsule.feet.y = cmin.y - capsule.height;
                 res.hit_ceiling = true;
             }
@@ -2189,6 +2284,13 @@ mod tests {
     }
 
     /// F1: the terrain lift must not undo a head bump.
+    ///
+    /// The capsule genuinely crosses into the ceiling this step (head
+    /// 1.9 -> 2.4 against a bottom at 2.0), so the bump to feet 0.2 is the
+    /// correct resolution. The terrain sits at 0.5, one walkable step above
+    /// the bumped feet: without the `hit_ceiling` guard both terrain passes
+    /// would lift the capsule back to 0.5, undoing the bump and leaving the
+    /// head inside the ceiling.
     #[test]
     fn terrain_lift_does_not_undo_a_head_bump() {
         let mut level = test_level(vec![BoxCollider::solid(
@@ -2199,10 +2301,10 @@ mod tests {
             Vec3::ZERO,
             11,
             1.0,
-            1.0,
+            0.5,
         ))));
 
-        let mut cap = Capsule::new(Vec3::new(2.0, 0.5, 2.0), 0.35, 1.8);
+        let mut cap = Capsule::new(Vec3::new(2.0, 0.1, 2.0), 0.35, 1.8);
         let res = move_capsule(&level, &mut cap, Vec3::new(0.0, 0.5, 0.0));
         assert!(res.hit_ceiling, "ceiling should be hit");
         approx(cap.feet.y, 2.0 - 1.8);
@@ -2417,6 +2519,25 @@ mod tests {
             assert!(
                 raycast_level(&level, origin, Vec3::UP, 10.0).is_none(),
                 "origin {origin:?} produced a hit"
+            );
+        }
+    }
+
+    /// Non-finite directions are rejected like non-finite origins: `±∞`
+    /// passes every `is_nan` check but its reciprocal is zero, which collapses
+    /// every slab to `t = 0` and fabricates a hit at the origin.
+    #[test]
+    fn raycast_rejects_non_finite_directions() {
+        let level = test_level(vec![BoxCollider::solid(Vec3::ZERO, Vec3::splat(2.0))]);
+        for dir in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            Vec3::new(0.0, 0.0, f32::INFINITY),
+            Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert!(
+                raycast_level(&level, Vec3::new(0.0, 0.0, -5.0), dir, 10.0).is_none(),
+                "direction {dir:?} produced a hit"
             );
         }
     }
@@ -2773,6 +2894,143 @@ mod tests {
             floor,
         ]);
         assert_eq!(opened.ground_height(at, 0.5), Some(3.3));
+    }
+
+    /// A tall wall is not a staircase: brushing it while falling must not
+    /// teleport the capsule onto its top, and jumping beside it must not yank
+    /// the capsule down below its bottom. A `Solid` may only move the capsule
+    /// vertically when the capsule actually reached its face this step or the
+    /// overlap is within one climbable step.
+    #[test]
+    fn a_tall_solid_wall_is_not_a_vertical_teleport() {
+        let level = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.5, 2.0, 5.0),
+        )]);
+        let wall = &level.colliders[0];
+        let (cmin, cmax) = (wall.min(), wall.max());
+
+        // Falling with the feet inside the wall's Y span: no lift to its top.
+        let mut falling = Capsule::new(Vec3::new(-0.84, 1.5, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut falling, Vec3::new(0.0, -0.1, 0.0));
+        approx(falling.feet.y, 1.4);
+        assert!(!res.grounded, "the side of a wall is not ground");
+        // ...and the horizontal passes still push the capsule out of it.
+        assert!(res.hit_wall);
+        assert!(falling.feet.x + falling.radius <= cmin.x + 1.0e-5);
+
+        // Jumping beside it: no yank down to the wall bottom either.
+        let mut jumping = Capsule::new(Vec3::new(-0.84, 0.0, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut jumping, Vec3::new(0.0, 0.5, 0.0));
+        approx(jumping.feet.y, 0.5);
+        assert!(!res.hit_ceiling, "a wall's side is not a ceiling");
+
+        // A low solid whose box starts below the ground is still a step.
+        let low = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 0.1, 0.0),
+            Vec3::new(5.0, 0.2, 5.0),
+        )]);
+        let mut stepping = Capsule::new(Vec3::new(0.0, 0.0, 0.0), 0.35, 1.8);
+        let res = move_capsule(&low, &mut stepping, Vec3::new(0.0, -0.01, 0.0));
+        approx(stepping.feet.y, 0.3);
+        assert!(res.grounded);
+
+        // Falling onto the wall top from above still lands: it was crossed.
+        let mut drop = Capsule::new(Vec3::new(0.0, 4.2, 0.0), 0.35, 1.8);
+        let res = move_capsule(&level, &mut drop, Vec3::new(0.0, -0.3, 0.0));
+        approx(drop.feet.y, cmax.y);
+        assert!(res.grounded);
+    }
+
+    /// A tiny but valid heightfield cell still produces a hit. Its triangle
+    /// determinant is ~cell² (1e-40 at cell 1e-20), whose f32 reciprocal
+    /// overflows even though the barycentric quotients are representable;
+    /// dividing in f64 keeps the hit.
+    #[test]
+    fn terrain_raycast_hits_a_tiny_cell() {
+        let mut level = test_level(Vec::new());
+        level.set_terrain(Some(GroundField::new(Heightfield::flat(
+            Vec3::ZERO,
+            4,
+            1.0e-20,
+            0.0,
+        ))));
+        let hit = raycast_level(&level, Vec3::new(0.5e-20, 1.0, 0.5e-20), Vec3::DOWN, 10.0)
+            .expect("a tiny cell is still a surface");
+        approx(hit.t, 1.0);
+        approx(hit.point.y, 0.0);
+        assert_eq!(hit.normal, Vec3::UP);
+    }
+
+    /// A poisoned capsule or delta is rejected whole: the axis passes would
+    /// otherwise write a half-updated pose (a finite Y next to a NaN X).
+    #[test]
+    fn move_capsule_rejects_non_finite_inputs() {
+        let level = test_level(vec![BoxCollider::solid(Vec3::ZERO, Vec3::splat(1.0))]);
+        let cases = [
+            (
+                Capsule::new(Vec3::new(f32::NAN, 1.0, 0.0), 0.35, 1.8),
+                Vec3::new(0.1, -0.1, 0.0),
+            ),
+            (
+                Capsule::new(Vec3::new(0.0, f32::INFINITY, 0.0), 0.35, 1.8),
+                Vec3::ZERO,
+            ),
+            (
+                Capsule::new(Vec3::ZERO, 0.35, 1.8),
+                Vec3::new(f32::NAN, 0.0, 0.0),
+            ),
+            (Capsule::new(Vec3::ZERO, f32::NAN, 1.8), Vec3::ZERO),
+        ];
+        for (mut cap, delta) in cases {
+            let before = cap.feet;
+            let res = move_capsule(&level, &mut cap, delta);
+            // Bit comparison: the poisoned component is NaN, and NaN != NaN.
+            assert_eq!(
+                (cap.feet.x.to_bits(), cap.feet.y.to_bits(), cap.feet.z.to_bits()),
+                (before.x.to_bits(), before.y.to_bits(), before.z.to_bits()),
+                "capsule moved by a poisoned input"
+            );
+            assert!(!res.grounded && !res.hit_wall && !res.hit_ceiling);
+        }
+    }
+
+    /// The public slab test rejects non-finite rays instead of fabricating a
+    /// `t = 0` hit: NaN comparisons in the min/max chain are silently dropped.
+    #[test]
+    fn ray_aabb_rejects_non_finite_inputs() {
+        let (bmin, bmax) = (Vec3::splat(-1.0), Vec3::splat(1.0));
+        assert!(ray_aabb(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::RIGHT, bmin, bmax, 10.0).is_none());
+        assert!(ray_aabb(Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0), bmin, bmax, 10.0).is_none());
+        assert!(ray_aabb(Vec3::ZERO, Vec3::RIGHT, bmin, bmax, f32::NAN).is_none());
+        assert!(ray_aabb(Vec3::ZERO, Vec3::RIGHT, bmin, bmax, -1.0).is_none());
+
+        let (t, normal) = ray_aabb(Vec3::new(-5.0, 0.0, 0.0), Vec3::RIGHT, bmin, bmax, 10.0)
+            .expect("a finite ray still hits");
+        approx(t, 4.0);
+        assert_eq!(normal, Vec3::new(-1.0, 0.0, 0.0));
+    }
+
+    /// `dist_xz` is a 2D helper but must not overflow: coordinates near the
+    /// f32 range are still a finite distance apart.
+    #[test]
+    fn dist_xz_survives_huge_coordinates() {
+        let d = dist_xz(Vec3::new(1.0e38, 0.0, 0.0), Vec3::new(-1.0e38, 0.0, 0.0));
+        assert!(d.is_finite(), "huge distance overflowed to {d}");
+        assert!((d / 2.0e38 - 1.0).abs() < 1.0e-3, "{d}");
+        approx(dist_xz(Vec3::new(3.0, 9.0, 4.0), Vec3::ZERO), 5.0);
+    }
+
+    /// A finite delta that overflows the position sum inside the sweep keeps
+    /// the last good pose instead of storing ∞.
+    #[test]
+    fn move_capsule_keeps_the_pose_when_the_sweep_overflows() {
+        let level = test_level(vec![BoxCollider::solid(Vec3::ZERO, Vec3::splat(1.0))]);
+        let mut cap = Capsule::new(Vec3::new(f32::MAX, 0.0, 0.0), 0.35, 1.8);
+        let before = cap.feet;
+        let res = move_capsule(&level, &mut cap, Vec3::new(f32::MAX, 0.0, 0.0));
+        assert_eq!(cap.feet, before);
+        assert!(!res.grounded && !res.hit_wall && !res.hit_ceiling);
     }
 
     /// Sight and fire agree with walkability: a closed door stops a ray, the
