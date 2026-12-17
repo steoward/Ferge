@@ -47,9 +47,14 @@ use crate::level::{BoxCollider, ColliderTag, Level};
 pub enum NavSync {
     /// The level matches the bake; the grid was not touched.
     Unchanged,
-    /// Door state changed and only the affected cells were re-evaluated.
+    /// Door state changed and the affected cells were re-evaluated.
     Incremental {
-        /// Cells whose obstacle coverage changed.
+        /// Cells that crossed between walkable and blocked.
+        ///
+        /// This is a diagnostic, never a change signal: opening a door whose
+        /// cells another obstacle still covers reports `0`, yet the bake
+        /// advanced (the generation bumped and older paths are stale). Use
+        /// [`NavSync::changed`] to decide whether to invalidate paths.
         updated_cells: usize,
     },
     /// Colliders, terrain or bounds changed; the whole grid was re-baked.
@@ -267,7 +272,12 @@ impl Navigator {
         self.generation
     }
 
-    /// Cells re-evaluated by the last incremental door update (0 after a bake).
+    /// Cells that crossed between walkable and blocked during the last
+    /// incremental door update (0 after a bake).
+    ///
+    /// A door flip that leaves every cell blocked by another obstacle reports
+    /// `0` even though it was applied; use [`NavSync::changed`] or
+    /// [`Self::generation`] to detect that the bake moved.
     pub fn last_updated_cells(&self) -> usize {
         self.last_updated_cells
     }
@@ -278,6 +288,13 @@ impl Navigator {
     /// change. Door tag flips (`Door` <-> `OpenDoor`) are incremental; every
     /// other change re-bakes. Either way, paths from before the change become
     /// stale.
+    ///
+    /// Every door flip is applied to the grid even when the reported
+    /// `updated_cells` is `0`: the baker keeps per-cell obstacle hit counts, so
+    /// opening a door that another obstacle still covers changes the counts
+    /// without changing walkability. The count only feeds
+    /// [`Self::last_updated_cells`] and [`NavSync::Incremental`]; it never
+    /// decides whether the flip is applied.
     pub fn sync(&mut self, level: &Level) -> NavSync {
         let key = level_key(level);
         let geometry_changed = level.colliders.len() != self.tracked.len()
@@ -321,9 +338,14 @@ impl Navigator {
             return NavSync::Unchanged;
         }
 
+        // Apply each flip first and read the count afterwards: the baker
+        // updates its per-cell hit counts even when no cell crosses between
+        // covered and uncovered, so a 0 count must never gate the work.
         let mut cells = 0;
         for (handle, want) in updates {
-            if self.baker.set_obstacle_enabled(handle, want) {
+            let applied = self.baker.set_obstacle_enabled(handle, want);
+            debug_assert!(applied, "a tracked obstacle handle must stay registered");
+            if applied {
                 cells += self.baker.last_updated_cells();
             }
         }
@@ -607,6 +629,37 @@ mod tests {
         }
     }
 
+    /// Asserts the incrementally maintained grid equals a fresh bake of
+    /// `level`: same shape and the same blocked/cost state on every cell.
+    fn assert_matches_rebake(nav: &Navigator, level: &Level) {
+        let fresh = Navigator::new(level, test_config());
+        let (incremental, rebaked) = (nav.grid(), fresh.grid());
+        assert_eq!(
+            (
+                incremental.width(),
+                incremental.height(),
+                incremental.cell_size()
+            ),
+            (rebaked.width(), rebaked.height(), rebaked.cell_size()),
+            "grid shape drifted from a full rebake"
+        );
+        assert_eq!(incremental.origin(), rebaked.origin());
+        for z in 0..incremental.height() {
+            for x in 0..incremental.width() {
+                assert_eq!(
+                    incremental.is_blocked(x, z),
+                    rebaked.is_blocked(x, z),
+                    "cell ({x}, {z}) walkability drifted from a full rebake"
+                );
+                assert_eq!(
+                    incremental.cost(x, z),
+                    rebaked.cost(x, z),
+                    "cell ({x}, {z}) cost drifted from a full rebake"
+                );
+            }
+        }
+    }
+
     /// Street-side start and vault-side goal, with the bank wall between them.
     const STREET: Vec3 = Vec3::new(2.0, 0.0, 8.0);
     const VAULT: Vec3 = Vec3::new(22.0, 0.0, 8.0);
@@ -680,6 +733,119 @@ mod tests {
             open.cells()
         );
         assert!(open.cost() < closed.cost(), "the doorway must be shorter");
+    }
+
+    /// A door opening under another obstacle changes no walkable cell, so the
+    /// diagnostic count is 0 - but the flip must still be applied. Once the
+    /// other obstacle leaves, the already-open door is what keeps the doorway
+    /// passable, and closing it blocks the doorway again.
+    #[test]
+    fn a_door_opening_under_another_obstacle_is_still_applied() {
+        let mut level = bank_fixture(ColliderTag::Door);
+        // A crate fills exactly the doorway box, so every door cell is shared.
+        level.colliders.push(tagged(
+            Vec3::new(12.0, 0.0, 7.0),
+            Vec3::new(13.0, 4.0, 9.0),
+            ColliderTag::Solid,
+            2,
+        ));
+        let mut nav = Navigator::new(&level, test_config());
+        let door_cells: Vec<(usize, usize)> =
+            [Vec3::new(12.5, 0.0, 7.5), Vec3::new(12.5, 0.0, 8.5)]
+                .iter()
+                .filter_map(|point| nav.grid().cell_at(*point))
+                .collect();
+        assert_eq!(door_cells.len(), 2, "fixture must line up with the grid");
+
+        // Opening the door: the crate still blocks every doorway cell.
+        let generation = nav.generation();
+        level.colliders[2].tag = ColliderTag::OpenDoor;
+        let opened = nav.sync(&level);
+        assert_eq!(opened, NavSync::Incremental { updated_cells: 0 });
+        assert!(opened.changed(), "a 0 count must not read as no change");
+        assert!(nav.generation() > generation, "the bake still advanced");
+        for &(x, z) in &door_cells {
+            assert!(!nav.grid().is_walkable(x, z), "the crate still blocks");
+        }
+        let around = nav
+            .find_path(STREET, VAULT)
+            .expect("a route around the wall");
+        assert!(around.cells().iter().all(|cell| !door_cells.contains(cell)));
+
+        // Removing the crate re-bakes: the already-open door now connects.
+        level.colliders.pop();
+        assert_eq!(nav.sync(&level), NavSync::Rebaked);
+        let through = nav
+            .find_path(STREET, VAULT)
+            .expect("through the opened door");
+        assert!(
+            through.cells().iter().any(|cell| door_cells.contains(cell)),
+            "the opened door was not used: {:?}",
+            through.cells()
+        );
+
+        // Closing the door blocks the doorway again, incrementally.
+        level.colliders[2].tag = ColliderTag::Door;
+        assert_eq!(nav.sync(&level), NavSync::Incremental { updated_cells: 2 });
+        for &(x, z) in &door_cells {
+            assert!(!nav.grid().is_walkable(x, z));
+        }
+        assert!(
+            nav.find_path(STREET, VAULT).is_some(),
+            "still a route around"
+        );
+        assert_matches_rebake(&nav, &level);
+    }
+
+    /// A sequence of overlapping door toggles, including flips whose count is
+    /// 0, must leave the incremental grid identical to a full rebake at every
+    /// step: hit counts have to chain across the masked flips.
+    #[test]
+    fn overlapping_door_toggles_match_a_full_rebake() {
+        let pile = (Vec3::new(4.0, 0.0, 4.0), Vec3::new(8.0, 4.0, 8.0));
+        let mut level = fixture_level(vec![
+            tagged(pile.0, pile.1, ColliderTag::Door, 1),
+            tagged(pile.0, pile.1, ColliderTag::Door, 2),
+            tagged(pile.0, pile.1, ColliderTag::Door, 3),
+            // A fourth door overlapping the pile's far corner.
+            tagged(
+                Vec3::new(6.0, 0.0, 6.0),
+                Vec3::new(10.0, 4.0, 10.0),
+                ColliderTag::Door,
+                4,
+            ),
+        ]);
+        let mut nav = Navigator::new(&level, test_config());
+
+        let flips = [
+            (0, ColliderTag::OpenDoor), // masked by doors 2 and 3
+            (1, ColliderTag::OpenDoor), // masked by door 3
+            (2, ColliderTag::OpenDoor), // the pile finally clears
+            (3, ColliderTag::OpenDoor), // the overlapping door opens too
+            (0, ColliderTag::Door),
+            (1, ColliderTag::Door),
+            (2, ColliderTag::Door),
+            (0, ColliderTag::OpenDoor),
+            (1, ColliderTag::OpenDoor),
+            (3, ColliderTag::Door),
+            (2, ColliderTag::OpenDoor),
+            (3, ColliderTag::OpenDoor),
+        ];
+        let mut counts = Vec::new();
+        for (index, tag) in flips {
+            level.colliders[index].tag = tag;
+            let sync = nav.sync(&level);
+            let NavSync::Incremental { updated_cells } = sync else {
+                panic!("a real tag flip must stay incremental, got {sync:?}");
+            };
+            counts.push(updated_cells);
+            assert_matches_rebake(&nav, &level);
+        }
+        assert_eq!(
+            &counts[..3],
+            &[0, 0, 12],
+            "the masked flips cross no walkable cell until the last cover leaves"
+        );
     }
 
     #[test]
