@@ -2386,7 +2386,8 @@ pub const DETAIL_ALBEDO_PROPERTY: &str = "detail_albedo";
 pub const DETAIL_SCALE_PROPERTY: &str = "detail_scale";
 
 /// Material property holding the tangent-space wrinkle normal source:
-/// `Vec3`/`Vec4` (components in `-1..=1`) or a registered `Texture(id)`.
+/// `Vec3`/`Vec4` (components in `-1..=1`, used as authored) or a registered
+/// `Texture(id)` whose `0..1` texels decode `*2-1` like a normal map.
 pub const WRINKLE_NORMAL_PROPERTY: &str = "wrinkle_normal";
 
 /// Material property holding the wrinkle blend weight: `Float`, clamped to
@@ -2404,7 +2405,8 @@ pub const SURFACE_MAP_PROPERTY: &str = "surface_map";
 struct DetailSample {
     /// Detail albedo multiplier, each channel in `0..=1`.
     albedo: Vec4,
-    /// Raw tangent-space wrinkle normal (not yet normalized).
+    /// Tangent-space wrinkle normal: byte textures are decoded `*2-1`,
+    /// constants keep their authored `-1..=1` value (not yet normalized).
     wrinkle: Vec3,
     /// Blend weight in `0..=1`.
     wrinkle_strength: f32,
@@ -2534,6 +2536,23 @@ impl<'a> TexelSource<'a> {
             TexelSource::Texture(texture) => texture.sample_nearest(uv.x, uv.y),
         }
     }
+
+    /// Nearest sample decoded as a tangent-space normal.
+    ///
+    /// Texture texels are byte-encoded in `0..1`, so they decode `*2-1`
+    /// exactly like both GPU shaders do for a normal map; without the decode a
+    /// byte texture can never produce a negative component. A constant
+    /// `Vec3`/`Vec4` property is already authored in the documented `-1..=1`
+    /// range and is returned unchanged.
+    fn sample_normal(&self, uv: Vec2) -> Vec3 {
+        match self {
+            TexelSource::Constant(texel) => texel.xyz(),
+            TexelSource::Texture(texture) => {
+                let texel = texture.sample_nearest(uv.x, uv.y);
+                Vec3::new(texel.x * 2.0 - 1.0, texel.y * 2.0 - 1.0, texel.z * 2.0 - 1.0)
+            }
+        }
+    }
 }
 
 /// Per-object detail/wrinkle inputs.
@@ -2582,9 +2601,8 @@ impl<'a> DetailBinding<'a> {
         );
         let wrinkle = self
             .wrinkle
-            .map(|source| source.sample(uv))
-            .unwrap_or(Vec4::ZERO)
-            .xyz();
+            .map(|source| source.sample_normal(uv))
+            .unwrap_or(Vec3::ZERO);
         DetailSample {
             albedo,
             wrinkle,
@@ -4708,6 +4726,50 @@ mod tests {
         assert!((normal.z - 1.0).abs() < 1.0e-3, "{normal:?}");
     }
 
+    /// A byte wrinkle map is a tangent-space normal map: texels decode `*2-1`
+    /// like both GPU shaders. A constant `Vec3`/`Vec4` property is already
+    /// authored in `-1..=1` and must pass through undecoded.
+    #[test]
+    fn wrinkle_texture_decodes_as_a_normal_map_but_constants_do_not() {
+        let sample = |property: MaterialProperty, texture: Option<Texture>| {
+            let mut material = Material::new("wrinkle");
+            material.set_property(WRINKLE_NORMAL_PROPERTY, property);
+            let mut textures = std::collections::HashMap::new();
+            if let Some(texture) = texture {
+                textures.insert(7, texture);
+            }
+            DetailBinding::resolve(Some(&material), &textures)
+                .sample(Vec2::ZERO)
+                .wrinkle
+        };
+        let byte = |value: u8| {
+            Texture::new("wrinkle", 1, 1, TextureFormat::RGBA8)
+                .with_data(vec![value, value, value, 255])
+        };
+
+        // Mid-grey is the normal map's zero: 128/255 decodes to ~0.0, not the
+        // raw 0.5 the software path used to clamp to.
+        let raw = byte(128).sample_nearest(0.5, 0.5);
+        assert!((raw.x - 0.5).abs() < 0.01, "the raw texel is mid-scale: {raw:?}");
+        let mid = sample(MaterialProperty::Texture(7), Some(byte(128)));
+        assert!(mid.length() < 0.02, "mid-grey must decode to ~zero: {mid:?}");
+
+        // Full-scale bytes reach both ends of the documented -1..=1 range.
+        let full = sample(MaterialProperty::Texture(7), Some(byte(255)));
+        assert!((full - Vec3::ONE).length() < 1.0e-6, "{full:?}");
+        let zero = sample(MaterialProperty::Texture(7), Some(byte(0)));
+        assert!((zero - Vec3::new(-1.0, -1.0, -1.0)).length() < 1.0e-6, "{zero:?}");
+
+        // Constants keep their authored value: no decode, no range change.
+        let constant = sample(MaterialProperty::Vec3(Vec3::new(0.5, -0.25, 0.75)), None);
+        assert_eq!(constant, Vec3::new(0.5, -0.25, 0.75));
+        let constant4 = sample(
+            MaterialProperty::Vec4(Vec4::new(0.5, -0.25, 0.75, 0.125)),
+            None,
+        );
+        assert_eq!(constant4, Vec3::new(0.5, -0.25, 0.75));
+    }
+
     /// Quad with 0..1 UVs so texture sampling is observable.
     fn uv_quad_mesh(half: f32) -> Mesh {
         let vertex = |x: f32, y: f32, u: f32, v: f32| {
@@ -4771,6 +4833,38 @@ mod tests {
         let expected = texture.sample_nearest(uv.x * 2.0, uv.y * 2.0);
         assert_eq!(scaled.xyz(), expected.xyz());
         assert_ne!(scaled, unscaled, "detail_scale must be observable");
+    }
+
+    /// The decoded wrinkle normal reaches the software G-buffer: a byte texel
+    /// below mid-scale produces a negative normal component, which the raw
+    /// 0..1 texel could never do.
+    #[test]
+    fn wrinkle_texture_decode_is_visible_in_the_software_gbuffer() {
+        let render_with = |bytes: [u8; 4]| {
+            let renderer = uv_quad_renderer();
+            let frame = renderer.deferred_frame();
+            let texture = Texture::new("wrinkle", 1, 1, TextureFormat::RGBA8)
+                .with_data(bytes.to_vec());
+            let texture_id = frame.register_texture(texture);
+            let mut material = Material::new("wrinkle");
+            material.set_property(WRINKLE_NORMAL_PROPERTY, MaterialProperty::Texture(texture_id));
+            let material_id = renderer.register_material(material);
+            let mesh_id = renderer.register_mesh(uv_quad_mesh(1.0));
+            renderer
+                .add_object(RenderObject::new(mesh_id, Mat4::identity()).with_material(material_id));
+            GeometryPass::new().execute(&renderer);
+            let gbuffer = frame.gbuffer.read();
+            gbuffer.normal.get(32, 32).xyz()
+        };
+
+        // (128, 128, 255) decodes to ~(0, 0, 1): the surface normal survives.
+        let flat = render_with([128, 128, 255, 255]);
+        assert!((flat - Vec3::FORWARD).length() < 0.02, "flat map perturbed: {flat:?}");
+        // A full red byte is +X, a zero byte is -X in the tangent frame.
+        let positive = render_with([255, 128, 255, 255]);
+        let negative = render_with([0, 128, 255, 255]);
+        assert!(positive.x > 0.5, "{positive:?}");
+        assert!(negative.x < -0.5, "a byte texture must reach the negative side: {negative:?}");
     }
 
     #[test]
