@@ -34,7 +34,12 @@ CONFIRM / CONFIRM_ACK: sealed, empty body                          // key posses
 key = HKDF(shared_secret, salt = nonce_c‖nonce_s, "ferge-net-session-v1")
 ```
 
-Defects this design must remove:
+Defects this design must remove *(all five were removed by the v2 rewrite: the
+citations below point at the pre-v2 code as it stood when this was written and
+no longer resolve to it. The `nonce_from_public` FNV-1a derivation this list
+opens with is gone; `session.rs` mentions it once, at the test that records the
+removal. Kept as the design's own history — see §6 for the wave-21 rekey
+deletion.)*:
 
 1. **No identity at all (finding 2).** Nothing proves either ephemeral belongs
    to the intended peer; an on-path attacker terminates two DHs and relays.
@@ -74,6 +79,10 @@ nonce/AAD/replay machinery (`session.rs:325-351, 818-832`). Finding 1's fix
 **Recommendation: A, as `PROTOCOL_VERSION = 2`**, because the deployed shape
 is one server (`SessionTable`, `session.rs:669-816`) facing many ephemeral
 clients — exactly A's model — with the smallest delta to tested machinery.
+*(The recommendation was taken and the constant has moved since: 3 added the
+HELLO cookie, and it is 4 since `security-net` #4 authenticated the transport
+header — see `docs/design/net-transport-auth.md`; v2 stays accepted as
+`LEGACY_PROTOCOL_VERSION`.)*
 Choose **B-IK** instead if the human decision (D1) is “no signatures, static
 X25519 identity, and we accept replacing the handshake state machine.”
 Choose **C (OPAQUE-preferred)** only if the product requirement becomes
@@ -85,7 +94,10 @@ a PAKE must export a key bound into the *same* §3 transcript).
 
 Mutual client identity is **not** in A-by-default. If D1 requires it, A
 extends cleanly: client long-term Ed25519 key signs its HELLO transcript
-half (§3, `client_identity_pk` field reserved in T0 but empty in A-default),
+half (§3 — note that no `client_identity_pk` field is reserved in T0 as shipped:
+`transcript_t0` hashes domain, version, both suite ids and both roles only, so
+client identity needs a new transcript field and therefore a version bump, not
+an already-empty slot),
 server verifies against an allowlist — or take B-IK-pattern static keys for
 both sides. Do not pretend CONFIRM key-possession is client authentication.
 
@@ -99,7 +111,7 @@ transcript binds the *decoded field values*, never their wire encodings.
 
 ```
 T0 = SHA256( "ferge-net-auth-v2"
-           ‖ u16le PROTOCOL_VERSION (=2)
+           ‖ u16le PROTOCOL_VERSION (=4 since `security-net` #4; 3 at `e705470`, 2 when this design was written)
            ‖ u8  auth_suite        (1 = A/ed25519-pinned; reserved: 2 = Noise-IK, 3 = PAKE)
            ‖ u8  cipher_suite      (1 = ChaCha20Poly1305+HKDF-SHA256, as today)
            ‖ u8  role_initiator    (1 = Client)
@@ -298,7 +310,10 @@ beyond the specified point.
 13. **Retained regressions, adapted not deleted:** low-order/empty peer keys
     both directions (`forged_handshake_keys_never_advance_the_handshake`),
     lossy-loopback handshake + replay/tamper/cross-session sealed frames,
-    heartbeat/timeout, close, sequence-exhaustion + rekey epoch flow,
+    heartbeat/timeout, close, sequence exhaustion
+    (`sequence_exhaustion_stops_sealing_until_a_rehandshake` — the in-band rekey
+    epoch flow that this line used to name was deleted in wave 21, `e705470`; see
+    §6),
     `SessionTable` multi-client routing, capacity cap, duplicate-session-id
     protection, real-UDP loopback — all still green (§8).
 14. **Test-double honesty:** the fake-signer test path passes 1–9 in

@@ -37,18 +37,24 @@ use sha2::{Digest, Sha256};
 
 /// Handshake protocol version: the current wire protocol.
 ///
-/// A version-3 HELLO is the cookie-mandatory protocol: an endpoint that
-/// enforces HELLO cookies answers a cookie-less HELLO with a stateless
-/// challenge and never does key-exchange work before the echoed cookie
-/// verifies. [`LEGACY_PROTOCOL_VERSION`] is still accepted so pre-cookie peers
-/// keep working, and version 1 is unauthenticated and rejected.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Version 4 keeps the version-3 cookie-mandatory handshake unchanged and adds
+/// one wire requirement: a datagram inside an established session carries an
+/// HMAC tag over its transport header (`security-net` #4, see
+/// `docs/design/net-transport-auth.md`). A version-3 peer is refused with
+/// [`HandshakeError::UnsupportedVersion`] rather than being served with an
+/// unauthenticated-header transport, because accepting it would keep exactly
+/// the hole item #4 closes. [`LEGACY_PROTOCOL_VERSION`] stays accepted as
+/// documented legacy; its peers are never sent tagged datagrams (their session
+/// exposes no header key), and version 1 is unauthenticated and rejected.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Previous handshake protocol version, accepted as documented legacy.
 ///
 /// A version-2 HELLO predates the cookie exchange and is never required to
 /// carry one. Its transcript binds this version (see [`transcript_t0`]), so a
-/// pre-cookie v2 peer interoperates unchanged with the legacy path.
+/// pre-cookie v2 peer interoperates unchanged with the legacy path. A v2
+/// session has no transport header key (see `Session::local_header_key`), so a
+/// channel composed with one stays on the untagged framing.
 pub const LEGACY_PROTOCOL_VERSION: u16 = 2;
 
 /// Authentication suite: Ed25519 server identity, pinned or TOFU.
@@ -558,10 +564,14 @@ mod tests {
     /// labels. Any reordering or relabelling breaks this loudly.
     #[test]
     fn golden_transcript_vectors() {
+        // Re-generated when `PROTOCOL_VERSION` moved 3 -> 4 (#4, transport
+        // header authentication): the version is a T0 field, so every later
+        // digest moves with it. The legacy v2 vector below is unchanged, which
+        // is the check that only the current-version branch moved.
         let (t0, t1, t2) = staged();
         assert_eq!(
             hex(&t0),
-            "a266dfd6a1049599319c8f0c5671941294511725af17a51b572db43fc8146f08"
+            "ce8ddf1528321d52aa88464b265808144e089832682a7afc509ee74df71d41f9"
         );
         // The legacy wire version keeps the pre-cookie v2 transcript exactly.
         assert_eq!(
@@ -574,24 +584,24 @@ mod tests {
         );
         assert_eq!(
             hex(&t1),
-            "b1e4aeda16a74f4c593a619f0b50349e882f239e8939eae3f18a1a72e2563448"
+            "81657dc250ad316074c67d25cd8e5b9a560dc613dda00842f8f15850257f35d7"
         );
         assert_eq!(
             hex(&t2),
-            "696cf7f197f211c37fdc54fd3967a182e1515b419c8fa7240825e2c566cba5a3"
+            "a286fa606ae2483bb6dd803f922bf34df582edbdab914eb97176e4a17e1af601"
         );
-        assert_eq!(derive_session_id(&t2), 2_212_529_944);
+        assert_eq!(derive_session_id(&t2), 921_647_855);
         assert_eq!(
             hex(&welcome_signature_message(&t2)),
-            "5c96beab03c74821008eff6cd70dffd720c028f44531d5495e734982c76cb816"
+            "540ca00010ea7fb8f6a2623a579cffd68cd793b8d7bcf30c4ea21177bcdd5525"
         );
         assert_eq!(
             hex(&confirm_body(&t2, 0x0102_0304, ConfirmRole::Client)),
-            "9a79d67157141aa1519ab4349c629ddaec88385abe8c169c4118440bc3f63f66"
+            "daeafab6d55368c6253039bd2c6d1b322a5c4694f75057cc09c2b1d01a3a0536"
         );
         assert_eq!(
             hex(&confirm_body(&t2, 0x0102_0304, ConfirmRole::Server)),
-            "95867bfa5c779555bba79851ef7ff2010538fd6999f01cc1582ba7ed019b9718"
+            "ec2cbca602c828570360f7d397d4cee8507afce0d6c7b5af532b71bafa47a3f6"
         );
     }
 

@@ -428,6 +428,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom",
  "hkdf",
+ "hmac",
  "ow-math",
  "sha2",
  "x25519-dalek",

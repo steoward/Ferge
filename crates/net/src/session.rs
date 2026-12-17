@@ -82,6 +82,7 @@ use crate::auth::{
 };
 use crate::crypto::{Aead, Identity, KeyExchange, HANDSHAKE_NONCE_LEN, NONCE_LEN};
 use crate::serialize::{Reader, Writer};
+use crate::transport::{HeaderDirection, HEADER_KEY_BYTES};
 
 pub use crate::auth::PROTOCOL_VERSION;
 
@@ -478,6 +479,39 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
 
     pub fn session_id(&self) -> Option<u32> {
         (self.session_id != 0).then_some(self.session_id)
+    }
+
+    /// The transport header-MAC key for the datagrams this endpoint sends
+    /// (`security-net` #4).
+    ///
+    /// `None` unless the session is established at the current protocol version:
+    /// a legacy peer has no authenticated-header framing on the wire, so a
+    /// channel composed with it must stay untagged rather than shift its bytes
+    /// under a peer that would parse them silently. The compositor installs this
+    /// with `ReliableChannel::set_header_auth`, paired with
+    /// [`Self::peer_header_key`] for the opposite direction.
+    pub fn local_header_key(&self) -> Option<[u8; HEADER_KEY_BYTES]> {
+        self.header_key(true)
+    }
+
+    /// The transport header-MAC key for the datagrams this endpoint receives.
+    pub fn peer_header_key(&self) -> Option<[u8; HEADER_KEY_BYTES]> {
+        self.header_key(false)
+    }
+
+    /// One derivation site for both directions: `local` picks the key this
+    /// endpoint writes with, otherwise the one it accepts.
+    fn header_key(&self, local: bool) -> Option<[u8; HEADER_KEY_BYTES]> {
+        if self.state != State::Established || self.version != PROTOCOL_VERSION {
+            return None;
+        }
+        let direction = match (self.role, local) {
+            (SessionRole::Client, true) => HeaderDirection::ClientToServer,
+            (SessionRole::Client, false) => HeaderDirection::ServerToClient,
+            (SessionRole::Server, true) => HeaderDirection::ServerToClient,
+            (SessionRole::Server, false) => HeaderDirection::ClientToServer,
+        };
+        crate::transport::derive_header_key(&self.key, direction)
     }
 
     /// Client: generates the key pair and returns the HELLO message.

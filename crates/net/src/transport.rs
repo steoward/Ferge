@@ -20,11 +20,29 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use crate::serialize::{NetError, Reader, Writer};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
-const PROTOCOL_MAGIC: u32 = 0x4647_5431; // "FGT1"
+use crate::serialize::{NetError, Writer};
+
+/// Magic of a datagram whose header carries an HMAC tag ("FGT2").
+const PROTOCOL_MAGIC: u32 = 0x4647_5432;
+/// Magic of the pre-#4 datagram, whose header carries no tag ("FGT1").
+///
+/// Only a channel with no header key in either direction (`HeaderAuth::Plain`,
+/// see [`Self::header_auth_state`]) writes or accepts this framing. A keyed
+/// channel refuses it with [`TransportError::UnsupportedVersion`] instead of
+/// silently reading an unauthenticated header.
+const PLAIN_PROTOCOL_MAGIC: u32 = 0x4647_5431;
 const NO_ACK: u32 = u32::MAX;
 const HEADER_BYTES: usize = 20;
+/// Bytes of HMAC-SHA256 tag appended to the header of a keyed datagram.
+pub const HEADER_TAG_BYTES: usize = 16;
+/// Bytes of header-key material: one HKDF-SHA256 output block.
+pub const HEADER_KEY_BYTES: usize = 32;
+/// Longest datagram the link layer can carry for a configured payload.
+const MAX_DATAGRAM_BYTES: usize = HEADER_BYTES + HEADER_TAG_BYTES;
 
 /// Congestion window, in datagrams, that a channel opens with.
 const INITIAL_CWND: f64 = 10.0;
@@ -53,6 +71,16 @@ pub enum TransportError {
     DeliveredFull { delivered: usize, max: usize },
     Malformed,
     ProtocolMismatch,
+    /// A keyed datagram's header tag did not verify: the header was modified, or
+    /// the datagram was not produced by the peer holding the session key.
+    ///
+    /// Nothing in the channel was touched, so in-flight data is intact.
+    UnauthenticatedHeader,
+    /// The datagram uses the untagged (pre-#4) framing while this channel is
+    /// keyed. Refused by name: reading an unauthenticated header here would be
+    /// exactly the downgrade item #4 exists to prevent, and parsing its 16 byte
+    /// prefix as payload would be silent corruption.
+    UnsupportedVersion { magic: u32 },
 }
 
 impl fmt::Display for TransportError {
@@ -78,6 +106,14 @@ impl fmt::Display for TransportError {
             }
             TransportError::Malformed => f.write_str("malformed datagram"),
             TransportError::ProtocolMismatch => f.write_str("datagram is not a Ferge transport packet"),
+            TransportError::UnauthenticatedHeader => {
+                f.write_str("transport header tag did not verify")
+            }
+            TransportError::UnsupportedVersion { magic } => write!(
+                f,
+                "datagram uses the untagged transport framing (magic {magic:#010x}); this channel \
+                 requires the authenticated header"
+            ),
         }
     }
 }
@@ -98,6 +134,157 @@ pub struct PacketHeader {
     pub ack_bits: u32,
     /// Highest contiguous received sequence, or `NO_ACK` before any is known.
     pub cumulative_ack: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Header authentication (`security-net` #4)
+// ---------------------------------------------------------------------------
+//
+// The header is written before any session state exists, so it cannot be
+// authenticated by the AEAD that protects the payload. It gets its own HMAC-SHA256
+// tag under a key derived from the established session key. The AEAD itself can
+// never be the tag: its nonce is a pure function of `(role, epoch, sequence)` and
+// the transport reuses sequence numbers (retransmissions, and ACK-only datagrams
+// that do not consume a sequence), so reusing it here would repeat `(key, nonce)`
+// pairs with different plaintexts. See `docs/design/net-transport-auth.md` §2.
+
+/// Which direction of travel a header key authenticates.
+///
+/// The two directions get separate keys. Both endpoints number their datagrams
+/// from zero, so one shared key would let a datagram verify in the direction it
+/// travelled back (a reflection), and the whole point of the separation is that
+/// neither side can produce a tag the other's receiver would accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+impl HeaderDirection {
+    fn label(self) -> &'static str {
+        match self {
+            HeaderDirection::ClientToServer => "c2s",
+            HeaderDirection::ServerToClient => "s2c",
+        }
+    }
+}
+
+/// Derives the header-MAC key for one direction from an established session key.
+///
+/// `HKDF-Extract` with a purpose salt and `HKDF-Expand` with a purpose, direction
+/// and version label gives a key that is independent of the AEAD key it was
+/// derived from, and of the other direction, without touching the AEAD's nonce
+/// space. `None` for an empty session key: there is no partial or empty header
+/// key state to fall through to.
+pub fn derive_header_key(
+    session_key: &[u8],
+    direction: HeaderDirection,
+) -> Option<[u8; HEADER_KEY_BYTES]> {
+    if session_key.is_empty() {
+        return None;
+    }
+    let hkdf = Hkdf::<Sha256>::new(Some(b"ferge-net-thdr-salt-v1"), session_key);
+    let mut info = Vec::with_capacity(32);
+    info.extend_from_slice(b"ferge-net-thdr-");
+    info.extend_from_slice(direction.label().as_bytes());
+    info.extend_from_slice(b"-v1");
+    let mut key = [0u8; HEADER_KEY_BYTES];
+    hkdf.expand(&info, &mut key).ok()?;
+    Some(key)
+}
+
+/// Keyed HMAC-SHA256 state for the transport header tag.
+///
+/// Costs one hash per datagram and never holds a nonce, so a retransmitted
+/// payload is simply re-tagged against the header it is leaving with.
+#[derive(Clone)]
+pub struct HeaderMac {
+    inner: Hmac<Sha256>,
+}
+
+impl fmt::Debug for HeaderMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print key material.
+        f.write_str("HeaderMac")
+    }
+}
+
+impl HeaderMac {
+    /// Builds the MAC from exactly [`HEADER_KEY_BYTES`] of key material.
+    ///
+    /// Any other length is refused, so a channel can never end up "authenticating"
+    /// with an empty or truncated key.
+    pub fn new(key: &[u8]) -> Option<Self> {
+        if key.len() != HEADER_KEY_BYTES {
+            return None;
+        }
+        let inner = Hmac::<Sha256>::new_from_slice(key).ok()?;
+        Some(Self { inner })
+    }
+
+    /// The 16-byte tag over the header and the payload length.
+    ///
+    /// The payload itself is deliberately not covered: it belongs to the AEAD one
+    /// layer up, and its *length* is the boundary this parser trusts.
+    pub fn tag(
+        &self,
+        header: &[u8; HEADER_BYTES],
+        payload_len: usize,
+    ) -> [u8; HEADER_TAG_BYTES] {
+        let mut mac = self.inner.clone();
+        mac.update(header);
+        mac.update(&(payload_len as u32).to_le_bytes());
+        let full = mac.finalize().into_bytes();
+        let mut tag = [0u8; HEADER_TAG_BYTES];
+        tag.copy_from_slice(&full[..HEADER_TAG_BYTES]);
+        tag
+    }
+
+    /// Constant-time check of a received tag.
+    ///
+    /// The length is checked first: `verify_truncated_left` compares only as many
+    /// bytes as it is given, so a short tag must not reach it.
+    pub fn verify(&self, header: &[u8; HEADER_BYTES], payload_len: usize, tag: &[u8]) -> bool {
+        if tag.len() != HEADER_TAG_BYTES {
+            return false;
+        }
+        let mut mac = self.inner.clone();
+        mac.update(header);
+        mac.update(&(payload_len as u32).to_le_bytes());
+        mac.verify_truncated_left(tag).is_ok()
+    }
+}
+
+/// The two direction-separated MACs of a keyed channel.
+#[derive(Debug, Clone)]
+struct HeaderKeys {
+    send: HeaderMac,
+    recv: HeaderMac,
+}
+
+/// How a channel protects its datagram header.
+#[derive(Debug, Clone)]
+enum HeaderAuth {
+    /// No key in either direction: the header is written and accepted untagged
+    /// (`PLAIN_PROTOCOL_MAGIC`). This is a channel that is not composed under a
+    /// session, which is every channel in the prologue's netplay path.
+    Plain,
+    /// Both directions keyed (`FGT2` framing). Installed at `Established` and
+    /// replaced on every re-handshake.
+    ///
+    /// Boxed because the two HMAC states dwarf the `Plain` variant and a
+    /// `ReliableChannel` is moved by value at construction; the per-datagram
+    /// cost of the indirection is one dereference next to two SHA-256 blocks.
+    Keyed(Box<HeaderKeys>),
+}
+
+/// Which framing a channel writes and accepts, as a name a caller can inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderAuthState {
+    /// Untagged header, no key installed.
+    Plain,
+    /// Tagged header in both directions.
+    Keyed,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +401,8 @@ pub struct ReliableChannel {
     failed: bool,
     /// Last pressure or disconnect condition, drained with [`Self::take_error`].
     error: Option<TransportError>,
+    /// Header framing and keys (#4). `Plain` until a session installs keys.
+    header_auth: HeaderAuth,
     stats: TransportStats,
 }
 
@@ -274,12 +463,48 @@ impl ReliableChannel {
             pending_byte_count: 0,
             failed: false,
             error: None,
+            header_auth: HeaderAuth::Plain,
             stats: TransportStats::default(),
         }
     }
 
     pub fn config(&self) -> &ReliableChannelConfig {
         &self.config
+    }
+
+    /// Installs the header keys of an established session (`security-net` #4).
+    ///
+    /// `send_key` authenticates the datagrams this endpoint writes, `recv_key`
+    /// the ones it accepts; both are [`derive_header_key`] outputs for opposite
+    /// directions. Returns `false` and leaves the channel untouched unless both
+    /// are exactly [`HEADER_KEY_BYTES`], so a failed install can never leave the
+    /// channel "MACing with an empty key" - it stays on the named
+    /// [`HeaderAuthState::Plain`] framing instead.
+    pub fn set_header_auth(&mut self, send_key: &[u8], recv_key: &[u8]) -> bool {
+        match (HeaderMac::new(send_key), HeaderMac::new(recv_key)) {
+            (Some(send), Some(recv)) => {
+                self.header_auth = HeaderAuth::Keyed(Box::new(HeaderKeys { send, recv }));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the channel to the untagged framing, dropping both keys.
+    ///
+    /// A caller that loses its session (closed, failed, re-handshaking) must call
+    /// this: a channel left keyed would tag datagrams with a key the peer no
+    /// longer holds, and the peer would reject every one of them.
+    pub fn clear_header_auth(&mut self) {
+        self.header_auth = HeaderAuth::Plain;
+    }
+
+    /// Which framing this channel writes and accepts.
+    pub fn header_auth_state(&self) -> HeaderAuthState {
+        match self.header_auth {
+            HeaderAuth::Plain => HeaderAuthState::Plain,
+            HeaderAuth::Keyed(_) => HeaderAuthState::Keyed,
+        }
     }
 
     /// Queues a payload for reliable delivery.
@@ -626,8 +851,15 @@ impl ReliableChannel {
 
     /// Processes one received datagram.
     pub fn receive(&mut self, datagram: &[u8], now: f64) -> Result<(), TransportError> {
-        let (header, payload) = decode_datagram(datagram)?;
+        let decoded = decode_datagram(datagram)?;
+        // `security-net` #4: the header is authenticated before anything in it is
+        // believed - in particular before an ACK retires in-flight data - and
+        // before any channel state changes at all, so a rejected datagram leaves
+        // the channel exactly as it was.
+        self.authenticate(&decoded)?;
         self.stats.received += 1;
+        let header = decoded.header;
+        let payload = decoded.payload;
 
         // Process the ACK before validating the payload: an oversized payload
         // must not discard the delivery progress its header reports.
@@ -833,47 +1065,135 @@ impl ReliableChannel {
         }
     }
 
-    fn datagram(&self, sequence: u32, payload: &[u8]) -> Vec<u8> {
-        encode_datagram(
-            PacketHeader {
-                sequence,
-                ack: if self.ack_valid { self.ack_latest } else { NO_ACK },
-                ack_bits: if self.ack_valid { self.ack_bits } else { 0 },
-                cumulative_ack: if self.next_expected == 0 {
-                    NO_ACK
-                } else {
-                    self.next_expected - 1
-                },
+    /// The single framing decision for one received datagram (`security-net` #4).
+    ///
+    /// Returns `Ok` only when this channel may read what arrived: an untagged
+    /// datagram on an unkeyed channel, or a tagged one whose tag verifies under
+    /// this channel's receive key. Every other combination is a typed refusal.
+    fn authenticate(&self, decoded: &DecodedDatagram<'_>) -> Result<(), TransportError> {
+        match (&self.header_auth, decoded.tagged) {
+            (HeaderAuth::Plain, false) => Ok(()),
+            (HeaderAuth::Keyed(keys), true) => match decoded.tag {
+                Some(tag) if keys.recv.verify(&decoded.header_bytes, decoded.payload.len(), tag) => {
+                    Ok(())
+                }
+                _ => Err(TransportError::UnauthenticatedHeader),
             },
-            payload,
-        )
+            // An untagged header on a keyed channel is the downgrade this item
+            // exists to refuse, and by name rather than by mis-parsing.
+            (HeaderAuth::Keyed(_), false) => Err(TransportError::UnsupportedVersion {
+                magic: PLAIN_PROTOCOL_MAGIC,
+            }),
+            // A tagged datagram on an unkeyed channel: nothing here can verify
+            // it, and "not a packet for this channel" is the accurate answer. It
+            // is a discard, not a fatal condition, so a keyless deployment cannot
+            // be ended by one forged tagged datagram.
+            (HeaderAuth::Plain, true) => Err(TransportError::ProtocolMismatch),
+        }
+    }
+
+    fn datagram(&self, sequence: u32, payload: &[u8]) -> Vec<u8> {
+        let header = PacketHeader {
+            sequence,
+            ack: if self.ack_valid { self.ack_latest } else { NO_ACK },
+            ack_bits: if self.ack_valid { self.ack_bits } else { 0 },
+            cumulative_ack: if self.next_expected == 0 {
+                NO_ACK
+            } else {
+                self.next_expected - 1
+            },
+        };
+        match &self.header_auth {
+            HeaderAuth::Plain => encode_datagram(header, payload, None),
+            HeaderAuth::Keyed(keys) => encode_datagram(header, payload, Some(&keys.send)),
+        }
     }
 }
 
-fn encode_datagram(header: PacketHeader, payload: &[u8]) -> Vec<u8> {
-    let mut w = Writer::with_capacity(HEADER_BYTES + payload.len());
-    w.write_u32(PROTOCOL_MAGIC);
-    w.write_u32(header.sequence);
-    w.write_u32(header.ack);
-    w.write_u32(header.ack_bits);
-    w.write_u32(header.cumulative_ack);
+/// The 20 header bytes exactly as they appear on the wire.
+///
+/// The magic is in the tagged bytes, so a tag also binds the version: rewriting
+/// `FGT2` to `FGT1` and dropping the tag fails the tag check it no longer passes.
+fn header_bytes(header: PacketHeader, tagged: bool) -> [u8; HEADER_BYTES] {
+    let magic = if tagged {
+        PROTOCOL_MAGIC
+    } else {
+        PLAIN_PROTOCOL_MAGIC
+    };
+    let mut bytes = [0u8; HEADER_BYTES];
+    bytes[0..4].copy_from_slice(&magic.to_le_bytes());
+    bytes[4..8].copy_from_slice(&header.sequence.to_le_bytes());
+    bytes[8..12].copy_from_slice(&header.ack.to_le_bytes());
+    bytes[12..16].copy_from_slice(&header.ack_bits.to_le_bytes());
+    bytes[16..20].copy_from_slice(&header.cumulative_ack.to_le_bytes());
+    bytes
+}
+
+fn encode_datagram(header: PacketHeader, payload: &[u8], mac: Option<&HeaderMac>) -> Vec<u8> {
+    let bytes = header_bytes(header, mac.is_some());
+    let mut w = Writer::with_capacity(MAX_DATAGRAM_BYTES + payload.len());
+    w.write_raw(&bytes);
+    if let Some(mac) = mac {
+        // Recomputed per transmission on purpose: a retransmission carries the
+        // same sequence with different acknowledgement fields.
+        w.write_raw(&mac.tag(&bytes, payload.len()));
+    }
     w.write_raw(payload);
     w.into_inner()
 }
 
-fn decode_datagram(bytes: &[u8]) -> Result<(PacketHeader, &[u8]), TransportError> {
-    let mut r = Reader::new(bytes);
-    if r.read_u32().map_err(|_| TransportError::Malformed)? != PROTOCOL_MAGIC {
-        return Err(TransportError::ProtocolMismatch);
+/// One parsed datagram: its header, the raw header bytes for the tag check, and
+/// the payload, split by the framing the magic names.
+struct DecodedDatagram<'a> {
+    header: PacketHeader,
+    header_bytes: [u8; HEADER_BYTES],
+    tag: Option<&'a [u8]>,
+    payload: &'a [u8],
+    tagged: bool,
+}
+
+fn decode_datagram(bytes: &[u8]) -> Result<DecodedDatagram<'_>, TransportError> {
+    // The magic is checked before the length so a foreign short datagram is
+    // reported as "not ours" rather than as a truncated one: the two errors mean
+    // different things to the caller, and only a datagram carrying our magic is
+    // ours to call malformed.
+    if bytes.len() < 4 {
+        return Err(TransportError::Malformed);
     }
-    let header = PacketHeader {
-        sequence: r.read_u32().map_err(|_| TransportError::Malformed)?,
-        ack: r.read_u32().map_err(|_| TransportError::Malformed)?,
-        ack_bits: r.read_u32().map_err(|_| TransportError::Malformed)?,
-        cumulative_ack: r.read_u32().map_err(|_| TransportError::Malformed)?,
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let tagged = match magic {
+        PROTOCOL_MAGIC => true,
+        PLAIN_PROTOCOL_MAGIC => false,
+        _ => return Err(TransportError::ProtocolMismatch),
     };
-    let payload = r.read_raw(r.remaining()).map_err(|_| TransportError::Malformed)?;
-    Ok((header, payload))
+    if bytes.len() < HEADER_BYTES {
+        return Err(TransportError::Malformed);
+    }
+    let mut header_bytes = [0u8; HEADER_BYTES];
+    header_bytes.copy_from_slice(&bytes[..HEADER_BYTES]);
+    let rest = &bytes[HEADER_BYTES..];
+    let (tag, payload) = if tagged {
+        if rest.len() < HEADER_TAG_BYTES {
+            return Err(TransportError::Malformed);
+        }
+        (Some(&rest[..HEADER_TAG_BYTES]), &rest[HEADER_TAG_BYTES..])
+    } else {
+        (None, rest)
+    };
+    let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let header = PacketHeader {
+        sequence: word(4),
+        ack: word(8),
+        ack_bits: word(12),
+        cumulative_ack: word(16),
+    };
+    Ok(DecodedDatagram {
+        header,
+        header_bytes,
+        tag,
+        payload,
+        tagged,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -974,9 +1294,10 @@ impl UdpLink {
         mut config: ReliableChannelConfig,
     ) -> Self {
         // No UDP datagram can carry more than this, and the receive buffer
-        // must fit one full transport datagram (header plus payload).
+        // must fit one full transport datagram (header, optional header tag,
+        // and payload).
         config.max_payload = config.max_payload.min(MAX_UDP_PAYLOAD);
-        let buffer = vec![0u8; HEADER_BYTES + config.max_payload];
+        let buffer = vec![0u8; MAX_DATAGRAM_BYTES + config.max_payload];
         Self {
             endpoint,
             peer,
@@ -1071,9 +1392,10 @@ impl UdpLink {
                     break;
                 }
                 Err(error) if is_oversized_datagram(&error) => {
-                    // The datagram held more than `HEADER_BYTES + max_payload`
-                    // bytes, so it cannot be ours. It is already gone, so keep
-                    // draining and report the drop through `take_error`.
+                    // The datagram held more than `MAX_DATAGRAM_BYTES +
+                    // max_payload` bytes, so it cannot be ours. It is already
+                    // gone, so keep draining and report the drop through
+                    // `take_error`.
                     count += 1;
                     if self.receive_error.is_none() {
                         self.receive_error = Some(TransportError::PayloadTooLarge {
@@ -1794,7 +2116,7 @@ mod tests {
         receiver.receive(&datagrams[1], 0.0).unwrap();
         assert_eq!(receiver.stats().duplicates, 1);
         let ack = receiver.poll_outgoing(0.1);
-        let (header, _) = decode_datagram(&ack[0]).unwrap();
+        let header = decode_datagram(&ack[0]).unwrap().header;
         assert_eq!(header.ack, 1, "the duplicate must update the ACK");
     }
 
@@ -2332,9 +2654,9 @@ mod tests {
 
         let out = sender.poll_outgoing(0.03);
         assert_eq!(out.len(), 1);
-        let (header, payload) = decode_datagram(&out[0]).unwrap();
-        assert_eq!(header.sequence, 1);
-        assert_eq!(payload, &[1u8]);
+        let decoded = decode_datagram(&out[0]).unwrap();
+        assert_eq!(decoded.header.sequence, 1);
+        assert_eq!(decoded.payload, &[1u8]);
         assert_eq!(sender.stats().retransmitted, 1);
     }
 
@@ -2439,5 +2761,325 @@ mod tests {
         }
         assert!(recovered, "the window must recover after loss");
         assert!(loopback.client.stats().acked > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header authentication pins (`security-net` #4)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod header_auth_tests {
+    use super::*;
+    use crate::crypto::Aead;
+    use crate::rustcrypto::ChaCha20Poly1305Aead;
+    use std::time::Instant;
+
+    /// A fixed session key, standing in for one a handshake would derive.
+    const SESSION_KEY: [u8; 32] = [0x5A; 32];
+
+    /// A client/server pair with both directions keyed, as a session installs them.
+    fn keyed_pair() -> (ReliableChannel, ReliableChannel) {
+        let c2s = derive_header_key(&SESSION_KEY, HeaderDirection::ClientToServer).unwrap();
+        let s2c = derive_header_key(&SESSION_KEY, HeaderDirection::ServerToClient).unwrap();
+        let mut client = ReliableChannel::new(ReliableChannelConfig::default());
+        let mut server = ReliableChannel::new(ReliableChannelConfig::default());
+        assert!(client.set_header_auth(&c2s, &s2c));
+        assert!(server.set_header_auth(&s2c, &c2s));
+        (client, server)
+    }
+
+    /// Queues one payload and returns the single datagram it leaves as.
+    fn sent(channel: &mut ReliableChannel, payload: &[u8], now: f64) -> Vec<u8> {
+        channel.queue(payload.to_vec()).unwrap();
+        let mut out = channel.poll_outgoing(now);
+        assert_eq!(out.len(), 1, "expected exactly one datagram");
+        out.remove(0)
+    }
+
+    fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(message);
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&mac.finalize().into_bytes());
+        tag
+    }
+
+    fn hex(text: &str) -> [u8; 32] {
+        assert_eq!(text.len(), 64, "one SHA-256 digest");
+        let mut out = [0u8; 32];
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).expect("hex");
+        }
+        out
+    }
+
+    /// The primitive is checked against the standard, not against itself.
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_vectors() {
+        // Case 2, the "Jefe" vector: key shorter than the hash block.
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?"),
+            hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+        // Case 6: a 131-byte key, which exercises the hashed-key path.
+        assert_eq!(
+            hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            hex("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+        );
+    }
+
+    /// Every authenticated byte is authenticated: one bit anywhere in the header
+    /// is rejected, and nothing about the receiver changes.
+    ///
+    /// The four magic bytes are rejected earlier, by the framing check, with
+    /// `ProtocolMismatch` (or `UnsupportedVersion` if a rewrite lands exactly on
+    /// the plain magic) rather than by the tag: that is still a rejection with no
+    /// state change, and it is the honest name for "this is not a tagged
+    /// datagram". Bytes 4..20 are the ones only the tag protects.
+    #[test]
+    fn a_mutated_header_byte_is_rejected_before_any_state_changes() {
+        for offset in 0..HEADER_BYTES {
+            let (mut client, mut server) = keyed_pair();
+            let wire = sent(&mut client, b"payload", 0.0);
+            let mut forged = wire.clone();
+            forged[offset] ^= 0x01;
+
+            let expected = if offset < 4 {
+                TransportError::ProtocolMismatch
+            } else {
+                TransportError::UnauthenticatedHeader
+            };
+            let before = server.stats();
+            assert_eq!(
+                server.receive(&forged, 0.01),
+                Err(expected),
+                "byte {offset} of the header must be rejected"
+            );
+            assert_eq!(server.stats(), before, "byte {offset}: no state change");
+            assert_eq!(server.next_expected(), 0);
+            assert!(server.take_delivered().is_empty());
+
+            // Control leg: the same datagram, unmodified, is accepted and
+            // delivered, so the pin cannot pass by refusing everything.
+            server.receive(&wire, 0.02).unwrap();
+            assert_eq!(server.take_delivered(), vec![b"payload".to_vec()]);
+        }
+    }
+
+    /// The payload length is part of the authenticated boundary.
+    #[test]
+    fn a_changed_payload_length_is_rejected() {
+        let (mut client, mut server) = keyed_pair();
+        let wire = sent(&mut client, b"payload", 0.0);
+
+        let mut short = wire.clone();
+        short.pop();
+        assert_eq!(
+            server.receive(&short, 0.0),
+            Err(TransportError::UnauthenticatedHeader)
+        );
+
+        let mut long = wire.clone();
+        long.push(0);
+        assert_eq!(
+            server.receive(&long, 0.0),
+            Err(TransportError::UnauthenticatedHeader)
+        );
+        assert_eq!(server.next_expected(), 0);
+
+        server.receive(&wire, 0.0).unwrap();
+        assert_eq!(server.take_delivered(), vec![b"payload".to_vec()]);
+    }
+
+    /// The item's own attack: a forged cumulative ack must not retire in-flight
+    /// data, and the untagged framing is where that attack lives.
+    #[test]
+    fn a_forged_cumulative_ack_cannot_retire_in_flight_data() {
+        let (mut client, mut server) = keyed_pair();
+        let wire = sent(&mut client, b"in flight", 0.0);
+        assert_eq!(client.pending_count(), 1);
+
+        // The peer accepts the genuine datagram (control leg).
+        server.receive(&wire, 0.01).unwrap();
+        assert_eq!(server.take_delivered(), vec![b"in flight".to_vec()]);
+
+        // Forge: claim that everything up to u32::MAX has arrived. Believed, this
+        // retires the entire in-flight window.
+        let mut forged = wire.clone();
+        forged[8..12].copy_from_slice(&0u32.to_le_bytes());
+        forged[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let before = client.stats();
+        assert_eq!(
+            client.receive(&forged, 1.0),
+            Err(TransportError::UnauthenticatedHeader)
+        );
+        assert_eq!(
+            client.pending_count(),
+            1,
+            "a rejected header must not retire in-flight data"
+        );
+        assert_eq!(client.stats(), before, "a rejected header changes no counters");
+
+        // Failing-first: the same forgery on an untagged channel retires the
+        // packet, which is the behaviour the tag check above prevents.
+        let mut plain = ReliableChannel::new(ReliableChannelConfig::default());
+        let mut plain_wire = sent(&mut plain, b"in flight", 0.0);
+        assert_eq!(plain.pending_count(), 1);
+        plain_wire[8..12].copy_from_slice(&0u32.to_le_bytes());
+        plain_wire[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        plain.receive(&plain_wire, 1.0).unwrap();
+        assert_eq!(
+            plain.pending_count(),
+            0,
+            "without a header tag the forged ack retires the window"
+        );
+    }
+
+    /// The two directions are separate keys, so a datagram cannot be reflected.
+    #[test]
+    fn a_reflected_datagram_is_rejected() {
+        let (mut client, mut server) = keyed_pair();
+        let wire = sent(&mut client, b"reflected", 0.0);
+        assert_eq!(
+            client.receive(&wire, 0.0),
+            Err(TransportError::UnauthenticatedHeader),
+            "a client must not accept its own client-to-server datagram"
+        );
+        server.receive(&wire, 0.0).unwrap();
+        assert_eq!(server.take_delivered(), vec![b"reflected".to_vec()]);
+    }
+
+    /// The old framing is refused by name on a keyed channel, and still works on
+    /// an unkeyed one (the netplay path).
+    #[test]
+    fn an_untagged_datagram_is_a_named_version_error_on_a_keyed_channel() {
+        let (mut client, _server) = keyed_pair();
+        let tagged = sent(&mut client, b"current", 0.0);
+        assert_eq!(tagged[0..4], PROTOCOL_MAGIC.to_le_bytes());
+
+        let mut plain_sender = ReliableChannel::new(ReliableChannelConfig::default());
+        let plain = sent(&mut plain_sender, b"legacy", 0.0);
+        assert_eq!(plain[0..4], PLAIN_PROTOCOL_MAGIC.to_le_bytes());
+        assert_ne!(
+            PROTOCOL_MAGIC, PLAIN_PROTOCOL_MAGIC,
+            "the two framings must never share a magic"
+        );
+
+        let (_client2, mut keyed_receiver) = keyed_pair();
+        let before = keyed_receiver.stats();
+        assert_eq!(
+            keyed_receiver.receive(&plain, 0.0),
+            Err(TransportError::UnsupportedVersion {
+                magic: PLAIN_PROTOCOL_MAGIC
+            })
+        );
+        assert_eq!(keyed_receiver.stats(), before);
+        assert_eq!(keyed_receiver.next_expected(), 0);
+
+        // Control leg: an unkeyed channel accepts the untagged framing, which is
+        // what the prologue's netplay path speaks.
+        let mut plain_receiver = ReliableChannel::new(ReliableChannelConfig::default());
+        plain_receiver.receive(&plain, 0.0).unwrap();
+        assert_eq!(plain_receiver.take_delivered(), vec![b"legacy".to_vec()]);
+    }
+
+    /// No key state is silently "keyed with nothing".
+    #[test]
+    fn a_missing_or_short_key_leaves_the_channel_named_plain() {
+        let mut channel = ReliableChannel::new(ReliableChannelConfig::default());
+        assert_eq!(channel.header_auth_state(), HeaderAuthState::Plain);
+        assert!(!channel.set_header_auth(&[], &[0u8; HEADER_KEY_BYTES]));
+        assert!(!channel.set_header_auth(&[0u8; 8], &[0u8; HEADER_KEY_BYTES]));
+        assert!(!channel.set_header_auth(&[0u8; HEADER_KEY_BYTES], &[]));
+        assert_eq!(
+            channel.header_auth_state(),
+            HeaderAuthState::Plain,
+            "a refused install must not change the framing"
+        );
+
+        let wire = sent(&mut channel, b"plain", 0.0);
+        assert_eq!(wire.len(), HEADER_BYTES + 5);
+        assert_eq!(wire[0..4], PLAIN_PROTOCOL_MAGIC.to_le_bytes());
+
+        // A tagged datagram offered to a keyless channel is refused, not parsed.
+        let (mut keyed, _) = keyed_pair();
+        let tagged = sent(&mut keyed, b"tagged", 0.0);
+        assert_eq!(
+            channel.receive(&tagged, 0.0),
+            Err(TransportError::ProtocolMismatch)
+        );
+        assert!(channel.take_delivered().is_empty());
+    }
+
+    /// Bytes and CPU on the wire, measured rather than estimated.
+    #[test]
+    fn header_tag_cost_is_measured() {
+        let (mut client, _server) = keyed_pair();
+        let mut plain = ReliableChannel::new(ReliableChannelConfig::default());
+
+        let full = sent(&mut client, &[0x11u8; 1200], 0.0);
+        let small = sent(&mut client, &[0x11u8; 64], 0.0);
+        let plain_full = sent(&mut plain, &[0x11u8; 1200], 0.0);
+
+        // The overhead is exactly the tag; nothing else moved.
+        assert_eq!(full.len(), HEADER_BYTES + HEADER_TAG_BYTES + 1200);
+        assert_eq!(small.len(), HEADER_BYTES + HEADER_TAG_BYTES + 64);
+        assert_eq!(plain_full.len(), HEADER_BYTES + 1200);
+
+        // An ACK-only datagram carries the full overhead too.
+        let (mut peer, _) = keyed_pair();
+        let ack_only = sent(&mut peer, b"x", 0.0);
+        assert_eq!(ack_only.len(), HEADER_BYTES + HEADER_TAG_BYTES + 1);
+
+        let c2s = derive_header_key(&SESSION_KEY, HeaderDirection::ClientToServer).unwrap();
+        let mac = HeaderMac::new(&c2s).unwrap();
+        let header = header_bytes(
+            PacketHeader {
+                sequence: 7,
+                ack: 5,
+                ack_bits: 0x0f0f_0f0f,
+                cumulative_ack: 4,
+            },
+            true,
+        );
+        let rounds = 20_000usize;
+
+        let start = Instant::now();
+        let mut sink = 0u8;
+        for _ in 0..rounds {
+            sink ^= mac.tag(&header, 1200)[0];
+        }
+        let tag_ns = start.elapsed().as_nanos() as f64 / rounds as f64;
+
+        let tag = mac.tag(&header, 1200);
+        let start = Instant::now();
+        for _ in 0..rounds {
+            assert!(mac.verify(&header, 1200, &tag));
+        }
+        let verify_ns = start.elapsed().as_nanos() as f64 / rounds as f64;
+
+        // Yardstick: the AEAD the session already pays per frame.
+        let aead = ChaCha20Poly1305Aead::new();
+        let key = vec![0x22u8; 32];
+        let nonce = [0u8; 12];
+        let body = vec![0x33u8; 1200];
+        let start = Instant::now();
+        for _ in 0..rounds {
+            let sealed = aead.seal(&key, &nonce, b"aad", &body);
+            assert!(!sealed.is_empty());
+            sink ^= sealed[0];
+        }
+        let seal_ns = start.elapsed().as_nanos() as f64 / rounds as f64;
+
+        println!(
+            "header tag cost: {} bytes/datagram; tag {:.0} ns, verify {:.0} ns, \
+             ChaCha20-Poly1305 seal of 1200 B {:.0} ns (per frame, {rounds} rounds)",
+            HEADER_TAG_BYTES, tag_ns, verify_ns, seal_ns
+        );
+        assert_ne!(sink, 0xF0, "the measurement loop must have run");
     }
 }

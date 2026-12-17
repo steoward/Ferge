@@ -7,6 +7,35 @@ implemented, tested and merged.
 
 ## Done (highlights)
 
+- **Wave 22 — the transport header is authenticated (`security-net` #4, wire
+  version 4)** (design/decision record: `docs/design/net-transport-auth.md`).
+  The 20-byte transport header (`sequence`, `ack`, `ack_bits`, `cumulative_ack`)
+  was written and believed in the clear, so a forged `cumulative_ack` retired
+  the whole in-flight window silently and a forged `ack` made "reliable" data
+  vanish permanently. It now carries a 16-byte HMAC-SHA256 tag over the header
+  plus the payload length, under a key derived from the established session key
+  by HKDF-SHA256 with a purpose salt and a per-direction label
+  (`ferge-net-thdr-<c2s|s2c>-v1`), installed with
+  `ReliableChannel::set_header_auth` from `Session::local_header_key` /
+  `peer_header_key` and dropped with `clear_header_auth` on re-handshake. The
+  AEAD itself could not be the tag: its nonce is a pure function of
+  `(role, epoch, sequence)` and the transport reuses sequence numbers for
+  retransmissions and ACK-only datagrams. The wire version was bumped as the
+  design's option 1: a tagged datagram uses magic `FGT2`, an unkeyed channel
+  keeps `FGT1` (the prologue netplay path has no session key), and
+  `PROTOCOL_VERSION = 4` refuses v3 peers loudly instead of serving them an
+  unauthenticated header; v2 stays the documented legacy path and never
+  receives tagged datagrams. Pins (`header_auth_tests`, `crates/net/src/transport.rs`):
+  RFC 4231 vectors for the primitive, every header byte mutated with
+  `stats()/next_expected()/delivered` unchanged, the forged `cumulative_ack`
+  with its failing-first plain control, reflection between directions, the
+  named `UnsupportedVersion` refusal of `FGT1` on a keyed channel with a plain
+  control, and a measured tag cost (16 bytes; CPU next to a ChaCha20-Poly1305
+  seal of the same payload). Scope stated in the design: this protects
+  post-handshake datagrams; HELLO/challenge/WELCOME stay end-to-end protected
+  by the transcript but not per frame, and no production code composes a
+  session over the transport yet, so netplay remains plain.
+
 - **Wave 21 — the in-band rekey is deleted, not repaired** (`security-net` #7;
   record: `docs/reviews/wave-20-net.md` §#7, contract:
   `docs/design/net-authentication.md` §6). The decision was made in wave 20 and
@@ -14,7 +43,8 @@ implemented, tested and merged.
   `next_key()`, `REKEY_LABEL`, `REKEY_HIGH_WATER` and the previous-epoch
   key/window are gone, and rotation is a caller-driven re-handshake with fresh
   ephemerals. The reason is a measurement, not taste: the control channel is UDP
-  and, until `security-net` #4 lands, unauthenticated, so repairing the rekey
+  and was unauthenticated at the time (#4 has since authenticated its header,
+  wave 22), so repairing the rekey
   meant building a reliable sub-protocol — ACK, retry, two-epoch grace — inside
   the one layer with no authentication, to save one handshake. Three things make
   the deletion safe rather than merely smaller: **tag 7 is reserved forever** as
@@ -177,13 +207,15 @@ implemented, tested and merged.
   master bus with 3-band biquad EQ, compressor and soft limiter (`6948a46`);
   prologue master profile with reverb-zone interior crossfade (`7f9b4f5`).
 - Networking: snapshot/delta replication, reliable sequenced transport over
-  UDP, sessions with handshake/heartbeat/replay window/key rotation, production
+  UDP, sessions with handshake/heartbeat/replay window/rotation (rotation is a
+  caller-driven re-handshake since wave 21, `e705470`), production
   AEAD (ChaCha20-Poly1305) + X25519 behind the seam; AIMD congestion control
   with SACK fast retransmit and pacing, incl. the empty-shared-secret
   handshake fail-open fix (`d459d81`); protocol hardening — state gating,
   bounded queues, exact parsing, atomic deltas, proactive rekey (`c9c5426`;
   **removed in wave 21** — see the net entry below);
-  pending-expiry latch, seal-time rekey reservation, exact queue bounds and
+  pending-expiry latch, seal-time rekey reservation (also **removed in wave
+  21**, `e705470`), exact queue bounds and
   fallible encoders (`2361dc1`).
 - Input: edge detection, accumulated mouse delta, cross-device bindings,
   radial dead zone, focus loss, axis cancellation (`57828b0`); post-update
@@ -1244,7 +1276,8 @@ untouched.
       `y + 106` and its rows break below roughly 460 px of height
       (`prologue/src/menu.rs`), so a very small window clips the list rather
       than scrolling it; the `wav.rs` block-align case is reported as
-      `UnsupportedBits` rather than its own error; and `security-net` #4/#7/#8
-      (transport control frames unauthenticated, client identity, session-id
-      width) are `needs design` — see `docs/design/net-authentication.md` §10,
-      which now states the trusted-network assumption the shipped code makes.
+      `UnsupportedBits` rather than its own error; and `security-net` #8
+      (client identity, session-id width) remains `needs design` — #4 landed in
+      wave 22 (`docs/design/net-transport-auth.md`) and #7 in wave 21
+      (`e705470`). See `docs/design/net-authentication.md` §10, which states the
+      trusted-network assumption the shipped code makes.
