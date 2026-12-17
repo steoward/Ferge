@@ -3,7 +3,11 @@ use ow_math::Vec3;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ray {
     pub origin: Vec3,
+    /// Unit direction. [`Ray::new`] normalizes it, but the field is public:
+    /// consumers that accept literal `Ray` values should normalize themselves
+    /// (as `Heightfield::raycast` does) or treat `max_distance` as a `t` limit.
     pub direction: Vec3,
+    /// Length limit along `direction`, in world units for a unit direction.
     pub max_distance: f32,
 }
 
@@ -143,6 +147,36 @@ mod tests {
                 .max_distance,
             0.0
         );
+    }
+
+    #[test]
+    fn non_finite_extents_stay_explicit() {
+        // A non-finite direction is left as-is (never turned into a fake unit
+        // vector); consumers such as `Heightfield::raycast` reject it up front.
+        let ray = Ray::new(Vec3::ZERO, Vec3::new(f32::INFINITY, 0.0, 0.0));
+        assert!(!ray.direction.x.is_finite());
+        assert!(!ray.get_point(1.0).x.is_finite());
+
+        // Infinite range is the default and stays so; -inf is an empty range.
+        assert_eq!(
+            Ray::new(Vec3::ZERO, Vec3::UP)
+                .with_max_distance(f32::INFINITY)
+                .max_distance,
+            f32::INFINITY
+        );
+        assert_eq!(
+            Ray::new(Vec3::ZERO, Vec3::UP)
+                .with_max_distance(f32::NEG_INFINITY)
+                .max_distance,
+            0.0
+        );
+
+        // A subnormal direction still normalizes to a unit vector.
+        let tiny = Ray::new(
+            Vec3::ZERO,
+            Vec3::new(f32::MIN_POSITIVE / 2.0, 0.0, 0.0),
+        );
+        assert_eq!(tiny.direction, Vec3::RIGHT);
     }
 
     #[test]

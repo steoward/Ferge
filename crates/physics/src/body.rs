@@ -113,7 +113,11 @@ impl RigidBody {
 
     /// World-space bounds of this body's collider, or `None` without one.
     ///
-    /// Sphere, box and capsule return their exact world AABB.
+    /// Sphere, box and capsule return their exact world AABB, with negative
+    /// extents treated as their magnitude so `min <= max` always holds.
+    /// Non-finite positions or extents propagate into the bounds (a NaN axis
+    /// stays NaN) rather than collapsing into a phantom finite box; the
+    /// broadphase rejects such boxes.
     ///
     /// `ColliderShape::Plane` is an infinite halfspace and therefore has no
     /// AABB at all. For those this returns a bounded *representative* slab
@@ -127,17 +131,24 @@ impl RigidBody {
     pub fn get_aabb(&self) -> Option<(Vec3, Vec3)> {
         self.collider_shape.as_ref().map(|shape| {
             match shape {
-                ColliderShape::Sphere(radius) => (
-                    self.position - Vec3::new(*radius, *radius, *radius),
-                    self.position + Vec3::new(*radius, *radius, *radius),
-                ),
-                ColliderShape::Box(half_extents) => (
-                    self.position - *half_extents,
-                    self.position + *half_extents,
-                ),
+                ColliderShape::Sphere(radius) => {
+                    let r = radius.abs();
+                    (
+                        self.position - Vec3::new(r, r, r),
+                        self.position + Vec3::new(r, r, r),
+                    )
+                }
+                ColliderShape::Box(half_extents) => {
+                    let h = Vec3::new(
+                        half_extents.x.abs(),
+                        half_extents.y.abs(),
+                        half_extents.z.abs(),
+                    );
+                    (self.position - h, self.position + h)
+                }
                 ColliderShape::Capsule(radius, half_height) => {
-                    let r = *radius;
-                    let h = *half_height + r;
+                    let r = radius.abs();
+                    let h = half_height.abs() + r;
                     (
                         self.position - Vec3::new(r, h, r),
                         self.position + Vec3::new(r, h, r),
@@ -203,6 +214,53 @@ mod tests {
                     "plane point {point:?} outside [{min:?}, {max:?}]"
                 );
             }
+        }
+    }
+
+    /// Hostile input: inverted or zero-size extents must still produce an
+    /// ordered (`min <= max`) box, never an inverted one.
+    #[test]
+    fn inverted_and_zero_size_colliders_yield_ordered_bounds() {
+        let shapes = [
+            ColliderShape::Sphere(-2.0),
+            ColliderShape::Sphere(0.0),
+            ColliderShape::Box(Vec3::new(-1.0, 2.0, -3.0)),
+            ColliderShape::Box(Vec3::ZERO),
+            ColliderShape::Capsule(-0.5, -1.0),
+            ColliderShape::Capsule(0.0, 0.0),
+        ];
+        for shape in shapes {
+            let mut body = RigidBody::new(1, BodyType::Dynamic);
+            body.position = Vec3::new(3.0, -2.0, 5.0);
+            body.collider_shape = Some(shape);
+            let (min, max) = body.get_aabb().expect("collider bodies have bounds");
+            assert!(
+                min.x <= max.x && min.y <= max.y && min.z <= max.z,
+                "{shape:?} produced an inverted box {min:?}..{max:?}"
+            );
+            for v in [min, max] {
+                assert!(v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
+            }
+        }
+    }
+
+    /// Hostile input: a non-finite transform propagates (so the broadphase can
+    /// reject it) instead of collapsing to a finite phantom box.
+    #[test]
+    fn non_finite_transforms_propagate_instead_of_collapsing() {
+        let mut body = RigidBody::new(1, BodyType::Dynamic);
+        body.collider_shape = Some(ColliderShape::Sphere(1.0));
+        for position in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::splat(f32::NEG_INFINITY),
+        ] {
+            body.position = position;
+            let (min, max) = body.get_aabb().expect("collider bodies have bounds");
+            assert!(
+                !min.x.is_finite() || !max.x.is_finite(),
+                "phantom finite box for position {position:?}: {min:?}..{max:?}"
+            );
         }
     }
 }

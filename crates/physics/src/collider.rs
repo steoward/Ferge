@@ -150,26 +150,34 @@ impl Capsule {
     }
 
     pub fn closest_point_on_segment(&self, point: Vec3) -> Vec3 {
-        let ab = self.point_b - self.point_a;
         // A zero-length capsule segment is a sphere: its closest point is the
         // centre. Dividing by `|ab|^2` would otherwise produce NaN.
-        // Compute the parameter in f64 so huge (but finite) segments and
-        // coordinates do not overflow the squared length.
-        let ax = ab.x as f64;
-        let ay = ab.y as f64;
-        let az = ab.z as f64;
-        let denom = ax * ax + ay * ay + az * az;
+        // Subtract and evaluate in f64 from the endpoints: `point_b - point_a`
+        // itself overflows f32 at ±2e38, and the squared length at spans above
+        // ~1.8e19 (F8, qa-wave15-merges). Doing only the dot products in f64
+        // was not enough.
+        let ax = self.point_a.x as f64;
+        let ay = self.point_a.y as f64;
+        let az = self.point_a.z as f64;
+        let abx = self.point_b.x as f64 - ax;
+        let aby = self.point_b.y as f64 - ay;
+        let abz = self.point_b.z as f64 - az;
+        let denom = abx * abx + aby * aby + abz * abz;
         if denom == 0.0 || !denom.is_finite() {
             return self.point_a;
         }
-        let px = (point.x - self.point_a.x) as f64;
-        let py = (point.y - self.point_a.y) as f64;
-        let pz = (point.z - self.point_a.z) as f64;
-        let t = ((px * ax + py * ay + pz * az) / denom).clamp(0.0, 1.0);
+        let px = point.x as f64 - ax;
+        let py = point.y as f64 - ay;
+        let pz = point.z as f64 - az;
+        let t = ((px * abx + py * aby + pz * abz) / denom).clamp(0.0, 1.0);
         if !t.is_finite() {
             return self.point_a;
         }
-        self.point_a + ab * t as f32
+        Vec3::new(
+            (ax + abx * t) as f32,
+            (ay + aby * t) as f32,
+            (az + abz * t) as f32,
+        )
     }
 }
 
@@ -247,6 +255,24 @@ mod tests {
         );
         let q = c.closest_point_on_segment(Vec3::ZERO);
         assert!(q.x.abs() < 1.0e6, "expected midpoint near x=0, got {q:?}");
+        assert_eq!(q.y, 0.0);
+        assert_eq!(q.z, 0.0);
+    }
+
+    #[test]
+    fn capsule_closest_point_handles_extreme_endpoints() {
+        // F8 (qa-wave15-merges): `point_b - point_a` overflows f32 at ±2e38,
+        // which used to make the closest point snap to `point_a`.
+        let c = Capsule::new(
+            Vec3::new(-2.0e38, 0.0, 0.0),
+            Vec3::new(2.0e38, 0.0, 0.0),
+            1.0,
+        );
+        let q = c.closest_point_on_segment(Vec3::ZERO);
+        assert!(
+            q.x.abs() < 1.0e30,
+            "expected the midpoint near x=0, got {q:?}"
+        );
         assert_eq!(q.y, 0.0);
         assert_eq!(q.z, 0.0);
     }

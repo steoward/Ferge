@@ -94,7 +94,10 @@ impl SphereSupport {
 impl SupportGeometry for SphereSupport {
     fn support(&self, direction: Vec3) -> Vec3 {
         let d = direction.normalize();
-        self.center + Vec3::new(d.x * self.radius, d.y * self.radius, d.z * self.radius)
+        // Match `primitive()`: a negative radius is handled as its magnitude,
+        // so GJK and the analytic path describe the same shape.
+        let r = self.radius.abs();
+        self.center + Vec3::new(d.x * r, d.y * r, d.z * r)
     }
 
     fn primitive(&self) -> Option<Primitive> {
@@ -442,14 +445,34 @@ fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 }
 
 /// Closest point to `p` on the segment `(a, b)`.
+///
+/// The parameter is computed in `f64`: `|ab|^2` overflows `f32` at spans above
+/// ~1.8e19 and endpoint subtraction at ~3.4e38, which used to snap the answer
+/// to `a` regardless of the true closest point (qa-wave15-merges F8).
 fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
-    let ab = b - a;
-    let denom = ab.length_squared();
+    let ab = [
+        b.x as f64 - a.x as f64,
+        b.y as f64 - a.y as f64,
+        b.z as f64 - a.z as f64,
+    ];
+    let denom = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
     if denom <= 0.0 || !denom.is_finite() {
         return a;
     }
-    let t = ((p - a).dot(&ab) / denom).clamp(0.0, 1.0);
-    a + ab * t
+    let pa = [
+        p.x as f64 - a.x as f64,
+        p.y as f64 - a.y as f64,
+        p.z as f64 - a.z as f64,
+    ];
+    let t = ((pa[0] * ab[0] + pa[1] * ab[1] + pa[2] * ab[2]) / denom).clamp(0.0, 1.0);
+    if !t.is_finite() {
+        return a;
+    }
+    Vec3::new(
+        (a.x as f64 + ab[0] * t) as f32,
+        (a.y as f64 + ab[1] * t) as f32,
+        (a.z as f64 + ab[2] * t) as f32,
+    )
 }
 
 /// Closest point to `p` on the tetrahedron `(a, b, c, d)`.
@@ -919,6 +942,144 @@ fn build_seed_polytope<A: SupportGeometry, B: SupportGeometry>(
     }
 }
 
+/// Contact for a flat (zero-volume) Minkowski difference, which EPA cannot
+/// seed with a tetrahedron.
+///
+/// Two coplanar overlapping shapes separate with zero depth along the plane
+/// normal, so depth is `0`; the in-plane boundary of the sampled support
+/// polygon supplies a contact point. Returns `None` when the sampled supports
+/// are not actually flat (or not finite), so ordinary degenerate 3D cases keep
+/// their previous `None`.
+fn flat_seed_contact<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<Contact> {
+    let samples: Vec<SupportPoint> = SEED_SPREAD
+        .iter()
+        .take(SEED_SPREAD_LEN)
+        .map(|d| minkowski_support(a, b, *d))
+        .collect();
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if samples
+        .iter()
+        .any(|p| !finite(p.vertex) || !finite(p.support_a) || !finite(p.support_b))
+    {
+        return None;
+    }
+
+    let mut centroid = Vec3::ZERO;
+    for p in &samples {
+        centroid += p.vertex;
+    }
+    centroid = centroid / samples.len() as f32;
+
+    // Plane normal: the largest cross product of centroid-relative offsets.
+    let mut normal = Vec3::ZERO;
+    let mut best = 0.0f32;
+    for i in 0..samples.len() {
+        for j in (i + 1)..samples.len() {
+            let n = (samples[i].vertex - centroid).cross(samples[j].vertex - centroid);
+            let len = n.length();
+            if len > best {
+                best = len;
+                normal = n / len;
+            }
+        }
+    }
+    let extent = samples
+        .iter()
+        .map(|p| (p.vertex - centroid).length())
+        .fold(0.0f32, f32::max);
+
+    if best == 0.0 {
+        // Collinear or coincident supports: the Minkowski difference has no
+        // area, so there is no reliable plane normal or depth here. Keep the
+        // historical `None` rather than invent a contact.
+        return None;
+    }
+    if samples
+        .iter()
+        .any(|p| (p.vertex - centroid).dot(&normal).abs() > 1.0e-6 * extent)
+    {
+        // Not flat: this helper has no answer, and the caller's `None` stands.
+        return None;
+    }
+
+    // Project to the plane and find the closest point of the sampled
+    // polygon's convex hull boundary to the origin.
+    let helper = if normal.x.abs() <= normal.y.abs() && normal.x.abs() <= normal.z.abs() {
+        Vec3::RIGHT
+    } else if normal.y.abs() <= normal.z.abs() {
+        Vec3::UP
+    } else {
+        Vec3::FORWARD
+    };
+    let u = (helper - normal * helper.dot(&normal)).normalize();
+    let w = normal.cross(u);
+    let project = |v: Vec3| {
+        let d = v - centroid;
+        (d.dot(&u), d.dot(&w))
+    };
+    let pts: Vec<(f32, f32)> = samples.iter().map(|p| project(p.vertex)).collect();
+
+    // Monotone-chain convex hull over the projected points.
+    let mut order: Vec<usize> = (0..pts.len()).collect();
+    order.sort_by(|&i, &j| {
+        pts[i]
+            .0
+            .total_cmp(&pts[j].0)
+            .then(pts[i].1.total_cmp(&pts[j].1))
+    });
+    let cross = |o: usize, i: usize, j: usize| {
+        (pts[i].0 - pts[o].0) * (pts[j].1 - pts[o].1)
+            - (pts[i].1 - pts[o].1) * (pts[j].0 - pts[o].0)
+    };
+    let mut hull: Vec<usize> = Vec::new();
+    for &i in &order {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], i) <= 0.0 {
+            hull.pop();
+        }
+        hull.push(i);
+    }
+    let lower = hull.len() + 1;
+    for &i in order.iter().rev().skip(1) {
+        while hull.len() >= lower && cross(hull[hull.len() - 2], hull[hull.len() - 1], i) <= 0.0 {
+            hull.pop();
+        }
+        hull.push(i);
+    }
+    hull.pop();
+
+    let mut best_edge = (f32::INFINITY, 0usize, 0usize, 0.0f32);
+    for k in 0..hull.len() {
+        let i = hull[k];
+        let j = hull[(k + 1) % hull.len()];
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[j];
+        let (ex, ey) = (bx - ax, by - ay);
+        let denom = ex * ex + ey * ey;
+        let t = if denom > 0.0 {
+            (-(ax * ex + ay * ey) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (cx, cy) = (ax + ex * t, ay + ey * t);
+        let d = (cx * cx + cy * cy).sqrt();
+        if d < best_edge.0 {
+            best_edge = (d, i, j, t);
+        }
+    }
+    let (_, i, j, t) = best_edge;
+    // Depth is zero, so the witness pair must coincide instead of encoding
+    // the in-plane separation measured above.
+    let point = (samples[i].support_a.lerp(&samples[j].support_a, t)
+        + samples[i].support_b.lerp(&samples[j].support_b, t))
+        * 0.5;
+    Some(Contact {
+        point_a: point,
+        point_b: point,
+        normal,
+        depth: 0.0,
+    })
+}
+
 /// Expands the polytope seeded by an intersecting GJK simplex until the face
 /// closest to the origin is found. That face yields the penetration depth and
 /// contact normal.
@@ -929,7 +1090,9 @@ pub fn epa_penetration<A: SupportGeometry, B: SupportGeometry>(
     b: &B,
     seed: &Simplex,
 ) -> Option<Contact> {
-    let mut polytope = build_seed_polytope(a, b, seed)?;
+    let Some(mut polytope) = build_seed_polytope(a, b, seed) else {
+        return flat_seed_contact(a, b);
+    };
 
     // Growth phase: the origin must be strictly inside the polytope, otherwise
     // EPA has no well-defined closest face. Faces that are at or behind the
@@ -1632,6 +1795,98 @@ mod tests {
             c.depth
         );
         assert!(c.normal.x > 0.9, "normal {:?}", c.normal);
+    }
+
+    /// A negative sphere radius is a magnitude, matching `primitive()` and the
+    /// capsule/box support types; it used to invert the support direction.
+    #[test]
+    fn negative_sphere_radius_is_a_magnitude() {
+        let a = SphereSupport::new(Vec3::ZERO, -1.0);
+        assert_eq!(a.support(Vec3::RIGHT), Vec3::RIGHT);
+
+        let far = SphereSupport::new(Vec3::new(3.0, 0.0, 0.0), 1.0);
+        assert!(!gjk_intersects(&a, &far));
+        let near = SphereSupport::new(Vec3::new(1.5, 0.0, 0.0), 1.0);
+        assert!(gjk_intersects(&a, &near));
+    }
+
+    /// F8 (`qa-wave15-merges`): `|ab|^2` overflows f32 for spans above ~1.8e19,
+    /// which used to snap the closest point to the segment's first endpoint.
+    #[test]
+    fn segment_closest_point_keeps_interior_for_huge_spans() {
+        let a = Vec3::new(-1.0e20, 0.0, 0.0);
+        let b = Vec3::new(1.0e20, 0.0, 0.0);
+        let q = closest_point_on_segment(Vec3::new(1.0e18, 1.0, 0.0), a, b);
+        assert!(
+            (q.x - 1.0e18).abs() <= 1.0e17,
+            "expected the interior point x≈1e18, got {q:?}"
+        );
+        assert_eq!(q.y, 0.0, "closest point must stay on the segment");
+    }
+
+    /// F5 (`qa-wave15-merges`): two coplanar overlapping hulls have a flat
+    /// Minkowski difference. EPA's tetrahedral seed cannot represent it, but
+    /// the overlap still needs a zero-depth contact instead of `None`.
+    #[test]
+    fn coplanar_hull_overlap_reports_flat_contact() {
+        let square = |offset: Vec3| {
+            ConvexHull::new(vec![
+                offset + Vec3::new(-1.0, -1.0, 0.0),
+                offset + Vec3::new(1.0, -1.0, 0.0),
+                offset + Vec3::new(1.0, 1.0, 0.0),
+                offset + Vec3::new(-1.0, 1.0, 0.0),
+            ])
+        };
+        let a = square(Vec3::ZERO);
+        let b = square(Vec3::new(0.5, 0.0, 0.0));
+        assert!(gjk_intersects(&a, &b), "GJK must detect the coplanar overlap");
+        let c = collide(&a, &b).expect("coplanar overlap must report a contact");
+        assert_eq!(c.depth, 0.0, "flat overlap separates with zero depth");
+        assert!(
+            c.normal.z.abs() > 0.9,
+            "flat contact normal must be the plane normal, got {:?}",
+            c.normal
+        );
+        let point = c.point();
+        assert!(point.x.is_finite() && point.y.is_finite() && point.z.is_finite());
+    }
+
+    /// Hostile input: an empty/non-finite seed must fail closed, not panic.
+    #[test]
+    fn epa_rejects_non_finite_seed_and_shapes() {
+        let good = SphereSupport::new(Vec3::ZERO, 1.0);
+        let bad = SphereSupport::new(Vec3::new(f32::NAN, 0.0, 0.0), 1.0);
+        assert!(epa_penetration(&bad, &good, &Simplex::new()).is_none());
+        assert!(epa_penetration(&good, &bad, &Simplex::new()).is_none());
+
+        let mut simplex = Simplex::new();
+        simplex.push_front(SupportPoint::new(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ));
+        simplex.push_front(SupportPoint::new(
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ));
+        simplex.push_front(SupportPoint::new(
+            Vec3::new(0.0, 0.0, f32::NAN),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ));
+        simplex.push_front(SupportPoint::new(
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::ZERO,
+        ));
+        // The spread-direction fallback can legitimately rebuild a valid seed
+        // from finite shapes; what must never happen is a NaN-filled contact.
+        if let Some(c) = epa_penetration(&good, &good, &simplex) {
+            for v in [c.point_a, c.point_b, c.normal, Vec3::splat(c.depth)] {
+                assert!(v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
+            }
+        }
     }
 
     #[test]
