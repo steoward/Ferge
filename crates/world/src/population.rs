@@ -168,6 +168,31 @@ fn lane_frame(network: &RoadNetwork, lane_id: u32) -> Option<(Vec3, Vec3, f32)> 
     Some((start, delta / length, length))
 }
 
+/// Validates one authored sidewalk zone against the road network, following
+/// the policy documented on [`AuthoredRoadGraph::convert`].
+///
+/// Returns the zone clamped to its lane span, or `None` when the lane is
+/// missing or degenerate, the span or width is not finite, the width is not
+/// positive, or the clamped span is empty. Shared by conversion and
+/// [`PopulationManager::set_sidewalks`] so both entry points cannot drift.
+fn sanitize_sidewalk_zone(network: &RoadNetwork, zone: &SidewalkZone) -> Option<SidewalkZone> {
+    let (_, _, length) = lane_frame(network, zone.lane_id)?;
+    let finite = zone.start.is_finite() && zone.end.is_finite() && zone.width.is_finite();
+    let start = zone.start.max(0.0);
+    let end = zone.end.min(length);
+    if !finite || zone.width <= 0.0 || zone.end <= zone.start || end <= start {
+        return None;
+    }
+    Some(SidewalkZone {
+        id: zone.id,
+        lane_id: zone.lane_id,
+        side: zone.side,
+        start,
+        end,
+        width: zone.width,
+    })
+}
+
 /// Deterministic lane choice at a waypoint: rotate through the outgoing lanes
 /// (avoiding a U-turn when possible) and skip degenerate lanes.
 fn choose_next_lane(network: &RoadNetwork, current_lane_id: u32) -> Option<u32> {
@@ -519,6 +544,15 @@ pub struct ConvertedRoadGraph {
     pub report: RoadConversionReport,
 }
 
+/// What [`PopulationManager::set_sidewalks`] did with the supplied zones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SidewalkZoneReport {
+    /// Zones stored after validation and clamping.
+    pub accepted: usize,
+    /// Zones rejected for a missing lane, bad span or bad width.
+    pub rejected: usize,
+}
+
 impl AuthoredRoadGraph {
     /// Converts the authored graph into a [`RoadNetwork`].
     ///
@@ -595,25 +629,10 @@ impl AuthoredRoadGraph {
 
         let mut sidewalks = Vec::new();
         for zone in &self.sidewalks {
-            let Some((_, _, length)) = lane_frame(&network, zone.lane_id) else {
-                report.rejected_sidewalks += 1;
-                continue;
-            };
-            let finite = zone.start.is_finite() && zone.end.is_finite() && zone.width.is_finite();
-            let start = zone.start.max(0.0);
-            let end = zone.end.min(length);
-            if !finite || zone.width <= 0.0 || zone.end <= zone.start || end <= start {
-                report.rejected_sidewalks += 1;
-                continue;
+            match sanitize_sidewalk_zone(&network, zone) {
+                Some(zone) => sidewalks.push(zone),
+                None => report.rejected_sidewalks += 1,
             }
-            sidewalks.push(SidewalkZone {
-                id: zone.id,
-                lane_id: zone.lane_id,
-                side: zone.side,
-                start,
-                end,
-                width: zone.width,
-            });
         }
 
         ConvertedRoadGraph {
@@ -1597,8 +1616,28 @@ impl PopulationManager {
     }
 
     /// Replaces the sidewalk zones used for pedestrian hints.
-    pub fn set_sidewalks(&mut self, sidewalks: Vec<SidewalkZone>) {
-        self.sidewalks = sidewalks;
+    ///
+    /// The zones go through exactly the same policy as
+    /// [`AuthoredRoadGraph::convert`]: a zone whose lane is missing or
+    /// degenerate, whose span or width is not finite, whose width is not
+    /// positive, or whose span is empty after clamping is rejected and never
+    /// stored. Kept zones are clamped to their lane span. The returned report
+    /// says how many zones were kept or rejected; [`Self::sidewalks`] holds
+    /// the kept ones.
+    pub fn set_sidewalks(&mut self, sidewalks: Vec<SidewalkZone>) -> SidewalkZoneReport {
+        let mut report = SidewalkZoneReport::default();
+        let mut accepted = Vec::with_capacity(sidewalks.len());
+        for zone in sidewalks {
+            match sanitize_sidewalk_zone(&self.road_network, &zone) {
+                Some(zone) => {
+                    accepted.push(zone);
+                    report.accepted += 1;
+                }
+                None => report.rejected += 1,
+            }
+        }
+        self.sidewalks = accepted;
+        report
     }
 
     /// Updates existing ambient entities and spawns/despawns according to proximity.
@@ -3690,6 +3729,147 @@ mod tests {
         let zone = converted.sidewalks[0];
         assert_eq!(zone.start, 0.0);
         assert!((zone.end - 95.0).abs() < 1.0e-3, "zone end {}", zone.end);
+    }
+
+    #[test]
+    fn set_sidewalks_rejects_hostile_zones_like_conversion() {
+        let mut authored = AuthoredRoadGraph::default();
+        authored.nodes.push(AuthoredRoadNode {
+            id: 1,
+            position: Vec3::ZERO,
+            is_intersection: false,
+        });
+        authored.nodes.push(AuthoredRoadNode {
+            id: 2,
+            position: Vec3::new(0.0, 0.0, 100.0),
+            is_intersection: false,
+        });
+        // Non-finite lane origin: conversion rejects the node, so the lane and
+        // every zone authored on it never reach the network.
+        authored.nodes.push(AuthoredRoadNode {
+            id: 3,
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            is_intersection: false,
+        });
+        authored.lanes.push(AuthoredRoadLane {
+            id: 10,
+            start_node: 1,
+            end_node: 2,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+        authored.lanes.push(AuthoredRoadLane {
+            id: 11,
+            start_node: 1,
+            end_node: 3,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+
+        let zone = |id, lane_id, side, start, end, width| SidewalkZone {
+            id,
+            lane_id,
+            side,
+            start,
+            end,
+            width,
+        };
+        authored.sidewalks.extend([
+            // NaN span origin / end / width.
+            zone(1, 10, SidewalkSide::Right, f32::NAN, 10.0, 2.0),
+            zone(2, 10, SidewalkSide::Right, 0.0, f32::NAN, 2.0),
+            zone(3, 10, SidewalkSide::Right, 0.0, 10.0, f32::NAN),
+            // Lane origin is NaN.
+            zone(4, 11, SidewalkSide::Right, 0.0, 10.0, 2.0),
+            // Missing lane.
+            zone(5, 99, SidewalkSide::Right, 0.0, 10.0, 2.0),
+            // Empty span, non-positive width.
+            zone(6, 10, SidewalkSide::Right, 10.0, 0.0, 2.0),
+            zone(7, 10, SidewalkSide::Right, 0.0, 10.0, 0.0),
+            // Valid but over-long: clamped exactly like conversion.
+            zone(8, 10, SidewalkSide::Right, -5.0, 1.0e9, 2.0),
+            // Plain valid zone.
+            zone(9, 10, SidewalkSide::Left, 10.0, 20.0, 1.0),
+        ]);
+
+        let converted = authored.convert();
+        let mut manager =
+            PopulationManager::new(PopulationConfig::default(), converted.network.clone());
+        let report = manager.set_sidewalks(authored.sidewalks.clone());
+
+        assert_eq!(
+            report,
+            SidewalkZoneReport {
+                accepted: 2,
+                rejected: 7
+            }
+        );
+        assert_eq!(report.accepted, converted.sidewalks.len());
+        assert_eq!(report.rejected, converted.report.rejected_sidewalks);
+        assert_eq!(manager.sidewalks(), converted.sidewalks.as_slice());
+
+        // Nothing hostile is stored: every kept zone is finite, positive and
+        // inside its lane span.
+        for zone in manager.sidewalks() {
+            assert!(zone.start.is_finite() && zone.end.is_finite() && zone.width.is_finite());
+            assert!(zone.width > 0.0 && zone.end > zone.start);
+        }
+        let clamped = manager
+            .sidewalks()
+            .iter()
+            .find(|zone| zone.id == 8)
+            .unwrap();
+        assert_eq!(clamped.start, 0.0);
+        assert_eq!(clamped.end, 100.0, "over-long span is clamped to the lane");
+    }
+
+    #[test]
+    fn set_sidewalks_replaces_zones_and_hints_match_conversion() {
+        let authored = authored_crossroads();
+        let converted = authored.convert();
+        let mut manager =
+            PopulationManager::new(PopulationConfig::default(), converted.network.clone());
+
+        let report = manager.set_sidewalks(converted.sidewalks.clone());
+        assert_eq!(
+            report,
+            SidewalkZoneReport {
+                accepted: 1,
+                rejected: 0
+            }
+        );
+        assert_eq!(manager.sidewalks(), converted.sidewalks.as_slice());
+
+        // A valid zone produces the same pedestrian hint on both paths.
+        let position = Vec3::new(0.5, 0.0, -30.0);
+        let target = Vec3::new(5.0, 0.0, -20.0);
+        let from_manager =
+            sidewalk_hint_with_zones(&manager.road_network, manager.sidewalks(), position, target)
+                .unwrap();
+        let from_convert =
+            sidewalk_hint_with_zones(&converted.network, &converted.sidewalks, position, target)
+                .unwrap();
+        assert_eq!(from_manager.point, from_convert.point);
+        assert_eq!(from_manager.direction, from_convert.direction);
+
+        // Replacement, not merge: a hostile batch clears the stored zones and
+        // the report says what happened.
+        let report = manager.set_sidewalks(vec![SidewalkZone {
+            id: 1,
+            lane_id: 10,
+            side: SidewalkSide::Right,
+            start: f32::NAN,
+            end: 10.0,
+            width: 2.0,
+        }]);
+        assert_eq!(
+            report,
+            SidewalkZoneReport {
+                accepted: 0,
+                rejected: 1
+            }
+        );
+        assert!(manager.sidewalks().is_empty());
     }
 
     #[test]
