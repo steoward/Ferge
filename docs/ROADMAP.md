@@ -1094,8 +1094,8 @@ untouched.
       combines authored and runtime values.
     - **F5 — measured, not argued.** F5 is one canonical normal-offset rule on
       both paths (`MIN_SHADOW_NORMAL_OFFSET` + `shadow_normal_offset`,
-      `deferred.rs:781,791`, the same constants in the GLSL,
-      `gpu_deferred.rs:396`) with `ShadowMap::texel_world` fed from the same fit
+      `deferred.rs:811,821`, the same constants in the GLSL,
+      `gpu_deferred.rs:651`) with `ShadowMap::texel_world` fed from the same fit
       the GPU uploads (`deferred.rs:199,804-838`). The `#[ignore]`d desktop-GL
       parity harness was run on 2026-12-14: `mae 0.0001` / `p95 0.0004` on the
       base single-map scene — **unchanged** from the recorded baseline — TAA
