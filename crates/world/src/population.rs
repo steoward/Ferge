@@ -1008,6 +1008,12 @@ fn clears_vehicles(point: Vec3, centers: &[Vec3], radius: f32) -> bool {
 
 /// Distance along the unit `direction` at which a ray from `origin` leaves
 /// every circle of `centers`, or zero when the origin already clears them.
+///
+/// Exits are accumulated as absolute ray distances: the quadratic is solved at
+/// the current `exit`, so its far root is *relative* to that point and is added
+/// to `exit` before being stored. Assigning the root directly would compare a
+/// relative distance against an absolute one and leave the ray inside a later
+/// overlapping circle.
 fn ray_exit_distance(origin: Vec3, direction: Vec3, centers: &[Vec3], radius: f32) -> f32 {
     let mut exit = 0.0_f32;
     // A ray never re-enters a circle it has left, so every iteration must pass
@@ -1025,7 +1031,8 @@ fn ray_exit_distance(origin: Vec3, direction: Vec3, centers: &[Vec3], radius: f3
             let outside = offset.length_squared() - radius * radius;
             let discriminant = along * along - outside;
             if discriminant > 0.0 {
-                let circle_exit = -along + discriminant.sqrt();
+                let relative_exit = -along + discriminant.sqrt();
+                let circle_exit = exit + relative_exit;
                 if circle_exit.is_finite() && circle_exit > exit {
                     exit = circle_exit;
                     advanced = true;
@@ -2482,6 +2489,61 @@ mod tests {
         let projected = project_out_of_vehicles(Vec3::ZERO, &[Vec3::ZERO], 7, &mut Vec::new());
         assert!(is_finite(projected));
         assert!((projected - Vec3::ZERO).length() >= PED_VEHICLE_MIN_DISTANCE - 1.0e-3);
+    }
+
+    #[test]
+    fn ray_exit_accumulates_absolute_distance_across_circles() {
+        // Regression: the far root of a circle is measured from the current
+        // `exit`, but it used to be assigned as an absolute distance. Origin 0,
+        // +x ray, circles at 0.75 and 1.5 with r = 1.2: the true exit is
+        // 1.5 + 1.2 = 2.7, while the buggy code returned 1.95 and left the
+        // point 0.45 m inside the second circle.
+        let centers = [Vec3::new(0.75, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.0)];
+        let radius = PED_VEHICLE_MIN_DISTANCE;
+        let exit = ray_exit_distance(Vec3::ZERO, Vec3::RIGHT, &centers, radius);
+        assert!((exit - 2.7).abs() < 1.0e-4, "exit {exit} != 2.7");
+        let point = Vec3::ZERO + Vec3::RIGHT * exit;
+        assert!(
+            clears_vehicles(point, &centers, radius),
+            "exit point {point:?} is still inside a circle"
+        );
+    }
+
+    #[test]
+    fn ray_exit_clears_a_chain_of_overlapping_circles() {
+        // Three unit circles centred at 0, 0.5 and 1.0 on the ray: each exit
+        // falls inside the next circle, so a relative-assignment bug stops at
+        // 1.0 instead of reaching 2.0.
+        let centers = [
+            Vec3::ZERO,
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        let exit = ray_exit_distance(Vec3::ZERO, Vec3::RIGHT, &centers, 1.0);
+        assert!((exit - 2.0).abs() < 1.0e-6, "exit {exit} != 2.0");
+        assert!(clears_vehicles(
+            Vec3::ZERO + Vec3::RIGHT * exit,
+            &centers,
+            1.0
+        ));
+    }
+
+    #[test]
+    fn ray_exit_is_zero_when_no_circle_is_hit() {
+        // Already clear of every circle.
+        let behind_and_ahead = [Vec3::new(-5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+        assert_eq!(
+            ray_exit_distance(Vec3::ZERO, Vec3::RIGHT, &behind_and_ahead, 1.0),
+            0.0
+        );
+        // A circle beside the ray is never entered.
+        let beside = [Vec3::new(1.0, 5.0, 0.0)];
+        assert_eq!(
+            ray_exit_distance(Vec3::ZERO, Vec3::RIGHT, &beside, 1.0),
+            0.0
+        );
+        // No circles at all.
+        assert_eq!(ray_exit_distance(Vec3::ZERO, Vec3::RIGHT, &[], 1.0), 0.0);
     }
 
     #[test]
