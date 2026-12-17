@@ -8,7 +8,7 @@
 // documented once here.
 #![allow(clippy::missing_safety_doc)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ow_net::state::EntityKind;
@@ -21,17 +21,20 @@ use ow_render::gpu_deferred::{
 use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
 use ow_render::renderer::{
-    LodMetric, MeshLodGroup, ObjectBatch, ObjectBatchKey, ObjectDrawBatch, ObjectInstance,
+    LodMetric, MeshLodGroup, ObjectBatch, ObjectBatchKey, ObjectDrawBatch, ObjectFrame,
+    ObjectInstance,
 };
 use ow_render::{
     shader, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
 };
+use ow_world::streaming::{ChunkLod, SectorId, StreamRequest};
 use ow_world::WaterBody;
 
 use crate::geom::MeshBuf;
-use crate::level::{Level, TextureSlot};
+use crate::level::{Level, StaticBatch, TextureSlot};
 use crate::netplay::NetplayEntity;
+use crate::world_stream::WorldStream;
 
 // ---------------------------------------------------------------------------
 // Material parameters shared by the forward and deferred paths
@@ -629,6 +632,527 @@ impl WaterSurface {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Static level streaming
+// ---------------------------------------------------------------------------
+
+// The static level is uploaded once into four merged material groups (one per
+// surface family) and drawn from there. Streaming does not change that data:
+// it decides which of its batches are resident and at which LOD, so an unload
+// only stops drawing a batch's existing range and never has to move another
+// batch's vertices.
+//
+// `ChunkLod` has one tier per district LOD slot, which is why the per-batch LOD
+// tally below is a fixed array: the best tier is the first non-zero count.
+const _: () = assert!((ChunkLod::Impostor as usize) + 1 == DISTRICT_MAX_LODS);
+
+/// One of the four merged static material groups.
+///
+/// Mirrors the Prologue's static material split (`TextureSlot` plus the
+/// `"bank"` name test that separates the vault interior from its props).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum StaticGroup {
+    Street,
+    Bank,
+    RealBank,
+    Props,
+}
+
+impl StaticGroup {
+    /// Number of groups, and the size of every per-group array.
+    const COUNT: usize = 4;
+
+    /// Every group, in per-group array order.
+    const ALL: [StaticGroup; Self::COUNT] = [
+        StaticGroup::Street,
+        StaticGroup::Bank,
+        StaticGroup::RealBank,
+        StaticGroup::Props,
+    ];
+
+    /// The group a level batch belongs to, exactly as the full upload splits
+    /// them.
+    fn of(batch: &StaticBatch) -> Self {
+        match batch.texture {
+            TextureSlot::Bank if batch.name.contains("bank") => StaticGroup::Bank,
+            TextureSlot::Bank => StaticGroup::Props,
+            TextureSlot::Snow => StaticGroup::Street,
+            TextureSlot::RealBank => StaticGroup::RealBank,
+        }
+    }
+
+    /// Index into per-group arrays.
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Where one level batch lives inside the merged groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchRange {
+    group: StaticGroup,
+    /// First vertex of the batch in its group's vertex buffer.
+    vertex_start: u32,
+    vertex_count: u32,
+    /// First index of the batch in its group's index buffer.
+    index_start: u32,
+    index_count: u32,
+}
+
+impl BatchRange {
+    fn vertex_range(&self) -> std::ops::Range<usize> {
+        self.vertex_start as usize..(self.vertex_start + self.vertex_count) as usize
+    }
+
+    fn index_range(&self) -> std::ops::Range<usize> {
+        self.index_start as usize..(self.index_start + self.index_count) as usize
+    }
+
+    /// Whether the batch owns anything drawable.
+    fn is_empty(&self) -> bool {
+        self.vertex_count == 0 || self.index_count == 0
+    }
+}
+
+/// The whole static level, merged into its four material groups, plus the
+/// per-batch ranges streaming indexes.
+#[derive(Default)]
+struct MergedStatic {
+    street: MeshBuf,
+    bank: MeshBuf,
+    props: MeshBuf,
+    realbank: MeshBuf,
+    /// One entry per `Level::batches` element, in level order.
+    ranges: Vec<BatchRange>,
+}
+
+impl MergedStatic {
+    fn of(&self, group: StaticGroup) -> &MeshBuf {
+        match group {
+            StaticGroup::Street => &self.street,
+            StaticGroup::Bank => &self.bank,
+            StaticGroup::RealBank => &self.realbank,
+            StaticGroup::Props => &self.props,
+        }
+    }
+
+    fn of_mut(&mut self, group: StaticGroup) -> &mut MeshBuf {
+        match group {
+            StaticGroup::Street => &mut self.street,
+            StaticGroup::Bank => &mut self.bank,
+            StaticGroup::RealBank => &mut self.realbank,
+            StaticGroup::Props => &mut self.props,
+        }
+    }
+}
+
+/// Merges a level's static batches into the four material groups.
+///
+/// This is the full-level upload the renderer has always done - the same
+/// append order, the same index rebasing - extended with the per-batch ranges
+/// that streaming needs to draw, upload or release one batch of the result.
+fn merge_static_groups(level: &Level) -> MergedStatic {
+    let mut merged = MergedStatic {
+        ranges: Vec::with_capacity(level.batches.len()),
+        ..MergedStatic::default()
+    };
+    for batch in &level.batches {
+        let group = StaticGroup::of(batch);
+        let dst = merged.of_mut(group);
+        let vertex_start = dst.verts.len() as u32;
+        let index_start = dst.indices.len() as u32;
+        dst.verts.extend_from_slice(&batch.mesh.verts);
+        dst.indices
+            .extend(batch.mesh.indices.iter().map(|i| i + vertex_start));
+        merged.ranges.push(BatchRange {
+            group,
+            vertex_start,
+            vertex_count: batch.mesh.verts.len() as u32,
+            index_start,
+            index_count: batch.mesh.indices.len() as u32,
+        });
+    }
+    merged
+}
+
+/// Uploads one static batch into an owned GL submission.
+///
+/// The single production buffer factory; the render pins pass a counter
+/// instead, which is how the load/unload lifecycle is observable without a GL
+/// context. The returned value's `Drop` is the one delete point, so "deleted
+/// exactly once" is structural: a slot can only drop what it still owns.
+fn upload_mesh_batch(vertices: &[Vertex], indices: &[u32]) -> MeshBatch {
+    let mut batch = MeshBatch::new();
+    batch.submit(vertices, indices);
+    batch
+}
+
+/// Resolves the level static batch handles owned by one stream sector.
+///
+/// The world streamer owns the sector partition, so the renderer must not
+/// re-derive it from the level geometry: it asks whoever planned the sectors.
+/// [`WorldStream`] implements this from its registered chunk payloads.
+pub trait SectorBatches {
+    /// Batch handles referenced by sector `id`.
+    ///
+    /// May repeat a handle (a hostile plan) and may name handles outside the
+    /// uploaded level; [`StreamedLevel`] deduplicates and skips those.
+    fn sector_batches(&self, id: SectorId) -> Vec<u32>;
+}
+
+impl SectorBatches for WorldStream {
+    fn sector_batches(&self, id: SectorId) -> Vec<u32> {
+        self.chunk(id)
+            .map(|chunk| chunk.geometry.iter().map(|payload| payload.mesh_id).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// What applying one [`StreamRequest`] did.
+///
+/// Every outcome is explicit, so a duplicate or stale request is a typed
+/// no-op instead of a silent double upload or double delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamApply {
+    /// The sector became resident; `batches` GPU buffer sets were newly
+    /// uploaded (a batch already resident through another sector is reused).
+    Loaded { batches: u32 },
+    /// The sector was already resident: nothing was uploaded again.
+    AlreadyResident,
+    /// The sector left residency; `batches` GPU buffer sets lost their last
+    /// reference and were deleted.
+    Unloaded { batches: u32 },
+    /// Unload or SetLod for a sector that is not resident: nothing changed.
+    UnknownSector,
+    /// The sector stayed resident and its tier changed.
+    LodChanged { from: ChunkLod, to: ChunkLod },
+    /// The sector stayed resident at the tier it already had.
+    LodUnchanged,
+}
+
+/// Residency of one sector as the renderer mirrored it.
+struct SectorResidency {
+    lod: ChunkLod,
+    /// Batch handles captured at load time, deduplicated. Unload uses this
+    /// list, not the source's current plan, so a level swap between a load and
+    /// its unload cannot release the wrong batches.
+    batches: Vec<u32>,
+}
+
+/// One level batch's streaming state.
+struct StreamBatchSlot<B> {
+    range: BatchRange,
+    /// Resident sectors referencing this batch.
+    sectors: u32,
+    /// Resident sectors per LOD tier: the best tier is the first non-zero.
+    lod_counts: [u32; DISTRICT_MAX_LODS],
+    /// Owned GPU submission, present exactly while `sectors > 0`.
+    buffers: Option<B>,
+}
+
+impl<B> StreamBatchSlot<B> {
+    /// Most detailed tier among the resident sectors referencing this batch.
+    fn best_lod(&self) -> ChunkLod {
+        match self.lod_counts.iter().position(|count| *count > 0) {
+            Some(3) => ChunkLod::Impostor,
+            Some(2) => ChunkLod::Low,
+            Some(1) => ChunkLod::Medium,
+            _ => ChunkLod::High,
+        }
+    }
+}
+
+/// Static-batch residency and LOD, driven by [`StreamRequest`]s.
+///
+/// Holds no level data of its own: a batch's bytes stay in the [`MergedStatic`]
+/// groups and this only tracks which batches are resident, at which tier, and
+/// the GPU submission each resident batch owns. That keeps an unload O(1) per
+/// referenced batch and impossible to leak: the buffers live in an `Option`
+/// that is set exactly once on the first reference and taken exactly once on
+/// the last.
+struct StreamedLevel<B> {
+    /// One slot per level batch, in level order.
+    batches: Vec<StreamBatchSlot<B>>,
+    /// Resident sectors.
+    sectors: BTreeMap<SectorId, SectorResidency>,
+    /// Draw runs per group, rebuilt whenever residency changes.
+    runs: [Vec<std::ops::Range<u32>>; StaticGroup::COUNT],
+    /// Whether the resident set owns the static draw selection.
+    ///
+    /// False after [`Renderer::upload_level`]: the full upload draws every
+    /// batch, exactly as before streaming existed. The first Load switches it
+    /// on, and from then on only resident batches draw - so loading every
+    /// sector reproduces the full draw bit for bit.
+    active: bool,
+    /// Index length of each group when every batch is resident.
+    full: [std::ops::Range<u32>; StaticGroup::COUNT],
+    /// Reused index-rebasing scratch for the GPU upload.
+    scratch: Vec<u32>,
+}
+
+impl<B> StreamedLevel<B> {
+    /// Builds the streaming state for the merged level whose batches are
+    /// described by `ranges`; nothing is resident yet.
+    fn new(ranges: Vec<BatchRange>) -> Self {
+        let mut full: [std::ops::Range<u32>; StaticGroup::COUNT] =
+            std::array::from_fn(|_| 0..0);
+        for range in &ranges {
+            let end = range.index_start + range.index_count;
+            let slot = &mut full[range.group.index()];
+            slot.end = slot.end.max(end);
+        }
+        let batches = ranges
+            .into_iter()
+            .map(|range| StreamBatchSlot {
+                range,
+                sectors: 0,
+                lod_counts: [0; DISTRICT_MAX_LODS],
+                buffers: None,
+            })
+            .collect();
+        let mut level = Self {
+            batches,
+            sectors: BTreeMap::new(),
+            runs: std::array::from_fn(|_| Vec::new()),
+            active: false,
+            full,
+            scratch: Vec::new(),
+        };
+        level.rebuild_runs();
+        level
+    }
+
+    fn batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    fn sector_count(&self) -> usize {
+        self.sectors.len()
+    }
+
+    /// Whether the resident set owns the draw selection.
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Index runs to draw for `group`.
+    ///
+    /// The whole group while the stream has not taken over, otherwise the
+    /// contiguous runs of resident batches (adjacent ranges are merged, so a
+    /// fully resident group is still one draw).
+    fn runs(&self, group: StaticGroup) -> &[std::ops::Range<u32>] {
+        &self.runs[group.index()]
+    }
+
+    /// Best resident LOD of `handle`, or `None` while it is not resident.
+    fn batch_lod(&self, handle: u32) -> Option<ChunkLod> {
+        let slot = self.batches.get(handle as usize)?;
+        (slot.sectors > 0).then(|| slot.best_lod())
+    }
+
+    /// Applies `requests` in order, returning one outcome per request.
+    fn apply(
+        &mut self,
+        requests: &[StreamRequest],
+        sectors: &impl SectorBatches,
+        merged: &MergedStatic,
+        upload: &mut impl FnMut(&[Vertex], &[u32]) -> B,
+    ) -> Vec<StreamApply> {
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for request in requests {
+            outcomes.push(self.apply_one(*request, sectors, merged, upload));
+        }
+        outcomes
+    }
+
+    fn apply_one(
+        &mut self,
+        request: StreamRequest,
+        sectors: &impl SectorBatches,
+        merged: &MergedStatic,
+        upload: &mut impl FnMut(&[Vertex], &[u32]) -> B,
+    ) -> StreamApply {
+        match request {
+            StreamRequest::Load { id, lod } => {
+                self.load(id, lod, &sectors.sector_batches(id), merged, upload)
+            }
+            StreamRequest::Unload { id } => self.unload(id),
+            StreamRequest::SetLod { id, lod } => self.set_lod(id, lod),
+        }
+    }
+
+    /// Makes one sector resident.
+    ///
+    /// The first sector referencing a batch uploads its buffers; every later
+    /// one only raises the reference count. A repeated Load of a resident
+    /// sector is [`StreamApply::AlreadyResident`] and uploads nothing.
+    fn load(
+        &mut self,
+        id: SectorId,
+        lod: ChunkLod,
+        handles: &[u32],
+        merged: &MergedStatic,
+        upload: &mut impl FnMut(&[Vertex], &[u32]) -> B,
+    ) -> StreamApply {
+        if self.sectors.contains_key(&id) {
+            return StreamApply::AlreadyResident;
+        }
+        let mut batches = handles.to_vec();
+        batches.sort_unstable();
+        batches.dedup();
+        let mut uploaded = 0u32;
+        for handle in &batches {
+            let index = *handle as usize;
+            if index >= self.batches.len() {
+                continue;
+            }
+            let range = self.batches[index].range;
+            if range.is_empty() {
+                continue;
+            }
+            if self.batches[index].sectors == 0 {
+                let group = merged.of(range.group);
+                // The group's indices are absolute to it; a batch's own buffer
+                // starts at its first vertex, so they are rebased on upload.
+                self.scratch.clear();
+                self.scratch.extend(
+                    group.indices[range.index_range()]
+                        .iter()
+                        .map(|index| index - range.vertex_start),
+                );
+                let buffers =
+                    upload(&group.verts[range.vertex_range()], &self.scratch);
+                self.batches[index].buffers = Some(buffers);
+                uploaded += 1;
+            }
+            self.batches[index].sectors += 1;
+            self.batches[index].lod_counts[lod as usize] += 1;
+        }
+        self.sectors.insert(id, SectorResidency { lod, batches });
+        self.active = true;
+        self.rebuild_runs();
+        StreamApply::Loaded { batches: uploaded }
+    }
+
+    /// Drops one sector, deleting each batch buffer set whose last reference
+    /// it held.
+    ///
+    /// An unknown sector is [`StreamApply::UnknownSector`]: nothing to release,
+    /// nothing to delete twice.
+    fn unload(&mut self, id: SectorId) -> StreamApply {
+        let Some(sector) = self.sectors.remove(&id) else {
+            return StreamApply::UnknownSector;
+        };
+        let mut released = 0u32;
+        for handle in &sector.batches {
+            let index = *handle as usize;
+            let Some(slot) = self.batches.get_mut(index) else {
+                continue;
+            };
+            if slot.sectors == 0 {
+                continue;
+            }
+            slot.sectors -= 1;
+            slot.lod_counts[sector.lod as usize] =
+                slot.lod_counts[sector.lod as usize].saturating_sub(1);
+            if slot.sectors == 0 {
+                // Dropping the owned buffers is the one delete; the slot can no
+                // longer see them, so a second unload deletes nothing.
+                slot.buffers = None;
+                released += 1;
+            }
+        }
+        self.rebuild_runs();
+        StreamApply::Unloaded { batches: released }
+    }
+
+    /// Re-tiers a resident sector; an unknown one is a typed no-op.
+    fn set_lod(&mut self, id: SectorId, lod: ChunkLod) -> StreamApply {
+        let Some(sector) = self.sectors.get_mut(&id) else {
+            return StreamApply::UnknownSector;
+        };
+        let from = sector.lod;
+        if from == lod {
+            return StreamApply::LodUnchanged;
+        }
+        sector.lod = lod;
+        for handle in &sector.batches {
+            let index = *handle as usize;
+            let Some(slot) = self.batches.get_mut(index) else {
+                continue;
+            };
+            if slot.sectors == 0 {
+                continue;
+            }
+            slot.lod_counts[from as usize] =
+                slot.lod_counts[from as usize].saturating_sub(1);
+            slot.lod_counts[lod as usize] += 1;
+        }
+        StreamApply::LodChanged { from, to: lod }
+    }
+
+    /// Rebuilds the per-group draw runs from residency.
+    fn rebuild_runs(&mut self) {
+        for (group, runs) in self.runs.iter_mut().enumerate() {
+            runs.clear();
+            if !self.active {
+                let full = &self.full[group];
+                if full.start < full.end {
+                    runs.push(full.clone());
+                }
+                continue;
+            }
+            for slot in &self.batches {
+                if slot.sectors == 0
+                    || slot.range.group.index() != group
+                    || slot.range.is_empty()
+                {
+                    continue;
+                }
+                let start = slot.range.index_start;
+                let end = start + slot.range.index_count;
+                match runs.last_mut() {
+                    // Batches of one group are appended in level order, so a
+                    // resident batch directly after the last run extends it.
+                    Some(last) if last.end == start => last.end = end,
+                    _ => runs.push(start..end),
+                }
+            }
+        }
+    }
+
+    /// Drops every owned buffer set exactly once and returns to the full draw.
+    ///
+    /// Runs while the GL context is current, like the rest of the renderer's
+    /// explicit teardown.
+    fn release(&mut self) {
+        for slot in &mut self.batches {
+            slot.buffers = None;
+            slot.sectors = 0;
+            slot.lod_counts = [0; DISTRICT_MAX_LODS];
+        }
+        self.sectors.clear();
+        self.active = false;
+        self.rebuild_runs();
+    }
+}
+
+/// Mirrors the stream's per-batch LODs into the district's chunk overrides.
+///
+/// The district chunk key is caller-defined; a chunk equal to a level batch
+/// handle receives that batch's streamed tier, and every other chunk falls
+/// back to its own distance selection. Free function so the whole decision is
+/// pinned without a GL context.
+fn sync_district_lods<B>(district: &mut DistrictScene, stream: &StreamedLevel<B>) {
+    for handle in 0..stream.batch_count() {
+        let handle = handle as u32;
+        match stream.batch_lod(handle) {
+            Some(lod) => district.set_chunk_lod(handle, lod),
+            None => district.clear_chunk_lod(handle),
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // District batching: culling, LOD and streaming
@@ -833,6 +1357,8 @@ pub struct DistrictScene {
     objects: Vec<DistrictObject>,
     /// Chunks currently resident; `None` means the whole district is.
     resident: Option<BTreeSet<u32>>,
+    /// Forced LOD tier per chunk, from the world streamer.
+    chunk_lods: BTreeMap<u32, ChunkLod>,
     /// Bumped on every mutation; the GPU batch cache re-submits only when it
     /// changes.
     revision: u64,
@@ -927,6 +1453,41 @@ impl DistrictScene {
         }
     }
 
+    /// Forces the LOD tier of every object in `chunk`.
+    ///
+    /// The world streamer already measures distance to a sector's bounds
+    /// (including velocity prediction), so once it reports a tier it is the
+    /// authority for that chunk: [`Self::plan`] draws the forced tier instead
+    /// of re-measuring each prop. The tier is clamped to the prototype's
+    /// registered levels. Setting the tier a chunk already has changes nothing
+    /// (no revision bump); the value is opaque to the renderer, like
+    /// [`DistrictObject::chunk`].
+    pub fn set_chunk_lod(&mut self, chunk: u32, lod: ChunkLod) {
+        if self.chunk_lods.insert(chunk, lod) != Some(lod) {
+            self.revision += 1;
+        }
+    }
+
+    /// Drops a chunk's forced tier; it returns to distance selection.
+    pub fn clear_chunk_lod(&mut self, chunk: u32) {
+        if self.chunk_lods.remove(&chunk).is_some() {
+            self.revision += 1;
+        }
+    }
+
+    /// Drops every forced tier.
+    pub fn clear_chunk_lods(&mut self) {
+        if !self.chunk_lods.is_empty() {
+            self.chunk_lods.clear();
+            self.revision += 1;
+        }
+    }
+
+    /// The forced tier of `chunk`, if any.
+    pub fn chunk_lod(&self, chunk: u32) -> Option<ChunkLod> {
+        self.chunk_lods.get(&chunk).copied()
+    }
+
     /// Monotonic revision of the scene's contents, bumped by every mutation.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -969,7 +1530,14 @@ impl DistrictScene {
                 stats.unresolved += 1;
                 continue;
             };
-            let lod = select_lod(group, camera, &object.transform);
+            // A tier forced by the world streamer wins over the local metric:
+            // the streamer owns the sector's budget and prediction, so the
+            // renderer draws what it reports. Clamped to the registered chain
+            // so a hostile tier can never index past it.
+            let lod = match self.chunk_lods.get(&object.chunk) {
+                Some(lod) => (*lod as usize).min(group.levels.len() - 1),
+                None => select_lod(group, camera, &object.transform),
+            };
             let Some(level) = group.levels.get(lod) else {
                 continue;
             };
@@ -1358,11 +1926,13 @@ pub struct Renderer {
     pub width: i32,
     pub height: i32,
 
-    /// Static level geometry, rebuilt only when the level changes.
-    bank_static: MeshBuf,
-    street_static: MeshBuf,
-    props_static: MeshBuf,
-    realbank_static: MeshBuf,
+    /// Static level geometry, merged into its four material groups at upload.
+    ///
+    /// Streaming never moves this data: the per-batch ranges in
+    /// [`StreamedLevel`] index into it.
+    merged: MergedStatic,
+    /// Static batch residency and LOD, driven by world-stream requests.
+    stream: StreamedLevel<MeshBatch>,
 
     /// Streamed district props and their LOD chains.
     district: DistrictScene,
@@ -1756,10 +2326,8 @@ impl Renderer {
             shadow_blocks,
             width: width as i32,
             height: height as i32,
-            bank_static: MeshBuf::new(),
-            street_static: MeshBuf::new(),
-            props_static: MeshBuf::new(),
-            realbank_static: MeshBuf::new(),
+            merged: MergedStatic::default(),
+            stream: StreamedLevel::new(Vec::new()),
             district: DistrictScene::new(),
             district_batches: Vec::new(),
             district_matrices: Vec::new(),
@@ -1819,6 +2387,8 @@ impl Renderer {
         // The uniform blocks own GL buffer objects and their `Drop` deletes
         // them; taking them out runs it now, while the context is current.
         drop(self.shadow_blocks.take());
+        // Per-batch static submissions own VAO/VBO/EBO objects too.
+        self.stream.release();
         // District batches and the instanced program own GL objects too, so
         // they are released here rather than at field drop after the window.
         drop(self.pbr_instanced.take());
@@ -1836,22 +2406,53 @@ impl Renderer {
         let cascade_count = self.shadow_pass.cascade_count();
         self.shadow_pass = ShadowPass::new(SHADOW_MAP_SIZE, cascade_count)
             .with_scene_bounds(self.scene_bounds.0, self.scene_bounds.1);
-        self.bank_static.clear();
-        self.street_static.clear();
-        self.props_static.clear();
-        self.realbank_static.clear();
-        for b in &level.batches {
-            let dst = match b.texture {
-                TextureSlot::Bank if b.name.contains("bank") => &mut self.bank_static,
-                TextureSlot::Bank => &mut self.props_static,
-                TextureSlot::Snow => &mut self.street_static,
-                TextureSlot::RealBank => &mut self.realbank_static,
-            };
-            let base = dst.verts.len() as u32;
-            dst.verts.extend_from_slice(&b.mesh.verts);
-            dst.indices.extend(b.mesh.indices.iter().map(|i| i + base));
-        }
+        // The initial/full case: every batch is merged and drawn, exactly like
+        // a Load of every sector. The stream starts empty, so the first
+        // transition takes over the draw selection from the full set; the
+        // district's stream-forced tiers die with the old level's handles.
+        self.merged = merge_static_groups(level);
+        self.stream = StreamedLevel::new(self.merged.ranges.clone());
+        self.district.clear_chunk_lods();
         self.water.apply_level(level);
+    }
+
+    /// Applies world-stream transitions to the static batch set.
+    ///
+    /// One request is one transition, applied in order:
+    ///
+    /// - [`StreamRequest::Load`] makes the sector's static batches resident.
+    ///   The first sector referencing a batch uploads its GPU buffers exactly
+    ///   once; later sectors only raise its reference count. A Load of an
+    ///   already resident sector is [`StreamApply::AlreadyResident`] and
+    ///   uploads nothing, so replayed requests are harmless.
+    /// - [`StreamRequest::Unload`] drops the sector and deletes each batch's
+    ///   GPU buffers exactly once, when its last referencing sector leaves. An
+    ///   unknown id is [`StreamApply::UnknownSector`], a typed no-op.
+    /// - [`StreamRequest::SetLod`] re-tiers a resident sector. A batch's tier
+    ///   is the most detailed tier of the sectors still referencing it, and
+    ///   the district draw selection reads it
+    ///   ([`DistrictScene::set_chunk_lod`]).
+    ///
+    /// `sectors` resolves a sector id to its batch handles ([`SectorBatches`];
+    /// [`WorldStream`] implements it). Handles outside the uploaded level are
+    /// skipped. Returns one typed outcome per request, in request order.
+    ///
+    /// The first Load also takes over the static draw selection from the
+    /// full upload: unloaded batches stop drawing, and loading every sector
+    /// reproduces the full draw exactly.
+    pub fn apply_stream_requests(
+        &mut self,
+        requests: &[StreamRequest],
+        sectors: &impl SectorBatches,
+    ) -> Vec<StreamApply> {
+        let outcomes = self.stream.apply(
+            requests,
+            sectors,
+            &self.merged,
+            &mut |vertices, indices| upload_mesh_batch(vertices, indices),
+        );
+        sync_district_lods(&mut self.district, &self.stream);
+        outcomes
     }
 
     // -- district -----------------------------------------------------------
@@ -1865,6 +2466,9 @@ impl Renderer {
     pub fn set_district(&mut self, district: DistrictScene) {
         self.district = district;
         self.district_batches.clear();
+        // A replaced scene loses its chunk tiers with the old object set; the
+        // stream is still the authority, so re-apply them.
+        sync_district_lods(&mut self.district, &self.stream);
     }
 
     /// The installed district.
@@ -2207,38 +2811,47 @@ impl Renderer {
                     // The batch owns the list's allocation across frames; this
                     // frame starts cleared and only refills it.
                     let mut objects = self.object_batch.begin();
-                    objects.push(GpuObject {
-                        vertices: &self.street_static.verts,
-                        indices: &self.street_static.indices,
-                        model: identity,
-                        bones: None,
-                        bone_count: 0,
-                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(STREET_ROUGHNESS, STREET_METALLIC) },
-                    });
-                    objects.push(GpuObject {
-                        vertices: &self.bank_static.verts,
-                        indices: &self.bank_static.indices,
-                        model: identity,
-                        bones: None,
-                        bone_count: 0,
-                        material: GpuMaterial { albedo: bank_tex, ..GpuMaterial::flat(BANK_ROUGHNESS, BANK_METALLIC) },
-                    });
-                    objects.push(GpuObject {
-                        vertices: &self.realbank_static.verts,
-                        indices: &self.realbank_static.indices,
-                        model: identity,
-                        bones: None,
-                        bone_count: 0,
-                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(REALBANK_ROUGHNESS, REALBANK_METALLIC) },
-                    });
-                    objects.push(GpuObject {
-                        vertices: &self.props_static.verts,
-                        indices: &self.props_static.indices,
-                        model: identity,
-                        bones: None,
-                        bone_count: 0,
-                        material: GpuMaterial { albedo: realbank_tex, ..GpuMaterial::flat(PROPS_ROUGHNESS, PROPS_METALLIC) },
-                    });
+                    // Static groups: one object per resident run, so a batch
+                    // streamed out stops drawing here too. With nothing
+                    // streamed out this is exactly one object per group.
+                    for (group, material) in [
+                        (
+                            StaticGroup::Street,
+                            GpuMaterial {
+                                albedo: snow_tex,
+                                ..GpuMaterial::flat(STREET_ROUGHNESS, STREET_METALLIC)
+                            },
+                        ),
+                        (
+                            StaticGroup::Bank,
+                            GpuMaterial {
+                                albedo: bank_tex,
+                                ..GpuMaterial::flat(BANK_ROUGHNESS, BANK_METALLIC)
+                            },
+                        ),
+                        (
+                            StaticGroup::RealBank,
+                            GpuMaterial {
+                                albedo: realbank_tex,
+                                ..GpuMaterial::flat(REALBANK_ROUGHNESS, REALBANK_METALLIC)
+                            },
+                        ),
+                        (
+                            StaticGroup::Props,
+                            GpuMaterial {
+                                albedo: realbank_tex,
+                                ..GpuMaterial::flat(PROPS_ROUGHNESS, PROPS_METALLIC)
+                            },
+                        ),
+                    ] {
+                        push_static_objects(
+                            &mut objects,
+                            &self.merged,
+                            &self.stream,
+                            group,
+                            material,
+                        );
+                    }
                     objects.push(GpuObject {
                         vertices: &self.dyn_actors.verts,
                         indices: &self.dyn_actors.indices,
@@ -2405,24 +3018,48 @@ impl Renderer {
             self.pbr.set_uniform_1f("u_metallic", STREET_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", STREET_ROUGHNESS);
             bind_texture(snow_tex);
-            draw_static_mesh(&self.street_static, &mut self.draw_calls, &mut self.triangles);
+            draw_static_group(
+                &self.merged,
+                &self.stream,
+                StaticGroup::Street,
+                &mut self.draw_calls,
+                &mut self.triangles,
+            );
 
             // Bank interior / props (vault suite)
             self.pbr.set_uniform_1f("u_metallic", BANK_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", BANK_ROUGHNESS);
             bind_texture(bank_tex);
-            draw_static_mesh(&self.bank_static, &mut self.draw_calls, &mut self.triangles);
+            draw_static_group(
+                &self.merged,
+                &self.stream,
+                StaticGroup::Bank,
+                &mut self.draw_calls,
+                &mut self.triangles,
+            );
 
             // Real GTA V cash depot (own atlas)
             self.pbr.set_uniform_1f("u_metallic", REALBANK_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", REALBANK_ROUGHNESS);
             bind_texture(realbank_tex);
-            draw_static_mesh(&self.realbank_static, &mut self.draw_calls, &mut self.triangles);
+            draw_static_group(
+                &self.merged,
+                &self.stream,
+                StaticGroup::RealBank,
+                &mut self.draw_calls,
+                &mut self.triangles,
+            );
 
-            if !self.props_static.is_empty() {
+            if !self.merged.props.is_empty() {
                 self.pbr.set_uniform_1f("u_metallic", PROPS_METALLIC);
                 self.pbr.set_uniform_1f("u_roughness", PROPS_ROUGHNESS);
-                draw_static_mesh(&self.props_static, &mut self.draw_calls, &mut self.triangles);
+                draw_static_group(
+                    &self.merged,
+                    &self.stream,
+                    StaticGroup::Props,
+                    &mut self.draw_calls,
+                    &mut self.triangles,
+                );
             }
 
             // ---- District (streamed props, LOD-selected and instanced) ----
@@ -3189,6 +3826,60 @@ fn draw_static_mesh(buf: &MeshBuf, draw_calls: &mut u32, triangles: &mut u32) {
     }
     *draw_calls += 1;
     *triangles += buf.indices.len() as u32 / 3;
+}
+
+/// Draws one static material group's resident runs.
+///
+/// While the stream has not taken over this is the whole group, i.e. exactly
+/// the old single [`draw_static_mesh`] call. Once sectors stream, each run of
+/// adjacent resident batches is one draw over the same merged buffers, so an
+/// unloaded batch simply stops being submitted - its vertices are never moved
+/// or rewritten.
+fn draw_static_group(
+    merged: &MergedStatic,
+    stream: &StreamedLevel<MeshBatch>,
+    group: StaticGroup,
+    draw_calls: &mut u32,
+    triangles: &mut u32,
+) {
+    let buf = merged.of(group);
+    for run in stream.runs(group) {
+        if run.is_empty() {
+            continue;
+        }
+        let indices = &buf.indices[run.start as usize..run.end as usize];
+        unsafe {
+            draw_mesh(&buf.verts, indices);
+        }
+        *draw_calls += 1;
+        *triangles += indices.len() as u32 / 3;
+    }
+}
+
+/// Pushes one static material group's resident runs into the deferred object
+/// list, one [`GpuObject`] per run.
+///
+/// An empty group still pushes one empty object while unstreamed, exactly like
+/// the hand-written pushes this replaced; the GPU pipeline already skips empty
+/// objects.
+fn push_static_objects<'a>(
+    objects: &mut ObjectFrame<'a>,
+    merged: &'a MergedStatic,
+    stream: &'a StreamedLevel<MeshBatch>,
+    group: StaticGroup,
+    material: GpuMaterial,
+) {
+    let buf = merged.of(group);
+    for run in stream.runs(group) {
+        objects.push(GpuObject {
+            vertices: &buf.verts,
+            indices: &buf.indices[run.start as usize..run.end as usize],
+            model: Mat4::IDENTITY,
+            bones: None,
+            bone_count: 0,
+            material,
+        });
+    }
 }
 
 /// Texture set of one ped material.
@@ -6447,5 +7138,570 @@ mod tests {
         assert!(out.indices[first_copy..]
             .iter()
             .all(|index| *index >= vertex_base));
+    }
+
+    // -- static streaming --------------------------------------------------
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Buffer lifecycle recorded by [`CountingBuffers`].
+    #[derive(Default)]
+    struct BufferLog {
+        next: u32,
+        created: Vec<u32>,
+        deleted: Vec<u32>,
+    }
+
+    /// Headless stand-in for `MeshBatch`: every upload gets an id and `Drop`
+    /// records exactly one delete, so a leak or a double delete is visible as
+    /// a set mismatch.
+    struct CountingBuffers {
+        id: u32,
+        log: Rc<RefCell<BufferLog>>,
+    }
+
+    impl Drop for CountingBuffers {
+        fn drop(&mut self) {
+            self.log.borrow_mut().deleted.push(self.id);
+        }
+    }
+
+    /// Buffer factory that hands out [`CountingBuffers`] and records them.
+    fn counting_upload(
+        log: &Rc<RefCell<BufferLog>>,
+    ) -> impl FnMut(&[Vertex], &[u32]) -> CountingBuffers {
+        let log = Rc::clone(log);
+        move |_: &[Vertex], _: &[u32]| {
+            let id = {
+                let mut inner = log.borrow_mut();
+                let id = inner.next;
+                inner.next += 1;
+                inner.created.push(id);
+                id
+            };
+            CountingBuffers {
+                id,
+                log: Rc::clone(&log),
+            }
+        }
+    }
+
+    /// Sector plan as a plain map, standing in for `WorldStream`.
+    struct MapSectors(BTreeMap<SectorId, Vec<u32>>);
+
+    impl MapSectors {
+        fn new(entries: impl IntoIterator<Item = ((i32, i32), Vec<u32>)>) -> Self {
+            Self(
+                entries
+                    .into_iter()
+                    .map(|((x, z), batches)| (SectorId::new(x, z), batches))
+                    .collect(),
+            )
+        }
+    }
+
+    impl SectorBatches for MapSectors {
+        fn sector_batches(&self, id: SectorId) -> Vec<u32> {
+            self.0.get(&id).cloned().unwrap_or_default()
+        }
+    }
+
+    /// One static batch: a unit quad at `x`, in `texture`'s merged group.
+    fn static_batch(name: &str, texture: TextureSlot, x: f32) -> StaticBatch {
+        let mut mesh = MeshBuf::new();
+        mesh.quad(
+            Vec3::new(x, 0.0, 0.0),
+            Vec3::new(x + 1.0, 0.0, 0.0),
+            Vec3::new(x + 1.0, 0.0, 1.0),
+            Vec3::new(x, 0.0, 1.0),
+            Vec3::UP,
+            Vec4::ONE,
+        );
+        StaticBatch {
+            name: name.to_string(),
+            texture,
+            mesh,
+            metallic: 0.0,
+            roughness: 1.0,
+            env_mode: 0,
+        }
+    }
+
+    /// Level cycling all four material groups, one quad batch each.
+    fn streaming_level(count: usize) -> Level {
+        let mut level = bare_level();
+        for i in 0..count {
+            let texture = match i % 4 {
+                0 => TextureSlot::Snow,
+                1 => TextureSlot::Bank,
+                2 => TextureSlot::RealBank,
+                _ => TextureSlot::Bank,
+            };
+            // Every second Bank batch is named like the vault interior.
+            let name = if i % 8 == 1 { "bank vault" } else { "prop" };
+            level
+                .batches
+                .push(static_batch(name, texture, i as f32 * 2.0));
+        }
+        level
+    }
+
+    /// The pre-streaming upload loop, kept verbatim as the reference the
+    /// merged groups must stay bit-identical to.
+    fn legacy_upload(level: &Level) -> (MeshBuf, MeshBuf, MeshBuf, MeshBuf) {
+        let mut bank_static = MeshBuf::new();
+        let mut street_static = MeshBuf::new();
+        let mut props_static = MeshBuf::new();
+        let mut realbank_static = MeshBuf::new();
+        for b in &level.batches {
+            let dst = match b.texture {
+                TextureSlot::Bank if b.name.contains("bank") => &mut bank_static,
+                TextureSlot::Bank => &mut props_static,
+                TextureSlot::Snow => &mut street_static,
+                TextureSlot::RealBank => &mut realbank_static,
+            };
+            let base = dst.verts.len() as u32;
+            dst.verts.extend_from_slice(&b.mesh.verts);
+            dst.indices.extend(b.mesh.indices.iter().map(|i| i + base));
+        }
+        (bank_static, street_static, props_static, realbank_static)
+    }
+
+    /// Every float field of a vertex as bits, so equality is exact.
+    fn vertex_bits(v: &Vertex) -> Vec<u32> {
+        let mut bits = Vec::new();
+        for value in [
+            v.position.x, v.position.y, v.position.z,
+            v.normal.x, v.normal.y, v.normal.z,
+            v.tangent.x, v.tangent.y, v.tangent.z,
+            v.bitangent.x, v.bitangent.y, v.bitangent.z,
+            v.color.x, v.color.y, v.color.z, v.color.w,
+            v.uv0.x, v.uv0.y,
+            v.uv1.x, v.uv1.y,
+            v.bone_weights.x, v.bone_weights.y, v.bone_weights.z, v.bone_weights.w,
+        ] {
+            bits.push(value.to_bits());
+        }
+        bits.extend_from_slice(&v.bone_indices);
+        bits
+    }
+
+    fn assert_vertices_bit_identical(actual: &[Vertex], expected: &[Vertex]) {
+        assert_eq!(actual.len(), expected.len(), "vertex count changed");
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                vertex_bits(actual),
+                vertex_bits(expected),
+                "vertex {index} changed"
+            );
+        }
+    }
+
+    /// The streamed merge is the old upload loop, bit for bit, and its ranges
+    /// tile every group exactly.
+    #[test]
+    fn merged_static_groups_match_the_legacy_upload_bit_for_bit() {
+        let level = streaming_level(23);
+        let merged = merge_static_groups(&level);
+        let (bank, street, props, realbank) = legacy_upload(&level);
+
+        assert_vertices_bit_identical(&merged.street.verts, &street.verts);
+        assert_eq!(merged.street.indices, street.indices);
+        assert_vertices_bit_identical(&merged.bank.verts, &bank.verts);
+        assert_eq!(merged.bank.indices, bank.indices);
+        assert_vertices_bit_identical(&merged.props.verts, &props.verts);
+        assert_eq!(merged.props.indices, props.indices);
+        assert_vertices_bit_identical(&merged.realbank.verts, &realbank.verts);
+        assert_eq!(merged.realbank.indices, realbank.indices);
+
+        // Ranges are in level order per group, contiguous from zero, and cover
+        // the merged buffers exactly.
+        for group in StaticGroup::ALL {
+            let mut next_vertex = 0;
+            let mut next_index = 0;
+            for range in merged.ranges.iter().filter(|range| range.group == group) {
+                assert_eq!(range.vertex_start, next_vertex);
+                assert_eq!(range.index_start, next_index);
+                next_vertex += range.vertex_count;
+                next_index += range.index_count;
+            }
+            assert_eq!(next_vertex as usize, merged.of(group).verts.len());
+            assert_eq!(next_index as usize, merged.of(group).indices.len());
+        }
+    }
+
+    /// A Load uploads exactly one buffer set per referenced batch, a shared
+    /// batch is uploaded once for two sectors, and a replayed Load uploads
+    /// nothing.
+    #[test]
+    fn stream_load_uploads_one_buffer_set_per_batch_and_repeats_are_noops() {
+        let level = streaming_level(6);
+        let merged = merge_static_groups(&level);
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let sectors = MapSectors::new([
+            ((0, 0), vec![0, 1, 2]),
+            // Shares batch 2 with sector (0, 0); hostile plan repeats batch 3.
+            ((1, 0), vec![2, 3, 3]),
+        ]);
+        let first = SectorId::new(0, 0);
+        let second = SectorId::new(1, 0);
+
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Load { id: first, lod: ChunkLod::High }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::Loaded { batches: 3 }]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (3, 0));
+        for handle in 0..3 {
+            assert_eq!(stream.batch_lod(handle), Some(ChunkLod::High));
+        }
+
+        // Replayed Load: typed no-op, nothing uploaded.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Load { id: first, lod: ChunkLod::High }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::AlreadyResident]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (3, 0));
+
+        // A second sector: only the new batch uploads; the repeated handle in
+        // the plan is deduplicated.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Load { id: second, lod: ChunkLod::Medium }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::Loaded { batches: 1 }]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (4, 0));
+        // The shared batch keeps the most detailed tier of its sectors.
+        assert_eq!(stream.batch_lod(2), Some(ChunkLod::High));
+        assert_eq!(stream.batch_lod(3), Some(ChunkLod::Medium));
+        assert_eq!(stream.sector_count(), 2);
+    }
+
+    /// An Unload deletes each buffer set exactly once, on its last reference,
+    /// and a repeated Unload is a typed no-op.
+    #[test]
+    fn stream_unload_deletes_each_buffer_set_exactly_once() {
+        let level = streaming_level(6);
+        let merged = merge_static_groups(&level);
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let sectors = MapSectors::new([
+            ((0, 0), vec![0, 1, 2]),
+            ((1, 0), vec![2, 3]),
+        ]);
+        let first = SectorId::new(0, 0);
+        let second = SectorId::new(1, 0);
+        stream.apply(
+            &[
+                StreamRequest::Load { id: first, lod: ChunkLod::High },
+                StreamRequest::Load { id: second, lod: ChunkLod::Medium },
+            ],
+            &sectors,
+            &merged,
+            &mut upload,
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (4, 0));
+
+        // The shared batch survives its first owner's unload.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Unload { id: first }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::Unloaded { batches: 2 }]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (4, 2));
+        assert_eq!(stream.batch_lod(2), Some(ChunkLod::Medium));
+        assert_eq!(stream.batch_lod(0), None);
+
+        // Last reference: deleted now.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Unload { id: second }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::Unloaded { batches: 2 }]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (4, 4));
+
+        // Every created id was deleted exactly once.
+        {
+            let log = log.borrow();
+            let mut created = log.created.clone();
+            let mut deleted = log.deleted.clone();
+            created.sort_unstable();
+            deleted.sort_unstable();
+            assert_eq!(deleted, created, "leak or double delete: {:?}", log.deleted);
+        }
+
+        // A second Unload of the same id touches nothing.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::Unload { id: second }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::UnknownSector]
+        );
+        assert_eq!(
+            (log.borrow().created.len(), log.borrow().deleted.len()),
+            (4, 4)
+        );
+    }
+
+    /// Requests for sectors that were never loaded are typed no-ops and never
+    /// take over the draw selection.
+    #[test]
+    fn stream_requests_for_unknown_sectors_are_typed_noops() {
+        let level = streaming_level(2);
+        let merged = merge_static_groups(&level);
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let sectors = MapSectors::new([]);
+        let unknown = SectorId::new(9, 9);
+
+        assert_eq!(
+            stream.apply(
+                &[
+                    StreamRequest::Unload { id: unknown },
+                    StreamRequest::SetLod { id: unknown, lod: ChunkLod::Low },
+                ],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::UnknownSector, StreamApply::UnknownSector]
+        );
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (0, 0));
+        assert!(!stream.is_active(), "an unknown request must not take over");
+    }
+
+    /// Draw runs of one group as `(start, end)` pairs.
+    fn runs_of(stream: &StreamedLevel<CountingBuffers>, group: StaticGroup) -> Vec<(u32, u32)> {
+        stream
+            .runs(group)
+            .iter()
+            .map(|run| (run.start, run.end))
+            .collect()
+    }
+
+    /// Residency, not the merged data, selects the static draw: adjacent
+    /// resident batches merge into one run, an unload splits it, and an empty
+    /// group draws nothing.
+    #[test]
+    fn stream_residency_drives_the_static_draw_runs() {
+        let mut level = bare_level();
+        for i in 0..3 {
+            level
+                .batches
+                .push(static_batch("street", TextureSlot::Snow, i as f32 * 2.0));
+        }
+        let merged = merge_static_groups(&level);
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let sectors = MapSectors::new([((0, 0), vec![0, 1]), ((1, 0), vec![2])]);
+        let first = SectorId::new(0, 0);
+        let second = SectorId::new(1, 0);
+        let full = merged.street.indices.len() as u32;
+
+        // Nothing streamed yet: the full upload draws the whole group.
+        assert_eq!(runs_of(&stream, StaticGroup::Street), [(0, full)]);
+
+        stream.apply(
+            &[StreamRequest::Load { id: first, lod: ChunkLod::High }],
+            &sectors,
+            &merged,
+            &mut upload,
+        );
+        let end_of_one = merged.ranges[1].index_start + merged.ranges[1].index_count;
+        assert_eq!(
+            runs_of(&stream, StaticGroup::Street),
+            [(0, end_of_one)],
+            "adjacent resident batches merge into one run"
+        );
+        assert!(
+            stream.runs(StaticGroup::Bank).is_empty(),
+            "a group with nothing resident draws nothing"
+        );
+
+        stream.apply(
+            &[StreamRequest::Load { id: second, lod: ChunkLod::High }],
+            &sectors,
+            &merged,
+            &mut upload,
+        );
+        assert_eq!(runs_of(&stream, StaticGroup::Street), [(0, full)]);
+
+        // Unloading the first two batches leaves the third drawn from its own
+        // start: the run splits at the hole instead of shifting geometry.
+        stream.apply(
+            &[StreamRequest::Unload { id: first }],
+            &sectors,
+            &merged,
+            &mut upload,
+        );
+        let start_of_two = merged.ranges[2].index_start;
+        assert_eq!(
+            runs_of(&stream, StaticGroup::Street),
+            [(start_of_two, full)]
+        );
+    }
+
+    /// The initial full upload and a Load of every sector draw the same runs.
+    #[test]
+    fn full_upload_equals_loading_every_sector() {
+        let level = streaming_level(7);
+        let merged = merge_static_groups(&level);
+        let sectors =
+            MapSectors::new((0..7).map(|i| ((i, 0), vec![i as u32])));
+
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let full: Vec<Vec<std::ops::Range<u32>>> = StaticGroup::ALL
+            .iter()
+            .map(|group| stream.runs(*group).to_vec())
+            .collect();
+        assert!(!stream.is_active(), "the full upload draws everything");
+
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let requests: Vec<StreamRequest> = (0..7)
+            .map(|i| StreamRequest::Load {
+                id: SectorId::new(i, 0),
+                lod: ChunkLod::High,
+            })
+            .collect();
+        let outcomes = stream.apply(&requests, &sectors, &merged, &mut upload);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, StreamApply::Loaded { .. })),
+            "{outcomes:?}"
+        );
+        assert!(stream.is_active());
+        for group in StaticGroup::ALL {
+            assert_eq!(
+                stream.runs(group), full[group.index()],
+                "{group:?}: loading every sector must reproduce the full draw"
+            );
+        }
+        for handle in 0..7 {
+            assert_eq!(stream.batch_lod(handle), Some(ChunkLod::High));
+        }
+        assert_eq!((log.borrow().created.len(), log.borrow().deleted.len()), (7, 0));
+    }
+
+    /// A SetLod re-tiers the sector and the district draws the new mesh: the
+    /// stream LOD is the authority over the district's distance selection.
+    #[test]
+    fn stream_set_lod_switches_the_district_mesh() {
+        let mut district = DistrictScene::new();
+        let prototype = district
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        // Chunk 0 is the level batch handle the stream LOD is keyed by.
+        district.add_object(DistrictObject::new(
+            prototype,
+            DistrictMaterial::Street,
+            Mat4::translation(Vec3::new(0.0, 0.0, 10.0)),
+            0,
+        ));
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+
+        let level = streaming_level(1);
+        let merged = merge_static_groups(&level);
+        let log = Rc::new(RefCell::new(BufferLog::default()));
+        let mut upload = counting_upload(&log);
+        let mut stream = StreamedLevel::<CountingBuffers>::new(merged.ranges.clone());
+        let sectors = MapSectors::new([((0, 0), vec![0])]);
+        let id = SectorId::new(0, 0);
+
+        stream.apply(
+            &[StreamRequest::Load { id, lod: ChunkLod::High }],
+            &sectors,
+            &merged,
+            &mut upload,
+        );
+        sync_district_lods(&mut district, &stream);
+        assert_eq!(district.chunk_lod(0), Some(ChunkLod::High));
+        let high = district.plan(&camera);
+        assert_eq!(high.stats.lod_instances, [1, 0, 0, 0]);
+
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::SetLod { id, lod: ChunkLod::Impostor }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::LodChanged {
+                from: ChunkLod::High,
+                to: ChunkLod::Impostor,
+            }]
+        );
+        sync_district_lods(&mut district, &stream);
+        assert_eq!(district.chunk_lod(0), Some(ChunkLod::Impostor));
+        let low = district.plan(&camera);
+        // The prototype has three levels, so the Impostor tier is clamped to
+        // its cheapest registered level (index 2) at draw selection.
+        assert_eq!(low.stats.lod_instances, [0, 0, 1, 0]);
+        assert_ne!(
+            high.stats.triangles, low.stats.triangles,
+            "SetLod must change the drawn mesh"
+        );
+
+        // Same tier again: typed no-op, nothing re-planned.
+        assert_eq!(
+            stream.apply(
+                &[StreamRequest::SetLod { id, lod: ChunkLod::Impostor }],
+                &sectors,
+                &merged,
+                &mut upload,
+            ),
+            vec![StreamApply::LodUnchanged]
+        );
+    }
+
+    /// The `WorldStream` source resolves a sector's payload handles, which is
+    /// what the renderer consumes on Load.
+    #[test]
+    fn world_stream_sectors_resolve_their_batches() {
+        let level = streaming_level(4);
+        let stream = WorldStream::for_level(&level);
+        let mut found = BTreeSet::new();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                found.extend(stream.sector_batches(SectorId::new(x, z)));
+            }
+        }
+        assert_eq!(
+            found,
+            (0..4).collect::<BTreeSet<_>>(),
+            "every level batch belongs to a sector the streamer planned"
+        );
+        assert!(stream.sector_batches(SectorId::new(9_999, 9_999)).is_empty());
     }
 }
