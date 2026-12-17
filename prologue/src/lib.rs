@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+pub mod activities;
 pub mod actors;
 pub mod ambient;
 pub mod assets;
