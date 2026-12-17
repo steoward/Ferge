@@ -415,10 +415,15 @@ impl AssetLibrary {
 
     /// Handling tuning for `model` from the loaded `handling.dat`, if any.
     ///
+    /// The parsed model asset for `model` is passed through so the chassis
+    /// geometry is estimated from the real body instead of keeping the
+    /// historical fixed geometry; a procedural fallback (including the empty
+    /// asset returned for an unknown name) keeps the default chassis.
+    ///
     /// Returns `None` when no file was found or the model has no row, so the
     /// caller can keep its engine-authored defaults.
     pub fn vehicle_handling(&self, model: &str) -> Option<HandlingConfig> {
-        crate::handling::handling_for(self.handling.as_ref(), model)
+        crate::handling::handling_for_model(self.handling.as_ref(), model, Some(self.model(model)))
     }
 
     /// Loads the skinned character and every available clip from the
@@ -1788,6 +1793,55 @@ mod tests {
         assert!(!library.gta_character_loaded());
         assert_eq!(library.gta_components, 0);
         assert!(library.gta_materials.is_empty());
+    }
+
+    /// One synthetic `handling.dat` row for the SUV, with the mass, drive
+    /// bias, gear, brake, steering and traction columns present.
+    const SUV_HANDLING_ROW: &str =
+        "RANCHERXL 2600.0 1.0 85 0.0 0.0 -0.1 0.5 6 0.5 1.0 150.0 1.2 0.35 1.0 32.0 1.6\n";
+
+    /// Parsed body bounds of the prologue SUV (2.3047 m wide, 1.8022 m tall,
+    /// 5.2773 m long), the fixture the handling and chassis tests use.
+    fn suv_model_asset() -> ModelAsset {
+        ModelAsset {
+            name: "rancherxl".into(),
+            mesh: MeshBuf::new(),
+            bounds_min: Vec3::new(-1.15235, 0.0, -2.63865),
+            bounds_max: Vec3::new(1.15235, 1.8022, 2.63865),
+            source: Some("rancherxl.yft".into()),
+            procedural: false,
+        }
+    }
+
+    #[test]
+    fn production_vehicle_handling_uses_the_parsed_model_chassis() {
+        use ow_gameplay::handling::ChassisGeometry;
+
+        let mut library = empty_library(AssetRoots::resolve(None));
+        library.handling =
+            Some(HandlingData::parse(SUV_HANDLING_ROW).expect("SUV row should parse"));
+
+        // No model under that name: the historical fixed chassis is kept.
+        let missing = library.vehicle_handling("rancherxl").expect("rancherxl row");
+        assert_eq!(missing.chassis, ChassisGeometry::default());
+        // No row at all: the caller keeps its engine-authored defaults.
+        assert!(library.vehicle_handling("not_a_vehicle").is_none());
+
+        let model = suv_model_asset();
+        let expected = ChassisGeometry::from_model_bounds(model.bounds_min, model.bounds_max);
+        let default = ChassisGeometry::default();
+        assert_ne!(expected, default);
+        library.models.insert("rancherxl".into(), model);
+
+        // The production lookup now derives the chassis from the parsed body.
+        let handling = library.vehicle_handling("rancherxl").expect("rancherxl row");
+        assert_eq!(handling.chassis, expected);
+        assert_ne!(handling.chassis.track, default.track);
+        assert_ne!(handling.chassis.wheelbase, default.wheelbase);
+        assert_ne!(handling.chassis.wheel_radius, default.wheel_radius);
+        // The row still overlays its own columns on that baseline.
+        assert_eq!(handling.mass, 2600.0);
+        assert_eq!(handling.gear_count, 6);
     }
 
     #[test]
