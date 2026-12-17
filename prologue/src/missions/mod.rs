@@ -26,6 +26,18 @@
 //!   reason that ended the attempt.
 //! - A non-finite or negative `dt` counts as zero.
 //!
+//! # Storing definitions and restoring a run
+//!
+//! A [`MissionDef`] is not `Clone`: its objectives own stateful hooks, so a
+//! registry stores a [`MissionFactory`] and builds a fresh definition per run.
+//! A saved run has no stored position either. The save layer stores the
+//! mission [`Checkpoint`](crate::mission::Checkpoint), and the run position is
+//! *derived* from [`Checkpoint::stage`](crate::mission::Checkpoint::stage):
+//! map the stage to its objective index and call [`MissionRun::seek_to`].
+//! `Checkpoint` has no director field of its own - its literal is owned by
+//! `app.rs` - so the stage stays the single authority and a checkpoint written
+//! by an older build remains valid.
+//!
 //! # Replacing the hard-coded heist stages
 //!
 //! [`heist`] mirrors [`crate::mission::Mission`]; it does not drive it.
@@ -212,6 +224,19 @@ pub struct ObjectiveDef<H> {
     pub reward: Reward,
     /// Overrides the mission-wide policy when set.
     pub failure: Option<FailurePolicy>,
+    /// OWSC script beat this objective owns, if any.
+    ///
+    /// Metadata only: the runner never starts a beat itself. The hard-coded
+    /// heist starts its police beat from the enter hook; declaring it here
+    /// makes it readable before the hook runs (HUD, save preview, tests).
+    pub beat: Option<&'static str>,
+    /// Wanted level this objective's script is expected to leave behind.
+    ///
+    /// The police-arrival beat escalates through lower levels and ends here.
+    /// The [`Wanted`](crate::wanted::Wanted) module stays the runtime
+    /// authority and clamps to [`MAX_STARS`](crate::wanted::MAX_STARS), which
+    /// [`MissionDef::validate`] also enforces on the definition.
+    pub wanted: Option<u32>,
     hooks: Box<dyn ObjectiveHooks<H>>,
 }
 
@@ -230,6 +255,8 @@ impl<H> ObjectiveDef<H> {
             checkpoint: None,
             reward: Reward::NONE,
             failure: None,
+            beat: None,
+            wanted: None,
             hooks: Box::new(hooks),
         }
     }
@@ -258,6 +285,18 @@ impl<H> ObjectiveDef<H> {
         self.failure = Some(policy);
         self
     }
+
+    /// Declares the OWSC beat this objective owns.
+    pub fn beat(mut self, name: &'static str) -> Self {
+        self.beat = Some(name);
+        self
+    }
+
+    /// Declares the wanted level this objective's script leaves behind.
+    pub fn wanted(mut self, level: u32) -> Self {
+        self.wanted = Some(level);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +312,8 @@ pub enum DefError {
     DuplicateObjective(&'static str),
     /// The time limit is zero, negative, NaN or infinite.
     InvalidTimeLimit,
+    /// A wanted level is above [`MAX_STARS`](crate::wanted::MAX_STARS).
+    InvalidWanted(u32),
 }
 
 impl fmt::Display for DefError {
@@ -283,6 +324,11 @@ impl fmt::Display for DefError {
             Self::InvalidTimeLimit => {
                 f.write_str("a time limit must be a positive, finite number of seconds")
             }
+            Self::InvalidWanted(level) => write!(
+                f,
+                "wanted level {level} is above the maximum of {}",
+                crate::wanted::MAX_STARS
+            ),
         }
     }
 }
@@ -290,6 +336,10 @@ impl fmt::Display for DefError {
 impl std::error::Error for DefError {}
 
 /// An ordered mission: objectives plus their static metadata.
+///
+/// A definition is not `Clone`: its objectives own stateful hooks, so a
+/// registry that starts the mission more than once stores a
+/// [`MissionFactory`] instead.
 pub struct MissionDef<H> {
     pub id: &'static str,
     pub title: &'static str,
@@ -335,6 +385,14 @@ impl<H> MissionDef<H> {
         self.objectives.iter().find(|objective| objective.id == id)
     }
 
+    /// Index of the objective with `id`, if any. This is the value
+    /// [`MissionRun::seek_to`] takes when a saved stage is mapped back.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.objectives
+            .iter()
+            .position(|objective| objective.id == id)
+    }
+
     /// Checks the definition's structure. [`MissionRun::start`] calls this.
     pub fn validate(&self) -> Result<(), DefError> {
         if self.objectives.is_empty() {
@@ -347,6 +405,11 @@ impl<H> MissionDef<H> {
             {
                 return Err(DefError::DuplicateObjective(objective.id));
             }
+            if let Some(level) = objective.wanted {
+                if level > crate::wanted::MAX_STARS {
+                    return Err(DefError::InvalidWanted(level));
+                }
+            }
         }
         if let Some(limit) = self.time_limit {
             if !limit.is_finite() || limit <= 0.0 {
@@ -356,6 +419,20 @@ impl<H> MissionDef<H> {
         Ok(())
     }
 }
+
+/// Builds a fresh definition for one run.
+///
+/// [`MissionDef`] owns stateful hooks and is not `Clone`, so a registry that
+/// can start a mission more than once stores a factory, not a definition:
+/// every start (and every restart after a save load) gets new hooks instead of
+/// resuming whatever a previous run left in them.
+///
+/// ```compile_fail
+/// use ferge_prologue::missions::heist;
+/// // MissionDef is not Clone: the gap this factory type closes.
+/// let copy = heist().clone();
+/// ```
+pub type MissionFactory<H> = Box<dyn Fn() -> MissionDef<H>>;
 
 // ---------------------------------------------------------------------------
 // Run state
@@ -524,6 +601,37 @@ impl<H> MissionRun<H> {
         let step = self.def.objectives[self.current].hooks.update(host, dt);
         self.apply(host, step);
         &self.status
+    }
+
+    /// Moves the run to the objective at `index` without replaying time.
+    ///
+    /// This is the deterministic restore path for a saved position: a loader
+    /// maps the checkpoint's stage to an objective index and seeks, instead of
+    /// fast-forwarding the run with zero-time updates. The objective becomes
+    /// current immediately and is entered by the next [`update`](Self::update)
+    /// - its enter hook runs then, exactly as after a normal transition.
+    ///
+    /// What it preserves: elapsed time, banked cash, the per-objective grant
+    /// flags and the whole history. A seek never rewinds the clock and can
+    /// never pay a reward twice, even when it moves backwards. What it does
+    /// not do: it does not run a hook, record history, or move the checkpoint
+    /// (only entering an objective with a checkpoint label does that), and it
+    /// refuses while an attempt is open, because abandoning that attempt
+    /// without its exit hook would break the exactly-once enter/exit pairing.
+    ///
+    /// Hostile input follows one rule - nothing is clamped or silently
+    /// changed: returns `false` and leaves the run untouched when `index` is
+    /// out of range, when the run is finished (passed or failed; a failed run
+    /// moves through [`retry_from_checkpoint`](Self::retry_from_checkpoint)),
+    /// or while an attempt is open. A backwards seek between attempts is
+    /// allowed: it is the checkpoint-rewind case, and the monotonic state
+    /// above keeps it safe.
+    pub fn seek_to(&mut self, index: usize) -> bool {
+        if !self.is_running() || self.entered || index >= self.def.objectives.len() {
+            return false;
+        }
+        self.current = index;
+        true
     }
 
     /// Restarts a finished (failed) run at its last checkpoint.
@@ -730,7 +838,32 @@ fn heist_objective(stage: Stage) -> ObjectiveDef<Stage> {
     if let Some(marker) = heist_marker(stage) {
         objective = objective.marker(marker);
     }
+    if let Some(beat) = heist_beat(stage) {
+        objective = objective.beat(beat);
+    }
+    if let Some(wanted) = heist_wanted(stage) {
+        objective = objective.wanted(wanted);
+    }
     objective
+}
+
+/// The OWSC beat `stage` owns, mirroring `Mission::enter_stage`: only the
+/// police arrival starts one (`ProloguePoliceArrival`).
+fn heist_beat(stage: Stage) -> Option<&'static str> {
+    match stage {
+        Stage::PoliceArrival => Some("ProloguePoliceArrival"),
+        _ => None,
+    }
+}
+
+/// The wanted level `stage`'s beat leaves behind, mirroring
+/// `POLICE_BEAT_FINAL_WANTED` in `mission.rs`. The mirror test below drives the
+/// real beat and fails if the two drift.
+fn heist_wanted(stage: Stage) -> Option<u32> {
+    match stage {
+        Stage::PoliceArrival => Some(4),
+        _ => None,
+    }
 }
 
 /// One mirror step: complete once the stage machine is past the objective,
@@ -898,6 +1031,24 @@ mod tests {
                     .checkpoint("START")
                     .reward(Reward::cash(5)),
                 ObjectiveDef::with_hooks("b", Scripted::new("b", 1).failures(1)).failure(policy),
+                ObjectiveDef::with_hooks("c", Scripted::new("c", 1)),
+            ],
+        )
+    }
+
+    /// Three objectives with distinct durations, so a seek can be observed
+    /// before the sought objective completes.
+    fn seeking_mission() -> MissionDef<Toy> {
+        MissionDef::new(
+            "seeking",
+            "Seeking",
+            vec![
+                ObjectiveDef::with_hooks("a", Scripted::new("a", 2))
+                    .checkpoint("A")
+                    .reward(Reward::cash(10)),
+                ObjectiveDef::with_hooks("b", Scripted::new("b", 5))
+                    .checkpoint("B")
+                    .reward(Reward::cash(20)),
                 ObjectiveDef::with_hooks("c", Scripted::new("c", 1)),
             ],
         )
@@ -1094,6 +1245,54 @@ mod tests {
     }
 
     #[test]
+    fn a_wanted_level_above_the_maximum_is_rejected() {
+        let max = crate::wanted::MAX_STARS;
+        let def = MissionDef::new(
+            "wanted",
+            "Wanted",
+            vec![ObjectiveDef::new("a", |_: &mut Toy, _| Step::Continue).wanted(max + 1)],
+        );
+        assert_eq!(def.validate(), Err(DefError::InvalidWanted(max + 1)));
+
+        // The maximum itself is valid: the boundary is inclusive.
+        let def = MissionDef::new(
+            "wanted",
+            "Wanted",
+            vec![ObjectiveDef::new("a", |_: &mut Toy, _| Step::Continue).wanted(max)],
+        );
+        assert_eq!(def.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_mission_definition_is_stored_in_a_registry_as_a_factory() {
+        // A MissionDef owns stateful hooks and is not Clone (pinned by the
+        // compile-fail doctest on MissionFactory), so a registry stores
+        // factories and builds a fresh definition per run.
+        let registry: Vec<(&str, MissionFactory<Toy>)> = vec![
+            ("synthetic", Box::new(completing_mission)),
+            ("ignoring", Box::new(|| failing_mission(FailurePolicy::Ignore))),
+        ];
+
+        // Every entry builds a valid definition.
+        for (id, factory) in &registry {
+            assert_eq!(factory().validate(), Ok(()), "registry entry {id}");
+        }
+
+        // Running one build does not move the next: no hook state is shared.
+        let build = &registry[0].1;
+        let mut host = Toy::default();
+        let mut first = MissionRun::start(build()).expect("valid");
+        for _ in 0..3 {
+            first.update(&mut host, FIXED_DT);
+        }
+        assert_eq!(first.status(), &Status::Passed);
+
+        let second = MissionRun::start(build()).expect("valid");
+        assert_eq!(second.status(), &Status::Running);
+        assert_eq!(second.current_id(), Some("a"));
+    }
+
+    #[test]
     fn an_objective_that_never_completes_stays_running_without_a_limit() {
         let mut host = Toy::default();
         let def = MissionDef::new(
@@ -1254,6 +1453,112 @@ mod tests {
         assert_eq!(run.elapsed(), FIXED_DT);
     }
 
+    // -- Seeking a run position ---------------------------------------------
+
+    #[test]
+    fn seek_to_restores_a_position_without_replaying_hooks_or_time() {
+        let mut host = Toy::default();
+        let mut run = MissionRun::start(seeking_mission()).expect("valid");
+
+        assert!(run.seek_to(1));
+        assert!(run.seek_to(1), "seeking to the same position is idempotent");
+        assert_eq!(run.current_id(), Some("b"));
+        assert!(host.calls.is_empty(), "seek runs no hook: {:?}", host.calls);
+        assert!(run.history().is_empty(), "seek records nothing");
+        assert_eq!(run.elapsed(), 0.0, "seek takes no time");
+        assert_eq!(run.checkpoint_index(), 0, "seek moves no checkpoint");
+
+        // The next update enters exactly the sought objective: no earlier
+        // objective is replayed to get there.
+        assert_eq!(run.update(&mut host, FIXED_DT), &Status::Running);
+        assert_eq!(host.calls, [("enter", "b")]);
+        assert_eq!(run.current_id(), Some("b"), "b needs five ticks");
+        assert_eq!(run.elapsed(), FIXED_DT, "time resumes, it does not restart");
+        assert_eq!(
+            run.checkpoint_index(),
+            1,
+            "entering b records its checkpoint label"
+        );
+    }
+
+    #[test]
+    fn a_backwards_seek_keeps_time_rewards_and_history() {
+        let mut host = Toy::default();
+        let mut run = MissionRun::start(seeking_mission()).expect("valid");
+
+        // a completes after two ticks and banks its reward; b is current but
+        // was never entered.
+        run.update(&mut host, FIXED_DT);
+        run.update(&mut host, FIXED_DT);
+        assert_eq!(run.current_id(), Some("b"));
+        assert_eq!(run.banked_cash(), 10);
+        let elapsed = run.elapsed();
+        let history = run.history().to_vec();
+
+        assert!(run.seek_to(0), "a backwards seek between attempts is allowed");
+        assert_eq!(run.elapsed(), elapsed, "the clock is never rewound");
+        assert_eq!(run.banked_cash(), 10, "a granted reward is never taken back");
+        assert_eq!(run.history(), history.as_slice(), "the history is append-only");
+
+        // Re-running a cannot pay it twice.
+        run.update(&mut host, FIXED_DT);
+        run.update(&mut host, FIXED_DT);
+        assert_eq!(run.current_id(), Some("b"));
+        assert_eq!(run.banked_cash(), 10, "a's reward was granted twice");
+        assert_eq!(
+            run.history()
+                .iter()
+                .filter(|record| matches!(record, Record::Reward { objective: "a", .. }))
+                .count(),
+            1,
+            "a's reward was recorded twice"
+        );
+
+        for _ in 0..6 {
+            run.update(&mut host, FIXED_DT);
+        }
+        assert_eq!(run.status(), &Status::Passed);
+        assert_eq!(run.banked_cash(), 30, "both rewards, exactly once each");
+    }
+
+    #[test]
+    fn seek_to_refuses_out_of_range_open_attempt_and_finished_runs() {
+        let mut host = Toy::default();
+        let mut run = MissionRun::start(seeking_mission()).expect("valid");
+
+        // Out of range: nothing is clamped.
+        assert!(!run.seek_to(3));
+        assert!(!run.seek_to(usize::MAX));
+        assert_eq!(run.current_id(), Some("a"));
+
+        // While an attempt is open: abandoning it would skip its exit hook.
+        run.update(&mut host, FIXED_DT);
+        assert_eq!(host.calls, [("enter", "a")]);
+        assert!(!run.seek_to(2));
+        assert_eq!(run.current_id(), Some("a"));
+
+        // A finished run is terminal: it moves through retry_from_checkpoint.
+        while run.is_running() {
+            run.update(&mut host, FIXED_DT);
+        }
+        assert_eq!(run.status(), &Status::Passed);
+        assert!(!run.seek_to(0));
+    }
+
+    #[test]
+    fn a_failed_run_seeks_only_after_its_checkpoint_retry() {
+        let mut host = Toy::default();
+        let mut run =
+            MissionRun::start(failing_mission(FailurePolicy::FailMission)).expect("valid");
+        run.update(&mut host, FIXED_DT); // a completes
+        run.update(&mut host, FIXED_DT); // b fails
+        assert!(matches!(run.status(), Status::Failed(_)));
+        assert!(!run.seek_to(0), "a failed run is not repositioned directly");
+        assert!(run.retry_from_checkpoint());
+        assert!(run.seek_to(2), "after the retry the run is running again");
+        assert_eq!(run.current_id(), Some("c"));
+    }
+
     // -- The heist definition ----------------------------------------------
 
     #[test]
@@ -1404,5 +1709,48 @@ mod tests {
         def_run.update(&mut toy, FIXED_DT);
         assert_eq!(def_run.status(), &Status::Passed);
         assert!(!def_run.retry_from_checkpoint());
+    }
+
+    #[test]
+    fn the_heist_objective_metadata_matches_the_police_beat() {
+        let def = heist();
+
+        // Only the police arrival owns script metadata.
+        let police = def.objective(Stage::PoliceArrival.name()).expect("defined");
+        assert_eq!(police.beat, Some("ProloguePoliceArrival"));
+        assert_eq!(police.wanted, Some(4));
+        for objective in &def.objectives {
+            if objective.id != Stage::PoliceArrival.name() {
+                assert_eq!(objective.beat, None, "{} declares a beat", objective.id);
+                assert_eq!(objective.wanted, None, "{} declares wanted", objective.id);
+            }
+        }
+
+        // The declared level is what the real beat leaves behind: restore at
+        // the police arrival and run the OWSC beat to its end.
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut checkpoint = mission.checkpoint.clone().expect("a checkpoint exists");
+        checkpoint.stage = Stage::PoliceArrival;
+        mission.checkpoint = Some(checkpoint);
+        let _ = mission.restart_from_checkpoint(&mut level);
+        assert_eq!(mission.stage, Stage::PoliceArrival);
+
+        let mut events = Vec::new();
+        let mut ticks = 0;
+        while mission.last_beat_end.is_none() && ticks < 10_000 {
+            mission.tick_script(FIXED_DT, &mut events);
+            ticks += 1;
+        }
+        assert_eq!(
+            mission.last_beat_end,
+            Some(crate::mission::BeatEnd::Completed),
+            "the police beat did not run to completion"
+        );
+        assert_eq!(
+            mission.wanted.level(),
+            police.wanted.expect("declared"),
+            "the objective's declared wanted level drifted from the beat"
+        );
     }
 }
