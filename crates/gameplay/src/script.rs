@@ -216,7 +216,10 @@ impl ScriptFiber {
                 if !secs.is_finite() {
                     *secs = 0.0;
                 }
-                *secs -= ctx.delta_time;
+                // `ScriptContext::delta_time` is public: sanitize it exactly
+                // like the VM does, or a NaN/negative delta poisons the timer
+                // into a wait that never elapses and cannot be snapshotted.
+                *secs -= sanitize_seconds(ctx.delta_time);
                 if *secs <= 0.0 {
                     ready = true;
                 } else {
@@ -1823,10 +1826,16 @@ impl ScriptVm {
                         }
                     };
                     let seconds = sanitize_seconds(seconds);
-                    self.active_wait = Some(ScriptWaitSnapshot::Seconds(seconds));
-                    self.pending_wait = Some(VmWait::Seconds(seconds));
-                    self.status = VmStatus::Waiting;
-                    return Ok(VmStatus::Waiting);
+                    // A zero duration is not a wait: arming one would leave a
+                    // `Waiting` state whose own snapshot is rejected as an
+                    // impossible wait, while the next poll resumes anyway. A
+                    // negative, NaN or infinite duration sanitizes to zero.
+                    if seconds > 0.0 {
+                        self.active_wait = Some(ScriptWaitSnapshot::Seconds(seconds));
+                        self.pending_wait = Some(VmWait::Seconds(seconds));
+                        self.status = VmStatus::Waiting;
+                        return Ok(VmStatus::Waiting);
+                    }
                 }
                 Instruction::WaitUntilCondition => {
                     let value = self.pop("wait_until")?;
@@ -2981,6 +2990,26 @@ mod tests {
     }
 
     #[test]
+    fn zero_or_unusable_wait_seconds_is_not_an_unrestorable_wait() {
+        // A wait of zero - or a negative, NaN or infinite duration, which
+        // `sanitize_seconds` clamps to zero - is already over. Arming it left
+        // a `Waiting` state whose own snapshot restore rejects as an
+        // impossible wait while the next poll resumed anyway.
+        for seconds in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let program = wait_seconds_program(seconds);
+            let mut vm = ScriptVm::new(program.clone(), NativeRegistry::new());
+            let mut context = ScriptContext::new();
+            let status = vm.run(&mut context).expect("zero wait runs");
+            assert_ne!(status, VmStatus::Waiting, "{seconds} armed a wait");
+            assert_eq!(vm.status(), VmStatus::Finished);
+            let snapshot = vm.snapshot();
+            assert_eq!(snapshot.wait, None, "{seconds} left a wait behind");
+            ScriptVm::from_snapshot(program, NativeRegistry::new(), &snapshot)
+                .unwrap_or_else(|error| panic!("{seconds}: own snapshot must restore: {error:?}"));
+        }
+    }
+
+    #[test]
     fn wait_until_condition_yields_predicate() {
         let mut builder = ScriptProgramBuilder::new();
         let flag = builder.string("FLAG");
@@ -3280,6 +3309,37 @@ mod tests {
         assert_eq!(manager.active_fiber_count(), 2);
         manager.update(0.016);
         assert_eq!(manager.active_fiber_count(), 0);
+    }
+
+    #[test]
+    fn hostile_context_delta_does_not_poison_a_fiber_timer() {
+        // `ScriptContext::delta_time` is public. A NaN, infinite or negative
+        // delta handed to a directly ticked fiber must not turn its remaining
+        // wait into NaN/inf (never elapses, never restores) or grow it.
+        let program = wait_seconds_program(30.0);
+        for delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0] {
+            let mut fiber = ScriptFiber::from_vm(
+                1,
+                "hostile",
+                ScriptVm::new(program.clone(), NativeRegistry::new()),
+            );
+            let mut context = ScriptContext::new();
+            fiber.tick(&mut context); // arm the 30 s wait
+            context.delta_time = delta;
+            fiber.tick(&mut context);
+            let snapshot = fiber.vm().expect("vm fiber").snapshot();
+            match snapshot.wait {
+                Some(ScriptWaitSnapshot::Seconds(remaining)) => {
+                    assert!(
+                        remaining.is_finite() && remaining > 0.0 && remaining <= 30.0,
+                        "delta {delta} changed the 30 s wait to {remaining}"
+                    );
+                }
+                other => panic!("delta {delta} lost the wait: {other:?}"),
+            }
+            ScriptVm::from_snapshot(program.clone(), NativeRegistry::new(), &snapshot)
+                .unwrap_or_else(|error| panic!("delta {delta}: snapshot must restore: {error:?}"));
+        }
     }
 
     #[test]
