@@ -140,14 +140,21 @@ impl WaterBody {
     /// Phase in radians, computed in `f64` and wrapped with `fract` so the
     /// wave field stays precise after hours of play. Non-finite position
     /// components are treated as zero so queries always return finite values.
+    ///
+    /// Each term is wrapped *before* the subtraction: at large times the
+    /// temporal term is many orders of magnitude bigger than the spatial one,
+    /// so `fract(along/length - time*speed)` would lose the spatial phase to
+    /// f64 rounding (1e16 has a ulp of 2). `fract(fract(a) - fract(b))` is the
+    /// same angle modulo one turn and keeps both parts.
     fn wave_phase(&self, params: &WaveParams, pos: Vec3, time: f32) -> f32 {
         let time = if time.is_finite() { time } else { 0.0 };
         let x = if pos.x.is_finite() { pos.x } else { 0.0 };
         let z = if pos.z.is_finite() { pos.z } else { 0.0 };
         let along = x as f64 * params.direction.x as f64
             + z as f64 * params.direction.z as f64;
-        let cycles = along / params.length as f64 - time as f64 * params.speed as f64;
-        (cycles.fract() * std::f64::consts::TAU) as f32
+        let spatial = (along / params.length as f64).fract();
+        let temporal = (time as f64 * params.speed as f64).fract();
+        ((spatial - temporal).fract() * std::f64::consts::TAU) as f32
     }
 
     /// Height of the water surface at `pos` for the given time.
@@ -220,11 +227,15 @@ impl WaterBody {
         if !radius.is_finite() || radius <= 0.0 {
             return if center.y < surface { 1.0 } else { 0.0 };
         }
-        let h = (surface - (center.y - radius)).clamp(0.0, 2.0 * radius);
+        // Form the submersion as `(surface - centre.y) + radius`: subtracting
+        // the radius first cancels catastrophically when the centre sits on a
+        // huge water level (`1e38 - 1 == 1e38` even in f64).
+        let h = ((surface as f64 - center.y as f64) + radius as f64)
+            .clamp(0.0, 2.0 * radius as f64);
         // Work in the dimensionless submersion ratio `t = h / (2r)`: the cap
-        // fraction is `t^2 (3 - 2t)`. Computing it directly from `h` and `r`
-        // underflowed for tiny radii and produced inf/inf for huge ones.
-        let t = (h as f64 / (2.0 * radius as f64)).clamp(0.0, 1.0);
+        // fraction is `t^2 (3 - 2t)`. The diameter is formed in f64 because
+        // `2 * radius` overflows f32 for huge radii.
+        let t = (h / (2.0 * radius as f64)).clamp(0.0, 1.0);
         let t = if t.is_finite() { t } else { 0.0 };
         (t * t * (3.0 - 2.0 * t)) as f32
     }
@@ -234,7 +245,9 @@ impl WaterBody {
     /// waterline. Non-finite or negative widths collapse to zero.
     ///
     /// Boundaries are inclusive on the water side: `depth == width` is
-    /// `Shoreline`, `depth == 0` and `depth == -width` are `Beach`.
+    /// `Shoreline`, `depth == 0` and `depth == -width` are `Beach`. With a
+    /// zero width the shoreline band is empty, so `depth == 0` is `Beach`
+    /// and only strictly positive depth is water.
     ///
     /// A NaN depth (NaN terrain height, or a non-finite position) has no
     /// ordering and is classified as [`ShoreZone::Inland`]: invalid geometry is
@@ -630,5 +643,36 @@ mod tests {
             "{n:?}"
         );
         approx(n.length(), 1.0);
+    }
+
+    #[test]
+    fn huge_time_does_not_erase_the_spatial_phase() {
+        let water = WaterBody {
+            wave_amplitude: 0.5,
+            wave_length: 8.0,
+            wave_speed: 1.0,
+            wave_direction: Vec3::RIGHT,
+            ..WaterBody::default()
+        };
+        // 1e16 is an exact f32 integer, so the temporal term is a whole
+        // number of cycles and x = 2 is still a quarter wavelength. Wrapping
+        // the difference instead of each term rounded the quarter away.
+        let h = water.surface_height(Vec3::new(2.0, 0.0, 0.0), 1.0e16);
+        approx(h, 0.5);
+        let n = water.surface_normal(Vec3::new(2.0, 0.0, 0.0), 1.0e16);
+        assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite());
+    }
+
+    #[test]
+    fn buoyancy_survives_huge_levels_and_radii() {
+        // The level and the centre are huge but the sphere is small: the
+        // 1 m submersion must not be cancelled in f32.
+        let water = WaterBody::calm(1.0e38);
+        approx(
+            water.buoyancy_factor(Vec3::new(0.0, 1.0e38, 0.0), 1.0, 0.0),
+            0.5,
+        );
+        // `2 * radius` overflows f32; the dimensionless ratio must stay exact.
+        approx(water.buoyancy_factor(Vec3::ZERO, 3.0e38, 0.0), 20.0 / 27.0);
     }
 }

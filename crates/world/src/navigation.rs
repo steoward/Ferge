@@ -62,6 +62,15 @@ const NEIGHBOURS: [(isize, isize, bool); 8] = [
     (-1, -1, true),
 ];
 
+/// Saturates an `f64` coordinate into the finite `f32` range (NaN becomes 0).
+fn saturate_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    }
+}
+
 /// Monotonic stamp so cached cluster graphs in a [`NavScratch`] can be keyed to
 /// an exact grid state, even across clones and reused scratch objects.
 static NEXT_GRID_VERSION: AtomicU64 = AtomicU64::new(1);
@@ -252,12 +261,17 @@ impl NavGrid {
 
     /// Centre of a cell in world space.
     pub fn world_of(&self, x: usize, z: usize) -> Vec3 {
-        self.origin
-            + Vec3::new(
-                (x as f32 + 0.5) * self.cell_size,
-                0.0,
-                (z as f32 + 0.5) * self.cell_size,
-            )
+        // Compute in f64 and saturate: `(x + 0.5) * cell_size` overflows f32
+        // for a huge (but finite, and public) cell size, which then makes
+        // path lengths NaN through `inf - inf`.
+        let px = f64::from(self.origin.x) + (x as f64 + 0.5) * f64::from(self.cell_size);
+        let pz = f64::from(self.origin.z) + (z as f64 + 0.5) * f64::from(self.cell_size);
+        let py = if self.origin.y.is_finite() {
+            self.origin.y
+        } else {
+            0.0
+        };
+        Vec3::new(saturate_f32(px), py, saturate_f32(pz))
     }
 
     /// Nearest walkable cell on expanding rings, used to tolerate endpoints
@@ -378,13 +392,17 @@ impl NavGrid {
     /// Plans a path between two world positions. Blocked endpoints are
     /// snapped up to four cells away. Uses the thread-local scratch.
     pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<NavPath> {
-        NAV_SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
-            Ok(mut scratch) => self.find_path_with(start, goal, &mut scratch),
-            // Re-entrant call on the same thread (a future hook calling back
-            // into the query path): degrade to a fresh scratch instead of
-            // panicking on the double mutable borrow.
-            Err(_) => self.find_path_with(start, goal, &mut NavScratch::default()),
-        })
+        NAV_SCRATCH
+            .try_with(|scratch| match scratch.try_borrow_mut() {
+                Ok(mut scratch) => self.find_path_with(start, goal, &mut scratch),
+                // Re-entrant call on the same thread (a future hook calling back
+                // into the query path): degrade to a fresh scratch instead of
+                // panicking on the double mutable borrow.
+                Err(_) => self.find_path_with(start, goal, &mut NavScratch::default()),
+            })
+            // The thread-local is already destroyed during thread teardown
+            // (`with` would panic there): answer with a fresh scratch.
+            .unwrap_or_else(|_| self.find_path_with(start, goal, &mut NavScratch::default()))
     }
 
     /// [`Self::find_path`] reusing caller-owned scratch buffers, so repeated
@@ -405,8 +423,13 @@ impl NavGrid {
         // centres, so the shifted first/last segment was never validated and
         // could cut through a blocked neighbour. The exact point and the centre
         // live in the same walkable cell, so that short segment is always safe.
+        let surface_y = if self.origin.y.is_finite() {
+            self.origin.y
+        } else {
+            0.0
+        };
         if self.cell_at(start) == Some(start_cell) {
-            let exact = Vec3::new(start.x, self.origin.y, start.z);
+            let exact = Vec3::new(start.x, surface_y, start.z);
             match path.points.first().copied() {
                 Some(first) if first != exact => path.points.insert(0, exact),
                 None => path.points.push(exact),
@@ -414,18 +437,19 @@ impl NavGrid {
             }
         }
         if self.cell_at(goal) == Some(goal_cell) {
-            let exact = Vec3::new(goal.x, self.origin.y, goal.z);
+            let exact = Vec3::new(goal.x, surface_y, goal.z);
             match path.points.last().copied() {
                 Some(last) if last != exact => path.points.push(exact),
                 None => path.points.push(exact),
                 _ => {}
             }
         }
-        path.length = path
-            .points
-            .windows(2)
-            .map(|w| (w[1] - w[0]).length())
-            .sum();
+        path.length = saturate_f32(
+            path.points
+                .windows(2)
+                .map(|w| f64::from((w[1] - w[0]).length()))
+                .fold(0.0f64, |total, segment| total + segment),
+        );
         Some(path)
     }
 
@@ -436,10 +460,14 @@ impl NavGrid {
         start: (usize, usize),
         goal: (usize, usize),
     ) -> Option<NavPath> {
-        NAV_SCRATCH.with(|scratch| match scratch.try_borrow_mut() {
-            Ok(mut scratch) => self.find_path_cells_with(start, goal, &mut scratch),
-            Err(_) => self.find_path_cells_with(start, goal, &mut NavScratch::default()),
-        })
+        NAV_SCRATCH
+            .try_with(|scratch| match scratch.try_borrow_mut() {
+                Ok(mut scratch) => self.find_path_cells_with(start, goal, &mut scratch),
+                Err(_) => self.find_path_cells_with(start, goal, &mut NavScratch::default()),
+            })
+            .unwrap_or_else(|_| {
+                self.find_path_cells_with(start, goal, &mut NavScratch::default())
+            })
     }
 
     /// A* over cells with reusable scratch storage.
@@ -472,7 +500,12 @@ impl NavGrid {
         let goal_i = self.index(goal.0, goal.1);
         let generation = scratch.begin(self.cell_count());
 
-        let mut hierarchical = hierarchical;
+        // Portals are not modelled by the coarse graph, so a portal grid must
+        // never use the cluster heuristic even if a caller asks for it: across
+        // a portal edge the coarse distance can exceed the true remaining cost
+        // (inadmissible). The public entry point already picks `false` for
+        // portal grids; enforcing it here keeps the invariant local.
+        let mut hierarchical = hierarchical && self.portals.is_empty();
         if hierarchical {
             self.prepare_cluster_heuristic(goal, scratch);
             // If the coarse graph cannot see the start cluster, fall back
@@ -781,7 +814,9 @@ impl NavGrid {
     }
 
     /// Greedy string pulling. Each anchor performs at most `probe_cap`
-    /// line-of-sight probes, so total work is linear for a fixed cap. A cap of
+    /// line-of-sight probes. A probe itself walks the line between the two
+    /// cells, so the probe count is bounded but the total work is linear only
+    /// for grid-step corridors; portal-heavy corridors can cost more. A cap of
     /// [`usize::MAX`] is the original unbounded behaviour.
     fn smooth_indices(&self, cells: &[(usize, usize)], probe_cap: usize) -> Vec<usize> {
         if cells.is_empty() {
@@ -811,6 +846,13 @@ impl NavGrid {
     /// Supercover walk between two cell centres; a diagonal step also requires
     /// both side cells to be open so smoothing cannot cut corners.
     pub fn line_walkable(&self, a: (usize, usize), b: (usize, usize)) -> bool {
+        // The Bresenham arithmetic below is isize-sized: coordinates beyond
+        // the grid can exceed it and overflow (debug panic / wrapped release
+        // walk). Out-of-bounds endpoints are rejected by the walk itself, so
+        // refusing them up front is behaviour-preserving.
+        if !self.in_bounds(a.0, a.1) || !self.in_bounds(b.0, b.1) {
+            return false;
+        }
         let (mut x, mut z) = (a.0 as isize, a.1 as isize);
         let (x1, z1) = (b.0 as isize, b.1 as isize);
         let dx = (x1 - x).abs();
@@ -1179,6 +1221,28 @@ mod tests {
         assert!(!large.use_hierarchy());
     }
 
+    /// QA-navigation F5: the flag is enforced inside the search, not only by
+    /// the caller. A portal grid must never build the coarse heuristic,
+    /// because the cluster graph does not model portal edges.
+    #[test]
+    fn hierarchy_flag_cannot_combine_with_portals() {
+        let mut g = grid(100, 100);
+        for z in 0..100 {
+            g.set_blocked(50, z, true);
+        }
+        g.add_portal((49, 50), (51, 50), 3.0);
+
+        let mut scratch = NavScratch::default();
+        let path = g
+            .find_path_cells_impl((1, 1), (98, 98), &mut scratch, true)
+            .expect("the portal makes the goal reachable");
+        assert!(path.cost.is_finite());
+        assert!(
+            scratch.cluster_key.is_none(),
+            "the cluster heuristic must not be built for a portal grid"
+        );
+    }
+
     // -----------------------------------------------------------------
     // Scratch reuse
     // -----------------------------------------------------------------
@@ -1334,6 +1398,31 @@ mod tests {
         g.set_blocked(4, 4, false);
         // `usize::MAX` used to cast to -1 and produce an empty ring range.
         assert_eq!(g.nearest_walkable((0, 0), usize::MAX), Some((4, 4)));
+    }
+
+    #[test]
+    fn line_walkable_is_overflow_safe_for_out_of_bounds_cells() {
+        let g = grid(4, 4);
+        // The isize Bresenham arithmetic used to overflow (debug panic)
+        // before the walk rejected these coordinates at the first cell.
+        assert!(!g.line_walkable((0, 0), (isize::MAX as usize, 0)));
+        assert!(!g.line_walkable((isize::MAX as usize, 0), (0, 0)));
+    }
+
+    #[test]
+    fn huge_cell_size_keeps_path_points_and_length_finite() {
+        let mut g = NavGrid::new(2, 2, f32::MAX, Vec3::ZERO);
+        g.set_blocked(0, 0, true);
+        let path = g
+            .find_path(Vec3::new(0.5, 0.0, f32::MAX), Vec3::new(f32::MAX, 0.0, 0.5))
+            .unwrap();
+        for point in &path.points {
+            assert!(
+                point.x.is_finite() && point.y.is_finite() && point.z.is_finite(),
+                "non-finite waypoint {point:?}"
+            );
+        }
+        assert!(path.length.is_finite(), "length = {}", path.length);
     }
 
     #[test]

@@ -191,6 +191,9 @@ impl OrbitCameraRig {
 
     /// Computes the ideal unobstructed camera position based on yaw, pitch, and target distance.
     pub fn compute_ideal_position(&self, pivot: Vec3, distance: f32) -> Vec3 {
+        // The pivot is an argument, not a field: sanitise it here instead of
+        // trusting every caller (QA-wave5-prologue L-06).
+        let pivot = if finite_vec(pivot) { pivot } else { Vec3::ZERO };
         let distance = finite_or(distance, 0.0).max(0.0);
         let pitch = self.effective_pitch();
         let yaw = self.effective_yaw();
@@ -202,7 +205,14 @@ impl OrbitCameraRig {
         // Direction pointing back toward the camera from the pivot
         let offset_dir = Vec3::new(sin_y * cos_p, sin_p, cos_y * cos_p);
 
-        pivot + offset_dir * distance
+        let position = pivot + offset_dir * distance;
+        // Pivot and distance are each finite, but their sum can still overflow
+        // f32 when both are near `f32::MAX`.
+        if finite_vec(position) {
+            position
+        } else {
+            pivot
+        }
     }
 
     /// Performs raycast obstacle inspection against world bounding boxes to prevent clipping inside walls.
@@ -373,7 +383,20 @@ impl OrbitCameraRig {
                 4.0
             };
             let dist_blend = (dist_speed * dt).clamp(0.0, 1.0);
-            self.current_distance += (clamped_dist - self.current_distance) * dist_blend;
+            // The difference of two finite extremes can be infinite, and
+            // `inf * 0` is NaN when the blend is zero: fall back to the exact
+            // clamped distance instead of poisoning `current_distance`.
+            let delta = clamped_dist - self.current_distance;
+            let blended = if delta.is_finite() {
+                self.current_distance + delta * dist_blend
+            } else {
+                clamped_dist
+            };
+            self.current_distance = if blended.is_finite() {
+                blended
+            } else {
+                clamped_dist
+            };
             self.current_distance = self.current_distance.clamp(
                 self.effective_min_distance(),
                 self.effective_target_distance(),
@@ -391,6 +414,15 @@ impl OrbitCameraRig {
         } else {
             self.current_position + (ideal_pos - self.current_position) * pos_blend
         };
+        // `ideal - current` can overflow for two finite extremes even with a
+        // blend below one; never store a non-finite position.
+        if !finite_vec(self.current_position) {
+            self.current_position = if finite_vec(ideal_pos) {
+                ideal_pos
+            } else {
+                pivot
+            };
+        }
 
         // Compute rotation matching yaw and pitch
         let target_rot = Quat::from_euler(0.0, self.effective_pitch(), self.effective_yaw());
@@ -416,17 +448,25 @@ impl OrbitCameraRig {
 
         // `look_at` normalizes (target - eye): a coincident pair collapses to
         // a degenerate basis, so fall back to a deterministic forward offset.
+        // The difference of two finite extremes can also overflow to infinity,
+        // which would poison the basis with NaN.
         let forward = pivot - eye;
-        if forward.length() < 1e-4 {
+        if !finite_vec(forward) || forward.length() < 1e-4 {
             return Mat4::look_at(eye, eye + Vec3::FORWARD, Vec3::UP);
         }
 
-        // Looking straight up/down makes `up.cross(forward)` vanish; pick a
-        // different up vector for those poses.
-        let up = if forward.normalize().dot(&Vec3::UP).abs() > 0.999 {
-            Vec3::FORWARD
+        // Looking straight up/down makes `up.cross(forward)` vanish. Instead
+        // of switching to a different up vector at a threshold (which popped
+        // the view between neighbouring pitches), project UP perpendicular to
+        // the view. `look_at` only uses the component of `up` orthogonal to
+        // `forward`, so non-pole poses produce the exact same basis as UP, and
+        // the result varies continuously as the view approaches the pole.
+        let normalized = forward.normalize();
+        let projected = Vec3::UP - normalized * normalized.dot(&Vec3::UP);
+        let up = if projected.length_squared() > 1.0e-6 {
+            projected.normalize()
         } else {
-            Vec3::UP
+            Vec3::FORWARD
         };
         Mat4::look_at(eye, pivot, up)
     }
@@ -805,5 +845,86 @@ mod tests {
         cam.current_position = Vec3::new(0.0, -1.0, 0.0);
         let view = cam.compute_view_matrix();
         assert!(view.m.iter().all(|v| v.is_finite()));
+    }
+
+    /// The up vector used to switch from `UP` to `FORWARD` at
+    /// `|forward·UP| > 0.999`, so two neighbouring pitches produced unrelated
+    /// view bases (a visible pop). Projecting `UP` perpendicular to the view
+    /// keeps it continuous; this compares poses straddling the old threshold.
+    #[test]
+    fn up_vector_does_not_pop_near_the_pole() {
+        let mut cam = OrbitCameraRig::new();
+        cam.target_position = Vec3::ZERO;
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        let view = |tilt: f32| {
+            let forward = Vec3::new(tilt, 1.0, 0.0).normalize();
+            let mut probe = cam.clone();
+            probe.current_position = probe.compute_pivot() - forward * 5.0;
+            probe.compute_view_matrix()
+        };
+        // |forward·UP| is 0.9992 at tilt 0.04 (old code: FORWARD) and 0.99875
+        // at 0.05 (old code: UP).
+        let a = view(0.04);
+        let b = view(0.05);
+        let max_diff = a
+            .m
+            .iter()
+            .zip(b.m.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 0.05,
+            "view basis popped between neighbouring pitches: {max_diff}"
+        );
+    }
+
+    /// Finite fields can still overflow their f32 combination: an eye and a
+    /// pivot at opposite `f32::MAX` ends make `pivot - eye` infinite, which
+    /// used to feed NaN into the look-at basis.
+    #[test]
+    fn extreme_eye_to_pivot_span_keeps_the_view_matrix_finite() {
+        let mut cam = OrbitCameraRig::new();
+        cam.height_offset = 0.0;
+        cam.shoulder_offset = 0.0;
+        cam.target_position = Vec3::new(f32::MAX, 0.0, 0.0);
+        cam.current_position = Vec3::new(-f32::MAX, 0.0, 0.0);
+        let view = cam.compute_view_matrix();
+        assert!(
+            view.m.iter().all(|v| v.is_finite()),
+            "view must stay finite: {:?}",
+            view.m
+        );
+    }
+
+    /// Huge-but-finite arm values used to overflow inside `update`: the ideal
+    /// position went infinite, and a zero blend with opposite extremes gave
+    /// `inf * 0 = NaN` in `current_distance`.
+    #[test]
+    fn extreme_finite_arm_values_never_leave_non_finite_state() {
+        let mut cam = OrbitCameraRig::new();
+        cam.target_position = Vec3::splat(f32::MAX);
+        cam.target_distance = f32::MAX;
+        cam.update(1.0 / 60.0, Vec3::splat(f32::MAX), Vec3::ZERO, &[]);
+        assert!(
+            finite_vec(cam.current_position),
+            "position = {:?}",
+            cam.current_position
+        );
+        assert!(
+            cam.current_distance.is_finite(),
+            "distance = {}",
+            cam.current_distance
+        );
+
+        let mut cam = OrbitCameraRig::new();
+        cam.current_distance = -f32::MAX;
+        cam.target_distance = f32::MAX;
+        cam.update(0.0, Vec3::ZERO, Vec3::ZERO, &[]);
+        assert!(
+            cam.current_distance.is_finite(),
+            "distance = {}",
+            cam.current_distance
+        );
     }
 }

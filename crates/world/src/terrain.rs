@@ -14,6 +14,30 @@ use crate::streaming::{
     ChunkLod, SectorId, StreamingBudget, StreamingConfig, StreamingManager, WorldChunk,
 };
 
+/// Triangle interpolation shared by the full-resolution and LOD height paths.
+///
+/// Evaluated in `f64`: with extreme but finite samples the `f32` expression
+/// `0 * (h10 - h00)` was `0 * inf = NaN` even though the point lay exactly on a
+/// sample. The result of a convex combination is within the samples' range, so
+/// casting back cannot overflow for constructor-valid heights.
+fn triangle_height(h00: f32, h10: f32, h01: f32, h11: f32, fx: f32, fz: f32) -> f32 {
+    let (h00, h10, h01, h11) = (
+        f64::from(h00),
+        f64::from(h10),
+        f64::from(h01),
+        f64::from(h11),
+    );
+    let (fx, fz) = (f64::from(fx), f64::from(fz));
+    let value = if fx + fz <= 1.0 {
+        h00 + fx * (h10 - h00) + fz * (h01 - h00)
+    } else {
+        let a = 1.0 - fx;
+        let b = 1.0 - fz;
+        h11 + a * (h01 - h11) + b * (h10 - h11)
+    };
+    value as f32
+}
+
 /// A square patch of heightfield terrain belonging to one world sector.
 ///
 /// Heights are stored row-major on the XZ plane:
@@ -47,7 +71,10 @@ impl TerrainChunk {
             resolution * resolution,
             "terrain heights must match resolution^2"
         );
-        assert!(cell_size > 0.0, "terrain cell size must be positive");
+        assert!(
+            cell_size.is_finite() && cell_size > 0.0,
+            "terrain cell size must be finite and positive"
+        );
         assert!(
             heights.iter().all(|h| h.is_finite()),
             "terrain heights must be finite"
@@ -92,10 +119,15 @@ impl TerrainChunk {
         }
         let ix = ix.min(self.resolution - 1);
         let iz = iz.min(self.resolution - 1);
-        self.heights
-            .get(iz * self.resolution + ix)
-            .copied()
-            .unwrap_or(0.0)
+        // `resolution` is public: `iz * resolution + ix` overflows for an
+        // absurd value, and the heights vector cannot cover it anyway.
+        let Some(index) = iz
+            .checked_mul(self.resolution)
+            .and_then(|row| row.checked_add(ix))
+        else {
+            return 0.0;
+        };
+        self.heights.get(index).copied().unwrap_or(0.0)
     }
 
     /// Whether a world-space position falls inside the chunk's XZ footprint.
@@ -111,17 +143,14 @@ impl TerrainChunk {
     /// `(p00, p01, p10)` and `(p10, p01, p11)`, matching the heightfield
     /// collision surface in `ow-physics`.
     fn interpolate(&self, ix: usize, iz: usize, fx: f32, fz: f32) -> f32 {
-        let h00 = self.sample(ix, iz);
-        let h10 = self.sample(ix + 1, iz);
-        let h01 = self.sample(ix, iz + 1);
-        let h11 = self.sample(ix + 1, iz + 1);
-        if fx + fz <= 1.0 {
-            h00 + fx * (h10 - h00) + fz * (h01 - h00)
-        } else {
-            let a = 1.0 - fx;
-            let b = 1.0 - fz;
-            h11 + a * (h01 - h11) + b * (h10 - h11)
-        }
+        triangle_height(
+            self.sample(ix, iz),
+            self.sample(ix + 1, iz),
+            self.sample(ix, iz + 1),
+            self.sample(ix + 1, iz + 1),
+            fx,
+            fz,
+        )
     }
 
     /// Height at a local offset from `origin` on the triangle surface.
@@ -131,14 +160,24 @@ impl TerrainChunk {
             return self.sample(0, 0);
         }
         let extent = self.extent();
+        // `cell_size` is public: a NaN or negative value makes `extent`
+        // non-finite or negative, and `f32::clamp` panics for both (NaN bound,
+        // min > max).
+        if !self.cell_size.is_finite() || self.cell_size <= 0.0 || !extent.is_finite() || extent <= 0.0
+        {
+            return self.sample(0, 0);
+        }
         let x = local_x.clamp(0.0, extent);
         let z = local_z.clamp(0.0, extent);
 
         let last_cell = (self.resolution - 2) as f32;
         let gx = x / self.cell_size;
         let gz = z / self.cell_size;
-        let ix = gx.floor().min(last_cell) as usize;
-        let iz = gz.floor().min(last_cell) as usize;
+        // The `as usize` cast saturates, so a rounding-induced index can reach
+        // `resolution - 1` even though the cell index is at most
+        // `resolution - 2`; `ix + 1` in `interpolate` must not overflow.
+        let ix = (gx.floor().min(last_cell) as usize).min(self.resolution - 2);
+        let iz = (gz.floor().min(last_cell) as usize).min(self.resolution - 2);
         self.interpolate(ix, iz, gx - ix as f32, gz - iz as f32)
     }
 
@@ -213,9 +252,27 @@ impl TerrainChunk {
             max_y = 0.0;
         }
         let extent = self.extent();
+        // `cell_size` is public: keep the returned box finite even when a
+        // struct literal made the extent NaN or negative, and when the origin
+        // itself was poisoned.
+        let extent = if extent.is_finite() && extent >= 0.0 {
+            extent
+        } else {
+            0.0
+        };
+        let origin_x = if self.origin.x.is_finite() {
+            self.origin.x
+        } else {
+            0.0
+        };
+        let origin_z = if self.origin.z.is_finite() {
+            self.origin.z
+        } else {
+            0.0
+        };
         AABB::new(
-            Vec3::new(self.origin.x, min_y, self.origin.z),
-            Vec3::new(self.origin.x + extent, max_y, self.origin.z + extent),
+            Vec3::new(origin_x, min_y, origin_z),
+            Vec3::new(origin_x + extent, max_y, origin_z + extent),
         )
     }
 
@@ -287,18 +344,14 @@ impl TerrainChunk {
 
         let (ix0, ix1, fx) = self.lod_axis(world_pos.x - self.origin.x, stride);
         let (iz0, iz1, fz) = self.lod_axis(world_pos.z - self.origin.z, stride);
-        let h00 = self.sample(ix0, iz0);
-        let h10 = self.sample(ix1, iz0);
-        let h01 = self.sample(ix0, iz1);
-        let h11 = self.sample(ix1, iz1);
-
-        let height = if fx + fz <= 1.0 {
-            h00 + fx * (h10 - h00) + fz * (h01 - h00)
-        } else {
-            let a = 1.0 - fx;
-            let b = 1.0 - fz;
-            h11 + a * (h01 - h11) + b * (h10 - h11)
-        };
+        let height = triangle_height(
+            self.sample(ix0, iz0),
+            self.sample(ix1, iz0),
+            self.sample(ix0, iz1),
+            self.sample(ix1, iz1),
+            fx,
+            fz,
+        );
         height.is_finite().then_some(height)
     }
 }
@@ -418,15 +471,18 @@ impl TerrainStreamer {
     /// residency, so the result does not change as neighbours stream in or
     /// out; only the queried centre must be resident.
     pub fn normal_at(&self, world_pos: Vec3) -> Option<Vec3> {
-        // Overlaps resolve by lowest `SectorId`, matching `height_at`; taking
-        // the stencil centre from a different chunk than the centre height
-        // would mix two surfaces into one normal.
-        let chunk = self
+        // Overlaps resolve by lowest `SectorId`, matching the stencil;
+        // taking the stencil centre from a different chunk than the centre
+        // height would mix two surfaces into one normal. The authoritative
+        // surface must be resident for the centre to exist.
+        let (id, chunk) = self
             .chunks
             .iter()
-            .filter(|(id, chunk)| self.is_resident(**id) && chunk.contains_xz(world_pos))
-            .min_by_key(|(id, _)| **id)
-            .map(|(_, chunk)| chunk)?;
+            .filter(|(_, chunk)| chunk.contains_xz(world_pos))
+            .min_by_key(|(id, _)| **id)?;
+        if !self.is_resident(*id) {
+            return None;
+        }
         let e = chunk.cell_size;
         let h_center = chunk.height_at(world_pos)?;
 
@@ -452,6 +508,10 @@ impl TerrainStreamer {
             (None, Some(r)) => (r - h_center) / e,
             (None, None) => 0.0,
         };
+        // The samples are finite but their difference can overflow: a
+        // non-finite slope must not leak into the returned normal.
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dz = if dz.is_finite() { dz } else { 0.0 };
 
         Some(Vec3::new(-dx, 1.0, -dz).normalize())
     }
@@ -1000,5 +1060,109 @@ mod tests {
         assert!(chunk.height_at(Vec3::ZERO).is_none());
         let normal = chunk.normal_at(Vec3::ZERO).unwrap();
         assert!(normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite());
+
+        // `cell_size` is public too: a NaN or negative value used to make
+        // `height_at_local`'s `clamp(0.0, extent)` panic (NaN bound / min > max)
+        // and leaked a non-finite XZ extent into `bounds`.
+        for cell_size in [f32::NAN, -1.0, 0.0] {
+            let mut hostile = TerrainChunk::flat(SectorId::new(0, 0), 100.0, 4, 5.0);
+            hostile.cell_size = cell_size;
+            assert!(
+                hostile.height_at_local(1.0, 1.0).is_finite(),
+                "height_at_local must not panic or return NaN for cell_size {cell_size}"
+            );
+            let bounds = hostile.bounds();
+            for value in [
+                bounds.min.x, bounds.min.z, bounds.max.x, bounds.max.z,
+            ] {
+                assert!(
+                    value.is_finite(),
+                    "bounds must stay finite for cell_size {cell_size}: {bounds:?}"
+                );
+            }
+        }
+
+        // A poisoned origin must not leak NaN into the bounds either.
+        let mut hostile = TerrainChunk::flat(SectorId::new(0, 0), 100.0, 4, 5.0);
+        hostile.origin = Vec3::new(f32::NAN, f32::NAN, f32::INFINITY);
+        let bounds = hostile.bounds();
+        assert!(bounds.min.x.is_finite() && bounds.max.x.is_finite());
+        assert!(bounds.min.z.is_finite() && bounds.max.z.is_finite());
+    }
+
+    #[test]
+    fn extreme_finite_samples_do_not_turn_a_corner_into_nan() {
+        // `0 * (h10 - h00)` was `0 * -inf = NaN` at the exact corner.
+        let chunk = TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            2,
+            1.0,
+            vec![3.0e38, -3.0e38, 3.0e38, 3.0e38],
+        );
+        assert_eq!(chunk.height_at(Vec3::ZERO), Some(3.0e38));
+    }
+
+    #[test]
+    fn hostile_resolution_cannot_overflow_sample_indices() {
+        let chunk = TerrainChunk {
+            id: SectorId::new(0, 0),
+            origin: Vec3::ZERO,
+            resolution: usize::MAX,
+            cell_size: 1.0,
+            heights: vec![5.0],
+        };
+        // `(resolution - 2) as f32` rounds to 2^64 and the saturated cast
+        // reached `usize::MAX`, so `ix + 1` overflowed in the interpolation.
+        assert!(chunk.height_at_local(1.0e38, 1.0e38).is_finite());
+        assert!(chunk.sample(usize::MAX, usize::MAX).is_finite());
+    }
+
+    #[test]
+    fn streamer_normal_sanitizes_overflowing_stencil_slopes() {
+        let mut s = streamer();
+        let mut heights = Vec::new();
+        for _ in 0..3 {
+            heights.extend([-3.0e38, 0.0, 3.0e38]);
+        }
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            3,
+            1.0,
+            heights,
+        ));
+        s.update(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO, 1);
+        // (3e38 - (-3e38)) overflows f32: the slope is infinite, not the normal.
+        let n = s.normal_at(Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite(), "{n:?}");
+    }
+
+    #[test]
+    fn normal_does_not_mix_two_overlapping_surfaces_across_residency() {
+        let mut s = streamer();
+        // A large flat resident surface...
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(1, 0),
+            Vec3::ZERO,
+            3,
+            100.0,
+            vec![0.0; 9],
+        ));
+        // ...overlapped by a lower-id surface 100 m higher.
+        s.register_chunk(TerrainChunk::new(
+            SectorId::new(0, 0),
+            Vec3::ZERO,
+            3,
+            1.0,
+            vec![100.0; 9],
+        ));
+        s.update(Vec3::new(1.5, 0.0, 1.5), Vec3::ZERO, 1);
+        s.manager.unload_chunk(SectorId::new(0, 0));
+        assert!(s.is_resident(SectorId::new(1, 0)));
+
+        // The lower-id surface owns this point but is not resident: mixing the
+        // resident centre with its stencil samples tilted the normal.
+        assert_eq!(s.normal_at(Vec3::new(1.5, 0.0, 1.5)), None);
     }
 }

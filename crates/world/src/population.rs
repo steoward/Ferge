@@ -184,6 +184,11 @@ fn choose_next_lane(network: &RoadNetwork, current_lane_id: u32) -> Option<u32> 
         let Some(next) = network.lanes.get(&id) else {
             continue;
         };
+        // A stale registry entry (lane re-added under another start node, or
+        // a direct `lanes` insertion) must never be followed from this node.
+        if next.start_node_id != node.id {
+            continue;
+        }
         if next.end_node_id != lane.start_node_id {
             forward.push(id);
         } else {
@@ -325,6 +330,17 @@ impl RoadNetwork {
         } else {
             0.0
         };
+        // Re-adding an id under a different start node must not leave the old
+        // node advertising a lane that no longer leaves it (a vehicle would
+        // follow the registration and teleport across the map).
+        let previous_start = self.lanes.get(&id).map(|lane| lane.start_node_id);
+        if let Some(previous_start) = previous_start {
+            if previous_start != start_node {
+                if let Some(node) = self.nodes.get_mut(&previous_start) {
+                    node.connected_lane_ids.retain(|lane_id| *lane_id != id);
+                }
+            }
+        }
         self.lanes.insert(
             id,
             RoadLane {
@@ -449,7 +465,16 @@ impl AmbientVehicle {
     }
 
     /// Moves a vehicle that sits on a degenerate lane onto the next valid lane.
-    fn recover_from_degenerate_lane(&mut self, network: &RoadNetwork) {
+    ///
+    /// Recovery is still entering traffic: it keeps the following gap to the
+    /// next lane's leader and does not enter an intersection approach without
+    /// right-of-way, instead of teleporting through both.
+    fn recover_from_degenerate_lane(
+        &mut self,
+        network: &RoadNetwork,
+        next_lane_leader: Option<LeaderInfo>,
+        may_enter: bool,
+    ) {
         let Some(next_id) = choose_next_lane(network, self.current_lane_id) else {
             self.speed = 0.0;
             self.velocity = Vec3::ZERO;
@@ -461,6 +486,21 @@ impl AmbientVehicle {
         let Some(next_lane) = network.lanes.get(&next_id) else {
             return;
         };
+        if let Some(leader) = next_lane_leader {
+            if leader.gap < MIN_GAP {
+                self.speed = 0.0;
+                return;
+            }
+        }
+        if !may_enter
+            && network
+                .nodes
+                .get(&next_lane.start_node_id)
+                .is_some_and(|node| node.is_intersection)
+        {
+            self.speed = 0.0;
+            return;
+        }
         self.current_lane_id = next_id;
         self.target_node_id = next_lane.end_node_id;
         self.position = start + direction * 0.05 + right_of(direction) * next_lane.lane_offset();
@@ -487,7 +527,7 @@ impl AmbientVehicle {
 
         let Some((start, direction, length)) = lane_frame(road_network, self.current_lane_id)
         else {
-            self.recover_from_degenerate_lane(road_network);
+            self.recover_from_degenerate_lane(road_network, traffic.next_lane, may_enter);
             return;
         };
         let Some(lane) = road_network.lanes.get(&self.current_lane_id) else {
@@ -680,6 +720,20 @@ fn leader_for(vehicles: &[AmbientVehicle], network: &RoadNetwork, index: usize) 
     let mut traffic = TrafficAhead::default();
     let me = &vehicles[index];
     let Some((start, direction, length)) = lane_frame(network, me.current_lane_id) else {
+        // A degenerate lane has no geometry to measure progress on, but the
+        // recovery path still needs the next lane's leader so it cannot
+        // teleport into occupied space.
+        if let Some(next_lane_id) = choose_next_lane(network, me.current_lane_id) {
+            if let Some((next_start, next_dir, _)) = lane_frame(network, next_lane_id) {
+                for (other_index, other) in vehicles.iter().enumerate() {
+                    if other_index == index || other.current_lane_id != next_lane_id {
+                        continue;
+                    }
+                    let progress = (other.position - next_start).dot(&next_dir);
+                    traffic.consider(progress - VEHICLE_LENGTH, other.speed, true);
+                }
+            }
+        }
         return traffic;
     };
     let my_progress = (me.position - start).dot(&direction).clamp(0.0, length);
@@ -990,6 +1044,13 @@ impl PopulationManager {
             self.vehicles.retain(|v| !vehicle_is_stranded(v, network));
         }
 
+        // Proximity bookkeeping below needs a finite origin: a NaN player
+        // position made every distance NaN and used to despawn the whole
+        // population (and poison spawn placement) for a frame.
+        if !is_finite(player_pos) {
+            return;
+        }
+
         // 3. Despawn entities exceeding despawn distance.
         let despawn_dist_sq = self.config.despawn_radius * self.config.despawn_radius;
         self.vehicles
@@ -1135,6 +1196,11 @@ impl PopulationManager {
                     continue;
                 };
                 if lane.end_node_id != node_id {
+                    continue;
+                }
+                // A vehicle on a closed lane can never make progress: granting
+                // it would hold the reservation forever and starve the others.
+                if lane.speed_limit_mps() <= 0.0 {
                     continue;
                 }
                 let Some((start, direction, length)) = lane_frame(&self.road_network, lane.id)
@@ -2392,6 +2458,116 @@ mod tests {
         manager.attempt_spawn(Vec3::ZERO, Vec3::FORWARD);
         assert_eq!(manager.vehicle_count(), 1);
         assert_eq!(manager.vehicles[0].current_lane_id, 6);
+    }
+
+    #[test]
+    fn readding_a_lane_under_a_new_start_node_does_not_leave_a_stale_exit() {
+        let mut network = RoadNetwork::new();
+        network.add_node(0, Vec3::ZERO, false);
+        network.add_node(1, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_node(2, Vec3::new(500.0, 0.0, 0.0), false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 200.0), false);
+        network.add_lane(9, 0, 1, 50.0);
+        network.add_lane(10, 1, 3, 50.0);
+        // Re-add lane 10 starting somewhere else: node 1 must stop advertising it.
+        network.add_lane(10, 2, 3, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 9, 1, Vec3::new(0.875, 0.0, 99.9), 10.0));
+        for _ in 0..20 {
+            manager.update_vehicles(DT);
+        }
+        let vehicle = &manager.vehicles[0];
+        assert_eq!(
+            vehicle.current_lane_id, 9,
+            "vehicle followed a stale lane registration"
+        );
+        assert!(
+            vehicle.position.x.abs() < 1.0,
+            "vehicle teleported to {:?}",
+            vehicle.position
+        );
+    }
+
+    #[test]
+    fn degenerate_lane_recovery_keeps_gap_and_right_of_way() {
+        let mut network = RoadNetwork::new();
+        network.add_node(1, Vec3::ZERO, false);
+        network.add_node(2, Vec3::ZERO, false);
+        network.add_node(3, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_lane(10, 1, 2, 50.0); // zero length
+        network.add_lane(20, 2, 3, 50.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::ZERO, 5.0));
+        manager
+            .vehicles
+            .push(test_vehicle(2, 20, 3, Vec3::new(0.875, 0.0, 1.0), 0.0));
+        manager.update_vehicles(DT);
+
+        assert_eq!(
+            manager.vehicles[0].current_lane_id, 10,
+            "recovered into a lane that has no room"
+        );
+        assert_eq!(
+            manager.vehicles[0].position,
+            Vec3::ZERO,
+            "recovery moved the vehicle despite the leader"
+        );
+    }
+
+    #[test]
+    fn non_finite_player_position_does_not_wipe_the_population() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 10.0), 0.0));
+        manager.pedestrians.push(test_ped(
+            2,
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, 30.0),
+        ));
+
+        manager.update(DT, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::FORWARD);
+        assert_eq!(manager.vehicle_count(), 1, "NaN origin despawned vehicles");
+        assert_eq!(
+            manager.pedestrian_count(),
+            1,
+            "NaN origin despawned pedestrians"
+        );
+    }
+
+    #[test]
+    fn zero_speed_limit_holder_does_not_starve_the_intersection() {
+        let mut network = RoadNetwork::new();
+        network.add_node(0, Vec3::ZERO, true);
+        network.add_node(1, Vec3::new(0.0, 0.0, -100.0), false);
+        network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
+        network.add_node(5, Vec3::new(0.0, 0.0, -200.0), false);
+        network.add_node(6, Vec3::new(0.0, 0.0, 200.0), false);
+        network.add_lane(10, 1, 0, 0.0); // closed approach: can never cross
+        network.add_lane(11, 2, 0, 40.0);
+        network.add_lane(20, 0, 5, 40.0);
+        network.add_lane(21, 0, 6, 40.0);
+
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        // The closed-lane vehicle is nearer the id tie-break and would be
+        // granted first, then hold the reservation forever.
+        place_on_lane(&mut manager, 1, 10, 90.0, 0.0);
+        place_on_lane(&mut manager, 2, 11, 90.0, 10.0);
+        for _ in 0..1800 {
+            manager.update_vehicles(DT);
+        }
+        let other = manager.vehicles.iter().find(|v| v.id == 2).unwrap();
+        assert_ne!(
+            other.current_lane_id, 11,
+            "the intersection starved behind a vehicle that can never move"
+        );
     }
 
     #[test]

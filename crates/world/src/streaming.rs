@@ -231,11 +231,17 @@ impl StreamingManager {
     /// Registers a chunk definition into the world grid.
     ///
     /// Replacing a resident chunk releases its memory accounting first, so
-    /// hot-reloading cannot leak or double-count budget bytes.
-    pub fn register_chunk(&mut self, chunk: WorldChunk) {
+    /// hot-reloading cannot leak or double-count budget bytes. Residency is
+    /// owned by the manager: a definition whose public fields claim it is
+    /// already loaded is reset to `Unloaded`, because storing it as resident
+    /// would neither charge the budget nor make it evictable (and a later
+    /// unload would subtract its size from other chunks' accounting).
+    pub fn register_chunk(&mut self, mut chunk: WorldChunk) {
         if self.chunks.contains_key(&chunk.id) {
             self.unload_chunk(chunk.id);
         }
+        chunk.state = ChunkState::Unloaded;
+        chunk.current_lod = ChunkLod::Impostor;
         self.chunks.insert(chunk.id, chunk);
     }
 
@@ -285,6 +291,7 @@ impl StreamingManager {
 
     /// Updates the streaming state machine based on the camera position and velocity.
     pub fn update(&mut self, camera_pos: Vec3, velocity: Vec3, frame: u64) {
+        self.reconcile_accounting();
         self.current_frame = frame;
         // A non-finite camera component would poison every distance, empty the
         // desired set and unload the whole world for a frame (recovery is then
@@ -443,6 +450,23 @@ impl StreamingManager {
             .fold(0usize, |total, chunk| {
                 total.saturating_add(chunk.memory_size_bytes)
             })
+    }
+
+    /// Re-derives the accounting from the chunks themselves.
+    ///
+    /// `WorldChunk`'s fields are public and [`Self::get_chunk_mut`] hands out a
+    /// mutable reference, so a caller can change `state` or
+    /// `memory_size_bytes` behind the incremental counters' back. Recomputing
+    /// at the top of each update keeps the budget equal to the resident sum
+    /// and makes every resident chunk evictable.
+    fn reconcile_accounting(&mut self) {
+        self.active_sectors = self
+            .chunks
+            .values()
+            .filter(|chunk| chunk.is_resident())
+            .map(|chunk| chunk.id)
+            .collect();
+        self.budget.current_memory_bytes = self.resident_memory_bytes();
     }
 
     /// Enforces the memory budget by evicting the least valuable chunks first:
@@ -832,5 +856,47 @@ mod tests {
         );
         m.unload_chunk(SectorId::new(1, 0));
         assert_eq!(m.budget.current_memory_bytes, 0);
+    }
+
+    #[test]
+    fn registering_a_preloaded_chunk_does_not_corrupt_accounting() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+
+        // A definition that claims to be resident must not be trusted: it was
+        // never charged nor made evictable, so a later unload would subtract
+        // its size from the real chunk's accounting.
+        let mut preloaded = WorldChunk::new(SectorId::new(1, 0), 100.0, -10.0, 10.0, 100);
+        preloaded.state = ChunkState::Active;
+        m.register_chunk(preloaded);
+        assert!(
+            !m.get_chunk(SectorId::new(1, 0)).unwrap().is_resident(),
+            "residency is owned by the manager"
+        );
+        m.unload_chunk(SectorId::new(1, 0));
+        assert_eq!(
+            m.budget.current_memory_bytes, 100,
+            "unloading a never-loaded chunk must not release another chunk's charge"
+        );
+    }
+
+    #[test]
+    fn update_reconciles_budget_after_public_chunk_mutation() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.register_chunk(WorldChunk::new(SectorId::new(0, 0), 100.0, -10.0, 10.0, 100));
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 1);
+        assert_eq!(m.budget.current_memory_bytes, 100);
+
+        // `get_chunk_mut` exposes the fields the budget is derived from.
+        m.get_chunk_mut(SectorId::new(0, 0))
+            .unwrap()
+            .memory_size_bytes = 250;
+        m.update(Vec3::new(50.0, 0.0, 50.0), Vec3::ZERO, 2);
+        assert_eq!(
+            m.budget.current_memory_bytes, 250,
+            "the budget must follow the resident chunk, not a stale counter"
+        );
     }
 }
