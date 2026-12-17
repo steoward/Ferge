@@ -11,8 +11,13 @@
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::Vertex;
-use ow_render::gpu_deferred::{GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject};
+use ow_render::gpu_deferred::{
+    ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred, GpuLighting,
+    GpuMaterial, GpuObject, GroundShadowBlocks,
+};
+use ow_render::gpu_mesh::MeshBatch;
 use ow_render::pass::ShadowPass;
+use ow_render::renderer::ObjectBatch;
 use ow_render::{
     shader, PBR_FRAGMENT_SHADER,
     PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
@@ -721,6 +726,17 @@ pub struct Renderer {
     /// linked program does not declare.
     shadow_source: shader::ShaderSourceKind,
 
+    /// Uniform-buffer blocks of the HLSL-derived shadow program; `None` on the
+    /// Rust constant.
+    ///
+    /// The derived source addresses every ground-shadow uniform as a std140
+    /// block member, and a block member has no `glGetUniformLocation` at all,
+    /// so the pass must write the values into these buffers instead of calling
+    /// `set_uniform_*`. They are owned for the renderer's life because the
+    /// program reads its uniforms from them on every frame; the buffers are
+    /// released in [`Self::release_gl_resources`].
+    shadow_blocks: Option<GroundShadowBlocks>,
+
     pub width: i32,
     pub height: i32,
 
@@ -743,6 +759,12 @@ pub struct Renderer {
 
     /// Optional GPU deferred path (OpenGL-backed).
     pub gpu_deferred: Option<GpuDeferred>,
+    /// Reusable draw list for the deferred path's [`GpuObject`] batch.
+    ///
+    /// The objects borrow this renderer's mesh data, so they cannot outlive a
+    /// frame; the batch keeps only their allocation and refills it every
+    /// frame, so steady-state submission does not allocate.
+    object_batch: ObjectBatch,
     pub use_gpu_deferred: bool,
     /// Submit skinned meshes as bind-pose vertices plus a bone palette
     /// instead of CPU-deformed vertices (only valid with the deferred path).
@@ -756,6 +778,13 @@ pub struct Renderer {
 
     /// Animated river along the west side of the escape road.
     water: WaterSurface,
+    /// Owned GPU submission batch for the water surface.
+    ///
+    /// It holds the water's vertex/index buffers across frames: the first
+    /// draw creates them and every later one updates them in place, so the
+    /// pass allocates no GL objects per frame. The CPU side already reuses its
+    /// capacity in [`WaterSurface`].
+    water_batch: MeshBatch,
     /// Procedural normal map used by the water pass.
     water_normal_tex: u32,
     /// Seconds of simulated time, advanced once per frame; drives the water.
@@ -902,6 +931,57 @@ unsafe fn reset_program_material(program: &GlProgram) {
     gl::glActiveTexture(gl::GL_TEXTURE0);
 }
 
+/// Map flags an explicit forward pass writes before drawing.
+///
+/// `draw_textured` sets these per material range and its tail resets them, but
+/// every other forward block exists precisely to not depend on that tail reset
+/// (see the comment at the static-group block in [`Renderer::render`]). Detail
+/// and wrinkle are only ever enabled by `draw_textured`, so they are always
+/// zero here; carrying them in one value makes that impossible to omit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ForwardMapFlags {
+    has_texture: i32,
+    has_normal_map: i32,
+    has_specular_map: i32,
+    has_detail: i32,
+    has_wrinkle: i32,
+}
+
+impl ForwardMapFlags {
+    /// Flags for a pass binding the given maps; detail/wrinkle stay off.
+    const fn new(has_texture: bool, has_normal_map: bool, has_specular_map: bool) -> Self {
+        Self {
+            has_texture: has_texture as i32,
+            has_normal_map: has_normal_map as i32,
+            has_specular_map: has_specular_map as i32,
+            has_detail: 0,
+            has_wrinkle: 0,
+        }
+    }
+
+    /// The `(uniform name, value)` writes this state performs, in order.
+    const fn uploads(self) -> [(&'static str, i32); 5] {
+        [
+            ("u_has_texture", self.has_texture),
+            ("u_has_normal_map", self.has_normal_map),
+            ("u_has_specular_map", self.has_specular_map),
+            ("u_has_detail", self.has_detail),
+            ("u_has_wrinkle", self.has_wrinkle),
+        ]
+    }
+}
+
+/// Writes every forward map flag from one [`ForwardMapFlags`] value.
+///
+/// # Safety
+/// Requires the GL context documented at the top of the module and the linked
+/// forward PBR program.
+unsafe fn apply_forward_map_flags(program: &GlProgram, flags: ForwardMapFlags) {
+    for (name, value) in flags.uploads() {
+        program.set_uniform_1i(name, value);
+    }
+}
+
 impl Renderer {
     pub fn new(width: u32, height: u32, level: &Level) -> Result<Self, String> {
         let pbr = GlProgram::from_source_with_attribs(
@@ -931,6 +1011,19 @@ impl Renderer {
         let (shadow_vertex, shadow_fragment) = shader::ground_shadow_sources_for(shadow_source);
         let shadow = GlProgram::from_source(shadow_vertex, shadow_fragment)
             .map_err(|e| format!("shadow shader: {e}"))?;
+        // The derived program reads its uniforms from std140 blocks, and a
+        // block member has no `glUniform*` location at all, so the blocks are
+        // bound once here, at the binding points the goldens declare. The Rust
+        // constant declares plain uniforms and keeps the named upload path.
+        let shadow_blocks = match shadow_source {
+            shader::ShaderSourceKind::HlslDerived => Some(
+                // SAFETY: the GL context is current (the shaders above just
+                // compiled on it) and `shadow` is linked.
+                unsafe { GroundShadowBlocks::new(&shadow) }
+                    .map_err(|e| format!("shadow uniform blocks: {e}"))?,
+            ),
+            shader::ShaderSourceKind::RustConstant => None,
+        };
 
         let (sky_verts, sky_indices) = build_sky_dome(16, 24, 600.0, -40.0);
 
@@ -953,6 +1046,7 @@ impl Renderer {
             dyn_shadows: MeshBuf::new(),
             shadow_ranges: Vec::with_capacity(ShadowKind::ALL.len()),
             shadow_source,
+            shadow_blocks,
             width: width as i32,
             height: height as i32,
             bank_static: MeshBuf::new(),
@@ -972,12 +1066,16 @@ impl Renderer {
                     None
                 }
             },
+            // Five static groups plus one entry per textured range; the
+            // capacity only grows on the widest frame and is reused after.
+            object_batch: ObjectBatch::with_capacity(16),
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             taa: false,
             shadow_pass: ShadowPass::new(SHADOW_MAP_SIZE, SHADOW_CASCADE_COUNT),
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
             water,
+            water_batch: MeshBatch::new(),
             water_normal_tex,
             elapsed: 0.0,
         };
@@ -1005,6 +1103,9 @@ impl Renderer {
         release_texture(&mut self.water_normal_tex, &mut |id| unsafe {
             gl::glDeleteTextures(1, &id);
         });
+        // The uniform blocks own GL buffer objects and their `Drop` deletes
+        // them; taking them out runs it now, while the context is current.
+        drop(self.shadow_blocks.take());
     }
 
     pub fn upload_level(&mut self, level: &Level) {
@@ -1233,8 +1334,9 @@ impl Renderer {
             if let Some(gpu) = self.gpu_deferred.as_ref() {
                 let overlay_proj = {
                     let identity = Mat4::IDENTITY;
-                    let mut objects: Vec<GpuObject> =
-                        Vec::with_capacity(6 + self.dyn_textured.ranges.len());
+                    // The batch owns the list's allocation across frames; this
+                    // frame starts cleared and only refills it.
+                    let mut objects = self.object_batch.begin();
                     objects.push(GpuObject {
                         vertices: &self.street_static.verts,
                         indices: &self.street_static.indices,
@@ -1321,10 +1423,16 @@ impl Renderer {
                     .with_cascades(&shadow_cascades);
                     // Forward overlays depth-test against this frame's G-buffer.
                     // Keep its exact projection even after a TAA reset or camera cut.
-                    let projection =
-                        gpu.render_for_overlays(&objects, &view, &proj, &lighting, self.scene_bounds);
+                    let projection = gpu.render_for_overlays(
+                        objects.as_slice(),
+                        &view,
+                        &proj,
+                        &lighting,
+                        self.scene_bounds,
+                    );
                     self.draw_calls += objects.len() as u32;
                     self.triangles += objects
+                        .as_slice()
                         .iter()
                         .map(|object| object.indices.len() as u32 / 3)
                         .sum::<u32>();
@@ -1357,10 +1465,8 @@ impl Renderer {
             self.upload_scene_uniforms(&proj, &view, env, camera.pos);
             // Static groups have no material maps: state is set explicitly
             // instead of relying on the previous frame's tail reset.
-            self.pbr.set_uniform_1i("u_has_texture", 1);
+            apply_forward_map_flags(&self.pbr, ForwardMapFlags::new(true, false, false));
             self.pbr.set_uniform_1i("u_albedo_map", 0);
-            self.pbr.set_uniform_1i("u_has_normal_map", 0);
-            self.pbr.set_uniform_1i("u_has_specular_map", 0);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
             self.pbr.set_uniform_1f("u_alpha", 1.0);
             self.pbr.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
@@ -1395,10 +1501,8 @@ impl Renderer {
             // ---- Actors (characters, vehicles) ----
             self.pbr.bind();
             self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
-            self.pbr.set_uniform_1i("u_has_texture", 1);
+            apply_forward_map_flags(&self.pbr, ForwardMapFlags::new(true, false, false));
             self.pbr.set_uniform_1i("u_albedo_map", 0);
-            self.pbr.set_uniform_1i("u_has_normal_map", 0);
-            self.pbr.set_uniform_1i("u_has_specular_map", 0);
             self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
             self.pbr.set_uniform_1f("u_metallic", ACTOR_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", ACTOR_ROUGHNESS);
@@ -1472,9 +1576,7 @@ impl Renderer {
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
         gl::glDepthMask(0);
-        self.pbr.set_uniform_1i("u_has_texture", 0);
-        self.pbr.set_uniform_1i("u_has_normal_map", 0);
-        self.pbr.set_uniform_1i("u_has_specular_map", 0);
+        apply_forward_map_flags(&self.pbr, ForwardMapFlags::new(false, false, false));
         self.pbr.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
         self.pbr.set_uniform_1f("u_alpha", 1.0);
         self.pbr.set_uniform_1f("u_metallic", 0.0);
@@ -1499,9 +1601,7 @@ impl Renderer {
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE);
         gl::glDepthMask(0);
-        self.pbr.set_uniform_1i("u_has_texture", 0);
-        self.pbr.set_uniform_1i("u_has_normal_map", 0);
-        self.pbr.set_uniform_1i("u_has_specular_map", 0);
+        apply_forward_map_flags(&self.pbr, ForwardMapFlags::new(false, false, false));
         self.pbr.set_uniform_1f("u_alpha", 1.0);
         self.pbr.set_uniform_1f("u_metallic", 0.0);
         self.pbr.set_uniform_1f("u_roughness", 0.25);
@@ -1547,7 +1647,7 @@ impl Renderer {
         self.pbr.bind();
         self.upload_scene_uniforms(proj, view, env, camera_pos);
 
-        self.pbr.set_uniform_1i("u_has_texture", 0);
+        apply_forward_map_flags(&self.pbr, ForwardMapFlags::new(false, true, false));
         self.pbr.set_uniform_1i("u_albedo_map", 0);
         // Reflection tint: pull the surface colour toward the sky/fog colour so
         // the water matches the current environment.
@@ -1564,12 +1664,18 @@ impl Renderer {
             p.fog_color.y * 0.05,
             p.fog_color.z * 0.05,
         );
-        self.pbr.set_uniform_1i("u_has_normal_map", 1);
         self.pbr.set_uniform_1i("u_normal_map", 1);
-        self.pbr.set_uniform_1i("u_has_specular_map", 0);
         bind_texture_unit(1, self.water_normal_tex);
 
-        draw_mesh(&self.water.verts, &self.water.indices);
+        // The batch owns the water's GPU buffers across frames: the first
+        // draw creates them and every later one only updates them in place.
+        // If creation failed (no context or out of memory), keep the legacy
+        // client-array draw so the river still renders exactly as before.
+        if self.water_batch.submit(&self.water.verts, &self.water.indices) {
+            self.water_batch.draw();
+        } else {
+            draw_mesh(&self.water.verts, &self.water.indices);
+        }
         self.draw_calls += 1;
         self.triangles += self.water.indices.len() as u32 / 3;
 
@@ -1599,26 +1705,53 @@ impl Renderer {
             // pass, so returning early cannot leave the shadow program bound.
             return;
         }
-        // Every name and value below comes from the plan for the source
-        // `self.shadow` was compiled from. A literal here resolves to location -1
-        // on the derived source and writes nothing, silently — and the plan is
-        // what the upload pin records, so a wrong value at this call site is
-        // catchable without a GL context.
+        // On the named path every name and value below comes from the plan for
+        // the source `self.shadow` was compiled from. A literal there resolves
+        // to location -1 on the derived source and writes nothing, silently —
+        // and the plan is what the upload pin records, so a wrong value at this
+        // call site is catchable without a GL context. The derived program does
+        // not use the plan: its values are the std140 bytes packed below.
         let plan = ground_shadow_uploads(self.shadow_source, proj, view);
         self.shadow.bind();
-        for upload in plan.setup {
-            upload.apply(&self.shadow);
+        // Two upload paths, one per source kind. The Rust constant's uniforms
+        // are plain and written by name; the HLSL-derived program's are std140
+        // block members with no `glUniform*` location at all, so they are
+        // written into the buffers bound at construction instead.
+        if let Some(blocks) = &self.shadow_blocks {
+            if let Err(e) =
+                blocks
+                    .frame
+                    .upload(&ground_shadow_frame_bytes(&Mat4::IDENTITY, view, proj))
+            {
+                eprintln!("[RENDER] ground-shadow frame block upload failed: {e}");
+            }
+        } else {
+            for upload in plan.setup {
+                upload.apply(&self.shadow);
+            }
         }
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
         gl::glDepthMask(0);
-        plan.model.apply(&self.shadow);
+        if self.shadow_blocks.is_none() {
+            plan.model.apply(&self.shadow);
+        }
         // One call per kind, each with its own `u_shadow_type`. Copying the
         // range by value keeps the borrow of `self.shadow_ranges` out of the
         // counters below; there are at most two, and `ShadowRange` is `Copy`.
         for i in 0..self.shadow_ranges.len() {
             let (mode, first, last) = shadow_draw_params(self.shadow_ranges[i]);
-            ShadowUpload::Int(plan.kind, mode).apply(&self.shadow);
+            match &self.shadow_blocks {
+                Some(blocks) => {
+                    if let Err(e) = blocks
+                        .params
+                        .upload(&ground_shadow_params_bytes(GROUND_SHADOW_INTENSITY, mode))
+                    {
+                        eprintln!("[RENDER] ground-shadow params block upload failed: {e}");
+                    }
+                }
+                None => ShadowUpload::Int(plan.kind, mode).apply(&self.shadow),
+            }
             draw_mesh(&self.dyn_shadows.verts, &self.dyn_shadows.indices[first..last]);
             self.draw_calls += 1;
             self.triangles += (last - first) as u32 / 3;
@@ -2837,6 +2970,29 @@ mod tests {
         );
     }
 
+    /// The water pass rebuilds its vertices every frame; the buffers behind
+    /// them must be reused, not reallocated. A moved pointer or a growing
+    /// capacity here is exactly the per-frame allocation F8 is about.
+    #[test]
+    fn water_animation_reuses_its_buffers() {
+        let level = bare_level();
+        let (min, max) = water_bounds();
+        let mut surface = WaterSurface::new(min, max);
+        surface.apply_level(&level);
+
+        let (vertices, vertex_capacity) = (surface.verts.as_ptr(), surface.verts.capacity());
+        let (indices, index_capacity) = (surface.indices.as_ptr(), surface.indices.capacity());
+        for k in 0..256 {
+            surface.animate(k as f32 * 0.37);
+            assert_eq!(surface.verts.len(), surface.base.len());
+        }
+
+        assert_eq!(surface.verts.as_ptr(), vertices, "per-frame vertex allocation");
+        assert_eq!(surface.verts.capacity(), vertex_capacity);
+        assert_eq!(surface.indices.as_ptr(), indices, "per-frame index allocation");
+        assert_eq!(surface.indices.capacity(), index_capacity);
+    }
+
     #[test]
     fn shadow_cascades_convert_to_gpu_layers() {
         // Nothing fitted yet: the conversion is empty and the GPU keeps the
@@ -3432,16 +3588,21 @@ mod tests {
             &shader::GROUND_SHADOW_UNIFORMS_RUST
         );
 
-        // The shipped selector is gated off: while the derived arm has no UBO
-        // upload path (`glUniformBlockBinding`/`glBindBufferBase` appear nowhere
-        // outside the GLSL parser) it must answer RustConstant for every driver,
-        // so a running renderer can never capture `HlslDerived` into
-        // `Renderer::shadow_source` — the field's only writer is this call.
-        for version in ["4.6.0", "4.5.0", "4.5", "3.3.0 (Core Profile)", ""] {
+        // The shipped selector is the driver gate now that the arm is enabled:
+        // a 4.5+ driver gets the derived names (which the pass uploads through
+        // the std140 blocks), everything below that floor keeps the Rust ones.
+        for version in ["4.6.0", "4.5.0", "4.5"] {
+            assert_eq!(
+                shadow_upload_uniforms(shader::select_ground_shadow_program(version)),
+                &shader::GROUND_SHADOW_UNIFORMS_HLSL,
+                "{version:?}: a 4.5+ driver can compile the derived pair"
+            );
+        }
+        for version in ["4.4.0 ATI", "3.3.0 (Core Profile)", ""] {
             assert_eq!(
                 shadow_upload_uniforms(shader::select_ground_shadow_program(version)),
                 &shader::GROUND_SHADOW_UNIFORMS_RUST,
-                "{version:?}: the derived arm is not enabled, so the shipped names stay bare"
+                "{version:?}: the derived pair is GLSL 450, so it must not be selected"
             );
         }
 
@@ -3511,6 +3672,226 @@ mod tests {
         assert_ne!(rust.setup, hlsl.setup);
         assert_ne!(rust.model, hlsl.model);
         assert_ne!(rust.kind, hlsl.kind);
+    }
+
+    // -- ground-shadow HLSL arm on the GPU -----------------------------------
+
+    /// Edge of the parity probe's framebuffer, in pixels.
+    const SHADOW_PROBE_SIZE: i32 = 256;
+
+    /// Whether the shadow fragment touched a probe pixel.
+    ///
+    /// The target is cleared to opaque white and the fragment blends a
+    /// near-black colour by its alpha, so a channel that fell by more than the
+    /// 8-bit rounding band is coverage. The alpha channel is not used: with
+    /// `SRC_ALPHA` blending it becomes `1 - a + a²`, which is not monotonic.
+    fn shadow_probe_covered(pixel: &[u8; 4]) -> bool {
+        pixel[..3].iter().any(|&channel| channel < 247)
+    }
+
+    /// Runs the pass's real draw site into `framebuffer` and returns top-down
+    /// RGBA8 rows.
+    ///
+    /// `Renderer::draw_ground_shadows` is the code under test, not a copy of
+    /// it: this binds a target, clears it, calls the pass and reads it back.
+    unsafe fn probe_shadow_pass(
+        renderer: &mut Renderer,
+        framebuffer: u32,
+        proj: &Mat4,
+        view: &Mat4,
+    ) -> Vec<[u8; 4]> {
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        gl::glViewport(0, 0, SHADOW_PROBE_SIZE, SHADOW_PROBE_SIZE);
+        gl::glClearColor(1.0, 1.0, 1.0, 1.0);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        renderer.draw_ground_shadows(proj, view);
+        gl::glFinish();
+
+        let width = SHADOW_PROBE_SIZE as usize;
+        let mut raw = vec![0u8; width * width * 4];
+        gl::glReadPixels(
+            0,
+            0,
+            SHADOW_PROBE_SIZE,
+            SHADOW_PROBE_SIZE,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            raw.as_mut_ptr() as *mut _,
+        );
+        let mut out = vec![[0u8; 4]; width * width];
+        for y in 0..width {
+            for x in 0..width {
+                let source = ((width - 1 - y) * width + x) * 4;
+                out[y * width + x] =
+                    [raw[source], raw[source + 1], raw[source + 2], raw[source + 3]];
+            }
+        }
+        out
+    }
+
+    /// Desktop-GL parity oracle for the HLSL-derived ground-shadow arm through
+    /// the pass's real draw site.
+    ///
+    /// Renders the pass's real geometry (both shadow kinds, so both per-range
+    /// mode uploads run) with `Renderer::draw_ground_shadows` for both source
+    /// pairs: the Rust `#version 130` constants addressed by `glUniform*`, and
+    /// the `#version 450` goldens addressed through their std140 uniform
+    /// blocks. The derived image must have the same coverage and the same
+    /// colour on every covered pixel: this is the GPU comparison the decision
+    /// to enable the arm rests on.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass() {
+        use shader::ShaderSourceKind;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ferge-prologue ground-shadow parity probe".to_string(),
+            width: SHADOW_PROBE_SIZE as u32,
+            height: SHADOW_PROBE_SIZE as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        println!(
+            "  GL version: {}",
+            gl::get_driver_string(gl::GL_VERSION)
+        );
+
+        let level = bare_level();
+        let mut renderer =
+            Renderer::new(SHADOW_PROBE_SIZE as u32, SHADOW_PROBE_SIZE as u32, &level)
+                .expect("renderer");
+        // One caster per kind: the pass then issues two draws, and the second
+        // only draws correctly if the per-range mode reached the program.
+        let casters = [
+            ShadowCaster {
+                pos: Vec3::new(-1.6, 0.0, 0.4),
+                yaw: 0.3,
+                scale: ShadowKind::Character.footprint(),
+                kind: ShadowKind::Character,
+                grounded: true,
+            },
+            ShadowCaster {
+                pos: Vec3::new(1.2, 0.0, -0.3),
+                yaw: -0.4,
+                scale: ShadowKind::Vehicle.footprint(),
+                kind: ShadowKind::Vehicle,
+                grounded: true,
+            },
+        ];
+        assert_eq!(renderer.build_ground_shadows(&casters), 2);
+        assert_eq!(renderer.shadow_ranges.len(), 2, "one range per kind");
+
+        let proj = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 10.0);
+        let view = Mat4::look_at(Vec3::new(0.0, 4.0, 5.0), Vec3::ZERO, Vec3::UP);
+
+        unsafe {
+            let mut framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut framebuffer);
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+            let mut color = 0u32;
+            gl::glGenTextures(1, &mut color);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, color);
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                SHADOW_PROBE_SIZE,
+                SHADOW_PROBE_SIZE,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+            gl::glFramebufferTexture2D(
+                gl::GL_FRAMEBUFFER,
+                gl::GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                color,
+                0,
+            );
+            assert_eq!(
+                gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER),
+                gl::GL_FRAMEBUFFER_COMPLETE,
+                "the probe target must be complete"
+            );
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+
+            // Reference: the Rust constant arm, uploaded by name.
+            let (rust_vertex, rust_fragment) =
+                shader::ground_shadow_sources_for(ShaderSourceKind::RustConstant);
+            renderer.shadow = GlProgram::from_source(rust_vertex, rust_fragment)
+                .expect("the Rust ground-shadow pair compiles");
+            renderer.shadow_source = ShaderSourceKind::RustConstant;
+            renderer.shadow_blocks = None;
+            let reference = probe_shadow_pass(&mut renderer, framebuffer, &proj, &view);
+
+            // Candidate: the derived pair, uploaded through its uniform blocks.
+            let (derived_vertex, derived_fragment) =
+                shader::ground_shadow_sources_for(ShaderSourceKind::HlslDerived);
+            renderer.shadow = GlProgram::from_source(derived_vertex, derived_fragment)
+                .expect("the HLSL-derived ground-shadow pair compiles");
+            renderer.shadow_source = ShaderSourceKind::HlslDerived;
+            renderer.shadow.bind();
+            renderer.shadow_blocks = Some(
+                GroundShadowBlocks::new(&renderer.shadow).expect("the derived blocks bind"),
+            );
+            let candidate = probe_shadow_pass(&mut renderer, framebuffer, &proj, &view);
+
+            let reference_covered: Vec<bool> =
+                reference.iter().map(shadow_probe_covered).collect();
+            let candidate_covered: Vec<bool> =
+                candidate.iter().map(shadow_probe_covered).collect();
+            let reference_count = reference_covered.iter().filter(|c| **c).count();
+            let candidate_count = candidate_covered.iter().filter(|c| **c).count();
+            let missing = reference_covered
+                .iter()
+                .zip(&candidate_covered)
+                .filter(|(reference, candidate)| **reference && !**candidate)
+                .count();
+            let extra = reference_covered
+                .iter()
+                .zip(&candidate_covered)
+                .filter(|(reference, candidate)| !**reference && **candidate)
+                .count();
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for (index, (reference, candidate)) in reference.iter().zip(&candidate).enumerate() {
+                if !reference_covered[index] && !candidate_covered[index] {
+                    continue;
+                }
+                for channel in 0..3 {
+                    sum += (reference[channel] as f64 - candidate[channel] as f64).abs();
+                }
+                count += 3;
+            }
+            let mae = sum / count.max(1) as f64;
+            println!(
+                "  ground-shadow pass parity (derived UBO vs Rust glUniform): MAE {mae:.6} | \
+                 coverage rust {reference_count} px, hlsl {candidate_count} px, missing \
+                 {missing}, extra {extra}"
+            );
+            assert!(
+                reference_count > 200,
+                "the probe must cover a real area: {reference_count} px"
+            );
+            assert_eq!(candidate_count, reference_count, "the arms must cover the same area");
+            assert_eq!(missing, 0, "pixels the Rust arm drew and the derived arm did not");
+            assert_eq!(extra, 0, "pixels the derived arm drew and the Rust arm did not");
+            assert_eq!(mae, 0.0, "the derived program must reproduce the Rust image exactly");
+
+            let error = gl::glGetError();
+            assert_eq!(error, 0, "GL error {error:#x}");
+
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &color);
+        }
     }
 
     /// `NaN <= 0.002` is false, so the early-out alone would upload NaN into GL
@@ -3846,6 +4227,10 @@ mod tests {
         // Same math as the deferred path: clamped albedo multiplier at the
         // scaled UV, wrinkle through the raw TBN blended by strength.
         assert!(PBR_FRAGMENT_SHADER.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
+        // The wrinkle map is sampled at the unscaled UV like the GPU G-buffer
+        // path; the software path scales it too, which is the tracked
+        // divergence (wave-11 L2) - pin the exact line so a change is noticed.
+        assert!(PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv)"));
         assert!(PBR_FRAGMENT_SHADER.contains("albedo *= clamp(detail.rgb, 0.0, 1.0);"));
         assert!(PBR_FRAGMENT_SHADER.contains("T * wrinkle.x + B * wrinkle.y + N * wrinkle.z"));
         assert!(PBR_FRAGMENT_SHADER.contains("clamp(u_wrinkle_strength, 0.0, 1.0)"));
@@ -3884,6 +4269,55 @@ mod tests {
         assert_eq!(NEUTRAL_MATERIAL.has_wrinkle, 0);
         assert_eq!(NEUTRAL_MATERIAL.detail_map, DETAIL_TEXTURE_UNIT as i32);
         assert_eq!(NEUTRAL_MATERIAL.wrinkle_map, WRINKLE_TEXTURE_UNIT as i32);
+    }
+
+    /// Every `u_has_*` flag the forward shader declares is written by the
+    /// explicit forward state, so no pass can inherit one from the previous.
+    ///
+    /// This is the anti-drift pin for `ForwardMapFlags`: the declared set is
+    /// parsed out of the shader, not restated, so adding a sixth `u_has_*`
+    /// uniform fails here until the state covers it.
+    #[test]
+    fn explicit_forward_map_flags_cover_every_declared_has_flag() {
+        use std::collections::BTreeSet;
+
+        let declared: BTreeSet<&str> = PBR_FRAGMENT_SHADER
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("uniform int ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .filter(|name| name.starts_with("u_has_"))
+            })
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                "u_has_texture",
+                "u_has_normal_map",
+                "u_has_specular_map",
+                "u_has_detail",
+                "u_has_wrinkle"
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+            "the forward shader's has-flags changed; extend ForwardMapFlags"
+        );
+
+        // Every state the explicit blocks use writes all of them exactly once,
+        // and only `draw_textured` ever enables detail/wrinkle.
+        for flags in [
+            ForwardMapFlags::new(true, false, false),
+            ForwardMapFlags::new(false, false, false),
+            ForwardMapFlags::new(false, true, false),
+        ] {
+            let uploads = flags.uploads();
+            let names: BTreeSet<&str> = uploads.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, declared, "{flags:?} must write every declared flag");
+            assert_eq!(uploads.len(), declared.len(), "{flags:?}: duplicate writes");
+            assert_eq!(flags.has_detail, 0);
+            assert_eq!(flags.has_wrinkle, 0);
+        }
     }
 
     #[test]
