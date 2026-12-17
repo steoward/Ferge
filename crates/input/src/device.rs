@@ -41,9 +41,11 @@ pub struct Keyboard {
     /// [`InputSystem::set_latch_sub_frame_taps`]: crate::InputSystem::set_latch_sub_frame_taps
     pub(crate) pending_tap: [bool; 256],
     /// A released tap whose press was synthesized into `prev_keys` by the last
-    /// latching update. Set for exactly one frame, so a modifier can be
-    /// honoured on that synthesized release frame without mistaking a
-    /// genuinely held key for a tap.
+    /// latching update. Set for exactly one frame, marking the second half of
+    /// the two-frame tap contract (`Pressed` on the tap's update, `Released` on
+    /// this one). A modifier gate must not read it as "still held" - the tap
+    /// was already counted on its press frame - while the key's own action
+    /// reports its release from it.
     pub(crate) tap_release: [bool; 256],
 }
 
@@ -107,7 +109,9 @@ impl Keyboard {
 
     /// Snapshots the frame. With `latch_taps` a press that was released before
     /// this update is remembered as pressed for one more frame, so the next
-    /// update reports its release instead of losing the whole tap.
+    /// update reports its release instead of losing the whole tap. That is the
+    /// two-frame tap contract: the tap reports `Pressed` on the first update
+    /// and `Released` on the second.
     pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         for index in 0..self.keys.len() {
             // Only a tap that is already over needs a synthesized press: a key
@@ -265,7 +269,9 @@ impl Mouse {
 
     /// Snapshots the frame. With `latch_taps` a press that was released before
     /// this update is remembered as pressed for one more frame, so the next
-    /// update reports its release instead of losing the whole tap.
+    /// update reports its release instead of losing the whole tap. That is the
+    /// two-frame tap contract: the tap reports `Pressed` on the first update
+    /// and `Released` on the second.
     pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         // Public fields can be written directly: repair non-finite poison
         // before it can leak into `delta` (and from there into `prev_position`
@@ -597,7 +603,9 @@ impl Gamepad {
 
     /// Snapshots the frame. With `latch_taps` a press that was released before
     /// this update is remembered as pressed for one more frame, so the next
-    /// update reports its release instead of losing the whole tap.
+    /// update reports its release instead of losing the whole tap. That is the
+    /// two-frame tap contract: the tap reports `Pressed` on the first update
+    /// and `Released` on the second.
     pub(crate) fn update_with_taps(&mut self, latch_taps: bool) {
         // Repair direct field writes before latching anything.
         self.left_stick = Vec2::new(clamp_axis(self.left_stick.x), clamp_axis(self.left_stick.y));

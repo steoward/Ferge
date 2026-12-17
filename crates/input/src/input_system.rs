@@ -76,6 +76,10 @@ impl InputSystem {
     /// state. With latching enabled it reports `Pressed` on the next update and
     /// `Released` on the one after, so a discrete action never misses it.
     /// Digital keys and buttons are covered; analog trigger/stick taps are not.
+    ///
+    /// A tapped modifier satisfies a chord only on the frame its tap is
+    /// reported: the following release frame ends the chord instead of keeping
+    /// it alive one frame longer.
     pub fn set_latch_sub_frame_taps(&self, enabled: bool) {
         self.latch_taps.store(enabled, Ordering::Relaxed);
     }
@@ -561,20 +565,18 @@ fn device_matches(binding: &ActionBinding, device_id: u32) -> bool {
 }
 
 /// Whether any of `keys` is down on an in-scope keyboard, or - when tap
-/// latching is enabled - was tapped this frame or is on its synthesized
-/// release frame.
+/// latching is enabled - was tapped in this update's window.
 ///
 /// Only keyboards matching the binding's device scope contribute, exactly like
 /// the main key: a modifier held on another keyboard must not complete this
 /// binding (and a gamepad-scoped binding cannot borrow a keyboard modifier).
 ///
-/// The tap fallbacks keep a modifier chord alive across a sub-frame
-/// press+release: at the update after the tap the modifier itself is already
-/// up, but its `pending_tap` (press frame) or one-shot `tap_release` (release
-/// frame) still prove the chord was pressed. `tap_release` is armed only for a
-/// released tap, never for a genuinely held key, so a real modifier release
-/// takes effect immediately. Without latching the check is exactly the current
-/// key state.
+/// A tapped modifier counts for the tap it produced, not as continuously
+/// held: `pending_tap` covers the frame the tap is reported on, and the
+/// synthesized release frame that follows it does not satisfy the chord
+/// again. That keeps a chord alive across a sub-frame modifier tap without
+/// delaying the chord's release by one frame. Without latching the check is
+/// exactly the current key state.
 fn modifier_held(
     keyboards: &[Keyboard],
     binding: &ActionBinding,
@@ -587,9 +589,7 @@ fn modifier_held(
         .any(|keyboard| {
             keys.iter().any(|key| {
                 let code = key.key_code() as u8;
-                keyboard.is_pressed(code)
-                    || (latch_taps
-                        && (keyboard.pending_tap(code) || keyboard.tap_release(code)))
+                keyboard.is_pressed(code) || (latch_taps && keyboard.pending_tap(code))
             })
         })
 }
@@ -626,6 +626,12 @@ fn keyboard_key_state(keyboard: &Keyboard, index: usize, latch_taps: bool) -> Op
     }
     if latch_taps && keyboard.pending_tap(index as u8) {
         return Some(ActionState::Pressed);
+    }
+    if latch_taps && keyboard.tap_release(index as u8) {
+        // The tap's press was reported on the previous update; this is the
+        // synthesized release frame that closes it. Report the release
+        // explicitly instead of inferring it from the synthesized snapshot.
+        return Some(ActionState::Released);
     }
     let pressed = keyboard.keys.get(index).copied().unwrap_or(false);
     let previous = keyboard.prev_keys.get(index).copied().unwrap_or(false);
@@ -1185,6 +1191,59 @@ mod tests {
             "the release must appear on the modifier's release frame, not one later"
         );
         assert!(!system.is_action_pressed(Action::Jump));
+    }
+
+    #[test]
+    fn tapped_modifier_does_not_keep_a_held_chord_alive() {
+        let system = system_with_keyboard();
+        system.bind_action(
+            ActionBinding::new(Action::Jump, Key::Space).with_modifiers(Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+            }),
+        );
+        // The modifier's own action pins its two-frame tap contract.
+        system.bind_action(ActionBinding::new(Action::Crouch, Key::ControlLeft));
+        system.set_latch_sub_frame_taps(true);
+
+        // Frame 1: the chord is held.
+        press(&system, Key::ControlLeft);
+        press(&system, Key::Space);
+        system.update();
+        assert!(system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_pressed(Action::Crouch));
+
+        // Frame 2: the modifier is tapped (release, press, release) while the
+        // chord's main key stays held.
+        release(&system, Key::ControlLeft);
+        press(&system, Key::ControlLeft);
+        release(&system, Key::ControlLeft);
+        system.update();
+        assert!(
+            system.is_action_just_pressed(Action::Crouch),
+            "the modifier's own tap still latches as a tap"
+        );
+        assert!(
+            system.is_action_pressed(Action::Jump),
+            "the tap counts for the chord on the frame it produced"
+        );
+
+        // Frame 3: the tap is over. The chord ends on the modifier's
+        // synthesized release frame, not one frame later.
+        system.update();
+        assert!(
+            system.is_action_just_released(Action::Jump),
+            "the chord must end with the tapped modifier, not one frame later"
+        );
+        assert!(!system.is_action_pressed(Action::Jump));
+        assert!(system.is_action_just_released(Action::Crouch));
+
+        // No third frame: the release is a single edge.
+        system.update();
+        assert!(!system.is_action_just_released(Action::Jump));
+        assert!(!system.is_action_pressed(Action::Jump));
+        assert!(!system.is_action_just_released(Action::Crouch));
     }
 
     #[test]
