@@ -85,6 +85,7 @@ fn goldens_regenerate_byte_for_byte() {
         names,
         vec![
             "DownsampleFragment",
+            "FxaaFragment",
             "GroundShadowFragment",
             "GroundShadowVertex",
             "LightingFragment",
@@ -271,6 +272,7 @@ fn repeated_translation_is_byte_identical() {
 /// replacement that must change the generated GLSL.
 const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("DownsampleFragment", "= 0.25 * (", "= 0.35 * ("),
+    ("FxaaFragment", "0.2126", "0.3126"),
     ("GroundShadowFragment", "0.78", "0.88"),
     (
         "GroundShadowVertex",

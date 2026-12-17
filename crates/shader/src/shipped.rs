@@ -34,6 +34,8 @@ pub const QUAD_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/Quad
 /// HLSL-derived GLSL for the bloom downsample stage (a combined sampler).
 pub const DOWNSAMPLE_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/DownsampleFragment.glsl");
+/// HLSL-derived GLSL for the FXAA stage (five taps, one combined sampler).
+pub const FXAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/FxaaFragment.glsl");
 /// HLSL-derived GLSL for the TAA resolve stage (two render targets, four samplers).
 pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
 
@@ -61,6 +63,9 @@ pub const QUAD_VERTEX_GLSL_SHA256: &str =
 /// SHA-256 of [`DOWNSAMPLE_FRAGMENT_GLSL`].
 pub const DOWNSAMPLE_FRAGMENT_GLSL_SHA256: &str =
     "fe84fc38942318b74b8f0ab8b61123c60e63d463995880e13be7f13a8d25d58e";
+/// SHA-256 of [`FXAA_FRAGMENT_GLSL`].
+pub const FXAA_FRAGMENT_GLSL_SHA256: &str =
+    "9de40ba495e1092b495cf345f20adf9ed4bb1451bd2039672fd90c701676fcaf";
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
     "37dafd676902e2c08a3c0e2b1165c36c23cd15ed8c48f511e3dbdde95fef58b9";
@@ -85,6 +90,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: DOWNSAMPLE_FRAGMENT_GLSL,
         sha256: DOWNSAMPLE_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "FxaaFragment",
+        stage: Stage::Fragment,
+        glsl: FXAA_FRAGMENT_GLSL,
+        sha256: FXAA_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "GroundShadowFragment",

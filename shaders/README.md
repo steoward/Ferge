@@ -79,6 +79,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `TaaFragment.glsl` | 6988 | `37DAFD676902E2C0` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `PbrVertex.glsl` | 5522 | `0D1D4EFD2BB9A22A` |
+| `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
@@ -233,6 +234,14 @@ A NaN in a shadow texel or a light uniform therefore takes a different branch
 than the Rust GLSL's implementation-defined `max`. This port is
 interface-equivalent, not NaN-equivalent; the note is the evidence that the
 question was checked rather than missed.
+
+`FXAA_FRAGMENT` puts the chain in a *branch condition*: `hi - lo > 0.12` becomes
+`((isnan(_79) ? _78 : (isnan(_78) ? _79 : max(_78, _79))) - (... min ...)) > 0.119999997317790985107421875`
+in `shaders/generated/FxaaFragment.glsl`. It cannot change this image - the
+source is the tone-mapped RGBA8 target, so every texel is finite - but the
+threshold literal is also expanded, and grepping the golden for `0.12` finds
+nothing: a constant edit must be made in the `.hlsl`, never patched into the
+golden.
 
 ### 5. A sampled texture is renamed into a combined sampler
 
