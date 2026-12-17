@@ -18,6 +18,14 @@
 //! them, so omitting them keeps the empty defaults while providing them loads
 //! exactly as revision 1 does.
 //!
+//! A revision-2 manifest may additionally declare `interiors`: named,
+//! enterable spaces that group sectors and name the doors inside them. They are
+//! not part of the flattened [`Level`] or [`District`];
+//! [`load_district_with_interiors_from_json`] returns them alongside the
+//! district while [`load_from_json`] and [`load_district_from_json`] keep their
+//! existing contracts. Revision 1 ignores the field like every other unknown
+//! field.
+//!
 //! Hostile manifests are rejected whole, never partially loaded: an
 //! unsupported `version`, overlapping sectors, duplicate sector/marker/spawn/
 //! portal/graph-node names, a portal or graph edge that references something
@@ -25,9 +33,12 @@
 //! [`LevelDataError::Manifest`]; an unusable `bounds` envelope is
 //! [`LevelDataError::Bounds`]; a static-object `glb` path that is absolute,
 //! escapes the assets directory with `..`, or aliases a Windows device/stream
-//! is [`LevelDataError::Path`]. Revision 1 keeps its historical leniency
-//! (unknown fields are ignored, duplicate marker names are kept) because v1
-//! manifests must keep loading exactly as before.
+//! is [`LevelDataError::Path`]. Interior declarations add their own whole-
+//! manifest rejections (duplicate interior ids, a sector claimed twice, an
+//! unknown sector, an interior no portal leads into, and a door that does not
+//! resolve to a door collider of its own interior). Revision 1 keeps its
+//! historical leniency (unknown fields are ignored, duplicate marker names are
+//! kept) because v1 manifests must keep loading exactly as before.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +47,7 @@ use ow_math::{Vec3, Vec4};
 use ow_physics::Aabb;
 
 use crate::geom::{self, MeshBuf};
+use crate::interiors::{Interior, InteriorDoor, InteriorSet};
 use crate::level::{
     geometry_bounds, BoxCollider, CameraKey, CameraPath, ColliderTag, District, Level, LevelSource,
     Marker, MarkerKind, NavEdge, NavGraph, NavNode, Portal, Sector, SpawnKind, SpawnPoint,
@@ -218,6 +230,38 @@ pub fn load_district_from_json(assets_root: &Path) -> Result<Option<District>, L
         _ => Ok(Some(District::single_sector(
             load_v1(&root, assets_root)?,
             "street",
+        ))),
+    }
+}
+
+/// Loads a district together with its enterable interiors.
+///
+/// Same manifest and same [`District`] as [`load_district_from_json`], plus
+/// the `interiors` declarations of a revision-2 manifest (see
+/// [`crate::interiors`]). A revision-1 manifest - or a revision-2 one without
+/// `interiors` - yields an empty [`InteriorSet`]; revision 1 keeps ignoring the
+/// field exactly as it ignores every unknown field.
+///
+/// Each declared interior must own at least one existing sector, no sector may
+/// belong to two interiors, ids are unique, at least one portal must lead into
+/// every interior, and every door must resolve to a `door`/`open_door`
+/// collider inside one of that interior's sectors. Any violation rejects the
+/// whole manifest, as every other district error does.
+pub fn load_district_with_interiors_from_json(
+    assets_root: &Path,
+) -> Result<Option<(District, InteriorSet)>, LevelDataError> {
+    let Some(root) = read_manifest(assets_root)? else {
+        return Ok(None);
+    };
+    match manifest_version(&root)? {
+        2 => {
+            let district = load_v2(&root, assets_root)?;
+            let interiors = parse_interiors(&root, &district)?;
+            Ok(Some((district, interiors)))
+        }
+        _ => Ok(Some((
+            District::single_sector(load_v1(&root, assets_root)?, "street"),
+            InteriorSet::default(),
         ))),
     }
 }
@@ -665,6 +709,181 @@ fn load_v2(root: &JsonValue, assets_root: &Path) -> Result<District, LevelDataEr
         road_graph,
         sidewalk_graph,
     })
+}
+
+/// Parses the optional `interiors` array of a revision-2 manifest.
+///
+/// An interior groups existing sectors into one enterable space and names its
+/// doors. Sectors are the manifest's own partition, so the rules here only add
+/// what an interior needs:
+///
+/// - `id` is required and unique across the district; `name` defaults to it;
+/// - `sectors` is a non-empty list of existing sector names, none repeated and
+///   none claimed by another interior (one sector has one interior);
+/// - at least one portal must target one of the interior's sectors, otherwise
+///   the interior can never be entered;
+/// - a door names a sector of its own interior and a collider index inside that
+///   sector's collider range, and that collider must be tagged `door` or
+///   `open_door`.
+///
+/// Portals may form cycles (a two-way door is one); the runtime, not the
+/// loader, makes each crossing one-shot. Every violation rejects the manifest.
+fn parse_interiors(root: &JsonValue, district: &District) -> Result<InteriorSet, LevelDataError> {
+    let Some(items) = root.get("interiors") else {
+        return Ok(InteriorSet::default());
+    };
+    let Some(items) = items.as_array() else {
+        return Err("interiors: expected an array of interior objects".to_string().into());
+    };
+
+    let mut out: Vec<Interior> = Vec::with_capacity(items.len());
+    // Sector -> interior id, so one sector cannot belong to two interiors.
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let label = format!("interiors[{i}]");
+        let JsonValue::Object(pairs) = item else {
+            return Err(format!("{label}: expected an object").into());
+        };
+        for (key, _) in pairs {
+            if !matches!(key.as_str(), "id" | "name" | "sectors" | "doors") {
+                return Err(format!("{label}: unknown field '{key}'").into());
+            }
+        }
+        let id = item
+            .get_str("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("{label}: missing 'id'"))?
+            .to_string();
+        if out.iter().any(|other| other.id == id) {
+            return Err(format!("{label}: duplicate interior id '{id}'").into());
+        }
+        let name = match item.get_str("name") {
+            Some(name) if !name.is_empty() => name.to_string(),
+            _ => id.clone(),
+        };
+
+        let sector_items = item
+            .get_array("sectors")
+            .ok_or_else(|| format!("{label}: 'sectors' must be an array of sector names"))?;
+        if sector_items.is_empty() {
+            return Err(format!("{label}: at least one sector is required").into());
+        }
+        let mut sectors: Vec<String> = Vec::with_capacity(sector_items.len());
+        for (si, sector) in sector_items.iter().enumerate() {
+            let sector = sector
+                .as_str()
+                .map(str::trim)
+                .filter(|sector| !sector.is_empty())
+                .ok_or_else(|| format!("{label}.sectors[{si}]: expected a sector name"))?;
+            if district.sector(sector).is_none() {
+                return Err(format!("{label}.sectors[{si}]: unknown sector '{sector}'").into());
+            }
+            if sectors.iter().any(|known| known == sector) {
+                return Err(format!("{label}.sectors[{si}]: duplicate sector '{sector}'").into());
+            }
+            if let Some((_, owner)) = owners.iter().find(|(named, _)| named == sector) {
+                return Err(format!(
+                    "{label}.sectors[{si}]: sector '{sector}' already belongs to interior '{owner}'"
+                )
+                .into());
+            }
+            owners.push((sector.to_string(), id.clone()));
+            sectors.push(sector.to_string());
+        }
+
+        let mut doors: Vec<InteriorDoor> = Vec::new();
+        if let Some(door_items) = item.get_array("doors") {
+            for (di, door) in door_items.iter().enumerate() {
+                let door_label = format!("{label}.doors[{di}]");
+                let JsonValue::Object(pairs) = door else {
+                    return Err(format!("{door_label}: expected an object").into());
+                };
+                for (key, _) in pairs {
+                    if !matches!(key.as_str(), "name" | "sector" | "collider") {
+                        return Err(format!("{door_label}: unknown field '{key}'").into());
+                    }
+                }
+                let door_name = door
+                    .get_str("name")
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| format!("{door_label}: missing 'name'"))?
+                    .to_string();
+                if doors.iter().any(|known| known.name == door_name) {
+                    return Err(
+                        format!("{door_label}: duplicate door '{door_name}' in '{id}'").into(),
+                    );
+                }
+                let sector_name = door
+                    .get_str("sector")
+                    .map(str::trim)
+                    .filter(|sector| !sector.is_empty())
+                    .ok_or_else(|| format!("{door_label}: missing 'sector'"))?;
+                if !sectors.iter().any(|owned| owned == sector_name) {
+                    return Err(format!(
+                        "{door_label}: sector '{sector_name}' does not belong to interior '{id}'"
+                    )
+                    .into());
+                }
+                let local = door
+                    .get("collider")
+                    .and_then(|value| value.as_usize())
+                    .ok_or_else(|| {
+                        format!("{door_label}: 'collider' must be a non-negative integer index")
+                    })?;
+                let sector = district
+                    .sector(sector_name)
+                    .expect("the sector was checked against the district above");
+                let global = sector
+                    .colliders
+                    .start
+                    .checked_add(local)
+                    .filter(|global| *global < sector.colliders.end)
+                    .ok_or_else(|| {
+                        format!(
+                            "{door_label}: collider {local} is outside sector '{sector_name}' ({} colliders)",
+                            sector.colliders.len()
+                        )
+                    })?;
+                let collider = district.level.colliders.get(global).ok_or_else(|| {
+                    format!(
+                        "{door_label}: collider {local} of sector '{sector_name}' is missing from the level"
+                    )
+                })?;
+                if !matches!(collider.tag, ColliderTag::Door | ColliderTag::OpenDoor) {
+                    return Err(format!(
+                        "{door_label}: collider {local} of sector '{sector_name}' is tagged '{}', not a door",
+                        collider.tag.schema_name()
+                    )
+                    .into());
+                }
+                doors.push(InteriorDoor {
+                    name: door_name,
+                    sector: sector_name.to_string(),
+                    collider: global,
+                });
+            }
+        }
+
+        if !district
+            .portals()
+            .any(|(_, portal)| sectors.iter().any(|owned| owned == &portal.target))
+        {
+            return Err(format!(
+                "{label}: no portal leads into interior '{id}' (its sectors are unreachable)"
+            )
+            .into());
+        }
+
+        out.push(Interior {
+            id,
+            name,
+            sectors,
+            doors,
+        });
+    }
+    Ok(InteriorSet::from_interiors(out))
 }
 
 /// Appends one revision-2 static object, baking its optional `transform`.
@@ -2451,5 +2670,227 @@ mod tests {
                 "the schema offers `{name}` but the loader cannot parse it"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Enterable interiors
+    // -----------------------------------------------------------------------
+
+    /// [`two_sector_manifest`] with a door collider in `west` and the
+    /// `interiors` array spliced in as top-level content.
+    fn interior_manifest(interiors: &str) -> String {
+        let base = two_sector_manifest(&format!(r#", "interiors": {interiors}"#));
+        let with_door = base.replace(
+            r#"{"center": [-10, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"}"#,
+            r#"{"center": [-10, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"},
+               {"center": [-8.5, 1, 0], "half_extents": [0.5, 1, 2], "tag": "door", "id": 2}"#,
+        );
+        assert_ne!(base, with_door, "the fixture collider must be replaced");
+        with_door
+    }
+
+    fn load_interiors_manifest(
+        dir: &TempDir,
+        manifest: &str,
+    ) -> Result<Option<(District, InteriorSet)>, LevelDataError> {
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+        load_district_with_interiors_from_json(dir.path())
+    }
+
+    /// Policy: any interior violation rejects the whole manifest.
+    fn rejected_interiors(dir: &TempDir, manifest: &str, needle: &str) {
+        let error = match load_interiors_manifest(dir, manifest) {
+            Ok(_) => panic!("hostile interiors must be rejected ({needle})"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(needle), "{error}");
+    }
+
+    /// DoD: interiors load beside the district and their doors resolve to the
+    /// flattened level's collider indices.
+    #[test]
+    fn a_district_with_interiors_loads_them_with_resolved_doors() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[
+                {"id": "bank", "name": "Bank", "sectors": ["west"],
+                 "doors": [{"name": "vault", "sector": "west", "collider": 1}]},
+                {"id": "annex", "sectors": ["east"]}
+            ]"#,
+        );
+        let (district, interiors) = load_interiors_manifest(&dir, &manifest)
+            .unwrap()
+            .expect("district with interiors parsed");
+
+        assert_eq!(interiors.len(), 2);
+        let bank = interiors.get("bank").expect("bank interior");
+        assert_eq!(bank.name, "Bank");
+        assert!(bank.owns_sector("west"));
+        assert!(!bank.owns_sector("east"));
+        assert_eq!(bank.doors.len(), 1);
+        // west is the first sector, so its collider 1 is global collider 1.
+        assert_eq!(bank.doors[0].sector, "west");
+        assert_eq!(bank.doors[0].collider, 1);
+        assert_eq!(district.level.colliders[1].tag, ColliderTag::Door);
+        // A name is optional and defaults to the id.
+        assert_eq!(interiors.get("annex").unwrap().name, "annex");
+        assert_eq!(interiors.owner_of_sector("west").unwrap().id, "bank");
+        assert_eq!(interiors.owner_of_sector("east").unwrap().id, "annex");
+        assert!(interiors.owner_of_sector("street").is_none());
+        assert_eq!(interiors.doors().count(), 1);
+
+        // The district-only loader keeps its contract: interiors are metadata
+        // it neither returns nor rejects.
+        let district_only = load_district_from_json(dir.path())
+            .unwrap()
+            .expect("district still loads");
+        assert_eq!(district_only.sectors.len(), district.sectors.len());
+    }
+
+    /// Policy: portal cycles are valid (a two-way door is a cycle); the
+    /// runtime, not the loader, makes each crossing one-shot.
+    #[test]
+    fn portal_cycles_are_valid_and_both_interiors_load() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "westside", "sectors": ["west"]}, {"id": "eastside", "sectors": ["east"]}]"#,
+        );
+        let (district, interiors) = load_interiors_manifest(&dir, &manifest)
+            .unwrap()
+            .expect("cycles are a normal two-way door");
+
+        assert_eq!(
+            district.sectors[0].portal("west_door").unwrap().target,
+            "east"
+        );
+        assert_eq!(
+            district.sectors[1].portal("east_door").unwrap().target,
+            "west"
+        );
+        assert_eq!(interiors.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_interior_ids_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "shop", "sectors": ["west"]}, {"id": "shop", "sectors": ["east"]}]"#,
+        );
+        rejected_interiors(&dir, &manifest, "duplicate interior id");
+    }
+
+    #[test]
+    fn an_interior_naming_an_unknown_sector_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(r#"[{"id": "shop", "sectors": ["north"]}]"#);
+        rejected_interiors(&dir, &manifest, "unknown sector");
+    }
+
+    #[test]
+    fn a_sector_cannot_belong_to_two_interiors() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "shop", "sectors": ["west"]}, {"id": "police", "sectors": ["west"]}]"#,
+        );
+        rejected_interiors(&dir, &manifest, "already belongs to interior");
+    }
+
+    /// "Portal to nothing": an interior whose sectors no portal targets can
+    /// never be entered.
+    #[test]
+    fn an_interior_no_portal_leads_into_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(r#"[{"id": "annex", "sectors": ["east"]}]"#)
+            .replace(r#""target": "east""#, r#""target": "west""#);
+        rejected_interiors(&dir, &manifest, "no portal leads into");
+    }
+
+    /// "Door with no interior": a door that names a sector its interior does
+    /// not own is rejected, not attached to whatever sector happens to match.
+    #[test]
+    fn a_door_outside_its_interior_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "bank", "sectors": ["west"],
+                 "doors": [{"name": "vault", "sector": "east", "collider": 0}]}]"#,
+        );
+        rejected_interiors(&dir, &manifest, "does not belong to interior");
+    }
+
+    /// A declared door must actually be a door collider.
+    #[test]
+    fn a_door_naming_a_non_door_collider_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "bank", "sectors": ["west"],
+                 "doors": [{"name": "vault", "sector": "west", "collider": 0}]}]"#,
+        );
+        rejected_interiors(&dir, &manifest, "not a door");
+    }
+
+    /// A door index outside its sector's collider range is rejected instead of
+    /// silently reading another sector's collider.
+    #[test]
+    fn a_door_outside_its_sector_range_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = interior_manifest(
+            r#"[{"id": "bank", "sectors": ["west"],
+                 "doors": [{"name": "vault", "sector": "west", "collider": 99}]}]"#,
+        );
+        rejected_interiors(&dir, &manifest, "outside sector");
+    }
+
+    #[test]
+    fn a_non_array_interiors_field_is_rejected_in_a_district() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest = two_sector_manifest(r#", "interiors": 42"#);
+        rejected_interiors(&dir, &manifest, "expected an array");
+    }
+
+    /// Revision 1 is unchanged: `interiors` is an unknown field it ignores,
+    /// and the historical single-sector wrap still comes back.
+    #[test]
+    fn revision_one_still_ignores_interiors() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let manifest = r#"{"version": 1, "static_objects": [], "colliders": [], "markers": [],
+            "interiors": [{"id": "ignored"}]}"#;
+        let (district, interiors) = load_interiors_manifest(&dir, manifest)
+            .unwrap()
+            .expect("v1 manifest loads");
+        assert_eq!(district.sectors.len(), 1);
+        assert_eq!(district.sectors[0].name, "street");
+        assert!(interiors.is_empty());
     }
 }
