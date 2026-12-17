@@ -131,11 +131,13 @@ impl<T> Pool<T> {
     /// generation counters) alive, so handles handed out before the clear can
     /// never resolve to items inserted afterwards.
     ///
-    /// Panic-safe per slot: a slot is put back in the free list (with its
-    /// generation bumped) *before* its item is dropped, so an element whose
-    /// `Drop` panics cannot leak the slot or leave a stale entry behind.
+    /// Panic-safe per slot: a slot is emptied (with its generation bumped)
+    /// *before* its item is dropped. If an element's `Drop` panics, the free
+    /// list is rebuilt from the slot table before the panic is resumed, so
+    /// every cleared slot is available exactly once and pops in
+    /// lowest-slot-first order; slots not yet cleared keep their items.
     pub fn clear(&mut self) {
-        self.free_list.clear();
+        let mut panic_payload = None;
         for index in 0..self.items.len() {
             let taken = self.items[index].take();
             if taken.is_some() {
@@ -143,14 +145,33 @@ impl<T> Pool<T> {
                     self.generations[index] = next_generation;
                 }
             }
-            if self.generations[index] != u32::MAX {
+            if let Some(taken) = taken {
+                // May panic; the slot state above is already consistent.
+                // AssertUnwindSafe is sound because the pool state is made
+                // consistent *before* the drop and is rebuilt from the slot
+                // table below, so no invariant is trusted across the unwind.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    drop(taken);
+                }));
+                if let Err(payload) = result {
+                    panic_payload = Some(payload);
+                    break;
+                }
+            }
+        }
+        // Rebuild from the slot table (the authority) instead of trusting the
+        // incremental pushes: after a panic the loop stopped early, so slots
+        // that were already empty may not have been pushed yet. Push in
+        // reverse so the pop order hands out the lowest slot first.
+        self.free_list.clear();
+        for index in (0..self.items.len()).rev() {
+            if self.items[index].is_none() && self.generations[index] != u32::MAX {
                 self.free_list.push(index as u32);
             }
-            // May panic; the slot state above is already consistent.
-            drop(taken);
         }
-        // Pop order hands out the lowest slot first.
-        self.free_list.reverse();
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -357,6 +378,85 @@ mod tests {
         assert!(pool.get(a).is_none());
         assert!(pool.get(reused).is_some());
         assert_eq!(pool.len(), 2);
+    }
+
+    struct PanicOnDrop {
+        panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        panic_here: bool,
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.panic_here
+                && !self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("element drop boom");
+            }
+        }
+    }
+
+    #[test]
+    fn a_panicking_middle_drop_keeps_every_cleared_slot_reusable_in_order() {
+        let mut pool: Pool<PanicOnDrop> = Pool::new();
+        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handles: Vec<PoolHandle> = (0..5)
+            .map(|i| {
+                pool.insert(PanicOnDrop {
+                    panicked: std::sync::Arc::clone(&panicked),
+                    panic_here: i == 2,
+                })
+            })
+            .collect();
+        // Slot 4 is already empty before the clear: a panic in the middle must
+        // not lose it from the free list until the next clear.
+        assert!(pool.remove(handles[4]).is_some());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.clear()));
+        assert!(result.is_err(), "the drop panic must propagate");
+
+        // Slots 0..=2 were cleared, slot 4 was already free, slot 3 was not
+        // reached.
+        for i in [0, 1, 2, 4] {
+            assert!(pool.get(handles[i]).is_none());
+        }
+        assert!(pool.get(handles[3]).is_some());
+        assert_eq!(pool.len(), 1);
+
+        // Every cleared slot is reusable exactly once, lowest slot first.
+        let reused: Vec<u32> = (0..4)
+            .map(|_| {
+                pool.insert(PanicOnDrop {
+                    panicked: std::sync::Arc::clone(&panicked),
+                    panic_here: false,
+                })
+                .index
+            })
+            .collect();
+        assert_eq!(reused, vec![0, 1, 2, 4]);
+
+        // The slot the panic stopped at was never cleared; it is released
+        // normally afterwards.
+        assert!(pool.remove(handles[3]).is_some());
+        let last = pool.insert(PanicOnDrop {
+            panicked: std::sync::Arc::clone(&panicked),
+            panic_here: false,
+        });
+        assert_eq!(last.index, 3);
+    }
+
+    #[test]
+    fn clear_hands_out_slots_lowest_first() {
+        let mut pool: Pool<u32> = Pool::new();
+        for value in 0..5 {
+            pool.insert(value);
+        }
+        pool.remove(PoolHandle {
+            index: 1,
+            generation: 0,
+        });
+        pool.clear();
+        let order: Vec<u32> = (0..5).map(|value| pool.insert(value).index).collect();
+        assert_eq!(order, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
