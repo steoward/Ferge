@@ -386,9 +386,18 @@ pub struct Level {
     /// Axis-aligned world bounds: the authority on where the level ends.
     ///
     /// Terrain queries clamp to them, the collision fingerprint hashes them and
-    /// the renderer fits its light volume to them. [`Level::procedural`] and
-    /// [`crate::level_data::load_from_json`] grow them to contain the level's
-    /// own geometry via [`Level::fit_bounds_to_geometry`].
+    /// the renderer fits its light volume to them.
+    /// [`crate::level_data::load_from_json`] bounds them by the level's own
+    /// geometry: by default the exact union of the manifest's colliders and
+    /// static vertices. A manifest may instead declare an explicit
+    /// `bounds { min, max }` box, which must be finite, ordered
+    /// (`min <= max` on every axis) and contain that geometry union; it is then
+    /// honoured exactly as written -- margins included, never unioned with the
+    /// geometry and never silently clamped. A declaration that breaks one of
+    /// those rules is rejected with
+    /// [`crate::level_data::LevelDataError::Bounds`], not repaired.
+    /// [`Level::procedural`] starts from a literal envelope and widens it with
+    /// [`Level::fit_bounds_to_geometry`], which only ever grows a box.
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     /// Walkable ground surface sampled from the level's floor geometry.
@@ -691,9 +700,8 @@ impl Level {
     /// The level bounds are the single authority on where ground exists. The
     /// heightfield footprint may overshoot them (it is square, sized from the
     /// larger bounds span), so [`crate::collision::raycast_level`] clips its
-    /// terrain march to the same rectangle; bounds and geometry are kept in step
-    /// by [`Level::fit_bounds_to_geometry`], so a terrain ray never reports
-    /// ground where this query reports "no ground".
+    /// terrain march to the same rectangle; both read the same bounds, so a
+    /// terrain ray never reports ground where this query reports "no ground".
     pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
         if x < self.bounds_min.x
             || x > self.bounds_max.x
@@ -958,14 +966,22 @@ impl Level {
     ///
     /// The bounds are the authority on where the world ends: terrain queries are
     /// clamped to them ([`Level::terrain_height`]), the collision fingerprint
-    /// hashes them and the renderer fits its light volume to them. Hand-authored
-    /// literals drift from the geometry they describe -- the street's snow slab
-    /// spans x = ±220 while [`Level::procedural`] declared 200 -- and a terrain
-    /// raycast, which walks the heightfield footprint painted from that slab,
-    /// then reported ground in the overlap band where the point query reported
-    /// none. The bounds only ever grow, so authored margins (headroom above the
-    /// level, padding around it) survive; a level with no geometry keeps its
-    /// envelope.
+    /// hashes them and the renderer fits its light volume to them. This method
+    /// only ever widens the current box -- it takes the per-axis union with the
+    /// geometry, so it can never shrink or replace an existing envelope -- and a
+    /// level with no finite geometry keeps its envelope untouched. Authored
+    /// margins (headroom above the level, padding around it) therefore survive
+    /// a direct call.
+    ///
+    /// It is a growth operation, not the definition of the envelope: when
+    /// [`crate::level_data::load_from_json`] calls it, it starts from an empty
+    /// (`+inf`/`-inf`) box so the result is geometry-tight, and a manifest that
+    /// declares `bounds` replaces that result exactly after validation instead
+    /// of growing it. Hand-authored literals drift from the geometry they
+    /// describe -- the street's snow slab spans x = ±220 while
+    /// [`Level::procedural`] declared 200 -- and a terrain raycast, which walks
+    /// the heightfield footprint painted from that slab, then reported ground in
+    /// the overlap band where the point query reported none.
     pub fn fit_bounds_to_geometry(&mut self) {
         let Some((min, max)) = geometry_bounds(&self.colliders, &self.batches) else {
             return;
@@ -2004,6 +2020,36 @@ mod tests {
         // Cell (1, 1) needs corners 4, 5, 7, 8 - all past the buffer - so it is a
         // hole rather than an interpolated guess.
         assert_eq!(field.height_at(1.5, 1.5), None);
+    }
+
+    /// The signature is the LOS/collision cache key for terrain, so it must
+    /// cover *every* sample and every coverage flag - not a sample of samples.
+    #[test]
+    fn ground_field_signature_covers_every_sample_and_coverage_flag() {
+        let base = Heightfield::flat(Vec3::ZERO, 4, 1.0, 2.0);
+        let plain = GroundField::new(base.clone());
+        assert_eq!(plain.signature(), GroundField::new(base.clone()).signature());
+
+        // Index 5 is neither the first, the middle nor the last sample, so the
+        // old three-sample fingerprint would have missed it.
+        let mut heights = base.heights.clone();
+        heights[5] = 2.5;
+        let edited = GroundField::new(Heightfield::new(Vec3::ZERO, 4, 1.0, heights));
+        assert_ne!(plain.signature(), edited.signature());
+
+        // Same heights, one coverage flag flipped: a different field.
+        let mut coverage = vec![true; base.heights.len()];
+        coverage[5] = false;
+        let holed = GroundField::with_coverage(base.clone(), coverage);
+        assert_ne!(plain.signature(), holed.signature());
+
+        // Shape and placement are hashed as well.
+        let moved = GroundField::new(Heightfield::flat(Vec3::new(1.0, 0.0, 0.0), 4, 1.0, 2.0));
+        assert_ne!(plain.signature(), moved.signature());
+        let scaled = GroundField::new(Heightfield::flat(Vec3::ZERO, 4, 2.0, 2.0));
+        assert_ne!(plain.signature(), scaled.signature());
+        let denser = GroundField::new(Heightfield::flat(Vec3::ZERO, 5, 1.0, 2.0));
+        assert_ne!(plain.signature(), denser.signature());
     }
 
     #[test]
