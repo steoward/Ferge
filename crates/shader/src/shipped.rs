@@ -18,6 +18,9 @@ pub const GROUND_SHADOW_VERTEX_GLSL: &str =
 /// HLSL-derived GLSL for `GROUND_SHADOW_FRAGMENT_SHADER`.
 pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/GroundShadowFragment.glsl");
+/// HLSL-derived GLSL for the lighting pass (ambient occlusion included).
+pub const LIGHTING_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/LightingFragment.glsl");
 /// HLSL-derived GLSL for the sky-dome vertex stage.
 pub const SKY_DOME_VERTEX_GLSL: &str =
     include_str!("../../../shaders/generated/SkyDomeVertex.glsl");
@@ -29,6 +32,8 @@ pub const QUAD_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/Quad
 /// HLSL-derived GLSL for the bloom downsample stage (a combined sampler).
 pub const DOWNSAMPLE_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/DownsampleFragment.glsl");
+/// HLSL-derived GLSL for the TAA resolve stage (two render targets, four samplers).
+pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
 
 /// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
 pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
@@ -36,6 +41,9 @@ pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
 /// SHA-256 of [`GROUND_SHADOW_FRAGMENT_GLSL`].
 pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
     "a17efad730db0196b24dfeb435fdd2ce59842b4a8d009fd821d8121311525e97";
+/// SHA-256 of [`LIGHTING_FRAGMENT_GLSL`].
+pub const LIGHTING_FRAGMENT_GLSL_SHA256: &str =
+    "9a9195d12ce88562ba05ac09c673992db0b9526db34c2ce97905bde2ccc75cb5";
 /// SHA-256 of [`SKY_DOME_VERTEX_GLSL`].
 pub const SKY_DOME_VERTEX_GLSL_SHA256: &str =
     "6bd106a8c36e4c3991966be5dbc0b2872dbddc73bc5e698db7e8286e457e34a4";
@@ -48,6 +56,9 @@ pub const QUAD_VERTEX_GLSL_SHA256: &str =
 /// SHA-256 of [`DOWNSAMPLE_FRAGMENT_GLSL`].
 pub const DOWNSAMPLE_FRAGMENT_GLSL_SHA256: &str =
     "fe84fc38942318b74b8f0ab8b61123c60e63d463995880e13be7f13a8d25d58e";
+/// SHA-256 of [`TAA_FRAGMENT_GLSL`].
+pub const TAA_FRAGMENT_GLSL_SHA256: &str =
+    "1ca7733a230dc13f5d6e3973b15fdf999afb75b1ded2b2f5f7b3f7a74b97061e";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +94,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         sha256: GROUND_SHADOW_VERTEX_GLSL_SHA256,
     },
     ShippedGolden {
+        name: "LightingFragment",
+        stage: Stage::Fragment,
+        glsl: LIGHTING_FRAGMENT_GLSL,
+        sha256: LIGHTING_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
         name: "QuadVertex",
         stage: Stage::Vertex,
         glsl: QUAD_VERTEX_GLSL,
@@ -99,6 +116,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Vertex,
         glsl: SKY_DOME_VERTEX_GLSL,
         sha256: SKY_DOME_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "TaaFragment",
+        stage: Stage::Fragment,
+        glsl: TAA_FRAGMENT_GLSL,
+        sha256: TAA_FRAGMENT_GLSL_SHA256,
     },
 ];
 

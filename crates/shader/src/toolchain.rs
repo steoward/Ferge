@@ -24,6 +24,17 @@ pub struct MissingToolchain {
 
 impl std::fmt::Display for MissingToolchain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.missing.is_empty() {
+            // Every tool exists somewhere, but no single directory held all
+            // four; saying " missing among [...]" with an empty list would be
+            // a message that names nothing.
+            return write!(
+                f,
+                "no shader toolchain: no single directory holds all of {} (looked in {} directory/directories)",
+                TOOL_NAMES.join(", "),
+                self.looked_in.len()
+            );
+        }
         write!(
             f,
             "no shader toolchain: {} missing among {:?} (looked in {} directory/directories)",
@@ -67,6 +78,51 @@ fn executable_name(name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// A directory name read as dot-separated version numbers (`1.4.357.0`), or
+/// `None` when it is not one - the caller then falls back to a string order.
+fn version_components(path: &Path) -> Option<Vec<u64>> {
+    path.file_name()?
+        .to_str()?
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect()
+}
+
+/// Directories searched for the tools, in order: each SDK root, its `Bin/`,
+/// every `<root>/<version>/Bin` newest first, then `PATH` entries.
+///
+/// Shared by the full toolchain and the glslang-only lookup so they cannot
+/// disagree about where an installed SDK lives.
+pub(crate) fn candidate_dirs(path_entries: &[PathBuf], sdk_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in sdk_roots {
+        dirs.push(root.clone());
+        dirs.push(root.join("Bin"));
+        let mut versioned: Vec<PathBuf> = std::fs::read_dir(root)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Newest first, compared numerically: a plain string sort puts
+        // `1.4.9` above `1.4.10` and silently selects the older SDK.
+        versioned.sort_by(|left, right| {
+            match (version_components(left), version_components(right)) {
+                (Some(left), Some(right)) => right.cmp(&left),
+                _ => right.cmp(left),
+            }
+        });
+        for version in versioned {
+            dirs.push(version.join("Bin"));
+        }
+    }
+    dirs.extend(path_entries.iter().cloned());
+    dirs
 }
 
 /// Version strings of the two tools whose output bytes depend on them.
@@ -149,28 +205,7 @@ impl Toolchain {
         sdk_roots: &[PathBuf],
     ) -> Result<Self, MissingToolchain> {
         let mut looked_in: Vec<PathBuf> = Vec::new();
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for root in sdk_roots {
-            dirs.push(root.clone());
-            dirs.push(root.join("Bin"));
-            let mut versioned: Vec<PathBuf> = std::fs::read_dir(root)
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok())
-                        .map(|entry| entry.path())
-                        .filter(|path| path.is_dir())
-                        .collect()
-                })
-                .unwrap_or_default();
-            versioned.sort();
-            versioned.reverse();
-            for version in versioned {
-                dirs.push(version.join("Bin"));
-            }
-        }
-        dirs.extend(path_entries.iter().cloned());
-
-        for dir in dirs {
+        for dir in candidate_dirs(path_entries, sdk_roots) {
             let found: Vec<PathBuf> = TOOL_NAMES
                 .iter()
                 .map(|name| dir.join(executable_name(name)))
@@ -302,5 +337,236 @@ impl std::fmt::Display for CommandOutput {
             self.program.display(),
             self.exit_code
         )
+    }
+}
+
+#[cfg(test)]
+impl Toolchain {
+    /// A toolchain over explicit script paths, for pins that must not depend on
+    /// the Vulkan SDK being installed. `root` is where `dxc` lives.
+    pub(crate) fn from_test_paths(
+        dxc: PathBuf,
+        spirv_val: PathBuf,
+        spirv_cross: PathBuf,
+        glslang: PathBuf,
+    ) -> Self {
+        let root = dxc.parent().map(Path::to_path_buf).unwrap_or_default();
+        Self {
+            root,
+            dxc,
+            spirv_val,
+            spirv_cross,
+            glslang,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_tools::{
+        install_cross, install_dxc, install_echo, install_flood, scratch, FakeCross, FakeDxc,
+    };
+
+    fn place(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).expect("create tool dir");
+        std::fs::write(dir.join(executable_name(name)), b"").expect("write tool placeholder");
+    }
+
+    fn complete_dir(dir: &Path) {
+        for name in TOOL_NAMES {
+            place(dir, name);
+        }
+    }
+
+    fn output(stdout: &str, stderr: &str) -> CommandOutput {
+        CommandOutput {
+            program: PathBuf::from("tool"),
+            exit_code: Some(1),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_complete_directory_is_found_and_reported_as_the_root() {
+        let dir = scratch("discover-complete").join("tool dir ünïcode");
+        complete_dir(&dir);
+        let toolchain =
+            Toolchain::discover_with(&[], std::slice::from_ref(&dir)).expect("all four tools");
+        assert_eq!(toolchain.root(), dir);
+        assert_eq!(toolchain.dxc(), dir.join(executable_name("dxc")));
+        assert_eq!(
+            toolchain.glslang(),
+            dir.join(executable_name("glslangValidator"))
+        );
+    }
+
+    #[test]
+    fn an_incomplete_directory_names_the_missing_tool() {
+        let dir = scratch("discover-partial");
+        complete_dir(&dir);
+        std::fs::remove_file(dir.join(executable_name("glslangValidator"))).expect("remove one");
+        let error = Toolchain::discover_with(&[], &[dir]).expect_err("glslang is missing");
+        assert_eq!(error.missing, vec!["glslangValidator".to_string()]);
+        assert!(error.to_string().contains("glslangValidator missing among"));
+    }
+
+    #[test]
+    fn tools_split_across_directories_are_not_a_toolchain() {
+        let base = scratch("discover-split");
+        let first = base.join("first");
+        let second = base.join("second");
+        place(&first, "dxc");
+        for name in ["spirv-val", "spirv-cross", "glslangValidator"] {
+            place(&second, name);
+        }
+        let error =
+            Toolchain::discover_with(&[], &[first, second]).expect_err("no single dir has all");
+        assert!(
+            error.missing.is_empty(),
+            "every tool exists somewhere, so none is missing: {error}"
+        );
+        assert!(
+            error.to_string().contains("no single directory"),
+            "the message must say why nothing was found: {error}"
+        );
+    }
+
+    #[test]
+    fn the_newest_sdk_version_is_preferred_numerically() {
+        let root = scratch("discover-versions");
+        for version in ["1.4.9", "1.4.10"] {
+            complete_dir(&root.join(version).join("Bin"));
+        }
+        let toolchain = Toolchain::discover_with(&[], std::slice::from_ref(&root))
+            .expect("a version holds the tools");
+        assert_eq!(
+            toolchain.root(),
+            root.join("1.4.10").join("Bin"),
+            "1.4.10 is newer than 1.4.9, and a string sort says otherwise"
+        );
+    }
+
+    #[test]
+    fn diagnostics_prefers_stderr_and_falls_back_to_stdout() {
+        assert_eq!(output("out", "err").diagnostics(), "err");
+        assert_eq!(output("out", "  \n").diagnostics(), "out");
+        assert_eq!(output("", "").diagnostics(), "");
+    }
+
+    #[test]
+    fn version_text_falls_back_from_stdout_to_stderr_to_the_exit_code() {
+        assert_eq!(version_text(&output(" v1 ", "v2")), "v1");
+        assert_eq!(version_text(&output("", "v2")), "v2");
+        assert_eq!(
+            version_text(&output("", "")),
+            "empty version output (exit Some(1))"
+        );
+    }
+
+    #[test]
+    fn probe_versions_reads_stdout_for_dxc_and_stderr_for_spirv_cross() {
+        let dir = scratch("probe-versions");
+        let dxc = install_dxc(
+            &dir,
+            &FakeDxc {
+                stdout: "dxc 9.9.9",
+                ..Default::default()
+            },
+        );
+        let cross = install_cross(
+            &dir,
+            &FakeCross {
+                // Real spirv-cross prints its version on stderr and exits non-zero.
+                stderr: "spirv-cross 8.8.8",
+                exit: 3,
+                ..Default::default()
+            },
+        );
+        let toolchain = Toolchain::from_test_paths(
+            dxc,
+            dir.join("spirv-val"),
+            cross,
+            dir.join("glslangValidator"),
+        );
+        let versions = toolchain.probe_versions();
+        assert_eq!(versions.dxc, "dxc 9.9.9");
+        assert_eq!(versions.spirv_cross, "spirv-cross 8.8.8");
+    }
+
+    #[test]
+    fn tool_versions_cache_material_is_one_canonical_block() {
+        let versions = ToolVersions {
+            dxc: " d1 \n".to_string(),
+            spirv_cross: "c1".to_string(),
+        };
+        assert_eq!(versions.cache_material(), "dxc=d1\nspirv-cross=c1\n");
+        assert_eq!(
+            ToolVersions::default().cache_material(),
+            "dxc=unknown\nspirv-cross=unknown\n"
+        );
+    }
+
+    #[test]
+    fn run_reports_a_missing_program_as_io_instead_of_panicking() {
+        let error = run(Path::new("ow-shader-no-such-tool-xyz"), &[])
+            .expect_err("cannot spawn a tool that does not exist");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn run_drains_both_pipes_when_a_tool_floods_them() {
+        let dir = scratch("flood");
+        let tool = install_flood(&dir, 512 * 1024, 3);
+        let captured = run(&tool, &[]).expect("the flood tool runs");
+        assert_eq!(captured.exit_code, Some(3));
+        assert_eq!(
+            captured.stdout.len(),
+            captured.stderr.len(),
+            "both streams were drained to the end"
+        );
+        assert!(
+            captured.stdout.len() > 64 * 1024,
+            "more than one pipe buffer must have been captured, got {}",
+            captured.stdout.len()
+        );
+    }
+
+    #[test]
+    fn check_glsl_passes_the_stage_and_the_path_as_separate_arguments() {
+        let dir = scratch("check-glsl");
+        let log = dir.join("args.log");
+        let glslang = install_echo(&dir, "glslang", &log);
+        let toolchain = Toolchain::from_test_paths(
+            dir.join("dxc"),
+            dir.join("spirv-val"),
+            dir.join("spirv-cross"),
+            glslang,
+        );
+        let result = toolchain.check_glsl(Path::new("shader dir/x.glsl"), Stage::Fragment);
+        assert!(result.succeeded(), "{result}");
+        let logged = std::fs::read_to_string(&log).expect("read the argument log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines, vec!["[-S]", "[frag]", "[shader dir/x.glsl]"]);
+    }
+
+    #[test]
+    fn a_vanished_glslang_is_recorded_as_a_spawn_failure_not_a_panic() {
+        let dir = scratch("check-glsl-vanished");
+        let toolchain = Toolchain::from_test_paths(
+            dir.join("dxc"),
+            dir.join("spirv-val"),
+            dir.join("spirv-cross"),
+            dir.join("glslang-gone"),
+        );
+        let result = toolchain.check_glsl(Path::new("x.glsl"), Stage::Vertex);
+        assert!(!result.succeeded());
+        assert_eq!(result.exit_code, None);
+        assert!(
+            result.stderr.contains("spawn failed"),
+            "the failure reason is recorded: {}",
+            result.stderr
+        );
     }
 }

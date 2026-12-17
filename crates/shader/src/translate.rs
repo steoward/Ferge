@@ -176,6 +176,21 @@ fn from_dxc(output: &CommandOutput, stage: Stage) -> TranslateError {
     }
 }
 
+/// Maps a spawn failure: a tool that vanished after discovery is absence, the
+/// documented fallback state, not an anonymous IO error.
+fn spawn_error(program: &Path, error: std::io::Error) -> TranslateError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return TranslateError::ToolchainAbsent(MissingToolchain {
+            looked_in: program.parent().map(Path::to_path_buf).into_iter().collect(),
+            missing: vec![program
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.display().to_string())],
+        });
+    }
+    io_error(format!("spawn {}", program.display()), error)
+}
+
 /// A toolchain plus a cache directory.
 ///
 /// The tool *versions* are captured once here, because they are part of the
@@ -280,12 +295,12 @@ impl Translator {
         std::fs::create_dir_all(&self.cache_dir).map_err(|error| {
             io_error(format!("create cache dir {}", self.cache_dir.display()), error)
         })?;
-        std::fs::write(&glsl_path, translation.glsl.as_bytes()).map_err(|error| {
-            io_error(format!("write cache entry {}", glsl_path.display()), error)
-        })?;
-        std::fs::write(&spv_path, &translation.spirv).map_err(|error| {
-            io_error(format!("write cache entry {}", spv_path.display()), error)
-        })?;
+        store_cache_entry(
+            &glsl_path,
+            &translation.glsl,
+            &spv_path,
+            &translation.spirv,
+        )?;
         translation.cache_hit = false;
         Ok(translation)
     }
@@ -344,7 +359,7 @@ impl Translator {
         let dxc = self
             .toolchain
             .run(self.toolchain.dxc(), &dxc_args)
-            .map_err(|error| io_error(format!("spawn {}", self.toolchain.dxc().display()), error))?;
+            .map_err(|error| spawn_error(self.toolchain.dxc(), error))?;
         if !dxc.succeeded() {
             return Err(from_dxc(&dxc, request.stage));
         }
@@ -353,12 +368,7 @@ impl Translator {
         let validation = self
             .toolchain
             .run(self.toolchain.spirv_val(), &val_args)
-            .map_err(|error| {
-                io_error(
-                    format!("spawn {}", self.toolchain.spirv_val().display()),
-                    error,
-                )
-            })?;
+            .map_err(|error| spawn_error(self.toolchain.spirv_val(), error))?;
         if !validation.succeeded() {
             return Err(TranslateError::InvalidSpirv {
                 exit_code: validation.exit_code,
@@ -376,12 +386,7 @@ impl Translator {
         let cross = self
             .toolchain
             .run(self.toolchain.spirv_cross(), &cross_args)
-            .map_err(|error| {
-                io_error(
-                    format!("spawn {}", self.toolchain.spirv_cross().display()),
-                    error,
-                )
-            })?;
+            .map_err(|error| spawn_error(self.toolchain.spirv_cross(), error))?;
         if !cross.succeeded() {
             return Err(TranslateError::CrossCompileRejected {
                 exit_code: cross.exit_code,
@@ -440,8 +445,565 @@ fn complete_cache_entry(glsl_path: &Path, spv_path: &Path) -> Option<(String, Ve
         return None;
     }
     let spirv = std::fs::read(spv_path).ok()?;
-    if !spirv.starts_with(&SPIRV_MAGIC) {
+    if !is_complete_spirv(&spirv) {
         return None;
     }
     Some((glsl, spirv))
+}
+
+/// Stores a cache entry so a reader can never see a half-written pair: both
+/// files are written under unique temporary names, the module is moved into
+/// place first, and the GLSL text - the marker `complete_cache_entry` looks
+/// for first - is committed last.
+fn store_cache_entry(
+    glsl_path: &Path,
+    glsl: &str,
+    spv_path: &Path,
+    spirv: &[u8],
+) -> Result<(), TranslateError> {
+    let seq = INTERMEDIATE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let glsl_temp = temporary_path(glsl_path, seq);
+    let spv_temp = temporary_path(spv_path, seq);
+    let result: Result<(), TranslateError> = (|| {
+        std::fs::write(&glsl_temp, glsl.as_bytes())
+            .map_err(|error| io_error(format!("write cache entry {}", glsl_temp.display()), error))?;
+        std::fs::write(&spv_temp, spirv)
+            .map_err(|error| io_error(format!("write cache entry {}", spv_temp.display()), error))?;
+        std::fs::rename(&spv_temp, spv_path)
+            .map_err(|error| io_error(format!("store cache entry {}", spv_path.display()), error))?;
+        std::fs::rename(&glsl_temp, glsl_path)
+            .map_err(|error| io_error(format!("store cache entry {}", glsl_path.display()), error))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&glsl_temp);
+        let _ = std::fs::remove_file(&spv_temp);
+    }
+    result
+}
+
+fn temporary_path(path: &Path, seq: u64) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{name}.tmp-{}-{seq}", std::process::id()))
+}
+
+/// True when `module` is a structurally complete SPIR-V stream: the five-word
+/// header, then instructions whose word counts exactly consume the module.
+///
+/// The magic word alone is not enough - a writer killed mid-flush leaves a
+/// prefix that still starts with it - and this walks the instruction stream so
+/// a module truncated at any point that is not an instruction boundary is
+/// rejected. It does not validate the module (that is `spirv-val`'s job), only
+/// that every byte present belongs to a complete instruction.
+fn is_complete_spirv(module: &[u8]) -> bool {
+    const HEADER_WORDS: usize = 5;
+    if !module.starts_with(&SPIRV_MAGIC) || !module.len().is_multiple_of(4) {
+        return false;
+    }
+    let words: Vec<u32> = module
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    if words.len() < HEADER_WORDS {
+        return false;
+    }
+    let mut index = HEADER_WORDS;
+    while index < words.len() {
+        let word_count = (words[index] >> 16) as usize;
+        if word_count == 0 || index + word_count > words.len() {
+            return false;
+        }
+        index += word_count;
+    }
+    index == words.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_tools::{
+        install_cross, install_dxc, install_val, minimal_spirv, scratch, FakeCross, FakeDxc, FakeVal,
+    };
+    use crate::toolchain::ToolVersions;
+
+    const SOURCE: &str = "float4 PSMain() : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }\n";
+    const GLSL: &str = "#version 450\nvoid main() {}\n";
+
+    fn request(source: &str) -> TranslationRequest<'_> {
+        TranslationRequest::new(source, Stage::Fragment)
+    }
+
+    fn good_dxc(dir: &Path) -> PathBuf {
+        install_dxc(
+            dir,
+            &FakeDxc {
+                payload: Some(&minimal_spirv()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn good_val(dir: &Path) -> PathBuf {
+        install_val(dir, &FakeVal::default())
+    }
+
+    fn good_cross(dir: &Path) -> PathBuf {
+        install_cross(
+            dir,
+            &FakeCross {
+                glsl: GLSL,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn translator_with_cache(
+        dir: &Path,
+        cache: PathBuf,
+        dxc: PathBuf,
+        val: PathBuf,
+        cross: PathBuf,
+    ) -> Translator {
+        Translator::with_versions(
+            Toolchain::from_test_paths(dxc, val, cross, dir.join("glslang")),
+            cache,
+            ToolVersions::default(),
+        )
+    }
+
+    fn translator(dir: &Path) -> Translator {
+        translator_with_cache(
+            dir,
+            dir.join("cache"),
+            good_dxc(dir),
+            good_val(dir),
+            good_cross(dir),
+        )
+    }
+
+    #[test]
+    fn a_fake_pipeline_produces_glsl_and_serves_it_from_the_cache() {
+        let dir = scratch("translate-roundtrip");
+        let translator = translator(&dir);
+        let request = request(SOURCE);
+        let first = translator.translate(&request).expect("first translation");
+        assert!(!first.cache_hit);
+        assert_eq!(first.glsl, GLSL);
+        assert_eq!(first.spirv, minimal_spirv());
+        assert_eq!(first.cache_key, translator.cache_key(&request));
+        assert!(translator
+            .cache_dir()
+            .join(format!("{}.glsl", first.cache_key))
+            .is_file());
+
+        let second = translator.translate(&request).expect("cached translation");
+        assert!(second.cache_hit, "the second call is a cache hit");
+        assert_eq!(second.glsl, first.glsl);
+        assert_eq!(second.spirv, first.spirv);
+    }
+
+    #[test]
+    fn garbage_from_dxc_is_a_typed_rejection_with_its_stderr() {
+        let dir = scratch("translate-dxc-garbage");
+        let dxc = install_dxc(
+            &dir,
+            &FakeDxc {
+                exit: 7,
+                stdout: "stdout noise",
+                stderr: "dxc exploded",
+                ..Default::default()
+            },
+        );
+        let translator =
+            translator_with_cache(&dir, dir.join("cache"), dxc, good_val(&dir), good_cross(&dir));
+        match translator
+            .translate(&request(SOURCE))
+            .expect_err("dxc rejects")
+        {
+            TranslateError::HlslRejected {
+                stage,
+                exit_code,
+                diagnostics,
+            } => {
+                assert_eq!(stage, Stage::Fragment);
+                assert_eq!(exit_code, Some(7));
+                assert_eq!(diagnostics, "dxc exploded", "stderr wins over stdout");
+            }
+            other => panic!("expected HlslRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_spirv_is_typed_and_carries_stdout_when_stderr_is_empty() {
+        let dir = scratch("translate-val-rejects");
+        let val = install_val(
+            &dir,
+            &FakeVal {
+                exit: 9,
+                stdout: "spirv-val says no",
+                require_input_exists: true,
+            },
+        );
+        let translator = translator_with_cache(
+            &dir,
+            dir.join("cache"),
+            good_dxc(&dir),
+            val,
+            good_cross(&dir),
+        );
+        match translator
+            .translate(&request(SOURCE))
+            .expect_err("spirv-val rejects")
+        {
+            TranslateError::InvalidSpirv {
+                exit_code,
+                diagnostics,
+            } => {
+                assert_eq!(exit_code, Some(9));
+                assert_eq!(diagnostics, "spirv-val says no");
+            }
+            other => panic!("expected InvalidSpirv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cross_compile_rejection_is_typed() {
+        let dir = scratch("translate-cross-rejects");
+        let cross = install_cross(
+            &dir,
+            &FakeCross {
+                exit: 2,
+                stderr: "cross exploded",
+                ..Default::default()
+            },
+        );
+        let translator = translator_with_cache(
+            &dir,
+            dir.join("cache"),
+            good_dxc(&dir),
+            good_val(&dir),
+            cross,
+        );
+        match translator
+            .translate(&request(SOURCE))
+            .expect_err("spirv-cross rejects")
+        {
+            TranslateError::CrossCompileRejected {
+                exit_code,
+                diagnostics,
+            } => {
+                assert_eq!(exit_code, Some(2));
+                assert_eq!(diagnostics, "cross exploded");
+            }
+            other => panic!("expected CrossCompileRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tool_missing_mid_chain_is_toolchain_absent_not_io() {
+        let dir = scratch("translate-missing-mid-chain");
+        // No script at this path: dxc still runs, then spirv-val cannot spawn.
+        // A real SDK tool is an `.exe`, so a vanished one is `NotFound`, not a
+        // shell that reports a missing command.
+        let val = dir.join(if cfg!(windows) {
+            "spirv-val.exe"
+        } else {
+            "spirv-val"
+        });
+        let translator = translator_with_cache(
+            &dir,
+            dir.join("cache"),
+            good_dxc(&dir),
+            val,
+            good_cross(&dir),
+        );
+        match translator
+            .translate(&request(SOURCE))
+            .expect_err("the chain breaks")
+        {
+            TranslateError::ToolchainAbsent(missing) => {
+                assert!(
+                    !missing.looked_in.is_empty(),
+                    "the error says where it looked"
+                );
+                assert!(
+                    missing.missing.iter().any(|name| name.contains("val")),
+                    "the error names the vanished tool: {missing:?}"
+                );
+                assert!(missing.to_string().contains("no shader toolchain"));
+            }
+            other => panic!("expected ToolchainAbsent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_paths_with_spaces_reach_the_tools_intact() {
+        let base = scratch("translate-paths-spaces");
+        let cache_dir = base.join("cache dir with spaces");
+        let log = base.join("dxc log.txt");
+        let dxc = install_dxc(
+            &base,
+            &FakeDxc {
+                payload: Some(&minimal_spirv()),
+                log: Some(&log),
+                require_source_exists: true,
+                ..Default::default()
+            },
+        );
+        let translator = translator_with_cache(
+            &base,
+            cache_dir.clone(),
+            dxc,
+            good_val(&base),
+            good_cross(&base),
+        );
+        let request = request(SOURCE);
+        let key = translator.cache_key(&request);
+        translator
+            .translate(&request)
+            .expect("spaces are not a quoting hazard");
+
+        let logged = std::fs::read_to_string(&log).expect("read the argument log");
+        let value = |prefix: &str| -> PathBuf {
+            let line = logged
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} not logged: {logged}"));
+            PathBuf::from(line.trim_start_matches(prefix).trim_end_matches(']'))
+        };
+        let source = value("SRC=[");
+        assert_eq!(source.parent(), Some(cache_dir.as_path()));
+        let source_name = source.file_name().unwrap().to_str().unwrap();
+        assert!(
+            source_name.starts_with(&format!("{key}-{}-", std::process::id())),
+            "{source_name}"
+        );
+        assert!(source_name.ends_with(".hlsl"), "{source_name}");
+        let module = value("OUT=[");
+        assert_eq!(module.parent(), Some(cache_dir.as_path()));
+        assert!(module
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".spv"));
+    }
+
+    #[test]
+    fn cache_paths_with_unicode_reach_the_tools_intact() {
+        let base = scratch("translate-paths-unicode");
+        let cache_dir = base.join("cache ünïcode dir");
+        let dxc = install_dxc(
+            &base,
+            &FakeDxc {
+                payload: Some(&minimal_spirv()),
+                require_source_exists: true,
+                ..Default::default()
+            },
+        );
+        let val = install_val(
+            &base,
+            &FakeVal {
+                require_input_exists: true,
+                ..Default::default()
+            },
+        );
+        let cross = install_cross(
+            &base,
+            &FakeCross {
+                glsl: GLSL,
+                require_input_exists: true,
+                ..Default::default()
+            },
+        );
+        let translator = translator_with_cache(&base, cache_dir, dxc, val, cross);
+        let translation = translator
+            .translate(&request(SOURCE))
+            .expect("unicode paths survive the tool invocations");
+        assert_eq!(translation.glsl, GLSL);
+        assert_eq!(translation.spirv, minimal_spirv());
+    }
+
+    #[test]
+    fn a_truncated_spirv_cache_entry_is_not_a_hit() {
+        let dir = scratch("translate-truncated-cache");
+        let translator = translator(&dir);
+        let request = request(SOURCE);
+        let key = translator.cache_key(&request);
+        let cache = translator.cache_dir();
+        std::fs::create_dir_all(cache).expect("cache dir");
+        let glsl_path = cache.join(format!("{key}.glsl"));
+        let spv_path = cache.join(format!("{key}.spv"));
+        std::fs::write(&glsl_path, GLSL).expect("write glsl");
+        let full = minimal_spirv();
+        std::fs::write(&spv_path, &full[..4]).expect("write the magic word alone");
+        let translation = translator
+            .translate(&request)
+            .expect("regenerate instead of serving a stub");
+        assert!(
+            !translation.cache_hit,
+            "four magic bytes are not a SPIR-V module"
+        );
+        assert_eq!(translation.spirv, full);
+
+        // A complete module is a hit: the check rejects truncation, not the cache.
+        std::fs::write(&spv_path, &full).expect("write the full module");
+        assert!(translator.translate(&request).expect("hit").cache_hit);
+    }
+
+    #[test]
+    fn a_failed_cache_write_leaves_no_half_entry() {
+        let dir = scratch("translate-cache-write-failure");
+        let translator = translator(&dir);
+        let request = request(SOURCE);
+        let key = translator.cache_key(&request);
+        let cache = translator.cache_dir();
+        std::fs::create_dir_all(cache).expect("cache dir");
+        std::fs::create_dir(cache.join(format!("{key}.spv")))
+            .expect("a directory where the module goes");
+        let error = translator
+            .translate(&request)
+            .expect_err("the module cannot be stored");
+        assert!(matches!(error, TranslateError::Io { .. }), "{error:?}");
+        assert!(
+            !cache.join(format!("{key}.glsl")).exists(),
+            "the GLSL must not be committed before its module"
+        );
+    }
+
+    #[test]
+    fn cache_key_material_is_byte_sensitive_to_the_source() {
+        let base = cache_key_material(&request("float4 x;\n"), &ToolVersions::default());
+        assert_eq!(
+            base,
+            cache_key_material(&request("float4 x;\n"), &ToolVersions::default())
+        );
+        for mutated in [
+            "float4 x;",
+            "float4 x; \n",
+            "float4 x;\r\n",
+            "// note\nfloat4 x;\n",
+            "float4 x;\n\n",
+        ] {
+            assert_ne!(
+                base,
+                cache_key_material(&request(mutated), &ToolVersions::default()),
+                "the key hashes the source bytes: {mutated:?}"
+            );
+        }
+    }
+
+    fn material_of(source: &str, stage: Stage, entry: &str, glsl_version: u32) -> String {
+        cache_key_material(
+            &TranslationRequest {
+                source,
+                stage,
+                entry,
+                glsl_version,
+            },
+            &ToolVersions::default(),
+        )
+    }
+
+    #[test]
+    fn cache_key_material_covers_stage_entry_and_target_version() {
+        let source = "float4 PSMain() : SV_Target { return 1; }\n";
+        let base = material_of(source, Stage::Fragment, "PSMain", 450);
+        assert_ne!(base, material_of(source, Stage::Vertex, "PSMain", 450));
+        assert_ne!(base, material_of(source, Stage::Fragment, "PSMainAlt", 450));
+        assert_ne!(base, material_of(source, Stage::Fragment, "PSMain", 460));
+    }
+
+    #[test]
+    fn cache_key_material_names_every_field_in_order() {
+        let versions = ToolVersions {
+            dxc: "d".to_string(),
+            spirv_cross: "c".to_string(),
+        };
+        let text = cache_key_material(
+            &TranslationRequest {
+                source: "src",
+                stage: Stage::Vertex,
+                entry: "VSMain",
+                glsl_version: 450,
+            },
+            &versions,
+        );
+        assert_eq!(
+            text,
+            format!(
+                "ow-shader-cache-v2\nsource-sha256={}\nstage=vertex\nentry=VSMain\n\
+                 glsl=450\ndxc-flags=-spirv,-fvk-use-gl-layout,-O3\n\
+                 spirv-cross-flags=--version 450\ndxc=d\nspirv-cross=c\n",
+                crate::sha256::hex(b"src")
+            )
+        );
+    }
+
+    #[test]
+    fn the_cache_key_is_the_sha256_of_the_material() {
+        let dir = scratch("translate-key");
+        let translator = translator(&dir);
+        let request = request(SOURCE);
+        assert_eq!(
+            translator.cache_key(&request),
+            crate::sha256::hex(
+                cache_key_material(&request, translator.versions()).as_bytes()
+            )
+        );
+        assert_eq!(translator.cache_key(&request).len(), 64);
+    }
+
+    #[test]
+    fn a_cache_entry_needs_a_non_empty_shader_and_a_module() {
+        let dir = scratch("translate-cache-entry");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let glsl = dir.join("entry.glsl");
+        let spv = dir.join("entry.spv");
+        let full = minimal_spirv();
+
+        std::fs::write(&glsl, GLSL).expect("glsl");
+        std::fs::write(&spv, &full).expect("spv");
+        assert!(complete_cache_entry(&glsl, &spv).is_some());
+
+        std::fs::write(&glsl, " \n").expect("blank glsl");
+        assert!(complete_cache_entry(&glsl, &spv).is_none());
+
+        std::fs::write(&glsl, GLSL).expect("glsl");
+        std::fs::write(&spv, &full[..4]).expect("magic only");
+        assert!(
+            complete_cache_entry(&glsl, &spv).is_none(),
+            "a truncated module is not an entry"
+        );
+    }
+
+    #[test]
+    fn spirv_completeness_walks_instructions_not_just_the_magic() {
+        let valid = minimal_spirv();
+        assert!(is_complete_spirv(&valid));
+        assert!(!is_complete_spirv(&[]));
+        assert!(!is_complete_spirv(&valid[..4]), "the magic word alone");
+        assert!(
+            !is_complete_spirv(&valid[..valid.len() - 4]),
+            "cut mid-instruction"
+        );
+        assert!(!is_complete_spirv(&valid[..valid.len() - 1]), "not a whole word");
+        let mut wrong_magic = valid.clone();
+        wrong_magic[0] = 0;
+        assert!(!is_complete_spirv(&wrong_magic));
+        let mut zero_count = valid.clone();
+        zero_count[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            !is_complete_spirv(&zero_count),
+            "a zero word count cannot advance"
+        );
+        let mut overrun = valid;
+        overrun.extend_from_slice(&0x0002_0000u32.to_le_bytes());
+        assert!(
+            !is_complete_spirv(&overrun),
+            "an instruction may not overrun the module"
+        );
+    }
 }

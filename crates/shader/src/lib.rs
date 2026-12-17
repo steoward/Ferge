@@ -8,6 +8,9 @@
 //!
 //! Contract: `docs/design/hlsl-shader-path.md`.
 
+#[cfg(test)]
+mod fake_tools;
+
 pub mod golden;
 pub mod interface;
 pub mod sha256;

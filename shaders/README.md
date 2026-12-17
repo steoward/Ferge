@@ -2,13 +2,13 @@
 
 This directory holds shaders authored in **HLSL** and the GLSL that the
 Shibboleth compiler toolchain generates from them. The engine's original
-hand-written GLSL still lives in `crates/render/src/*.rs` and is what a driver
-below GL 4.5 runs; the derived arm exists but is **not enabled**
-(`HLSL_GROUND_SHADOW_ARM_ENABLED = false`, see
-`docs/reviews/hlsl-shadow-parity.md` §0), so today every driver runs the
-hand-written pair. This directory is nevertheless **not** optional at build
-time: `crates/shader/src/shipped.rs` `include_str!`s all seven goldens, so
-deleting one breaks `cargo build` rather than silently falling back.
+hand-written GLSL still lives in `crates/render/src/*.rs` and is the fallback
+below the GL 4.5 floor; the ground-shadow pass runs its derived pair
+(`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23, see
+`docs/design/hlsl-shader-path.md` §"Wiring rule"), and every other pass still
+runs the Rust constant. This directory is nevertheless **not** optional at
+build time: `crates/shader/src/shipped.rs` `include_str!`s every golden it
+pins, so deleting one breaks `cargo build` rather than silently falling back.
 
 Design contract: [`docs/design/hlsl-shader-path.md`](../docs/design/hlsl-shader-path.md).
 
@@ -77,13 +77,16 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
 | `TaaFragment.glsl` | 6983 | `1CA7733A230DC13F` |
+| `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 
-## Seven traps this pipeline actually produced
+## Eight traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
-texture (`DOWNSAMPLE_FRAGMENT`), trap 6 while auditing the cache, and trap 7
-while porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`).
+texture (`DOWNSAMPLE_FRAGMENT`), trap 6 while auditing the cache, trap 7 while
+porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`), and trap 8
+while porting `LIGHTING_FRAGMENT` - the first shader with a cube sampler,
+uniform arrays indexed at runtime, and a component-wise vector ternary.
 Each would have shipped a wrong, invisible or unreproducible shader, and each is
 written up with the observation that produced it rather than from first
 principles.
@@ -129,6 +132,20 @@ artifact: `layout(row_major) mat4 u_prev_view_proj;` plus
 spirv-cross-generated identity helper, not something the HLSL wrote; the
 product is still the original column-major maths. Same rule: leave it alone.
 
+The lighting port adds dynamic indexing to the same lowering: the six cube-face
+matrices are a `column_major` array inside the block and the face is chosen at
+runtime, so spirv-cross wraps the *indexed element*:
+
+```glsl
+vec4 _492 = vec4(_445, 1.0) * spvWorkaroundRowMajor(LightingParams.u_point_shadow_faces[_485]);
+```
+
+The helper is still the identity, but the composition is the contract: the
+index (`cube_face_index(direction)`, inlined by the optimiser) selects the
+matrix and the row-major rewrite then applies to that element. Dropping the
+helper, or "simplifying" it to a plain array read, changes the multiplication
+order for every face.
+
 ### 3. Uniforms arrive inside a uniform block, so name-based upload breaks
 
 `cbuffer` becomes a UBO, and the generated GLSL addresses members through a
@@ -151,6 +168,22 @@ members stay qualified, so a plain-name lookup still returns `-1`.
 The block instance name comes from the HLSL `cbuffer` name, so **renaming a
 cbuffer is a breaking change for the upload path**. This is why each port's
 golden is checked in and diffed.
+
+The block has **two** names, and they are not interchangeable: the block type is
+`type_<Cbuffer>` and the instance is `<Cbuffer>`. The lighting golden declares
+
+```glsl
+layout(binding = 0, std140) uniform type_LightingParams
+{
+    ...
+} LightingParams;
+```
+
+so `glGetUniformBlockIndex(program, "LightingParams")` returns
+`GL_INVALID_INDEX`; the name to query is `type_LightingParams` (exactly what
+`GROUND_SHADOW_FRAME_BLOCK.block_name` stores for ground shadow), while member
+lookups use the instance name (`LightingParams.u_eye`). One name addresses the
+block, the other addresses its members.
 
 ### 4. `max()` is lowered NaN-aware, which GLSL `max()` is not
 
@@ -175,6 +208,25 @@ image - the neighbourhood values are sanitised to finite numbers before the
 min/max, and the tolerance is only evaluated when `clip.w > 0.0` - but the
 lowering is visible in the golden, so the reader knows it was checked rather
 than missed.
+
+`LIGHTING_FRAGMENT` is the shader that finally exercises the open question
+above: it feeds texture samples and uniform values into `max()`, and every one
+comes back NaN-aware, e.g. `max(dot(n, l), 0.0)` becomes
+
+```glsl
+float _342 = isnan(0.0) ? _341 : (isnan(_341) ? 0.0 : max(_341, 0.0));
+```
+
+and `max(vec3(1.0 - roughness), f0)` becomes
+
+```glsl
+mix(mix(max(_876, _872), _872, isnan(_876)), _876, isnan(_872))
+```
+
+A NaN in a shadow texel or a light uniform therefore takes a different branch
+than the Rust GLSL's implementation-defined `max`. This port is
+interface-equivalent, not NaN-equivalent; the note is the evidence that the
+question was checked rather than missed.
 
 ### 5. A sampled texture is renamed into a combined sampler
 
@@ -206,13 +258,28 @@ times, and the golden's declaration order is not the register order
 t3, t1): the order is SPIR-V id order, so the mapping table must be keyed by
 variable name, never by position.
 
+`LIGHTING_FRAGMENT` is the same trap in its second shape - a cube sampler - and
+with six of them:
+
+```glsl
+uniform samplerCube SPIRV_Cross_Combinedu_point_shadow_cubeu_point_shadow_cube_sampler;
+```
+
+`TextureCube<float4> u_point_shadow_cube : register(t5)` plus its
+`SamplerState` become one `samplerCube` named by concatenation exactly like the
+2D pairs, and the six declarations again come out in SPIR-V id order rather
+than register order (`u_position` t2 first, then `u_albedo` t0, `u_normal` t1,
+`u_shadow_map` t3, the cube t5, `u_spot_shadow_map` t4). A table keyed by
+position is wrong on the first entry; the texture names survive only as
+substrings of the combined name.
+
 ### 6. The cache key is byte-sensitive and the output is not
 
 A comment or whitespace edit to an `.hlsl` source changes the translation cache
 key (the key hashes the source bytes) but **does not** change the generated GLSL:
 an independent regeneration from a comment-and-whitespace-mutated source produced
-byte-identical goldens for **all six** shaders. The seventh port is covered by
-the same property in `cache_key_is_source_sensitive_for_every_port`, which
+byte-identical goldens for **all six** shaders. The TAA port is covered by the
+same property in `cache_key_is_source_sensitive_for_every_port`, which
 performs the comment-only edit for every port in its table. So a comment edit
 costs a recompile and never a golden diff, which is what keeps reviewer diffs
 honest. Do not "optimise" this by hashing a normalised source — the cache would
@@ -241,7 +308,32 @@ now lives only in the `layout(location = N)` qualifier. Two silent failure modes
 follow: reordering the members of the return struct swaps the colour and
 position targets, and a host that binds draw buffers by output *name* (or
 assumes the first `out` declaration is attachment 0) binds nothing. The
-interface check for such a port must compare locations, not names.
+interface check for such a port must compare locations, not names. The input
+side follows the same rule: `in vec2 v_uv` becomes
+`layout(location = 0) in vec2 in_var_TEXCOORD0`, so the vertex stage's varying
+must be matched by location too - the name is discarded by the lowering.
+
+### 8. A vector ternary becomes `mix` with a `bvec` selector
+
+HLSL's component-wise ternary on vectors,
+
+```hlsl
+float3 helper = abs(direction.y) > 0.99 ? float3(0.0, 0.0, 1.0) : float3(0.0, 1.0, 0.0);
+```
+
+comes back as
+
+```glsl
+vec3 _506 = cross(mix(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), bvec3(abs(_458.y) > 0.9900000095367431640625)), _458);
+```
+
+`mix(genType, genType, genBType)` is a component-wise *select* (the boolean
+overload), not a lerp. The two read almost the same and are not:
+`mix(a, b, float(cond))` with a bool converted to `0.0`/`1.0` interpolates every
+component, while the `bvec3` form picks whole components from either operand.
+Any rewrite that "simplifies" the selector to a float changes the shader. The
+`bvec3` overload is also 4.50-only, one more reason this golden cannot stand in
+for a `#version 130` constant on a driver at the version floor.
 
 ## What is *not* claimed here
 

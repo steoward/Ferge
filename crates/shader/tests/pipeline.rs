@@ -86,9 +86,11 @@ fn goldens_regenerate_byte_for_byte() {
             "DownsampleFragment",
             "GroundShadowFragment",
             "GroundShadowVertex",
+            "LightingFragment",
             "QuadVertex",
             "SkyDomeFragment",
-            "SkyDomeVertex"
+            "SkyDomeVertex",
+            "TaaFragment"
         ],
         "the golden set is every port in the tree, sorted"
     );
@@ -273,6 +275,7 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "= input.in_uv0 * 2.0 - 1.0;",
         "= input.in_uv0 * 2.5 - 1.0;",
     ),
+    ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
     ("QuadVertex", "input.in_position * 0.5 + 0.5", "input.in_position * 0.6 + 0.5"),
     ("SkyDomeFragment", "float a = 2.51;", "float a = 2.61;"),
     (
@@ -280,6 +283,7 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "float4(input.in_position, 1.0)",
         "float4(input.in_position, 1.5)",
     ),
+    ("TaaFragment", "0.02 * clip.w", "0.03 * clip.w"),
 ];
 
 #[test]

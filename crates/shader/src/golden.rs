@@ -95,10 +95,21 @@ impl GoldenSet {
     pub fn discover(root: impl AsRef<Path>) -> Result<Self, GoldenError> {
         let root = root.as_ref().to_path_buf();
         let hlsl_dir = root.join("hlsl");
-        let entries = std::fs::read_dir(&hlsl_dir).map_err(|error| GoldenError::Io {
-            context: format!("read {}", hlsl_dir.display()),
-            message: error.to_string(),
-        })?;
+        // A missing source directory is its own state, not an IO accident:
+        // callers decide whether "there is nothing to verify" is a skip or a
+        // failure, and they cannot do that from an errno string.
+        let entries = match std::fs::read_dir(&hlsl_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(GoldenError::NoSourceDirectory { root })
+            }
+            Err(error) => {
+                return Err(GoldenError::Io {
+                    context: format!("read {}", hlsl_dir.display()),
+                    message: error.to_string(),
+                })
+            }
+        };
         let mut jobs = Vec::new();
         for entry in entries {
             let path = entry
@@ -244,40 +255,39 @@ pub struct GlslangOnly {
 
 impl GlslangOnly {
     /// Locates `glslangValidator` through the same environmental order the
-    /// full toolchain uses.
+    /// full toolchain uses: environment roots, the fixed SDK root with every
+    /// installed version, then `PATH`.
     pub fn discover() -> Option<Self> {
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut sdk_roots: Vec<PathBuf> = Vec::new();
         for variable in ["FERGE_SHADER_TOOLCHAIN", "VULKAN_SDK"] {
             if let Some(dir) = std::env::var_os(variable) {
-                let dir = PathBuf::from(dir);
-                candidates.push(dir.join("Bin"));
-                candidates.push(dir);
+                sdk_roots.push(PathBuf::from(dir));
             }
         }
-        candidates.push(PathBuf::from(if cfg!(windows) {
-            "C:\\VulkanSDK\\1.4.357.0\\Bin"
+        sdk_roots.push(PathBuf::from(if cfg!(windows) {
+            "C:\\VulkanSDK"
         } else {
-            "/usr/local/vulkan-sdk/Bin"
+            "/usr/local/vulkan-sdk"
         }));
+        let path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect())
+            .unwrap_or_default();
+        Self::discover_with(&path_entries, &sdk_roots)
+    }
+
+    /// Discovery driven by an explicit view of the environment, mirroring
+    /// [`Toolchain::discover_with`].
+    pub fn discover_with(path_entries: &[PathBuf], sdk_roots: &[PathBuf]) -> Option<Self> {
         let name = if cfg!(windows) {
             "glslangValidator.exe"
         } else {
             "glslangValidator"
         };
-        if let Some(paths) = std::env::var_os("PATH") {
-            candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(name)));
-        }
-        for candidate in candidates {
-            let exe = if candidate.is_dir() {
-                candidate.join(name)
-            } else {
-                candidate
-            };
-            if exe.is_file() {
-                return Some(Self { exe });
-            }
-        }
-        None
+        crate::toolchain::candidate_dirs(path_entries, sdk_roots)
+            .into_iter()
+            .map(|dir| dir.join(name))
+            .find(|exe| exe.is_file())
+            .map(|exe| Self { exe })
     }
 
     pub fn from_exe(exe: impl Into<PathBuf>) -> Option<Self> {
@@ -306,5 +316,180 @@ impl GlslangOnly {
             stdout: String::new(),
             stderr: format!("spawn failed: {error}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_tools::{
+        install_cross, install_dxc, install_val, minimal_spirv, scratch, FakeCross, FakeDxc, FakeVal,
+    };
+    use crate::toolchain::{ToolVersions, Toolchain};
+
+    const GENERATED: &str = "void main() {}\n";
+
+    fn translator_with_glsl(dir: &Path, glsl: &str) -> Translator {
+        let dxc = install_dxc(
+            dir,
+            &FakeDxc {
+                payload: Some(&minimal_spirv()),
+                ..Default::default()
+            },
+        );
+        let val = install_val(dir, &FakeVal::default());
+        let cross = install_cross(
+            dir,
+            &FakeCross {
+                glsl,
+                ..Default::default()
+            },
+        );
+        Translator::with_versions(
+            Toolchain::from_test_paths(dxc, val, cross, dir.join("glslang")),
+            dir.join("cache"),
+            ToolVersions::default(),
+        )
+    }
+
+    fn translator(dir: &Path) -> Translator {
+        translator_with_glsl(dir, GENERATED)
+    }
+
+    fn shader_tree(name: &str, golden: Option<&str>) -> (GoldenSet, ShaderJob) {
+        let root = scratch(name);
+        std::fs::create_dir_all(root.join("hlsl")).expect("hlsl dir");
+        std::fs::create_dir_all(root.join("generated")).expect("generated dir");
+        std::fs::write(
+            root.join("hlsl/ThingFragment.hlsl"),
+            "float4 PSMain() : SV_Target { return 1; }\n",
+        )
+        .expect("source");
+        if let Some(golden) = golden {
+            std::fs::write(root.join("generated/ThingFragment.glsl"), golden).expect("golden");
+        }
+        let set = GoldenSet::discover(&root).expect("discover");
+        let job = set.job("ThingFragment").expect("job").clone();
+        (set, job)
+    }
+
+    #[test]
+    fn a_root_without_an_hlsl_directory_is_no_source_directory() {
+        let root = scratch("golden-no-source");
+        let error = GoldenSet::discover(&root).expect_err("nothing to discover");
+        assert_eq!(error, GoldenError::NoSourceDirectory { root });
+    }
+
+    #[test]
+    fn an_hlsl_path_that_is_a_file_is_an_io_error_not_absence() {
+        let root = scratch("golden-hlsl-is-file");
+        std::fs::write(root.join("hlsl"), b"not a directory").expect("write");
+        let error = GoldenSet::discover(&root).expect_err("cannot scan a file");
+        assert!(matches!(error, GoldenError::Io { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn newline_normalisation_only_touches_crlf() {
+        assert_eq!(normalize_newlines("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(normalize_newlines("a\rb\nc"), "a\rb\nc");
+        assert_eq!(normalize_newlines(""), "");
+    }
+
+    #[test]
+    fn file_stems_map_to_their_stage() {
+        assert_eq!(stage_for_stem("GroundShadowVertex"), Some(Stage::Vertex));
+        assert_eq!(stage_for_stem("QuadFragment"), Some(Stage::Fragment));
+        assert_eq!(stage_for_stem("FooCompute"), Some(Stage::Compute));
+        assert_eq!(stage_for_stem("Mystery"), None);
+        assert_eq!(stage_for_stem("vertex"), None, "the suffix is case-sensitive");
+    }
+
+    #[test]
+    fn verify_distinguishes_match_mismatch_and_missing_golden() {
+        let dir = scratch("golden-verify");
+        let translator = translator(&dir);
+
+        let (set, job) = shader_tree("golden-verify-match", Some(GENERATED));
+        match set.verify(&translator, &job).expect("verify") {
+            VerifyOutcome::Match { name, digest } => {
+                assert_eq!(name, "ThingFragment");
+                assert_eq!(digest, sha256::hex(GENERATED.as_bytes()));
+            }
+            other => panic!("expected Match, got {other:?}"),
+        }
+
+        // CRLF is normalised before comparing, so a checkout that restored it
+        // is still the same shader.
+        let (set, job) = shader_tree("golden-verify-crlf", Some("void main() {}\r\n"));
+        assert!(set.verify(&translator, &job).expect("verify").is_match());
+
+        let (set, job) = shader_tree("golden-verify-mismatch", Some("void main() { }\n"));
+        match set.verify(&translator, &job).expect("verify") {
+            VerifyOutcome::Mismatch {
+                name,
+                golden_digest,
+                generated_digest,
+            } => {
+                assert_eq!(name, "ThingFragment");
+                assert_eq!(golden_digest, sha256::hex(b"void main() { }\n"));
+                assert_eq!(generated_digest, sha256::hex(GENERATED.as_bytes()));
+            }
+            other => panic!("expected Mismatch, got {other:?}"),
+        }
+
+        let (set, job) = shader_tree("golden-verify-missing", None);
+        match set.verify(&translator, &job).expect("verify") {
+            VerifyOutcome::MissingGolden { name, golden } => {
+                assert_eq!(name, "ThingFragment");
+                assert!(golden.ends_with("ThingFragment.glsl"));
+            }
+            other => panic!("expected MissingGolden, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_golden_stores_the_normalised_text() {
+        let dir = scratch("golden-write");
+        let translator = translator_with_glsl(&dir, "#version 450\r\nvoid main() {}\r\n");
+        let (set, job) = shader_tree("golden-write-tree", Some("stale\n"));
+        let digest = set.write_golden(&translator, &job).expect("write");
+        assert_eq!(
+            digest,
+            sha256::hex(b"#version 450\nvoid main() {}\n"),
+            "the digest is of the normalised text"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&job.golden).expect("read back"),
+            "#version 450\nvoid main() {}\n",
+            "the tree stays LF-only"
+        );
+    }
+
+    #[test]
+    fn glslang_discovery_searches_every_sdk_version() {
+        let root = scratch("glslang-versions");
+        let bin = root.join("1.4.400.0").join("Bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let name = if cfg!(windows) {
+            "glslangValidator.exe"
+        } else {
+            "glslangValidator"
+        };
+        std::fs::write(bin.join(name), b"").expect("write tool placeholder");
+        let glslang =
+            GlslangOnly::discover_with(&[], &[root]).expect("found under an installed version");
+        assert_eq!(glslang.exe(), bin.join(name));
+    }
+
+    #[test]
+    fn a_golden_that_cannot_be_read_is_io_but_a_missing_one_is_none() {
+        let (set, job) = shader_tree("golden-read", None);
+        assert_eq!(
+            set.read_golden(&job).expect("missing is not an error"),
+            None
+        );
+        std::fs::create_dir_all(&job.golden).expect("a directory where the golden goes");
+        let error = set.read_golden(&job).expect_err("a directory is not a golden");
+        assert!(matches!(error, GoldenError::Io { .. }), "{error:?}");
     }
 }
