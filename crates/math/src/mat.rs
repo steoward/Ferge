@@ -82,10 +82,34 @@ impl Mat4 {
     /// infinite (an infinite entry would leave the matrix uninvertible).
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let mut f = (target - eye).normalize();
+        if !(f.x.is_finite() && f.y.is_finite() && f.z.is_finite()) {
+            // `target - eye` overflows f32 for finite endpoints at opposite
+            // extremes (e.g. ±3e38), even though the direction is perfectly
+            // well defined. Rescale the exact f64 difference instead. A
+            // non-finite endpoint leaves `largest` non-finite and the garbage
+            // propagation unchanged.
+            let (dx, dy, dz) = (
+                target.x as f64 - eye.x as f64,
+                target.y as f64 - eye.y as f64,
+                target.z as f64 - eye.z as f64,
+            );
+            let largest = dx.abs().max(dy.abs()).max(dz.abs());
+            if largest > 0.0 && largest.is_finite() {
+                f = Vec3::new(
+                    (dx / largest) as f32,
+                    (dy / largest) as f32,
+                    (dz / largest) as f32,
+                )
+                .normalize();
+            }
+        }
         // Looking from a point at itself has no direction; any forward will do.
         if f == Vec3::ZERO {
             f = Vec3::FORWARD;
         }
+        // Only the direction of `up` matters, and normalising first keeps the
+        // cross product below from overflowing for huge finite `up` vectors.
+        let up = up.normalize();
         let mut s = up.cross(f).normalize();
         // An `up` parallel to the view direction (looking straight up or down)
         // leaves no side vector. Choose a different up instead of silently
@@ -243,8 +267,26 @@ impl Mat4 {
         // one: the residual certification below is the real acceptance test,
         // so a normwise-ill-conditioned but componentwise-accurate inverse is
         // not lost. Anything that cannot be certified is rejected.
-        for pivot_epsilon in [PIVOT_EPSILON, FALLBACK_PIVOT_EPSILON] {
-            let Some(equilibrated_inverse) = gauss_jordan(&a, pivot_epsilon) else {
+        let strict_elimination = gauss_jordan(&a, PIVOT_EPSILON);
+        // When the strict pivots are inconclusive the input is numerically
+        // singular, and certification alone cannot decide it: it measures the
+        // backward error relative to |A||B|, so an exactly singular matrix with
+        // a huge candidate can look certified (it is the exact inverse of a
+        // nearby matrix). Expansion arithmetic settles singularity exactly for
+        // the f32 input before any fallback candidate is trusted.
+        if strict_elimination.is_none() && determinant_is_exactly_zero(&original) {
+            return None;
+        }
+        for (index, pivot_epsilon) in [PIVOT_EPSILON, FALLBACK_PIVOT_EPSILON]
+            .into_iter()
+            .enumerate()
+        {
+            let eliminated = if index == 0 {
+                strict_elimination
+            } else {
+                gauss_jordan(&a, pivot_epsilon)
+            };
+            let Some(equilibrated_inverse) = eliminated else {
                 continue;
             };
             let candidate = unscale(&equilibrated_inverse, &row_scale, &col_scale);
@@ -450,6 +492,96 @@ fn cofactor_inverse(matrix: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     Some(inverse)
 }
 
+/// Error-free sum: `(sum, error)` with `sum + error == a + b` exactly.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_virtual = sum - a;
+    let a_virtual = sum - b_virtual;
+    (sum, (a - a_virtual) + (b - b_virtual))
+}
+
+/// Error-free product via a fused multiply-add: `(product, error)` with
+/// `product + error == a * b` exactly.
+fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, a.mul_add(b, -product))
+}
+
+/// Adds `value` to a non-overlapping expansion, keeping the sum exact.
+fn grow_expansion(expansion: &mut Vec<f64>, value: f64) {
+    let mut carry = value;
+    for component in expansion.iter_mut() {
+        let (sum, error) = two_sum(carry, *component);
+        *component = error;
+        carry = sum;
+    }
+    if carry != 0.0 {
+        expansion.push(carry);
+    }
+}
+
+/// Exact product of `f32`-derived `f64` factors as a non-overlapping expansion.
+fn exact_product(factors: &[f64]) -> Vec<f64> {
+    let mut expansion = vec![factors[0]];
+    for &factor in &factors[1..] {
+        let mut next = Vec::new();
+        for &component in &expansion {
+            let (product, error) = two_product(component, factor);
+            grow_expansion(&mut next, product);
+            grow_expansion(&mut next, error);
+        }
+        expansion = next;
+    }
+    expansion
+}
+
+/// Exact zero test for the determinant of a matrix whose entries are exact
+/// `f64` copies of `f32` values.
+///
+/// Every product and sum is kept as an error-free expansion, so the test does
+/// not suffer from the catastrophic cancellation that makes the plain `f64`
+/// determinant of an ill-scaled singular matrix a rounding artifact.
+fn determinant_is_exactly_zero(matrix: &[[f64; 4]; 4]) -> bool {
+    let mut determinant: Vec<f64> = Vec::new();
+    for i0 in 0..4 {
+        for i1 in 0..4 {
+            if i1 == i0 {
+                continue;
+            }
+            for i2 in 0..4 {
+                if i2 == i0 || i2 == i1 {
+                    continue;
+                }
+                for i3 in 0..4 {
+                    if i3 == i0 || i3 == i1 || i3 == i2 {
+                        continue;
+                    }
+                    let permutation = [i0, i1, i2, i3];
+                    let mut inversions = 0;
+                    for a in 0..4 {
+                        for b in (a + 1)..4 {
+                            if permutation[a] > permutation[b] {
+                                inversions += 1;
+                            }
+                        }
+                    }
+                    let sign = if inversions % 2 == 0 { 1.0 } else { -1.0 };
+                    let factors = [
+                        matrix[0][permutation[0]],
+                        matrix[1][permutation[1]],
+                        matrix[2][permutation[2]],
+                        matrix[3][permutation[3]],
+                    ];
+                    for component in exact_product(&factors) {
+                        grow_expansion(&mut determinant, sign * component);
+                    }
+                }
+            }
+        }
+    }
+    determinant.iter().all(|component| *component == 0.0)
+}
+
 /// Undoes the equilibration: `A⁻¹ = C⁻¹ · Aeq⁻¹ · R⁻¹`.
 fn unscale(
     inverse: &[[f64; 4]; 4],
@@ -636,6 +768,48 @@ mod tests {
         // Non-finite input still propagates (garbage in, garbage out).
         let infinite = Mat4::look_at(Vec3::splat(f32::INFINITY), Vec3::ZERO, Vec3::UP);
         assert!(infinite.m.iter().any(|value| !value.is_finite()));
+    }
+
+    #[test]
+    fn look_at_extreme_direction_and_up_stay_finite() {
+        // `target - eye` overflows f32 for finite endpoints at opposite
+        // extremes, and crossing two huge direction vectors overflows before
+        // normalisation. Both directions are fine mathematically.
+        let cases = [
+            (
+                Vec3::new(3e38, 0.0, 0.0),
+                Vec3::new(-3e38, 0.0, 0.0),
+                Vec3::UP,
+            ),
+            (
+                Vec3::ZERO,
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(3e38, 3e38, 0.0),
+            ),
+        ];
+        for (eye, target, up) in cases {
+            let view = Mat4::look_at(eye, target, up);
+            assert!(
+                view.m.iter().all(|value| value.is_finite()),
+                "finite look_at input produced a non-finite view: {:?}",
+                view.m
+            );
+            assert!(view.inverse().is_some(), "the view matrix must stay invertible");
+
+            let rows = [
+                Vec3::new(view.m[0], view.m[4], view.m[8]),
+                Vec3::new(view.m[1], view.m[5], view.m[9]),
+                Vec3::new(view.m[2], view.m[6], view.m[10]),
+            ];
+            for row in rows {
+                assert!((row.length() - 1.0).abs() < 1e-5, "row {row:?} is not unit");
+            }
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    assert!(rows[i].dot(&rows[j]).abs() < 1e-5, "rows {i}/{j} not orthogonal");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1131,5 +1305,55 @@ mod tests {
                 "rotation_{name} must move {perpendicular:?}"
             );
         }
+    }
+
+    #[test]
+    fn inverse_rejects_exactly_singular_dependent_rows() {
+        // Rows 0/1 hold integers below 2^22, so `row 3 = row 0 + row 1` is exact
+        // in f32 and the matrix is exactly singular. The 3x3 minors still round
+        // in f64, so the backward-error certification alone used to accept a
+        // huge candidate: it is the exact inverse of a nearby nonsingular
+        // matrix and |A||B| makes its relative residual look tiny.
+        let mut state = 0x0bad_f00d_1234_5678u64;
+        for sample in 0..100 {
+            let mut m = [0.0f32; 16];
+            for value in &mut m[0..12] {
+                *value = (next_random(&mut state) * 4.0e6).round();
+            }
+            for col in 0..4 {
+                m[12 + col] = m[col] + m[4 + col];
+            }
+            assert_eq!(
+                Mat4 { m }.inverse(),
+                None,
+                "sample {sample} is exactly singular (row 3 = row 0 + row 1)"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_determinant_test_agrees_with_exact_arithmetic() {
+        // Integer entries make `row 3 = row 0 + row 1` exact, so the exact
+        // determinant is zero even though the plain f64 cofactor expansion can
+        // round to a non-zero value. Perturbing one entry breaks the dependence.
+        let m: [f32; 16] = [
+            2.0, 1.0, 0.0, 3.0,
+            1.0, 4.0, 2.0, 1.0,
+            3.0, 1.0, 5.0, 2.0,
+            3.0, 5.0, 2.0, 4.0,
+        ];
+        let to_f64 = |m: &[f32; 16]| {
+            let mut out = [[0.0f64; 4]; 4];
+            for row in 0..4 {
+                for col in 0..4 {
+                    out[row][col] = m[col * 4 + row] as f64;
+                }
+            }
+            out
+        };
+        assert!(determinant_is_exactly_zero(&to_f64(&m)));
+        let mut perturbed = m;
+        perturbed[12] += 0.5;
+        assert!(!determinant_is_exactly_zero(&to_f64(&perturbed)));
     }
 }

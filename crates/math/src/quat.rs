@@ -502,6 +502,41 @@ mod tests {
     }
 
     #[test]
+    fn to_euler_reconstructs_a_wide_random_sweep() {
+        // Broad sweep over the whole euler domain plus pitch within 1e-2 of
+        // both poles: the old asin/sqrt decomposition lost ~1e-3 of rotation
+        // in that band (qa-math-platform F6), so keep the whole neighbourhood
+        // pinned, not just the three sampled combinations.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        let mut worst = 0.0f32;
+        let mut worst_input = (0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..20000 {
+            let roll = (next() * 2.0 - 1.0) * std::f32::consts::PI;
+            let yaw = (next() * 2.0 - 1.0) * std::f32::consts::PI;
+            let pitch = if next() < 0.5 {
+                (next() * 2.0 - 1.0) * std::f32::consts::FRAC_PI_2
+            } else {
+                let pole = if next() < 0.5 { -1.0 } else { 1.0 } * std::f32::consts::FRAC_PI_2;
+                pole - pole.signum() * next() * 1e-2
+            };
+            let original = Quat::from_euler(roll, pitch, yaw);
+            let (r, p, y) = original.to_euler();
+            let a = original.to_mat3();
+            let b = Quat::from_euler(r, p, y).to_mat3();
+            let error = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            if error > worst {
+                worst = error;
+                worst_input = (roll, pitch, yaw);
+            }
+        }
+        assert!(worst < 1e-5, "worst matrix error {worst:e} at {worst_input:?}");
+    }
+
+    #[test]
     fn normalize_handles_extreme_scales() {
         let reference = Quat::from_euler(0.3, 0.7, -1.1);
         for scale in [1e20f32, 1e30, 1e-20, 1e-30] {

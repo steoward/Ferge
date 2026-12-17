@@ -138,8 +138,21 @@ impl Vec3 {
         // Convex form: `self + (other - self) * t` overflows to infinity for
         // opposite huge endpoints, so the midpoint (and even t = 1) can be
         // wrong. Weighting each endpoint first keeps every intermediate value
-        // bounded by the larger endpoint for t in [0, 1].
-        *self * (1.0 - t) + *other * t
+        // bounded by the larger endpoint for t in [0, 1]. The weights are
+        // evaluated in f64: `(1 - t) + t` rounds to slightly more than 1 in
+        // f32, which made even `lerp(a, a, t)` overflow for huge `a` and
+        // `t` outside [0, 1]. A finite exact result is saturated to the f32
+        // range on narrowing instead of becoming infinite.
+        let t = t as f64;
+        let blend = |a: f32, b: f32| {
+            let value = a as f64 * (1.0 - t) + b as f64 * t;
+            if value.is_finite() {
+                value.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+            } else {
+                value as f32
+            }
+        };
+        Self::new(blend(self.x, other.x), blend(self.y, other.y), blend(self.z, other.z))
     }
 
     /// Mirrors this vector about the plane whose normal is `normal`.
@@ -464,6 +477,26 @@ mod tests {
         assert_eq!(a.lerp(&b, 0.5), Vec3::ZERO);
         assert_eq!(a.lerp(&b, 0.0), a);
         assert_eq!(a.lerp(&b, 1.0), b);
+    }
+
+    #[test]
+    fn lerp_extrapolation_with_huge_endpoints_stays_finite() {
+        // Regression (qa-wave15-merges F3): the f32 weights of the convex form
+        // do not sum to exactly 1, so `lerp(a, a, t)` overflowed for huge `a`
+        // and t outside [0, 1]. The exact result here is `a` itself.
+        let a = Vec3::new(3e38, 0.0, 0.0);
+        for t in [-1.0f32, 2.0, 10.0] {
+            assert_eq!(a.lerp(&a, t), a, "t = {t}");
+        }
+
+        // Overshoot between opposite huge endpoints: exact -9e38 is not
+        // representable, so it saturates at the f32 bound instead of inf.
+        let b = Vec3::new(-3e38, 0.0, 0.0);
+        assert_eq!(a.lerp(&b, 2.0), Vec3::new(-f32::MAX, 0.0, 0.0));
+
+        // Non-finite endpoints keep their IEEE result.
+        assert!(Vec3::new(f32::INFINITY, 0.0, 0.0).lerp(&Vec3::ZERO, 0.5).x.is_infinite());
+        assert!(a.lerp(&b, f32::NAN).x.is_nan());
     }
 
     #[test]
