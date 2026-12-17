@@ -9,6 +9,11 @@
 //! the tests below plug in a toy host, and the heist definition ([`heist`])
 //! plugs in the existing [`Stage`] machine.
 //!
+//! The authored content missions ([`chase_mission`], [`stealth_mission`]) are
+//! hosted by the live [`Mission`] instead of a mirror host: they read and
+//! write the game's player, car, wanted and HUD state directly, and
+//! [`register_content_into`] puts them on the same director the heist runs on.
+//!
 //! # Hostile-input policy
 //!
 //! Definitions and hooks are untrusted input, and the runner's answer to all
@@ -58,7 +63,14 @@
 
 use std::fmt;
 
-use crate::mission::Stage;
+use crate::mission::{DirectorError, Mission, MissionDirector, Stage};
+
+pub mod chase;
+mod common;
+pub mod stealth;
+
+pub use chase::{chase_mission, CHASE_MISSION_ID};
+pub use stealth::{stealth_mission, STEALTH_MISSION_ID};
 
 // ---------------------------------------------------------------------------
 // Steps and outcomes
@@ -916,6 +928,27 @@ fn heist_marker(stage: Stage) -> Option<Marker> {
 }
 
 // ---------------------------------------------------------------------------
+// Content registry
+// ---------------------------------------------------------------------------
+
+/// Registers the authored content missions on `director`.
+///
+/// The app's director is the one inside [`Mission`]
+/// ([`Mission::director_mut`]); calling this from the app loop is the
+/// remaining wiring seam, owned outside this package.
+pub fn register_content_into(director: &mut MissionDirector<Mission>) -> Result<(), DirectorError> {
+    director.register(CHASE_MISSION_ID, chase_mission)?;
+    director.register(STEALTH_MISSION_ID, stealth_mission)
+}
+
+/// A director with both content missions registered, in authoring order.
+pub fn content_registry() -> MissionDirector<Mission> {
+    let mut director = MissionDirector::new();
+    register_content_into(&mut director).expect("the content mission ids are distinct");
+    director
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1270,7 +1303,10 @@ mod tests {
         // factories and builds a fresh definition per run.
         let registry: Vec<(&str, MissionFactory<Toy>)> = vec![
             ("synthetic", Box::new(completing_mission)),
-            ("ignoring", Box::new(|| failing_mission(FailurePolicy::Ignore))),
+            (
+                "ignoring",
+                Box::new(|| failing_mission(FailurePolicy::Ignore)),
+            ),
         ];
 
         // Every entry builds a valid definition.
@@ -1495,10 +1531,21 @@ mod tests {
         let elapsed = run.elapsed();
         let history = run.history().to_vec();
 
-        assert!(run.seek_to(0), "a backwards seek between attempts is allowed");
+        assert!(
+            run.seek_to(0),
+            "a backwards seek between attempts is allowed"
+        );
         assert_eq!(run.elapsed(), elapsed, "the clock is never rewound");
-        assert_eq!(run.banked_cash(), 10, "a granted reward is never taken back");
-        assert_eq!(run.history(), history.as_slice(), "the history is append-only");
+        assert_eq!(
+            run.banked_cash(),
+            10,
+            "a granted reward is never taken back"
+        );
+        assert_eq!(
+            run.history(),
+            history.as_slice(),
+            "the history is append-only"
+        );
 
         // Re-running a cannot pay it twice.
         run.update(&mut host, FIXED_DT);
@@ -1752,5 +1799,64 @@ mod tests {
             police.wanted.expect("declared"),
             "the objective's declared wanted level drifted from the beat"
         );
+    }
+
+    // -- The content registry ----------------------------------------------
+
+    #[test]
+    fn the_content_registry_exposes_both_missions_by_id() {
+        let registry = content_registry();
+        assert_eq!(
+            registry.mission_ids().collect::<Vec<_>>(),
+            [CHASE_MISSION_ID, STEALTH_MISSION_ID]
+        );
+        assert!(registry.has_mission(CHASE_MISSION_ID));
+        assert!(registry.has_mission(STEALTH_MISSION_ID));
+        assert!(!registry.has_mission("not-a-mission"));
+
+        // Both definitions are valid exactly as registered.
+        assert_eq!(chase_mission().validate(), Ok(()));
+        assert_eq!(stealth_mission().validate(), Ok(()));
+
+        // A second registration of the same id is refused.
+        let mut registry = content_registry();
+        assert_eq!(
+            registry.register(CHASE_MISSION_ID, chase_mission),
+            Err(DirectorError::DuplicateMission(CHASE_MISSION_ID))
+        );
+
+        // Starting by id switches the active mission; an unknown id is
+        // reported and changes nothing.
+        registry.start(STEALTH_MISSION_ID).expect("registered");
+        assert_eq!(registry.active_id(), Some(STEALTH_MISSION_ID));
+        assert_eq!(
+            registry.start("not-a-mission"),
+            Err(DirectorError::UnknownMission("not-a-mission".to_string()))
+        );
+        assert_eq!(registry.active_id(), Some(STEALTH_MISSION_ID));
+    }
+
+    #[test]
+    fn the_content_registry_runs_on_the_live_director() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        register_content_into(mission.director_mut()).expect("ids are distinct");
+        mission
+            .start_mission(CHASE_MISSION_ID)
+            .expect("the chase starts");
+        assert_eq!(mission.director().active_id(), Some(CHASE_MISSION_ID));
+
+        // One frame on the real update path enters the first objective.
+        let mut camera = CameraRig::new();
+        let mut events = Vec::new();
+        mission.update(
+            FIXED_DT,
+            &PlayerInput::default(),
+            &mut level,
+            &mut camera,
+            &mut events,
+        );
+        assert_eq!(mission.director().current_id(), Some("take-the-wheel"));
+        assert_eq!(mission.objective, "Get in the getaway SUV");
     }
 }
