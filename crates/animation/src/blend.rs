@@ -91,7 +91,10 @@ pub fn pose_blend(a: &Pose, b: &Pose, t: f32) -> Pose {
 /// The weight is sanitised when non-finite (NaN and `-inf` become 0, `+inf`
 /// becomes 1); finite weights are not clamped, so bone transforms extrapolate
 /// for weights outside `0..=1` while morph weights saturate in their
-/// `0..=1` domain. Weight 0 is the identity overlay for bones, scale and
+/// `0..=1` domain. Position and scale saturate at the finite `f32` range and
+/// the rotation is normalised through a scale-safe path (a degenerate
+/// quaternion falls back to the identity), so every finite input yields a
+/// finite pose. Weight 0 is the exact identity overlay for bones, scale and
 /// morphs alike. Bone locals truncate to the shorter pose; morphs are the
 /// union of both entry sets.
 pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
@@ -101,24 +104,23 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
         .iter()
         .zip(delta.locals.iter())
         .map(|(b, d)| {
-            // Rotational delta: q_delta = q_layer^-1 * q_base, scaled by weight.
-            let rot_delta = (d.rotation * b.rotation.conjugate()).normalize();
-            // For weight < 1, scale the rotation by interpolating toward identity.
-            let scaled_rot = if rot_delta.dot(&Quat::IDENTITY) < 0.0 {
-                // Negative scale: negate to take the short arc.
-                let flipped = rot_delta * -1.0;
-                Quat::IDENTITY.slerp(&flipped, weight)
-            } else {
-                Quat::IDENTITY.slerp(&rot_delta, weight)
-            };
+            if weight == 0.0 {
+                // Exact identity overlay: no arithmetic, so even a degenerate
+                // layer cannot perturb the base.
+                return *b;
+            }
+
+            // Rotational delta scaled by the weight; every step is scale-safe
+            // and a degenerate quaternion gets a deterministic fallback.
+            let rotation = additive_rotation(d.rotation, b.rotation, weight);
 
             Transform::new(
                 Vec3::new(
-                    b.position.x + d.position.x * weight,
-                    b.position.y + d.position.y * weight,
-                    b.position.z + d.position.z * weight,
+                    additive_position(b.position.x, d.position.x, weight),
+                    additive_position(b.position.y, d.position.y, weight),
+                    additive_position(b.position.z, d.position.z, weight),
                 ),
-                (scaled_rot * b.rotation).normalize(),
+                rotation,
                 Vec3::new(
                     additive_scale(b.scale.x, d.scale.x, weight),
                     additive_scale(b.scale.y, d.scale.y, weight),
@@ -132,6 +134,76 @@ pub fn pose_additive(base: &Pose, delta: &Pose, weight: f32) -> Pose {
         locals,
         morphs: base.morphs.additive(&delta.morphs, weight),
     }
+}
+
+/// Position is additive: `base + delta * weight`.
+///
+/// The sum is evaluated in `f64` and saturates at the finite `f32` range, so a
+/// huge finite weight extrapolates without overflowing to infinity (which a
+/// later blend would read as `inf - inf = NaN`).
+fn additive_position(base: f32, delta: f32, weight: f32) -> f32 {
+    saturate_f32(base as f64 + delta as f64 * weight as f64)
+}
+
+/// Whether a quaternion has no usable rotation: a zero or non-finite
+/// component set carries no direction.
+fn is_degenerate_rotation(q: Quat) -> bool {
+    !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite())
+        || q.length() == 0.0
+}
+
+/// Normalises a quaternion, falling back to the identity when it carries no
+/// direction (all-zero or non-finite components).
+fn normalize_rotation(q: Quat) -> Quat {
+    let n = q.normalize();
+    if is_degenerate_rotation(n) {
+        Quat::IDENTITY
+    } else {
+        n
+    }
+}
+
+/// The additive rotation: `weight` times the rotation from `base` to `layer`,
+/// applied on top of `base`.
+///
+/// Every step is scale-safe (operands are normalised before multiplying and
+/// the weighted angle is reduced in `f64`). Degenerate inputs fall back
+/// deterministically: a layer with no usable rotation leaves the base
+/// untouched, and a base with no usable rotation is treated as the identity.
+fn additive_rotation(layer: Quat, base: Quat, weight: f32) -> Quat {
+    let base = normalize_rotation(base);
+    if is_degenerate_rotation(layer) {
+        return base;
+    }
+    let delta = normalize_rotation(normalize_rotation(layer) * base.conjugate());
+    normalize_rotation(scaled_rotation(delta, weight) * base)
+}
+
+/// Rotates by `delta` `weight` times while staying finite for any finite
+/// weight.
+///
+/// The quaternion half-angle is computed and reduced in `f64`, modulo π
+/// because `q` and `-q` describe the same rotation. Extrapolating through
+/// [`Quat::slerp`] directly computes `sin(inf) = NaN` once `weight * angle`
+/// overflows `f32`; the reduced angle cannot.
+fn scaled_rotation(delta: Quat, weight: f32) -> Quat {
+    let q = normalize_rotation(delta);
+    // Short arc: `q` and `-q` are the same rotation; keep `w >= 0`.
+    let q = if q.w < 0.0 { q * -1.0 } else { q };
+    let half = (q.w as f64).clamp(-1.0, 1.0).acos();
+    let sin_half = ((q.x as f64).powi(2) + (q.y as f64).powi(2) + (q.z as f64).powi(2)).sqrt();
+    if sin_half == 0.0 {
+        // Identity delta: there is no axis to rotate about.
+        return Quat::IDENTITY;
+    }
+    let scaled_half = (half * weight as f64).rem_euclid(std::f64::consts::PI);
+    let (sin, cos) = scaled_half.sin_cos();
+    Quat::new(
+        ((q.x as f64 / sin_half) * sin) as f32,
+        ((q.y as f64 / sin_half) * sin) as f32,
+        ((q.z as f64 / sin_half) * sin) as f32,
+        cos as f32,
+    )
 }
 
 /// Scale is multiplicative, so its additive delta is `delta - 1`: at weight 0
@@ -534,6 +606,112 @@ mod tests {
         zero.locals[0].scale = Vec3::splat(0.0);
         let zero_extreme = pose_additive(&zero, &layer, f32::MAX);
         assert_eq!(zero_extreme.locals[0].scale, Vec3::ZERO);
+    }
+
+    #[test]
+    fn additive_pose_weight_zero_is_the_exact_identity_overlay() {
+        let mut base = Pose::identity(2);
+        base.locals[0].position = Vec3::new(1.0, -2.0, 0.5);
+        base.locals[0].rotation = Quat::from_euler(0.3, -0.7, 1.1);
+        base.locals[1].scale = Vec3::new(2.0, 0.5, 1.25);
+
+        // Extreme finite layer values must not leak through a zero weight.
+        let mut layer = Pose::identity(2);
+        layer.locals[0].position = Vec3::new(f32::MAX, -f32::MAX, 3e38);
+        layer.locals[0].rotation = Quat::new(f32::MAX, f32::MAX, -f32::MAX, f32::MAX);
+        layer.locals[1].scale = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+
+        let none = pose_additive(&base, &layer, 0.0);
+        assert_eq!(none.locals, base.locals);
+    }
+
+    #[test]
+    fn additive_pose_stays_finite_at_extreme_weights_and_deltas() {
+        let mut base = Pose::identity(1);
+        base.locals[0].position = Vec3::new(1.0, -2.0, 0.5);
+        base.locals[0].rotation = Quat::from_euler(0.3, -0.7, 1.1);
+
+        // The largest finite delta on every channel; multiplying it by a huge
+        // finite weight is exactly where the f32 position term overflowed.
+        let mut layer = Pose::identity(1);
+        layer.locals[0].position = Vec3::new(f32::MAX, -f32::MAX, 3e38);
+        layer.locals[0].rotation = Quat::new(f32::MAX, f32::MAX, -f32::MAX, f32::MAX);
+
+        // Huge finite weights extrapolate (documented) but must never overflow
+        // the pose to infinity or NaN, and the rotation must stay unit length.
+        for weight in [f32::MAX, -f32::MAX, 1e30, -1e30, 1e20, 2.0] {
+            let out = pose_additive(&base, &layer, weight);
+            let local = &out.locals[0];
+            for (name, value) in [("position", local.position), ("scale", local.scale)] {
+                assert!(
+                    value.x.is_finite() && value.y.is_finite() && value.z.is_finite(),
+                    "weight {weight}: {name} {value:?}"
+                );
+            }
+            let rotation = local.rotation;
+            assert!(
+                rotation.x.is_finite()
+                    && rotation.y.is_finite()
+                    && rotation.z.is_finite()
+                    && rotation.w.is_finite(),
+                "weight {weight}: rotation {rotation:?}"
+            );
+            assert!(
+                (rotation.length() - 1.0).abs() < 1e-4,
+                "weight {weight}: rotation is not unit length: {rotation:?}"
+            );
+        }
+
+        // Position saturates at the finite f32 range instead of wrapping.
+        let extreme = pose_additive(&base, &layer, f32::MAX);
+        assert_eq!(extreme.locals[0].position.x, f32::MAX);
+        assert_eq!(extreme.locals[0].position.y, f32::MIN);
+
+        // Nested additive: the saturated pose is fed back in, so an infinite
+        // intermediate would become `inf - inf = NaN` on the next step.
+        let nested = pose_additive(&extreme, &layer, f32::MAX);
+        let local = &nested.locals[0];
+        assert!(
+            local.position.x.is_finite()
+                && local.position.y.is_finite()
+                && local.position.z.is_finite(),
+            "nested additive produced {:?}",
+            local.position
+        );
+        assert!(
+            (local.rotation.length() - 1.0).abs() < 1e-4,
+            "nested additive produced a non-unit quaternion: {:?}",
+            local.rotation
+        );
+    }
+
+    #[test]
+    fn additive_degenerate_rotation_falls_back_to_a_unit_quaternion() {
+        let base_rotation = Quat::from_euler(0.2, 0.4, -0.6);
+        let mut base = Pose::identity(1);
+        base.locals[0].rotation = base_rotation;
+
+        // A zero layer rotation has no direction. The documented fallback is
+        // the identity overlay: keep the base rotation, never a zero quat.
+        let mut zero = Pose::identity(1);
+        zero.locals[0].rotation = Quat::new(0.0, 0.0, 0.0, 0.0);
+        let out = pose_additive(&base, &zero, 0.5);
+        let rotation = out.locals[0].rotation;
+        assert!(
+            rotation.x.is_finite()
+                && rotation.y.is_finite()
+                && rotation.z.is_finite()
+                && rotation.w.is_finite(),
+            "degenerate delta produced {rotation:?}"
+        );
+        assert!(
+            (rotation.length() - 1.0).abs() < 1e-5,
+            "degenerate delta produced a non-unit quaternion: {rotation:?}"
+        );
+        assert!(
+            (rotation.dot(&base_rotation).abs() - 1.0).abs() < 1e-5,
+            "degenerate delta changed the base rotation: {rotation:?} vs {base_rotation:?}"
+        );
     }
 
     #[test]
