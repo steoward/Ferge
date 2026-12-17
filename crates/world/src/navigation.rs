@@ -1297,9 +1297,11 @@ impl NavBaker {
     /// Number of cells whose obstacle coverage changed during the last
     /// obstacle edit or [`Self::rebake`].
     ///
-    /// A move reports only cells that crossed between covered and uncovered:
-    /// the shared part of the old and new footprints is not counted, and a
+    /// Every edit reports only cells that crossed between covered and
+    /// uncovered: the shared part of a moved footprint is not counted, and a
     /// cell that stays covered by another obstacle is not counted either.
+    /// Hit counts are still maintained internally, so removing or disabling
+    /// one of two overlapping obstacles keeps the cell blocked.
     pub fn last_updated_cells(&self) -> usize {
         self.last_updated_cells
     }
@@ -1445,7 +1447,11 @@ impl NavBaker {
     }
 
     /// Adds (`delta = 1`) or removes (`delta = -1`) one obstacle's coverage
-    /// and returns how many cells changed.
+    /// and returns how many cells crossed between covered and uncovered.
+    ///
+    /// The hit count is updated on every visited cell, but a cell that stays
+    /// blocked (another obstacle still covers it) is not reported: its
+    /// walkability did not change.
     fn apply_rect(&mut self, rect: AABB, delta: i32) -> usize {
         let radius = self.config.agent_radius;
         let Some((x0, x1)) = cell_span(
@@ -1468,7 +1474,7 @@ impl NavBaker {
         };
         let (max_step, agent_height) = (self.config.max_step, self.config.agent_height);
         let width = self.grid.width;
-        let mut touched = 0;
+        let mut updated = 0;
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let i = z * width + x;
@@ -1481,14 +1487,19 @@ impl NavBaker {
                 } else {
                     hits.saturating_sub(1)
                 };
-                if next != hits {
-                    self.obstacle_hits[i] = next;
+                if next == hits {
+                    continue;
+                }
+                self.obstacle_hits[i] = next;
+                // Only a cell crossing between covered and uncovered changes
+                // the walkable grid; 2 -> 1 stays blocked.
+                if (hits > 0) != (next > 0) {
                     self.apply_cell(i);
-                    touched += 1;
+                    updated += 1;
                 }
             }
         }
-        touched
+        updated
     }
 
     /// Re-evaluates a moved obstacle and returns the number of cells whose
@@ -2680,6 +2691,148 @@ mod tests {
             box3(Vec3::new(6.0, -1.0, 1.0), Vec3::new(8.0, 2.0, 3.0)),
         ));
         assert_eq!(baker.last_updated_cells(), 9 + 4);
+    }
+
+    /// Adding an obstacle over cells another one already blocks changes no
+    /// cell's walkability, so it reports zero; the cells stay blocked until
+    /// the last obstacle covering them is removed.
+    #[test]
+    fn bake_overlapping_add_and_remove_report_only_walkability_crossings() {
+        let mut baker = baker_for(
+            10,
+            6,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let rect = box3(Vec3::new(2.0, -1.0, 1.0), Vec3::new(5.0, 2.0, 4.0));
+        let a = baker.add_obstacle(rect);
+        assert_eq!(baker.last_updated_cells(), 9);
+        let b = baker.add_obstacle(rect);
+        assert_eq!(
+            baker.last_updated_cells(),
+            0,
+            "the second obstacle blocks nothing new"
+        );
+        assert!(!baker.grid().is_walkable(3, 2));
+
+        assert!(baker.remove_obstacle(a));
+        assert_eq!(
+            baker.last_updated_cells(),
+            0,
+            "removing one of two leaves every cell blocked"
+        );
+        assert!(
+            !baker.grid().is_walkable(3, 2),
+            "the remaining obstacle still blocks"
+        );
+
+        assert!(baker.remove_obstacle(b));
+        assert_eq!(baker.last_updated_cells(), 9, "the last removal unblocks");
+        assert!(baker.grid().is_walkable(3, 2));
+    }
+
+    /// A partial overlap only counts the cells that were not already blocked.
+    #[test]
+    fn bake_partially_overlapping_add_counts_only_new_cells() {
+        let mut baker = baker_for(
+            12,
+            8,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        // {2,3,4} x {1,2,3}.
+        baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 1.0),
+            Vec3::new(5.0, 2.0, 4.0),
+        ));
+        assert_eq!(baker.last_updated_cells(), 9);
+        // {4,5,6} x {1,2,3}: the x = 4 column is shared, 2 x 3 = 6 cells are new.
+        baker.add_obstacle(box3(
+            Vec3::new(4.0, -1.0, 1.0),
+            Vec3::new(7.0, 2.0, 4.0),
+        ));
+        assert_eq!(baker.last_updated_cells(), 6);
+    }
+
+    #[test]
+    fn bake_disabling_one_of_two_overlapping_obstacles_reports_zero() {
+        let mut baker = baker_for(
+            10,
+            6,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let rect = box3(Vec3::new(2.0, -1.0, 1.0), Vec3::new(5.0, 2.0, 4.0));
+        let a = baker.add_obstacle(rect);
+        assert_eq!(baker.last_updated_cells(), 9);
+        let b = baker.add_obstacle(rect);
+        assert_eq!(baker.last_updated_cells(), 0);
+
+        assert!(baker.set_obstacle_enabled(b, false));
+        assert_eq!(
+            baker.last_updated_cells(),
+            0,
+            "the other obstacle still blocks every cell"
+        );
+        assert!(!baker.grid().is_walkable(3, 2));
+
+        assert!(baker.set_obstacle_enabled(b, true));
+        assert_eq!(
+            baker.last_updated_cells(),
+            0,
+            "re-enabling changes nothing either"
+        );
+
+        assert!(baker.set_obstacle_enabled(a, false));
+        assert_eq!(
+            baker.last_updated_cells(),
+            0,
+            "the other obstacle still blocks every cell"
+        );
+        assert!(!baker.grid().is_walkable(3, 2));
+
+        assert!(baker.set_obstacle_enabled(b, false));
+        assert_eq!(
+            baker.last_updated_cells(),
+            9,
+            "the last cover is gone, so the cells unblock"
+        );
+        assert!(baker.grid().is_walkable(3, 2));
+    }
+
+    #[test]
+    fn bake_single_obstacle_enable_disable_reports_full_footprint() {
+        let mut baker = baker_for(
+            10,
+            6,
+            NavBakeConfig {
+                agent_radius: 0.0,
+                ..Default::default()
+            },
+        );
+        let id = baker.add_obstacle(box3(
+            Vec3::new(2.0, -1.0, 1.0),
+            Vec3::new(5.0, 2.0, 4.0),
+        ));
+        assert_eq!(baker.last_updated_cells(), 9);
+
+        assert!(baker.set_obstacle_enabled(id, false));
+        assert_eq!(baker.last_updated_cells(), 9);
+        assert!(baker.grid().is_walkable(3, 2));
+
+        assert!(baker.set_obstacle_enabled(id, true));
+        assert_eq!(baker.last_updated_cells(), 9);
+        assert!(!baker.grid().is_walkable(3, 2));
+
+        // Setting the state it already has is a no-op.
+        assert!(baker.set_obstacle_enabled(id, true));
+        assert_eq!(baker.last_updated_cells(), 0);
     }
 
     /// The reported count must equal the number of cells whose walkability
