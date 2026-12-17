@@ -413,15 +413,19 @@ impl AssetLibrary {
         self.handling = crate::handling::load(&self.roots);
     }
 
-    /// Handling tuning for `model` from the loaded `handling.dat`, if any.
+    /// Handling tuning for `model`, with the chassis estimated from its
+    /// parsed model asset.
     ///
-    /// The parsed model asset for `model` is passed through so the chassis
-    /// geometry is estimated from the real body instead of keeping the
-    /// historical fixed geometry; a procedural fallback (including the empty
-    /// asset returned for an unknown name) keeps the default chassis.
+    /// A loaded `handling.dat` row overlays its documented tuning columns;
+    /// the chassis always comes from the parsed model (a procedural fallback,
+    /// including the empty asset returned for an unknown name, keeps the
+    /// default chassis). The chassis is geometry, not tuning, so it does not
+    /// require a table: with no `handling.dat` (or no row for `model`) a
+    /// parsed model still returns the SUV baseline carrying its model-derived
+    /// chassis, so the drawn body and the simulated wheel mounts agree.
     ///
-    /// Returns `None` when no file was found or the model has no row, so the
-    /// caller can keep its engine-authored defaults.
+    /// Returns `None` only when there is neither a row nor parsed geometry,
+    /// so the caller can keep its engine-authored defaults.
     pub fn vehicle_handling(&self, model: &str) -> Option<HandlingConfig> {
         crate::handling::handling_for_model(self.handling.as_ref(), model, Some(self.model(model)))
     }
@@ -1842,6 +1846,35 @@ mod tests {
         // The row still overlays its own columns on that baseline.
         assert_eq!(handling.mass, 2600.0);
         assert_eq!(handling.gear_count, 6);
+    }
+
+    #[test]
+    fn production_vehicle_handling_derives_the_chassis_without_a_handling_table() {
+        use ow_gameplay::handling::ChassisGeometry;
+
+        let mut library = empty_library(AssetRoots::resolve(None));
+        let model = suv_model_asset();
+        let expected = ChassisGeometry::from_model_bounds(model.bounds_min, model.bounds_max);
+        assert_ne!(expected, ChassisGeometry::default());
+        library.models.insert("rancherxl".into(), model);
+
+        // No handling.dat on this install: the parsed model alone still
+        // decides the chassis instead of leaving the historical fixed one.
+        assert!(library.handling.is_none());
+        let handling = library
+            .vehicle_handling("rancherxl")
+            .expect("parsed model geometry without a table");
+        assert_eq!(handling.chassis, expected);
+        // Exact SUV baseline tuning, the same Car::suv() builds.
+        assert_eq!(handling.mass, 2100.0);
+        assert_eq!(handling.drive_force, 8200.0);
+        assert_eq!(handling.brake_force, 12000.0);
+        assert_eq!(handling.gear_count, 6);
+
+        // Without a parsed model there is nothing to add: the caller keeps
+        // Car::suv()'s historical chassis.
+        let empty = empty_library(AssetRoots::resolve(None));
+        assert!(empty.vehicle_handling("rancherxl").is_none());
     }
 
     #[test]

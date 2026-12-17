@@ -3,7 +3,8 @@
 //! The parser itself lives in [`ow_gameplay::handling_data`]; this module only
 //! decides which local file to read (if any) and lays an entry over the
 //! prologue car's baseline [`HandlingConfig`]. Nothing is shipped: when no file
-//! is found the vehicles keep their engine-authored defaults.
+//! is found the vehicles keep their engine-authored tuning, and a parsed body
+//! still supplies the chassis geometry.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -166,22 +167,38 @@ pub fn handling_for(data: Option<&HandlingData>, model: &str) -> Option<Handling
     handling_for_model(data, model, None)
 }
 
-/// [`handling_for`] with the parsed vehicle model, when the caller has it: the
-/// baseline chassis is estimated from the real body instead of keeping the
-/// historical fixed geometry.
+/// [`handling_for`] with the parsed vehicle model, when the caller has it.
 ///
-/// The classic `handling.dat` row carries no chassis columns, so the model
-/// (not the row) is the only geometry source; every column the row does map
-/// still overlays the baseline through [`overlay`], which never touches the
-/// chassis. A procedural fallback model keeps the default chassis, exactly
-/// like passing `None`.
+/// The two inputs are independent sources of the returned config:
+///
+/// - A `handling.dat` row overlays its documented tuning columns on the SUV
+///   baseline (see [`handling_for`]); the classic table carries no chassis
+///   columns, so it never supplies geometry.
+/// - The parsed model supplies the chassis, estimated from its real body
+///   bounds. A procedural fallback model is engine-authored silhouette
+///   geometry, not a parsed body, so it supplies nothing.
+///
+/// Because the chassis is geometry, not tuning, it does not depend on the
+/// table: with no `handling.dat`, or with a table that has no row for `model`,
+/// a parsed model still returns the SUV baseline ([`Car::suv_handling_for`]:
+/// 2100 kg, 8200 N drive, 12000 N brakes, 0.58 rad steering lock, 1.15 lateral
+/// grip, AWD and the SUV gear ratios) carrying its model-derived chassis. That
+/// is exactly the config `Car::suv` would build, except the wheel mounts match
+/// the drawn body. `None` therefore means neither a row nor parsed geometry is
+/// available, and the caller keeps its engine-authored defaults.
 pub fn handling_for_model(
     data: Option<&HandlingData>,
     model: &str,
     model_asset: Option<&crate::assets::ModelAsset>,
 ) -> Option<HandlingConfig> {
-    let entry = data?.get(model)?;
-    Some(overlay(Car::suv_handling_for(model_asset), entry))
+    let baseline = Car::suv_handling_for(model_asset);
+    match data.and_then(|table| table.get(model)) {
+        Some(entry) => Some(overlay(baseline, entry)),
+        // No table (or no row): the model still decides the chassis. Without
+        // parsed geometry there is nothing to add over the caller's defaults.
+        None if model_asset.is_some_and(|asset| !asset.procedural) => Some(baseline),
+        None => None,
+    }
 }
 
 /// Applies one parsed entry's documented columns to `base`.
@@ -463,5 +480,49 @@ ADDER     1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 1
         // And the car built from it runs the model-derived mounts.
         let car = Car::suv_with_model(Vec3::ZERO, 0.0, handling, None);
         assert_eq!(car.vehicle.handling.chassis, expected);
+    }
+
+    #[test]
+    fn a_parsed_model_derives_the_chassis_without_a_handling_table() {
+        let (min, max) = suv_model_bounds();
+        let expected = ChassisGeometry::from_model_bounds(min, max);
+        assert_ne!(expected, ChassisGeometry::default());
+        let model = suv_model();
+
+        // No table at all: the parsed body alone still yields the SUV baseline
+        // with its geometry, so the simulated mounts match the drawn mesh.
+        let handling = handling_for_model(None, "rancherxl", Some(&model))
+            .expect("parsed geometry is a source even without a handling.dat");
+        assert_eq!(handling.chassis, expected);
+        // Exact baseline values: the same tuning Car::suv() builds, not
+        // HandlingConfig::default (which the parser leaves unmapped fields at).
+        assert_eq!(handling.mass, 2100.0);
+        assert_eq!(handling.drive_force, 8200.0);
+        assert_eq!(handling.brake_force, 12000.0);
+        assert_eq!(handling.steering_lock, 0.58);
+        assert_eq!(handling.tire_grip_lateral, 1.15);
+        assert_eq!(handling.drivetrain, DrivetrainType::AllWheelDrive);
+        assert_eq!(handling.gear_ratios, [-3.0, 3.4, 2.2, 1.55, 1.15, 0.92, 0.78]);
+        assert_ne!(handling.mass, HandlingConfig::default().mass);
+
+        // A table without this model's row behaves the same as no table.
+        let no_row = handling_for_model(Some(&data()), "not_a_vehicle", Some(&model))
+            .expect("parsed geometry is a source even without a row");
+        assert_eq!(no_row.chassis, expected);
+        assert_eq!(no_row.mass, 2100.0);
+
+        // Nothing parsed: the caller keeps its defaults.
+        assert!(handling_for_model(None, "rancherxl", None).is_none());
+        let procedural = crate::assets::ModelAsset {
+            procedural: true,
+            ..suv_model()
+        };
+        assert!(handling_for_model(None, "rancherxl", Some(&procedural)).is_none());
+
+        // The car built from the no-table config runs the same baseline tuning
+        // on the model-derived mounts.
+        let car = Car::suv_with_handling(Vec3::ZERO, 0.0, handling);
+        assert_eq!(car.vehicle.handling.chassis, expected);
+        assert_eq!(car.vehicle.handling.mass, 2100.0);
     }
 }
