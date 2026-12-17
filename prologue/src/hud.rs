@@ -2355,6 +2355,655 @@ unsafe fn draw_minimap(h: &HudState) {
     text_centered("N", north.x, north.y - 3.0, 1.0, WHITE);
 }
 
+// ---------------------------------------------------------------------------
+// Full map screen
+// ---------------------------------------------------------------------------
+//
+// Hostile-input policy of the full map (one rule, pinned by the tests):
+//
+//  * Every layout input is sanitised, never trusted. A non-finite viewport
+//    or rect extent reads as 0, district corners are ordered and an axis
+//    with no span widens to `MapBounds::MIN_SPAN`. `MapLayout::scale` is
+//    therefore always finite and strictly positive: a zoom is clamped into
+//    `[MIN_ZOOM, MAX_ZOOM]` (so zero and negative zoom still give an
+//    invertible scale) and a non-finite zoom reads as `DEFAULT_ZOOM`.
+//  * `project` and `unproject` are exact inverses on finite values; a
+//    non-finite world position projects to a non-finite point.
+//  * `marker` pins every projected point inside the map rect: huge finite
+//    offsets keep their bearing, an infinite axis pins to its edge, a NaN
+//    axis has no bearing and reads as that axis' centre, and an all-NaN
+//    point takes the stable top-edge fallback the minimap disc uses too.
+//  * Waypoints are clamped to the district when set, so a waypoint outside
+//    the bounds round-trips as its clamped world position.
+
+/// World-space rectangle shown on the full map, in (x, z) metres.
+///
+/// [`Self::new`] is the sanitising constructor every map entry point goes
+/// through: non-finite corners read as zero, swapped corners are ordered and
+/// an axis with no span is widened around its centre. The fields stay public
+/// for inspection; a value built by hand is sanitised again on use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapBounds {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+impl MapBounds {
+    /// Span an empty (single-point, zero or non-finite) axis widens to.
+    pub const MIN_SPAN: f32 = 1.0;
+
+    /// Sanitised bounds: finite, ordered, and non-empty on both axes.
+    pub fn new(min: Vec2, max: Vec2) -> Self {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let mut lo = Vec2::new(finite(min.x), finite(min.y));
+        let mut hi = Vec2::new(finite(max.x), finite(max.y));
+        if hi.x < lo.x {
+            std::mem::swap(&mut lo.x, &mut hi.x);
+        }
+        if hi.y < lo.y {
+            std::mem::swap(&mut lo.y, &mut hi.y);
+        }
+        Self::widen_axis(&mut lo.x, &mut hi.x);
+        Self::widen_axis(&mut lo.y, &mut hi.y);
+        Self { min: lo, max: hi }
+    }
+
+    /// Gives an axis at least [`Self::MIN_SPAN`] around its centre, in f64 so
+    /// an empty axis at the f32 limit widens inward instead of overflowing.
+    fn widen_axis(lo: &mut f32, hi: &mut f32) {
+        let span = *hi as f64 - *lo as f64;
+        if span < f64::from(Self::MIN_SPAN) {
+            let centre = (*lo as f64 + *hi as f64) * 0.5;
+            let half = (f64::from(Self::MIN_SPAN) * 0.5).max(centre.abs() * 1e-6);
+            let floor = f64::from(f32::MIN);
+            let ceiling = f64::from(f32::MAX);
+            *lo = (centre - half).clamp(floor, ceiling) as f32;
+            *hi = (centre + half).clamp(floor, ceiling) as f32;
+        }
+    }
+
+    fn sanitized(&self) -> Self {
+        Self::new(self.min, self.max)
+    }
+
+    /// Axis spans in f64: two f32 corners can be more than f32::MAX apart.
+    fn span_f64(&self) -> (f64, f64) {
+        (
+            self.max.x as f64 - self.min.x as f64,
+            self.max.y as f64 - self.min.y as f64,
+        )
+    }
+
+    /// Centre of the (sanitised) bounds.
+    pub fn center(&self) -> Vec2 {
+        let b = self.sanitized();
+        let mid = |lo: f32, hi: f32| ((lo as f64 + hi as f64) * 0.5) as f32;
+        Vec2::new(mid(b.min.x, b.max.x), mid(b.min.y, b.max.y))
+    }
+
+    /// Whether `world` lies inside the bounds. Non-finite points never match.
+    pub fn contains(&self, world: Vec2) -> bool {
+        let b = self.sanitized();
+        world.x >= b.min.x && world.x <= b.max.x && world.y >= b.min.y && world.y <= b.max.y
+    }
+
+    /// Clamps `world` into the bounds. An infinity pins to the matching edge
+    /// and a NaN axis has no bearing, so it reads as the bounds centre.
+    pub fn clamp(&self, world: Vec2) -> Vec2 {
+        let b = self.sanitized();
+        let axis = |v: f32, lo: f32, hi: f32| {
+            if v.is_nan() {
+                ((lo as f64 + hi as f64) * 0.5) as f32
+            } else {
+                v.clamp(lo, hi)
+            }
+        };
+        Vec2::new(
+            axis(world.x, b.min.x, b.max.x),
+            axis(world.y, b.min.y, b.max.y),
+        )
+    }
+}
+
+/// North-up full-map projection between world (x, z) metres and screen pixels.
+///
+/// Screen +X is world +X and screen +Y is world +Z, so north (world -Z, the
+/// minimap's convention) is up. The map is centred on [`Self::center`] and
+/// scaled by [`Self::scale`] pixels per metre. The scale is always finite and
+/// strictly positive, so [`Self::project`] and [`Self::unproject`] are exact
+/// inverses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapLayout {
+    pub rect: Rect,
+    pub bounds: MapBounds,
+    pub center: Vec2,
+    pub scale: f32,
+}
+
+impl MapLayout {
+    pub const MIN_ZOOM: f32 = 0.25;
+    pub const MAX_ZOOM: f32 = 8.0;
+    pub const DEFAULT_ZOOM: f32 = 1.0;
+    /// Floor and ceiling of the pixels-per-metre scale. They only matter for
+    /// a degenerate rect or a district billions of times larger than it; a
+    /// normal layout never reaches them.
+    pub const MIN_SCALE: f32 = 1e-6;
+    pub const MAX_SCALE: f32 = 1e6;
+    /// Margin between the window edge and the map rect.
+    pub const SCREEN_MARGIN: f32 = 24.0;
+
+    /// Zoom policy: finite values clamp into `[MIN_ZOOM, MAX_ZOOM]`, so a
+    /// zero or negative zoom still yields a positive scale; a non-finite
+    /// zoom reads as [`Self::DEFAULT_ZOOM`].
+    pub fn sanitize_zoom(zoom: f32) -> f32 {
+        if zoom.is_finite() {
+            zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::DEFAULT_ZOOM
+        }
+    }
+
+    /// The map rect inside `viewport`: the window inset by
+    /// [`Self::SCREEN_MARGIN`], or by a quarter of the shorter side when the
+    /// window is smaller than that.
+    pub fn screen_rect(viewport: Vec2) -> Rect {
+        let w = sanitize_extent(viewport.x);
+        let h = sanitize_extent(viewport.y);
+        let margin = Self::SCREEN_MARGIN.min(w * 0.25).min(h * 0.25).max(0.0);
+        Rect::new(margin, margin, w - 2.0 * margin, h - 2.0 * margin)
+    }
+
+    /// Layout for a window, fitting `bounds` into the map rect at `zoom`
+    /// around `focus` (clamped into the district).
+    pub fn for_viewport(viewport: Vec2, bounds: MapBounds, focus: Vec2, zoom: f32) -> Self {
+        Self::new(Self::screen_rect(viewport), bounds, focus, zoom)
+    }
+
+    /// Fits `bounds` into `rect` at `zoom` around `focus`.
+    ///
+    /// Every input is sanitised: the rect keeps finite extents, the bounds are
+    /// rebuilt through [`MapBounds::new`], and a non-finite focus reads as the
+    /// bounds centre. The scale is clamped into
+    /// `[MIN_SCALE, MAX_SCALE]`, so it is always finite and positive.
+    pub fn new(rect: Rect, bounds: MapBounds, focus: Vec2, zoom: f32) -> Self {
+        let rect = Self::sanitize_rect(rect);
+        let bounds = bounds.sanitized();
+        let zoom = Self::sanitize_zoom(zoom);
+        let center = if focus.x.is_finite() && focus.y.is_finite() {
+            bounds.clamp(focus)
+        } else {
+            bounds.center()
+        };
+        let (span_x, span_y) = bounds.span_f64();
+        let fit = (f64::from(rect.w) / span_x).min(f64::from(rect.h) / span_y);
+        let fit = if fit.is_finite() { fit.max(0.0) } else { 0.0 };
+        // The zoom clamp and this one keep the scale invertible even for a
+        // zero-sized rect (fit 0) or an absurdly large district.
+        let scale = (fit * f64::from(zoom))
+            .clamp(f64::from(Self::MIN_SCALE), f64::from(Self::MAX_SCALE))
+            as f32;
+        Self {
+            rect,
+            bounds,
+            center,
+            scale,
+        }
+    }
+
+    fn sanitize_rect(rect: Rect) -> Rect {
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        Rect::new(
+            finite(rect.x),
+            finite(rect.y),
+            sanitize_extent(rect.w),
+            sanitize_extent(rect.h),
+        )
+    }
+
+    fn rect_center(&self) -> Vec2 {
+        Vec2::new(
+            (self.rect.x as f64 + self.rect.w as f64 * 0.5) as f32,
+            (self.rect.y as f64 + self.rect.h as f64 * 0.5) as f32,
+        )
+    }
+
+    /// World position to screen pixels. Screen +Y is world +Z, so north
+    /// (world -Z, as on the minimap) is up. The difference is widened to f64
+    /// (two finite f32 positions can differ by more than f32::MAX) and the
+    /// result saturates to infinity, which [`Self::marker`] pins by sign.
+    pub fn project(&self, world: Vec2) -> Vec2 {
+        let c = self.rect_center();
+        let scale = self.scale as f64;
+        Vec2::new(
+            (c.x as f64 + (world.x as f64 - self.center.x as f64) * scale) as f32,
+            (c.y as f64 + (world.y as f64 - self.center.y as f64) * scale) as f32,
+        )
+    }
+
+    /// Screen pixels back to world. The inverse of [`Self::project`] on
+    /// finite values.
+    pub fn unproject(&self, screen: Vec2) -> Vec2 {
+        let c = self.rect_center();
+        let inv = 1.0 / self.scale as f64;
+        Vec2::new(
+            (self.center.x as f64 + (screen.x as f64 - c.x as f64) * inv) as f32,
+            (self.center.y as f64 + (screen.y as f64 - c.y as f64) * inv) as f32,
+        )
+    }
+
+    /// A world position placed on the map: the projected point pinned inside
+    /// [`Self::rect`], plus whether it had to be pinned.
+    pub fn marker(&self, world: Vec2) -> (Vec2, bool) {
+        self.clamp_to_map(self.project(world))
+    }
+
+    /// Pins `point` inside the map rect (see the policy at the top of this
+    /// section).
+    pub fn clamp_to_map(&self, point: Vec2) -> (Vec2, bool) {
+        self.clamp_to_map_inset(point, 0.0)
+    }
+
+    /// [`Self::clamp_to_map`] against the rect shrunk by `inset`, so a marker
+    /// with a body (the player arrow) stays fully inside.
+    pub fn clamp_to_map_inset(&self, point: Vec2, inset: f32) -> (Vec2, bool) {
+        let inset = sanitize_extent(inset);
+        let rect = Rect::new(
+            self.rect.x + inset,
+            self.rect.y + inset,
+            (self.rect.w - 2.0 * inset).max(0.0),
+            (self.rect.h - 2.0 * inset).max(0.0),
+        );
+        clamp_to_rect(rect, point)
+    }
+
+    /// Player arrow on the north-up map: a triangle at the player's marker,
+    /// pointing along the world forward vector `(sin yaw, cos yaw)` in
+    /// (x, z), which is the same vector on screen (+Y is +Z). A non-finite
+    /// yaw reads as 0.
+    pub fn player_arrow(&self, player: Vec2, yaw: f32) -> [Vec2; 3] {
+        let (base, _) = self.clamp_to_map_inset(self.project(player), 10.0);
+        let yaw = if yaw.is_finite() { yaw } else { 0.0 };
+        let (sin, cos) = yaw.sin_cos();
+        let dir = Vec2::new(sin, cos);
+        let side = Vec2::new(-dir.y, dir.x);
+        [
+            base + dir * 9.0,
+            base - dir * 5.0 + side * 5.0,
+            base - dir * 5.0 - side * 5.0,
+        ]
+    }
+
+    /// World waypoint for a screen point: unprojected, then clamped to the
+    /// district, so a click outside the map still yields a valid waypoint.
+    pub fn waypoint_at(&self, screen: Vec2) -> Vec2 {
+        self.bounds.clamp(self.unproject(screen))
+    }
+
+    /// Screen marker for a waypoint, pinned inside the map rect.
+    pub fn waypoint_marker(&self, waypoint: Vec2) -> (Vec2, bool) {
+        self.marker(waypoint)
+    }
+}
+
+/// Pins `point` into `rect` (see the policy at the top of this section).
+///
+/// The ray from the rect centre keeps its bearing for huge finite offsets
+/// (computed in f64, since their f32 length can overflow), an infinite axis
+/// pins to its edge, a NaN axis reads as the centre on that axis and an
+/// all-NaN point falls back to the top edge.
+fn clamp_to_rect(rect: Rect, point: Vec2) -> (Vec2, bool) {
+    let right = rect.x + rect.w;
+    let bottom = rect.y + rect.h;
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    if point.x >= rect.x && point.x <= right && point.y >= rect.y && point.y <= bottom {
+        return (point, false);
+    }
+    if point.x.is_nan() && point.y.is_nan() {
+        return (Vec2::new(cx, rect.y), true);
+    }
+    // NaN has no bearing on its axis; everything else keeps its f64 value.
+    let ox = if point.x.is_nan() {
+        0.0
+    } else {
+        point.x as f64 - cx as f64
+    };
+    let oy = if point.y.is_nan() {
+        0.0
+    } else {
+        point.y as f64 - cy as f64
+    };
+    let (hx, hy) = (f64::from(rect.w) * 0.5, f64::from(rect.h) * 0.5);
+    if ox.is_finite() && oy.is_finite() {
+        let (ax, ay) = (ox.abs(), oy.abs());
+        let tx = if ax > 0.0 { hx / ax } else { f64::INFINITY };
+        let ty = if ay > 0.0 { hy / ay } else { f64::INFINITY };
+        let t = tx.min(ty);
+        let x = (cx as f64 + ox * t) as f32;
+        let y = (cy as f64 + oy * t) as f32;
+        (
+            Vec2::new(x.clamp(rect.x, right), y.clamp(rect.y, bottom)),
+            true,
+        )
+    } else {
+        let sign = |v: f64| if v == 0.0 { 0.0 } else { v.signum() };
+        let mut dir = Vec2::new(sign(ox) as f32, sign(oy) as f32);
+        if dir == Vec2::ZERO {
+            dir = Vec2::new(0.0, -1.0);
+        }
+        let tx = if dir.x != 0.0 { hx } else { f64::INFINITY };
+        let ty = if dir.y != 0.0 { hy } else { f64::INFINITY };
+        let t = tx.min(ty);
+        let placed = Vec2::new(
+            (cx as f64 + f64::from(dir.x) * t) as f32,
+            (cy as f64 + f64::from(dir.y) * t) as f32,
+        );
+        (placed, true)
+    }
+}
+
+/// One static marker on the full map, reusing the minimap kind bytes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapMarker {
+    pub world: Vec2,
+    pub kind: u8,
+}
+
+impl MapMarker {
+    pub fn new(world: Vec2, kind: u8) -> Self {
+        Self { world, kind }
+    }
+}
+
+/// One road segment on the full map, in world (x, z) metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapRoad {
+    pub from: Vec2,
+    pub to: Vec2,
+}
+
+impl MapRoad {
+    pub fn new(from: Vec2, to: Vec2) -> Self {
+        Self { from, to }
+    }
+}
+
+/// Interactive state of the full map screen: open flag, zoom, focus and the
+/// player-set waypoint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapView {
+    pub open: bool,
+    pub zoom: f32,
+    pub focus: Vec2,
+    pub waypoint: Option<Vec2>,
+}
+
+impl MapView {
+    /// Multiplier applied by [`Self::zoom_in`] / [`Self::zoom_out`].
+    pub const ZOOM_STEP: f32 = 1.25;
+
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            zoom: MapLayout::DEFAULT_ZOOM,
+            focus: Vec2::ZERO,
+            waypoint: None,
+        }
+    }
+
+    /// Opens the map centred on `player` and keeps the waypoint.
+    pub fn open_at(&mut self, player: Vec2) {
+        self.open = true;
+        if player.x.is_finite() && player.y.is_finite() {
+            self.focus = player;
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    pub fn toggle(&mut self, player: Vec2) {
+        if self.open {
+            self.close();
+        } else {
+            self.open_at(player);
+        }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = MapLayout::sanitize_zoom(zoom);
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom * Self::ZOOM_STEP);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom / Self::ZOOM_STEP);
+    }
+
+    /// Pans the focus by a screen-space drag (pixels), clamped to `layout`'s
+    /// district. Non-finite components are ignored.
+    pub fn pan_by(&mut self, layout: &MapLayout, screen_delta: Vec2) {
+        let dx = if screen_delta.x.is_finite() {
+            screen_delta.x
+        } else {
+            0.0
+        };
+        let dy = if screen_delta.y.is_finite() {
+            screen_delta.y
+        } else {
+            0.0
+        };
+        let delta = Vec2::new(dx / layout.scale, -dy / layout.scale);
+        self.focus = layout.bounds.clamp(self.focus + delta);
+    }
+
+    /// Sets the waypoint for a map click and returns the stored world point
+    /// (clamped to the district).
+    pub fn set_waypoint(&mut self, layout: &MapLayout, screen: Vec2) -> Vec2 {
+        let world = layout.waypoint_at(screen);
+        self.waypoint = Some(world);
+        world
+    }
+
+    pub fn clear_waypoint(&mut self) {
+        self.waypoint = None;
+    }
+
+    /// Screen position of the current waypoint, pinned inside the map rect.
+    pub fn waypoint_screen(&self, layout: &MapLayout) -> Option<Vec2> {
+        self.waypoint.map(|world| layout.waypoint_marker(world).0)
+    }
+}
+
+impl Default for MapView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One frame of the full map screen.
+pub struct MapScreen<'a> {
+    pub bounds: MapBounds,
+    /// District name in the header; empty draws only "MAP".
+    pub district: &'a str,
+    pub roads: &'a [MapRoad],
+    /// Static world-space markers.
+    pub markers: &'a [MapMarker],
+    /// Dynamic player-relative `(x, z, kind)` blips, the same slice shape as
+    /// [`HudState::blips`]; the map adds [`Self::anchor`] once to place them.
+    pub blips: &'a [(f32, f32, u8)],
+    /// World position the blips are relative to (the minimap anchor).
+    pub anchor: Vec2,
+    /// Player world position (the arrow).
+    pub player: Vec2,
+    pub player_yaw: f32,
+    pub view: MapView,
+}
+
+impl MapScreen<'_> {
+    /// Layout this screen draws with. A click must be hit-tested through the
+    /// same layout as the frame, so the app asks the screen instead of
+    /// recomputing it.
+    pub fn layout(&self, viewport: Vec2) -> MapLayout {
+        MapLayout::for_viewport(viewport, self.bounds, self.view.focus, self.view.zoom)
+    }
+}
+
+/// Controls line in the map footer.
+const MAP_CONTROLS: &str = "CLICK SET WAYPOINT   BACKSPACE CLEAR   +/- ZOOM   M CLOSE";
+
+/// Draws one marker dot (and the objective ring) at its pinned map position.
+unsafe fn draw_map_pin(layout: &MapLayout, world: Vec2, kind: u8) {
+    let (position, clamped) = layout.marker(world);
+    let color = MinimapLayout::blip_color(kind);
+    if clamped {
+        circle(position.x, position.y, 3.5, 8, color);
+    } else {
+        circle(position.x, position.y, 5.0, 10, color);
+        circle(position.x, position.y, 2.5, 8, [0.05, 0.05, 0.06, 0.9]);
+    }
+    if kind == MinimapLayout::BLIP_OBJECTIVE {
+        ring(
+            position.x,
+            position.y,
+            6.0,
+            7.5,
+            0.0,
+            360.0,
+            14,
+            [0.95, 0.82, 0.30, 0.7],
+        );
+    }
+}
+
+/// Draws the full map screen: district body, roads, markers, blips, the
+/// waypoint and the player arrow over a dimmed backdrop, with a header and a
+/// controls footer.
+///
+/// Skipped entirely for a viewport that is not drawable, the same policy as
+/// every other 2D site in this module.
+pub unsafe fn draw_map_screen(win_w: f32, win_h: f32, screen: &MapScreen) {
+    if !viewport_is_drawable(win_w, win_h) {
+        return;
+    }
+    let layout = screen.layout(Vec2::new(win_w, win_h));
+    let area = layout.rect;
+
+    begin_2d(win_w, win_h);
+    gl::glDisable(gl::GL_DEPTH_TEST);
+    gl::glEnable(gl::GL_BLEND);
+    gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+
+    rect(0.0, 0.0, win_w, win_h, [0.015, 0.02, 0.025, 0.94]);
+
+    // District body.
+    rect(area.x, area.y, area.w, area.h, [0.08, 0.11, 0.09, 0.96]);
+    rect_outline(area.x, area.y, area.w, area.h, 1.5, [0.55, 0.60, 0.58, 0.9]);
+
+    // Roads: both ends pinned, so a segment never paints outside the map.
+    for road in screen.roads {
+        let a = layout.clamp_to_map(layout.project(road.from)).0;
+        let b = layout.clamp_to_map(layout.project(road.to)).0;
+        line(a.x, a.y, b.x, b.y, 2.0, [0.30, 0.32, 0.35, 0.95]);
+    }
+
+    // Static markers, then the dynamic blips the minimap already consumes.
+    for marker in screen.markers {
+        draw_map_pin(&layout, marker.world, marker.kind);
+    }
+    for (bx, bz, kind) in screen.blips {
+        draw_map_pin(&layout, screen.anchor + Vec2::new(*bx, *bz), *kind);
+    }
+
+    // Waypoint: a gold diamond in a ring.
+    if let Some(waypoint) = screen.view.waypoint {
+        let position = layout.waypoint_marker(waypoint).0;
+        ring(
+            position.x,
+            position.y,
+            7.0,
+            9.0,
+            0.0,
+            360.0,
+            16,
+            [0.95, 0.82, 0.30, 0.85],
+        );
+        gl::glColor4f(0.95, 0.82, 0.30, 0.95);
+        gl::glBegin(gl::GL_TRIANGLE_FAN);
+        gl::glVertex2f(position.x, position.y);
+        for corner in 0..5 {
+            let angle = std::f32::consts::FRAC_PI_4 + corner as f32 * std::f32::consts::FRAC_PI_2;
+            gl::glVertex2f(
+                position.x + angle.cos() * 5.0,
+                position.y + angle.sin() * 5.0,
+            );
+        }
+        gl::glEnd();
+    }
+
+    // Player arrow, rotated by yaw on the north-up map.
+    let arrow = layout.player_arrow(screen.player, screen.player_yaw);
+    gl::glColor4f(1.0, 1.0, 1.0, 0.95);
+    gl::glBegin(gl::GL_TRIANGLES);
+    for point in arrow {
+        gl::glVertex2f(point.x, point.y);
+    }
+    gl::glEnd();
+
+    // Header: title, district name and zoom, only when the map is big enough
+    // to hold them instead of spilling over the whole window.
+    if area.w >= 160.0 && area.h >= 40.0 {
+        text_shadow("MAP", area.x + 14.0, area.y + 12.0, 2.0, GOLD);
+        if !screen.district.is_empty() {
+            text_shadow(
+                screen.district,
+                area.x + 14.0 + text_width("MAP", 2.0) + 12.0,
+                area.y + 16.0,
+                1.2,
+                WHITE,
+            );
+        }
+        READOUT_TEXT.with(|buffer| {
+            use std::fmt::Write;
+            let mut buffer = buffer.borrow_mut();
+            buffer.clear();
+            let _ = write!(buffer, "ZOOM {:.2}X", layout_zoom(screen.view.zoom));
+            let width = text_width(buffer.as_str(), 1.1);
+            text(
+                buffer.as_str(),
+                area.x + area.w - 14.0 - width,
+                area.y + 16.0,
+                1.1,
+                DIM,
+            );
+        });
+    }
+
+    // Footer: the controls the map screen listens to.
+    if area.w >= text_width(MAP_CONTROLS, 1.0) + 28.0 && area.h >= 48.0 {
+        text(
+            MAP_CONTROLS,
+            area.x + 14.0,
+            area.y + area.h - 18.0,
+            1.0,
+            DIM,
+        );
+    }
+
+    gl::glDisable(gl::GL_BLEND);
+    gl::glEnable(gl::GL_DEPTH_TEST);
+    end_2d();
+}
+
+/// Zoom as displayed: the same policy the layout applies, so the readout
+/// cannot show a zoom the map is not using.
+fn layout_zoom(zoom: f32) -> f32 {
+    MapLayout::sanitize_zoom(zoom)
+}
+
 unsafe fn draw_subtitle(h: &HudState) {
     let Some(sub) = h.subtitle else { return };
     if sub.is_empty() {
@@ -3493,6 +4142,372 @@ mod tests {
         assert_eq!(arrow[1].y, arrow[2].y);
         assert!(arrow[1].x < map.center.x);
         assert!(arrow[2].x > map.center.x);
+    }
+
+    // -- Full map screen ---------------------------------------------------
+
+    fn approx_rel(actual: f32, expected: f32) {
+        // One f32 ulp near the coordinate plus the scale round trip; the
+        // bit-exact cases above are asserted with `==` instead.
+        let tolerance = 1e-5 * expected.abs() + 1e-4;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn map_bounds() -> MapBounds {
+        MapBounds::new(Vec2::new(-200.0, -150.0), Vec2::new(200.0, 150.0))
+    }
+
+    fn map_layout() -> MapLayout {
+        MapLayout::for_viewport(Vec2::new(1280.0, 720.0), map_bounds(), Vec2::ZERO, 1.0)
+    }
+
+    #[test]
+    fn map_screen_rect_and_layout_are_pinned_at_the_development_size() {
+        assert_eq!(
+            MapLayout::screen_rect(Vec2::new(1280.0, 720.0)),
+            Rect::new(24.0, 24.0, 1232.0, 672.0)
+        );
+
+        let layout = map_layout();
+        assert_eq!(layout.rect, Rect::new(24.0, 24.0, 1232.0, 672.0));
+        assert_eq!(layout.center, Vec2::ZERO);
+        // 400 x 300 m district in a 1232 x 672 rect: height is the tight axis.
+        approx(layout.scale, 2.24);
+
+        // A window smaller than the margin still gets a valid rect.
+        assert_eq!(
+            MapLayout::screen_rect(Vec2::new(50.0, 40.0)),
+            Rect::new(10.0, 10.0, 30.0, 20.0)
+        );
+        assert_eq!(
+            MapLayout::screen_rect(Vec2::ZERO),
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn map_projection_and_inverse_are_exact_inverses() {
+        // An exactly representable layout: integer geometry and scale 1 make
+        // the round trip bit-exact, so the inverse is asserted with `==`.
+        let exact = MapLayout {
+            rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+            bounds: MapBounds::new(Vec2::new(-50.0, -50.0), Vec2::new(50.0, 50.0)),
+            center: Vec2::ZERO,
+            scale: 1.0,
+        };
+        for world in [
+            Vec2::new(10.0, -7.0),
+            Vec2::new(-30.0, 12.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(49.0, -49.0),
+        ] {
+            let screen = exact.project(world);
+            assert_eq!(exact.unproject(screen), world, "world {world:?}");
+        }
+        for screen in [
+            Vec2::new(100.0, 50.0),
+            Vec2::new(130.0, 20.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(200.0, 100.0),
+        ] {
+            let world = exact.unproject(screen);
+            assert_eq!(exact.project(world), screen, "screen {screen:?}");
+        }
+
+        // The shipped layout: exact up to f32 rounding, in both directions.
+        let layout = map_layout();
+        let mut gx = -200.0;
+        while gx <= 200.0 {
+            let mut gz = -150.0;
+            while gz <= 150.0 {
+                let world = Vec2::new(gx, gz);
+                let back = layout.unproject(layout.project(world));
+                approx_rel(back.x, world.x);
+                approx_rel(back.y, world.y);
+                gz += 25.0;
+            }
+            gx += 25.0;
+        }
+        for sx in [0.0, 24.0, 100.0, 640.0, 1255.0] {
+            for sy in [0.0, 24.0, 360.0, 695.0] {
+                let screen = Vec2::new(sx, sy);
+                let back = layout.project(layout.unproject(screen));
+                approx_rel(back.x, screen.x);
+                approx_rel(back.y, screen.y);
+            }
+        }
+    }
+
+    #[test]
+    fn map_markers_always_land_inside_the_map_rect() {
+        let layout = map_layout();
+        let hostile = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(200.0, 150.0), // district corner
+            Vec2::new(-199.0, -149.0),
+            Vec2::new(480.0, -20.0), // outside the district
+            Vec2::new(f32::NAN, 10.0),
+            Vec2::new(10.0, f32::NAN),
+            Vec2::new(f32::INFINITY, f32::NEG_INFINITY),
+            Vec2::new(f32::MAX, f32::MAX),
+            Vec2::new(-f32::MAX, 2.0),
+            Vec2::new(f32::NAN, f32::NAN),
+        ];
+        for world in hostile {
+            let (point, _) = layout.marker(world);
+            assert!(
+                point.x.is_finite() && point.y.is_finite(),
+                "{world:?} -> {point:?}"
+            );
+            assert!(layout.rect.contains(point), "{world:?} -> {point:?}");
+        }
+
+        // A marker inside the district is not pinned and is exactly the
+        // projection.
+        let (point, clamped) = layout.marker(Vec2::new(10.0, -20.0));
+        assert!(!clamped);
+        assert_eq!(point, layout.project(Vec2::new(10.0, -20.0)));
+
+        // Every zoom, including the hostile ones, keeps markers on the map.
+        for zoom in [
+            0.0,
+            -3.0,
+            f32::NAN,
+            f32::INFINITY,
+            MapLayout::MIN_ZOOM,
+            MapLayout::MAX_ZOOM,
+        ] {
+            let layout = MapLayout::for_viewport(
+                Vec2::new(1280.0, 720.0),
+                map_bounds(),
+                Vec2::new(150.0, 120.0),
+                zoom,
+            );
+            for world in hostile {
+                let (point, _) = layout.marker(world);
+                assert!(point.x.is_finite() && point.y.is_finite());
+                assert!(layout.rect.contains(point), "zoom {zoom}: {world:?}");
+            }
+        }
+
+        // The screen's own layout is the one the frame draws with: every
+        // marker and blip lands inside it, whatever the data looks like.
+        let markers: Vec<MapMarker> = hostile
+            .iter()
+            .enumerate()
+            .map(|(i, world)| MapMarker::new(*world, i as u8))
+            .collect();
+        let blips: Vec<(f32, f32, u8)> = hostile
+            .iter()
+            .map(|world| (world.x, world.y, MinimapLayout::BLIP_POLICE))
+            .collect();
+        let screen = MapScreen {
+            bounds: map_bounds(),
+            district: "LUDENDORFF",
+            roads: &[MapRoad::new(Vec2::new(-500.0, 0.0), Vec2::new(500.0, 0.0))],
+            markers: &markers,
+            blips: &blips,
+            anchor: Vec2::ZERO,
+            player: Vec2::new(f32::NAN, f32::INFINITY),
+            player_yaw: f32::NAN,
+            view: MapView::new(),
+        };
+        let layout = screen.layout(Vec2::new(1280.0, 720.0));
+        for marker in screen.markers {
+            let (point, _) = layout.marker(marker.world);
+            assert!(layout.rect.contains(point));
+        }
+        for (bx, bz, _) in screen.blips {
+            let (point, _) = layout.marker(screen.anchor + Vec2::new(*bx, *bz));
+            assert!(layout.rect.contains(point));
+        }
+    }
+
+    #[test]
+    fn map_waypoint_round_trips_to_world_space() {
+        let layout = map_layout();
+        let mut view = MapView::new();
+        assert_eq!(view.waypoint_screen(&layout), None);
+
+        let centre = Vec2::new(
+            layout.rect.x + layout.rect.w * 0.5,
+            layout.rect.y + layout.rect.h * 0.5,
+        );
+        let world = view.set_waypoint(&layout, centre);
+        assert!(layout.bounds.contains(world));
+        approx_rel(world.x, layout.center.x);
+        approx_rel(world.y, layout.center.y);
+        let back = view.waypoint_screen(&layout).expect("waypoint set");
+        approx_rel(back.x, centre.x);
+        approx_rel(back.y, centre.y);
+
+        // Every screen point round-trips when its world point is in bounds.
+        for (sx, sy) in [
+            (500.0, 300.0),
+            (640.0, 360.0),
+            (800.0, 500.0),
+            (100.0, 100.0),
+            (1200.0, 650.0),
+            (24.0, 24.0),
+        ] {
+            let screen = Vec2::new(sx, sy);
+            view.set_waypoint(&layout, screen);
+            if layout.bounds.contains(layout.unproject(screen)) {
+                let back = view.waypoint_screen(&layout).unwrap();
+                approx_rel(back.x, screen.x);
+                approx_rel(back.y, screen.y);
+            }
+        }
+
+        // A click far outside the district still stores a valid in-bounds
+        // point, and its marker stays on the map.
+        let world = view.set_waypoint(&layout, Vec2::new(-1e7, 1e7));
+        assert!(layout.bounds.contains(world));
+        let back = view.waypoint_screen(&layout).unwrap();
+        assert!(layout.rect.contains(back));
+
+        // Hostile clicks (non-finite) fall back to a finite in-bounds point.
+        let world = view.set_waypoint(&layout, Vec2::new(f32::NAN, f32::INFINITY));
+        assert!(layout.bounds.contains(world));
+
+        view.clear_waypoint();
+        assert_eq!(view.waypoint_screen(&layout), None);
+    }
+
+    #[test]
+    fn map_zoom_policy_is_one_rule() {
+        let rect = MapLayout::screen_rect(Vec2::new(1280.0, 720.0));
+        let bounds = map_bounds();
+        let at = |zoom: f32| MapLayout::new(rect, bounds, Vec2::ZERO, zoom).scale;
+
+        // Zero and negative zoom read as the minimum, not as a degenerate
+        // scale; a non-finite zoom reads as the default.
+        assert_eq!(at(0.0), at(MapLayout::MIN_ZOOM));
+        assert_eq!(at(-5.0), at(MapLayout::MIN_ZOOM));
+        for zoom in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(at(zoom), at(MapLayout::DEFAULT_ZOOM));
+        }
+        // Finite zoom clamps, and multiplies the fit scale between clamps.
+        assert_eq!(at(1e30), at(MapLayout::MAX_ZOOM));
+        approx(at(2.0), at(1.0) * 2.0);
+
+        // The view clamps its own steps.
+        let mut view = MapView::new();
+        view.set_zoom(f32::MAX);
+        assert_eq!(view.zoom, MapLayout::MAX_ZOOM);
+        view.zoom_out();
+        approx(view.zoom, MapLayout::MAX_ZOOM / MapView::ZOOM_STEP);
+        view.set_zoom(f32::NAN);
+        assert_eq!(view.zoom, MapLayout::DEFAULT_ZOOM);
+    }
+
+    #[test]
+    fn map_empty_or_hostile_district_still_projects() {
+        let point = Vec2::new(5.0, -3.0);
+        let bounds = MapBounds::new(point, point);
+        assert!(bounds.contains(point));
+        assert!(bounds.min.x < bounds.max.x && bounds.min.y < bounds.max.y);
+        let layout = MapLayout::for_viewport(Vec2::new(1280.0, 720.0), bounds, point, 1.0);
+        assert!(layout.scale.is_finite() && layout.scale > 0.0);
+        assert_eq!(layout.center, point);
+        let (marker, _) = layout.marker(point);
+        approx(marker.x, layout.rect.x + layout.rect.w * 0.5);
+        approx(marker.y, layout.rect.y + layout.rect.h * 0.5);
+
+        // Non-finite corners read as zero and stay ordered; a non-finite
+        // focus reads as the bounds centre.
+        let hostile = MapBounds::new(
+            Vec2::new(f32::NAN, f32::INFINITY),
+            Vec2::new(f32::NEG_INFINITY, 3.0),
+        );
+        assert!(hostile.min.x.is_finite() && hostile.min.y.is_finite());
+        assert!(hostile.max.x.is_finite() && hostile.max.y.is_finite());
+        assert!(hostile.min.x <= hostile.max.x && hostile.min.y <= hostile.max.y);
+        let layout = MapLayout::for_viewport(
+            Vec2::new(1280.0, 720.0),
+            hostile,
+            Vec2::new(f32::NAN, 4.0),
+            f32::NAN,
+        );
+        assert!(layout.scale.is_finite() && layout.scale > 0.0);
+        assert!(layout.center.x.is_finite() && layout.center.y.is_finite());
+        assert!(layout.bounds.contains(layout.center));
+
+        // Swapped corners are ordered.
+        let swapped = MapBounds::new(Vec2::new(10.0, 20.0), Vec2::new(-10.0, -20.0));
+        assert_eq!(swapped.min, Vec2::new(-10.0, -20.0));
+        assert_eq!(swapped.max, Vec2::new(10.0, 20.0));
+    }
+
+    #[test]
+    fn map_player_arrow_rotates_with_yaw_and_stays_on_the_map() {
+        let layout = map_layout();
+        let c = Vec2::new(
+            layout.rect.x + layout.rect.w * 0.5,
+            layout.rect.y + layout.rect.h * 0.5,
+        );
+
+        // North (world -Z, as on the minimap) is up on the full map.
+        assert!(layout.project(Vec2::new(0.0, -100.0)).y < layout.project(Vec2::ZERO).y);
+
+        // Yaw 0 faces +Z (south), so the arrow points down the screen.
+        let south = layout.player_arrow(Vec2::ZERO, 0.0);
+        approx(south[0].x, c.x);
+        assert!(south[0].y > c.y);
+        assert_eq!(south[1].y, south[2].y);
+
+        let right = layout.player_arrow(Vec2::ZERO, std::f32::consts::FRAC_PI_2);
+        assert!(right[0].x > c.x);
+        approx(right[0].y, c.y);
+
+        // Facing north (yaw pi) points up on the north-up map.
+        let north = layout.player_arrow(Vec2::ZERO, std::f32::consts::PI);
+        approx(north[0].x, c.x);
+        assert!(north[0].y < c.y);
+
+        // Hostile player/yaw still yields finite vertices inside the map.
+        for point in layout.player_arrow(Vec2::new(f32::NAN, f32::INFINITY), f32::NAN) {
+            assert!(point.x.is_finite() && point.y.is_finite());
+            assert!(layout.rect.contains(point));
+        }
+        for point in layout.player_arrow(Vec2::new(1e30, -1e30), f32::INFINITY) {
+            assert!(layout.rect.contains(point));
+        }
+    }
+
+    #[test]
+    fn map_view_opens_pans_and_clamps() {
+        let layout = map_layout();
+        let mut view = MapView::new();
+        assert!(!view.open);
+        view.open_at(Vec2::new(10.0, 20.0));
+        assert!(view.open);
+        assert_eq!(view.focus, Vec2::new(10.0, 20.0));
+
+        // Panning by a screen delta moves the focus in world space.
+        view.pan_by(&layout, Vec2::ZERO);
+        assert_eq!(view.focus, Vec2::new(10.0, 20.0));
+        view.pan_by(&layout, Vec2::new(layout.scale, 0.0));
+        approx(view.focus.x, 11.0);
+        // Screen +y is down, world -z: dragging up moves the focus north.
+        view.pan_by(&layout, Vec2::new(0.0, -layout.scale));
+        approx(view.focus.y, 21.0);
+        view.pan_by(&layout, Vec2::new(1e9, 1e9));
+        assert!(layout.bounds.contains(view.focus));
+
+        // Non-finite drags are ignored.
+        let before = view.focus;
+        view.pan_by(&layout, Vec2::new(f32::NAN, f32::INFINITY));
+        assert_eq!(view.focus, before);
+
+        view.toggle(Vec2::new(1.0, 2.0));
+        assert!(!view.open);
+        view.toggle(Vec2::new(1.0, 2.0));
+        assert!(view.open);
+        assert_eq!(view.focus, Vec2::new(1.0, 2.0));
     }
 
     // -- Ammo gauge --------------------------------------------------------

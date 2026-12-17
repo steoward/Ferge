@@ -235,8 +235,15 @@ fn wander_angle(id: u64, position: Vec3) -> f32 {
     (hash % 62_832) as f32 / 10_000.0
 }
 
-/// Distance-based eviction: drops the farthest items until `max` remain.
-fn evict_farthest<T>(items: &mut Vec<T>, max: usize, origin: Vec3, position: impl Fn(&T) -> Vec3) {
+/// Distance-based eviction: drops the farthest items until `max` remain and
+/// returns the dropped items so callers can report them.
+fn evict_farthest<T>(
+    items: &mut Vec<T>,
+    max: usize,
+    origin: Vec3,
+    position: impl Fn(&T) -> Vec3,
+) -> Vec<T> {
+    let mut removed = Vec::new();
     while items.len() > max {
         let mut farthest = 0;
         let mut farthest_dist = f32::NEG_INFINITY;
@@ -247,8 +254,9 @@ fn evict_farthest<T>(items: &mut Vec<T>, max: usize, origin: Vec3, position: imp
                 farthest = index;
             }
         }
-        items.swap_remove(farthest);
+        removed.push(items.swap_remove(farthest));
     }
+    removed
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +415,212 @@ impl RoadNetwork {
             }
         }
         best.and_then(|(_, id)| self.lanes.get(&id))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authored road data
+// ---------------------------------------------------------------------------
+
+/// Fallback lane width when the authored width is not positive and finite (m).
+const DEFAULT_LANE_WIDTH: f32 = 3.5;
+/// Lanes shorter than this are rejected as zero-length (m).
+const MIN_LANE_LENGTH: f32 = 1.0e-3;
+
+/// An authored road node: an intersection, a curve waypoint or a lane endpoint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuthoredRoadNode {
+    /// Stable node id, shared with lanes that reference it.
+    pub id: u32,
+    /// World position of the node.
+    pub position: Vec3,
+    /// Whether vehicles must take right-of-way to drive through this node.
+    pub is_intersection: bool,
+}
+
+/// An authored directed traffic lane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuthoredRoadLane {
+    /// Stable lane id.
+    pub id: u32,
+    /// Node traffic enters from.
+    pub start_node: u32,
+    /// Node traffic leaves toward.
+    pub end_node: u32,
+    /// Posted limit in km/h; non-finite or negative values are clamped to 0.
+    pub speed_limit_kmh: f32,
+    /// Lane width in metres; non-positive or non-finite values fall back to
+    /// the default 3.5 m width.
+    pub width: f32,
+}
+
+/// Which side of its lane a sidewalk zone runs along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidewalkSide {
+    /// Left of the direction of travel.
+    Left,
+    /// Right of the direction of travel.
+    Right,
+}
+
+/// An authored walkable strip beside a lane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidewalkZone {
+    /// Stable zone id, used to break ties between overlapping zones.
+    pub id: u32,
+    /// Lane the strip follows.
+    pub lane_id: u32,
+    /// Side of the lane the strip sits on.
+    pub side: SidewalkSide,
+    /// Start distance along the lane (m).
+    pub start: f32,
+    /// End distance along the lane (m).
+    pub end: f32,
+    /// Walkable width (m).
+    pub width: f32,
+}
+
+/// Authored road and sidewalk data, ready to convert into a [`RoadNetwork`].
+#[derive(Debug, Clone, Default)]
+pub struct AuthoredRoadGraph {
+    /// Road nodes in authored order.
+    pub nodes: Vec<AuthoredRoadNode>,
+    /// Directed lanes in authored order.
+    pub lanes: Vec<AuthoredRoadLane>,
+    /// Sidewalk zones in authored order.
+    pub sidewalks: Vec<SidewalkZone>,
+}
+
+/// What conversion did with the authored records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoadConversionReport {
+    /// Node definitions that reused an existing id and were merged.
+    pub merged_nodes: usize,
+    /// Node definitions rejected because they had no finite position and no
+    /// earlier node under that id.
+    pub rejected_nodes: usize,
+    /// Lanes rejected for a missing endpoint or zero length.
+    pub rejected_lanes: usize,
+    /// Lanes whose speed limit was non-finite or negative and became 0 km/h.
+    pub clamped_speed_limits: usize,
+    /// Sidewalk zones rejected for a missing lane, bad span or bad width.
+    pub rejected_sidewalks: usize,
+}
+
+/// Conversion output: the traffic network, the accepted sidewalk zones and a
+/// report of what was merged or rejected.
+#[derive(Debug, Clone, Default)]
+pub struct ConvertedRoadGraph {
+    /// The traffic network built from the authored nodes and lanes.
+    pub network: RoadNetwork,
+    /// Sidewalk zones that survived validation, clamped to their lane span.
+    pub sidewalks: Vec<SidewalkZone>,
+    /// Counts describing how hostile or duplicate records were handled.
+    pub report: RoadConversionReport,
+}
+
+impl AuthoredRoadGraph {
+    /// Converts the authored graph into a [`RoadNetwork`].
+    ///
+    /// Hostile input follows one documented policy:
+    ///
+    /// - **Duplicate node ids** are merged exactly like
+    ///   [`RoadNetwork::add_node`]: the last finite position wins, earlier
+    ///   lane registrations are preserved, and a non-finite position only
+    ///   updates the intersection flag. A node definition with no finite
+    ///   position and no earlier node under that id is rejected.
+    /// - **Zero-length lanes** (same endpoint node, or endpoints closer than
+    ///   1 mm) are rejected, as are lanes with a missing endpoint. Rejected
+    ///   lanes are never inserted.
+    /// - **Non-finite or negative speed limits** become 0 km/h: the lane stays
+    ///   in the graph but is closed to traffic.
+    /// - **Non-positive or non-finite lane widths** fall back to the default
+    ///   3.5 m width.
+    /// - **Sidewalk zones** are kept only when their lane was accepted, their
+    ///   span is finite and ordered, and their width is positive and finite.
+    ///   Kept zones are clamped to the lane span.
+    /// - **Duplicate lane ids** follow [`RoadNetwork::add_lane`]: the last
+    ///   definition wins.
+    pub fn convert(&self) -> ConvertedRoadGraph {
+        let mut network = RoadNetwork::new();
+        let mut report = RoadConversionReport::default();
+
+        for node in &self.nodes {
+            let exists = network.nodes.contains_key(&node.id);
+            if !is_finite(node.position) {
+                if exists {
+                    // Keep the old geometry but honour the flag, exactly like
+                    // `add_node` does for a non-finite re-add.
+                    network.add_node(node.id, node.position, node.is_intersection);
+                    report.merged_nodes += 1;
+                } else {
+                    report.rejected_nodes += 1;
+                }
+                continue;
+            }
+            if exists {
+                report.merged_nodes += 1;
+            }
+            network.add_node(node.id, node.position, node.is_intersection);
+        }
+
+        for lane in &self.lanes {
+            let length = match (
+                network.nodes.get(&lane.start_node),
+                network.nodes.get(&lane.end_node),
+            ) {
+                (Some(start), Some(end)) => (end.position - start.position).length(),
+                _ => 0.0,
+            };
+            if !length.is_finite() || length < MIN_LANE_LENGTH {
+                report.rejected_lanes += 1;
+                continue;
+            }
+            let speed_limit_kmh = if lane.speed_limit_kmh.is_finite() && lane.speed_limit_kmh >= 0.0
+            {
+                lane.speed_limit_kmh
+            } else {
+                report.clamped_speed_limits += 1;
+                0.0
+            };
+            network.add_lane(lane.id, lane.start_node, lane.end_node, speed_limit_kmh);
+            if let Some(added) = network.lanes.get_mut(&lane.id) {
+                added.width = if lane.width.is_finite() && lane.width > 0.0 {
+                    lane.width
+                } else {
+                    DEFAULT_LANE_WIDTH
+                };
+            }
+        }
+
+        let mut sidewalks = Vec::new();
+        for zone in &self.sidewalks {
+            let Some((_, _, length)) = lane_frame(&network, zone.lane_id) else {
+                report.rejected_sidewalks += 1;
+                continue;
+            };
+            let finite = zone.start.is_finite() && zone.end.is_finite() && zone.width.is_finite();
+            let start = zone.start.max(0.0);
+            let end = zone.end.min(length);
+            if !finite || zone.width <= 0.0 || zone.end <= zone.start || end <= start {
+                report.rejected_sidewalks += 1;
+                continue;
+            }
+            sidewalks.push(SidewalkZone {
+                id: zone.id,
+                lane_id: zone.lane_id,
+                side: zone.side,
+                start,
+                end,
+                width: zone.width,
+            });
+        }
+
+        ConvertedRoadGraph {
+            network,
+            sidewalks,
+            report,
+        }
     }
 }
 
@@ -947,9 +1161,17 @@ impl AmbientPedestrian {
     }
 }
 
-/// Sidewalk hint for the nearest road: the point is on the outer edge of the
-/// lane on the pedestrian's current side, the direction follows the lane.
-fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<SidewalkHint> {
+/// Sidewalk hint that prefers an authored [`SidewalkZone`] covering the
+/// pedestrian's lane position, falling back to the lane edge otherwise.
+///
+/// Zones are matched by nearest distance to the pedestrian and ties are broken
+/// by zone id, so the result does not depend on the order zones were authored.
+fn sidewalk_hint_with_zones(
+    network: &RoadNetwork,
+    zones: &[SidewalkZone],
+    position: Vec3,
+    target: Vec3,
+) -> Option<SidewalkHint> {
     if !is_finite(position) {
         return None;
     }
@@ -961,12 +1183,6 @@ fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<
         return None;
     }
     let right = right_of(direction);
-    let side = if (position - centre).dot(&right) < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    let point = centre + right * ((lane.width * 0.5 + SIDEWALK_OFFSET) * side);
 
     // Scale the directional pull by alignment instead of a bang-bang sign:
     // a perpendicular target no longer flips the direction every frame.
@@ -976,6 +1192,49 @@ fn sidewalk_hint(network: &RoadNetwork, position: Vec3, target: Vec3) -> Option<
     } else {
         1.0
     };
+
+    // Authored zones on the pedestrian's side take precedence when one covers
+    // this lane position; zones across the road are never targeted.
+    let side_sign = if (position - centre).dot(&right) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let mut best: Option<(f32, u32, Vec3)> = None;
+    for zone in zones {
+        if zone.lane_id != lane.id || progress < zone.start || progress > zone.end {
+            continue;
+        }
+        let side = match zone.side {
+            SidewalkSide::Left => -1.0,
+            SidewalkSide::Right => 1.0,
+        };
+        if side != side_sign {
+            continue;
+        }
+        let point = centre + right * (side * (lane.width.max(0.0) * 0.5 + zone.width * 0.5));
+        if !is_finite(point) {
+            continue;
+        }
+        let distance_sq = (point - position).length_squared();
+        let better = match best {
+            None => true,
+            Some((best_distance, best_id, _)) => {
+                distance_sq < best_distance || (distance_sq == best_distance && zone.id < best_id)
+            }
+        };
+        if better {
+            best = Some((distance_sq, zone.id, point));
+        }
+    }
+    if let Some((_, _, point)) = best {
+        return Some(SidewalkHint {
+            point,
+            direction: direction * alignment,
+        });
+    }
+
+    let point = centre + right * ((lane.width * 0.5 + SIDEWALK_OFFSET) * side_sign);
     Some(SidewalkHint {
         point,
         direction: direction * alignment,
@@ -1181,6 +1440,69 @@ fn escape_axis(position: f32, direction: f32, step: f64) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Ambient entity callbacks
+// ---------------------------------------------------------------------------
+
+/// Identifies one ambient entity in the population's entity list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AmbientEntity {
+    /// An [`AmbientVehicle`] with the given id.
+    Vehicle(u64),
+    /// An [`AmbientPedestrian`] with the given id.
+    Pedestrian(u64),
+}
+
+impl AmbientEntity {
+    /// The entity id, unique within one manager's ambient list.
+    pub fn id(self) -> u64 {
+        match self {
+            Self::Vehicle(id) | Self::Pedestrian(id) => id,
+        }
+    }
+}
+
+/// A candidate spawn offered to an [`AmbientPopulationObserver`].
+#[derive(Debug, Clone, Copy)]
+pub enum AmbientSpawn<'a> {
+    /// A vehicle about to be added.
+    Vehicle(&'a AmbientVehicle),
+    /// A pedestrian about to be added.
+    Pedestrian(&'a AmbientPedestrian),
+}
+
+impl AmbientSpawn<'_> {
+    /// The entity this spawn would add.
+    pub fn entity(self) -> AmbientEntity {
+        match self {
+            Self::Vehicle(vehicle) => AmbientEntity::Vehicle(vehicle.id),
+            Self::Pedestrian(pedestrian) => AmbientEntity::Pedestrian(pedestrian.id),
+        }
+    }
+
+    /// Where the entity would appear.
+    pub fn position(self) -> Vec3 {
+        match self {
+            Self::Vehicle(vehicle) => vehicle.position,
+            Self::Pedestrian(pedestrian) => pedestrian.position,
+        }
+    }
+}
+
+/// Game-owned hook for the ambient entity list.
+///
+/// The manager calls [`on_spawn`](Self::on_spawn) with a candidate before it
+/// becomes live. Returning `false` refuses it: the entity is not added and its
+/// id is not consumed, so the next attempt proposes the same id. Every removal
+/// (despawn radius, capacity eviction, or a stranded vehicle being recycled) is
+/// reported through [`on_despawn`](Self::on_despawn) exactly once.
+pub trait AmbientPopulationObserver {
+    /// Accepts or refuses one candidate spawn.
+    fn on_spawn(&mut self, spawn: AmbientSpawn<'_>) -> bool;
+    /// Reports that an entity was removed from the population.
+    fn on_despawn(&mut self, entity: AmbientEntity);
+}
+
+// ---------------------------------------------------------------------------
 // Population management
 // ---------------------------------------------------------------------------
 
@@ -1216,6 +1538,11 @@ pub struct PopulationManager {
     spawn_timer: f32,
     /// Intersection node id -> vehicle id currently holding right-of-way.
     intersection_reservations: HashMap<u32, u64>,
+    /// Optional game-owned hook that accepts spawns and observes despawns.
+    observer: Option<Box<dyn AmbientPopulationObserver>>,
+    /// Authored sidewalk zones accepted by conversion, used for pedestrian
+    /// hints when non-empty.
+    sidewalks: Vec<SidewalkZone>,
 }
 
 impl PopulationManager {
@@ -1228,7 +1555,50 @@ impl PopulationManager {
             next_entity_id: 1000,
             spawn_timer: 0.0,
             intersection_reservations: HashMap::new(),
+            observer: None,
+            sidewalks: Vec::new(),
         }
+    }
+
+    /// Builds a manager from authored road data, converting the graph and
+    /// keeping the accepted sidewalk zones for pedestrian hints.
+    ///
+    /// Call [`AuthoredRoadGraph::convert`] directly when the
+    /// [`RoadConversionReport`] is needed as well.
+    pub fn from_authored(config: PopulationConfig, authored: &AuthoredRoadGraph) -> Self {
+        let converted = authored.convert();
+        let mut manager = Self::new(config, converted.network);
+        manager.sidewalks = converted.sidewalks;
+        manager
+    }
+
+    /// Installs the observer that owns the ambient entity list, replacing any
+    /// previous one. `None` disables callbacks.
+    pub fn set_observer(&mut self, observer: Option<Box<dyn AmbientPopulationObserver>>) {
+        self.observer = observer;
+    }
+
+    /// Live ambient entities in deterministic order: vehicles in list order,
+    /// then pedestrians in list order.
+    pub fn ambient_entities(&self) -> impl Iterator<Item = AmbientEntity> + '_ {
+        self.vehicles
+            .iter()
+            .map(|vehicle| AmbientEntity::Vehicle(vehicle.id))
+            .chain(
+                self.pedestrians
+                    .iter()
+                    .map(|pedestrian| AmbientEntity::Pedestrian(pedestrian.id)),
+            )
+    }
+
+    /// Authored sidewalk zones accepted by conversion.
+    pub fn sidewalks(&self) -> &[SidewalkZone] {
+        &self.sidewalks
+    }
+
+    /// Replaces the sidewalk zones used for pedestrian hints.
+    pub fn set_sidewalks(&mut self, sidewalks: Vec<SidewalkZone>) {
+        self.sidewalks = sidewalks;
     }
 
     /// Updates existing ambient entities and spawns/despawns according to proximity.
@@ -1247,10 +1617,18 @@ impl PopulationManager {
         }
 
         // 2. Recycle vehicles that reached a dead end so lanes never clog.
+        let mut removed = Vec::new();
         {
             let network = &self.road_network;
-            self.vehicles.retain(|v| !vehicle_is_stranded(v, network));
+            self.vehicles.retain(|vehicle| {
+                let keep = !vehicle_is_stranded(vehicle, network);
+                if !keep {
+                    removed.push(AmbientEntity::Vehicle(vehicle.id));
+                }
+                keep
+            });
         }
+        self.notify_despawns(removed);
 
         // Proximity bookkeeping below needs a finite origin: a NaN player
         // position made every distance NaN and used to despawn the whole
@@ -1261,24 +1639,46 @@ impl PopulationManager {
 
         // 3. Despawn entities exceeding despawn distance.
         let despawn_dist_sq = self.config.despawn_radius * self.config.despawn_radius;
-        self.vehicles
-            .retain(|v| (v.position - player_pos).length_squared() <= despawn_dist_sq);
-        self.pedestrians
-            .retain(|p| (p.position - player_pos).length_squared() <= despawn_dist_sq);
+        let mut removed = Vec::new();
+        self.vehicles.retain(|vehicle| {
+            let keep = (vehicle.position - player_pos).length_squared() <= despawn_dist_sq;
+            if !keep {
+                removed.push(AmbientEntity::Vehicle(vehicle.id));
+            }
+            keep
+        });
+        self.pedestrians.retain(|pedestrian| {
+            let keep = (pedestrian.position - player_pos).length_squared() <= despawn_dist_sq;
+            if !keep {
+                removed.push(AmbientEntity::Pedestrian(pedestrian.id));
+            }
+            keep
+        });
+        self.notify_despawns(removed);
 
         // 4. Evict by distance if capacity was exceeded (e.g. config changed).
-        evict_farthest(
+        let evicted_vehicles = evict_farthest(
             &mut self.vehicles,
             self.config.max_vehicles,
             player_pos,
-            |v| v.position,
+            |vehicle| vehicle.position,
         );
-        evict_farthest(
+        let evicted_pedestrians = evict_farthest(
             &mut self.pedestrians,
             self.config.max_pedestrians,
             player_pos,
-            |p| p.position,
+            |pedestrian| pedestrian.position,
         );
+        let removed: Vec<AmbientEntity> = evicted_vehicles
+            .into_iter()
+            .map(|vehicle| AmbientEntity::Vehicle(vehicle.id))
+            .chain(
+                evicted_pedestrians
+                    .into_iter()
+                    .map(|pedestrian| AmbientEntity::Pedestrian(pedestrian.id)),
+            )
+            .collect();
+        self.notify_despawns(removed);
 
         // 5. Periodic spawning in the forward annulus.
         self.spawn_timer += dt;
@@ -1288,15 +1688,47 @@ impl PopulationManager {
         }
     }
 
-    /// Allocates an entity id that collides with nothing already alive.
-    fn allocate_entity_id(&mut self) -> u64 {
-        loop {
-            let id = self.next_entity_id;
-            self.next_entity_id = self.next_entity_id.saturating_add(1);
-            let used = self.vehicles.iter().any(|v| v.id == id)
-                || self.pedestrians.iter().any(|p| p.id == id);
-            if !used {
-                return id;
+    /// True when `id` is already taken by a live vehicle or pedestrian.
+    fn entity_id_is_used(&self, id: u64) -> bool {
+        let vehicle = self.vehicles.iter().any(|v| v.id == id);
+        let pedestrian = self.pedestrians.iter().any(|p| p.id == id);
+        vehicle || pedestrian
+    }
+
+    /// Next entity id that collides with nothing already alive. The cursor is
+    /// only advanced by [`commit_entity_id`](Self::commit_entity_id), so a
+    /// refused spawn leaves the id available for the next attempt.
+    fn peek_entity_id(&self) -> u64 {
+        let mut id = self.next_entity_id;
+        while self.entity_id_is_used(id) {
+            id = id.saturating_add(1);
+        }
+        id
+    }
+
+    /// Advances the id cursor past an accepted spawn.
+    fn commit_entity_id(&mut self, id: u64) {
+        self.next_entity_id = id.saturating_add(1);
+    }
+
+    /// Offers a candidate entity to the observer; a missing observer accepts.
+    fn accept_spawn(&mut self, spawn: AmbientSpawn<'_>) -> bool {
+        match self.observer.as_mut() {
+            Some(observer) => observer.on_spawn(spawn),
+            None => true,
+        }
+    }
+
+    /// Delivers despawn callbacks in a deterministic entity order.
+    fn notify_despawns(&mut self, mut entities: Vec<AmbientEntity>) {
+        if entities.is_empty() {
+            return;
+        }
+        entities.sort_unstable();
+        entities.dedup();
+        if let Some(observer) = self.observer.as_mut() {
+            for entity in entities {
+                observer.on_despawn(entity);
             }
         }
     }
@@ -1482,8 +1914,9 @@ impl PopulationManager {
             .collect();
 
         let network = &self.road_network;
+        let zones = &self.sidewalks;
         for (index, ped) in self.pedestrians.iter_mut().enumerate() {
-            let hint = sidewalk_hint(network, ped.position, ped.wander_target);
+            let hint = sidewalk_hint_with_zones(network, zones, ped.position, ped.wander_target);
             ped.step(dt, &ped_state, index, &vehicle_state, hint);
         }
 
@@ -1563,8 +1996,8 @@ impl PopulationManager {
                         });
 
                     if in_annulus && clear && !near_intersection {
-                        let vehicle_id = self.allocate_entity_id();
-                        self.vehicles.push(AmbientVehicle {
+                        let vehicle_id = self.peek_entity_id();
+                        let vehicle = AmbientVehicle {
                             id: vehicle_id,
                             position,
                             velocity: Vec3::ZERO,
@@ -1573,7 +2006,11 @@ impl PopulationManager {
                             current_lane_id: lane_id,
                             target_node_id: end_node,
                             model_id: (vehicle_id % 5) as u32,
-                        });
+                        };
+                        if self.accept_spawn(AmbientSpawn::Vehicle(&vehicle)) {
+                            self.commit_entity_id(vehicle_id);
+                            self.vehicles.push(vehicle);
+                        }
                     }
                 }
             }
@@ -1590,9 +2027,12 @@ impl PopulationManager {
                 player_pos + forward * self.config.spawn_inner_radius + lateral_offset;
 
             // Snap onto the sidewalk when a road is nearby.
-            if let Some(hint) =
-                sidewalk_hint(&self.road_network, spawn_pos, spawn_pos + forward * 15.0)
-            {
+            if let Some(hint) = sidewalk_hint_with_zones(
+                &self.road_network,
+                &self.sidewalks,
+                spawn_pos,
+                spawn_pos + forward * 15.0,
+            ) {
                 if (hint.point - spawn_pos).length() < 8.0 {
                     spawn_pos = hint.point;
                 }
@@ -1611,15 +2051,19 @@ impl PopulationManager {
             let in_annulus = spawn_distance >= self.config.spawn_inner_radius
                 && spawn_distance <= self.config.spawn_outer_radius;
             if in_annulus && clear {
-                let ped_id = self.allocate_entity_id();
-                self.pedestrians.push(AmbientPedestrian {
+                let ped_id = self.peek_entity_id();
+                let pedestrian = AmbientPedestrian {
                     id: ped_id,
                     position: spawn_pos,
                     velocity: Vec3::ZERO,
                     wander_target: spawn_pos + forward * 15.0,
                     walk_speed: 1.4,
                     is_panicked: false,
-                });
+                };
+                if self.accept_spawn(AmbientSpawn::Pedestrian(&pedestrian)) {
+                    self.commit_entity_id(ped_id);
+                    self.pedestrians.push(pedestrian);
+                }
             }
         }
     }
@@ -2666,13 +3110,15 @@ mod tests {
     fn sidewalk_direction_fades_for_perpendicular_targets() {
         let network = straight_network();
         let position = Vec3::new(2.65, 0.0, 50.0);
-        let along = sidewalk_hint(&network, position, Vec3::new(2.65, 0.0, 100.0)).unwrap();
+        let along =
+            sidewalk_hint_with_zones(&network, &[], position, Vec3::new(2.65, 0.0, 100.0)).unwrap();
         assert!(
             along.direction.z > 0.9,
             "along-lane pull {:?}",
             along.direction
         );
-        let across = sidewalk_hint(&network, position, Vec3::new(50.0, 0.0, 50.0)).unwrap();
+        let across =
+            sidewalk_hint_with_zones(&network, &[], position, Vec3::new(50.0, 0.0, 50.0)).unwrap();
         assert!(
             across.direction.length() < 0.1,
             "perpendicular pull {:?}",
@@ -2999,5 +3445,571 @@ mod tests {
         network.add_lane(11, 2, 3, 50.0);
         network.add_node(2, Vec3::new(0.0, 0.0, 100.0), false);
         assert_eq!(choose_next_lane(&network, 10), Some(11));
+    }
+
+    // --- Authored conversion, sidewalk zones and ambient callbacks ------
+
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    /// Four-way crossroads authored as nodes and directed lanes, with one
+    /// sidewalk zone on a southern approach.
+    fn authored_crossroads() -> AuthoredRoadGraph {
+        let mut authored = AuthoredRoadGraph::default();
+        let nodes = [
+            (0u32, Vec3::ZERO, true),
+            (1, Vec3::new(0.0, 0.0, -60.0), false),
+            (2, Vec3::new(0.0, 0.0, 60.0), false),
+            (3, Vec3::new(-60.0, 0.0, 0.0), false),
+            (4, Vec3::new(60.0, 0.0, 0.0), false),
+            (5, Vec3::new(0.0, 0.0, -140.0), false),
+            (6, Vec3::new(0.0, 0.0, 140.0), false),
+            (7, Vec3::new(-140.0, 0.0, 0.0), false),
+            (8, Vec3::new(140.0, 0.0, 0.0), false),
+        ];
+        for (id, position, is_intersection) in nodes {
+            authored.nodes.push(AuthoredRoadNode {
+                id,
+                position,
+                is_intersection,
+            });
+        }
+        let lanes = [
+            (10u32, 1u32, 0u32),
+            (11, 2, 0),
+            (12, 3, 0),
+            (13, 4, 0),
+            (20, 0, 5),
+            (21, 0, 6),
+            (22, 0, 7),
+            (23, 0, 8),
+        ];
+        for (id, start_node, end_node) in lanes {
+            authored.lanes.push(AuthoredRoadLane {
+                id,
+                start_node,
+                end_node,
+                speed_limit_kmh: 40.0,
+                width: 3.5,
+            });
+        }
+        authored.sidewalks.push(SidewalkZone {
+            id: 100,
+            lane_id: 10,
+            side: SidewalkSide::Right,
+            start: 0.0,
+            end: 60.0,
+            width: 2.0,
+        });
+        authored
+    }
+
+    #[test]
+    fn authored_crossroads_converts_to_road_network() {
+        let authored = authored_crossroads();
+        let converted = authored.convert();
+
+        assert_eq!(converted.report, RoadConversionReport::default());
+        assert_eq!(converted.network.nodes.len(), 9);
+        assert_eq!(converted.network.lanes.len(), 8);
+        assert_eq!(converted.sidewalks.len(), 1);
+
+        let centre = converted.network.nodes.get(&0).unwrap();
+        assert!(centre.is_intersection);
+        assert_eq!(centre.position, Vec3::ZERO);
+        assert_eq!(
+            centre.connected_lane_ids.len(),
+            4,
+            "every approach must register on the centre node"
+        );
+
+        let lane = converted.network.lanes.get(&10).unwrap();
+        assert_eq!(lane.width, 3.5);
+        assert!((lane.speed_limit_mps() - 40.0 / 3.6).abs() < 1.0e-6);
+        for lane_id in [10u32, 11, 12, 13] {
+            assert!(
+                choose_next_lane(&converted.network, lane_id).is_some(),
+                "approach {lane_id} has no exit"
+            );
+        }
+
+        // The manager keeps the converted sidewalk zones for pedestrian hints.
+        let manager = PopulationManager::from_authored(PopulationConfig::default(), &authored);
+        assert_eq!(manager.sidewalks(), converted.sidewalks.as_slice());
+    }
+
+    #[test]
+    fn authored_conversion_hostile_input_policy_is_pinned() {
+        let mut authored = AuthoredRoadGraph::default();
+        // Duplicate node: the last finite position wins...
+        authored.nodes.push(AuthoredRoadNode {
+            id: 1,
+            position: Vec3::ZERO,
+            is_intersection: false,
+        });
+        authored.nodes.push(AuthoredRoadNode {
+            id: 1,
+            position: Vec3::new(0.0, 0.0, 5.0),
+            is_intersection: true,
+        });
+        // ...and a later non-finite definition keeps it while updating the flag.
+        authored.nodes.push(AuthoredRoadNode {
+            id: 1,
+            position: Vec3::new(f32::NAN, 0.0, 0.0),
+            is_intersection: false,
+        });
+        // A node that never had a finite position is rejected.
+        authored.nodes.push(AuthoredRoadNode {
+            id: 2,
+            position: Vec3::new(0.0, f32::NAN, 0.0),
+            is_intersection: false,
+        });
+        authored.nodes.push(AuthoredRoadNode {
+            id: 3,
+            position: Vec3::new(0.0, 0.0, 100.0),
+            is_intersection: false,
+        });
+        authored.nodes.push(AuthoredRoadNode {
+            id: 4,
+            position: Vec3::new(0.0, 0.0, 100.0),
+            is_intersection: false,
+        });
+
+        // Same endpoint node: zero length.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 10,
+            start_node: 1,
+            end_node: 1,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+        // Coincident endpoints: zero length.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 11,
+            start_node: 3,
+            end_node: 4,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+        // Missing endpoint.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 12,
+            start_node: 1,
+            end_node: 99,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+        // Non-finite speed limit and width.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 13,
+            start_node: 1,
+            end_node: 3,
+            speed_limit_kmh: f32::NAN,
+            width: f32::NAN,
+        });
+        // Negative speed limit.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 14,
+            start_node: 3,
+            end_node: 1,
+            speed_limit_kmh: -20.0,
+            width: 4.0,
+        });
+        // Valid lane.
+        authored.lanes.push(AuthoredRoadLane {
+            id: 15,
+            start_node: 1,
+            end_node: 3,
+            speed_limit_kmh: 50.0,
+            width: 4.0,
+        });
+
+        authored.sidewalks.push(SidewalkZone {
+            id: 1,
+            lane_id: 99,
+            side: SidewalkSide::Right,
+            start: 0.0,
+            end: 10.0,
+            width: 2.0,
+        });
+        authored.sidewalks.push(SidewalkZone {
+            id: 2,
+            lane_id: 15,
+            side: SidewalkSide::Right,
+            start: 10.0,
+            end: 0.0,
+            width: 2.0,
+        });
+        authored.sidewalks.push(SidewalkZone {
+            id: 3,
+            lane_id: 15,
+            side: SidewalkSide::Left,
+            start: 0.0,
+            end: 10.0,
+            width: f32::INFINITY,
+        });
+        // Valid but over-long: clamped to the lane span.
+        authored.sidewalks.push(SidewalkZone {
+            id: 4,
+            lane_id: 15,
+            side: SidewalkSide::Right,
+            start: -5.0,
+            end: 1.0e9,
+            width: 2.0,
+        });
+
+        let converted = authored.convert();
+        assert_eq!(converted.report.merged_nodes, 2, "duplicate ids are merged");
+        assert_eq!(converted.report.rejected_nodes, 1);
+        assert_eq!(converted.report.rejected_lanes, 3);
+        assert_eq!(converted.report.clamped_speed_limits, 2);
+        assert_eq!(converted.report.rejected_sidewalks, 3);
+
+        let node = converted.network.nodes.get(&1).unwrap();
+        assert_eq!(node.position, Vec3::new(0.0, 0.0, 5.0));
+        assert!(!node.is_intersection);
+        assert!(!converted.network.nodes.contains_key(&2));
+
+        for rejected in [10u32, 11, 12] {
+            assert!(
+                !converted.network.lanes.contains_key(&rejected),
+                "lane {rejected} should have been rejected"
+            );
+        }
+        let clamped = converted.network.lanes.get(&13).unwrap();
+        assert_eq!(clamped.speed_limit_mps(), 0.0);
+        assert_eq!(clamped.width, DEFAULT_LANE_WIDTH);
+        let negative = converted.network.lanes.get(&14).unwrap();
+        assert_eq!(negative.speed_limit_mps(), 0.0);
+        assert_eq!(negative.width, 4.0);
+        let valid = converted.network.lanes.get(&15).unwrap();
+        assert!((valid.speed_limit_mps() - 50.0 / 3.6).abs() < 1.0e-6);
+
+        assert_eq!(converted.sidewalks.len(), 1);
+        let zone = converted.sidewalks[0];
+        assert_eq!(zone.start, 0.0);
+        assert!((zone.end - 95.0).abs() < 1.0e-3, "zone end {}", zone.end);
+    }
+
+    #[test]
+    fn authored_sidewalk_zone_sets_pedestrian_hint() {
+        let mut authored = AuthoredRoadGraph::default();
+        authored.nodes.push(AuthoredRoadNode {
+            id: 1,
+            position: Vec3::ZERO,
+            is_intersection: false,
+        });
+        authored.nodes.push(AuthoredRoadNode {
+            id: 2,
+            position: Vec3::new(0.0, 0.0, 100.0),
+            is_intersection: false,
+        });
+        authored.lanes.push(AuthoredRoadLane {
+            id: 10,
+            start_node: 1,
+            end_node: 2,
+            speed_limit_kmh: 50.0,
+            width: 3.5,
+        });
+        authored.sidewalks.push(SidewalkZone {
+            id: 7,
+            lane_id: 10,
+            side: SidewalkSide::Right,
+            start: 0.0,
+            end: 100.0,
+            width: 4.0,
+        });
+        authored.sidewalks.push(SidewalkZone {
+            id: 8,
+            lane_id: 10,
+            side: SidewalkSide::Left,
+            start: 0.0,
+            end: 100.0,
+            width: 1.0,
+        });
+
+        let converted = authored.convert();
+        let target = Vec3::new(0.0, 0.0, 100.0);
+        let left = sidewalk_hint_with_zones(
+            &converted.network,
+            &converted.sidewalks,
+            Vec3::new(-0.5, 0.0, 50.0),
+            target,
+        )
+        .unwrap();
+        assert!(
+            (left.point.x - -(3.5 * 0.5 + 1.0 * 0.5)).abs() < 1.0e-4,
+            "left hint {:?}",
+            left.point
+        );
+        let right = sidewalk_hint_with_zones(
+            &converted.network,
+            &converted.sidewalks,
+            Vec3::new(0.5, 0.0, 50.0),
+            target,
+        )
+        .unwrap();
+        assert!(
+            (right.point.x - (3.5 * 0.5 + 4.0 * 0.5)).abs() < 1.0e-4,
+            "right hint {:?}",
+            right.point
+        );
+        // Without zones the old kerb offset is unchanged.
+        let fallback =
+            sidewalk_hint_with_zones(&converted.network, &[], Vec3::new(0.5, 0.0, 50.0), target)
+                .unwrap();
+        assert!((fallback.point.x - (3.5 * 0.5 + SIDEWALK_OFFSET)).abs() < 1.0e-4);
+    }
+
+    /// What a game-owned ambient list recorded through the callbacks.
+    #[derive(Default)]
+    struct AmbientList {
+        live: BTreeSet<AmbientEntity>,
+        spawned: Vec<AmbientEntity>,
+        despawned: Vec<AmbientEntity>,
+    }
+
+    struct SharedObserver {
+        list: Rc<RefCell<AmbientList>>,
+        refuse: bool,
+    }
+
+    impl AmbientPopulationObserver for SharedObserver {
+        fn on_spawn(&mut self, spawn: AmbientSpawn<'_>) -> bool {
+            if self.refuse {
+                return false;
+            }
+            let entity = spawn.entity();
+            let mut list = self.list.borrow_mut();
+            assert!(
+                list.live.insert(entity),
+                "spawned a live entity twice: {entity:?}"
+            );
+            list.spawned.push(entity);
+            true
+        }
+
+        fn on_despawn(&mut self, entity: AmbientEntity) {
+            let mut list = self.list.borrow_mut();
+            assert!(
+                list.live.remove(&entity),
+                "despawned an entity that was not live: {entity:?}"
+            );
+            list.despawned.push(entity);
+        }
+    }
+
+    fn shared_observer(refuse: bool) -> (Rc<RefCell<AmbientList>>, SharedObserver) {
+        let list = Rc::new(RefCell::new(AmbientList::default()));
+        (list.clone(), SharedObserver { list, refuse })
+    }
+
+    /// Half width of a vehicle body used by the overlap check (m).
+    const VEHICLE_HALF_WIDTH: f32 = 0.875;
+
+    /// Exact separating-axis test between two vehicle rectangles: a half
+    /// [`VEHICLE_LENGTH`] box along the heading and [`VEHICLE_HALF_WIDTH`]
+    /// across it. Touching edges (the two-way lane offset case) do not count
+    /// as an overlap, so this catches real intersections of bodies rather than
+    /// flagging perpendicular pass-bys.
+    fn vehicles_overlap(a: &AmbientVehicle, b: &AmbientVehicle, network: &RoadNetwork) -> bool {
+        let half_length = VEHICLE_LENGTH * 0.5;
+        let heading_a = vehicle_heading(a, network);
+        let heading_b = vehicle_heading(b, network);
+        let right_a = right_of(heading_a);
+        let right_b = right_of(heading_b);
+        let delta = b.position - a.position;
+        for axis in [heading_a, right_a, heading_b, right_b] {
+            let extent_a = half_length * heading_a.dot(&axis).abs()
+                + VEHICLE_HALF_WIDTH * right_a.dot(&axis).abs();
+            let extent_b = half_length * heading_b.dot(&axis).abs()
+                + VEHICLE_HALF_WIDTH * right_b.dot(&axis).abs();
+            if delta.dot(&axis).abs() >= extent_a + extent_b - 1.0e-3 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn crossroads_fixture_spawns_without_overlap_or_deadlock_and_round_trips_ambient_list() {
+        let converted = authored_crossroads().convert();
+        let config = PopulationConfig {
+            spawn_inner_radius: 35.0,
+            spawn_outer_radius: 110.0,
+            despawn_radius: 140.0,
+            max_vehicles: 20,
+            max_pedestrians: 20,
+        };
+        let mut manager = PopulationManager::new(config, converted.network);
+        let (list, observer) = shared_observer(false);
+        manager.set_observer(Some(Box::new(observer)));
+
+        // Queue two vehicles on every approach so the intersection has real
+        // contention while the spawner keeps adding and removing traffic.
+        let seeded: Vec<u64> = (1..=8).collect();
+        let mut id = 1;
+        for lane_id in [10u32, 11, 12, 13] {
+            for progress in [5.0f32, 30.0] {
+                place_on_lane(&mut manager, id, lane_id, progress, 8.0 + id as f32 * 0.5);
+                id += 1;
+            }
+        }
+        // Seeded entities bypass the callbacks, so mirror them in the list.
+        for id in &seeded {
+            list.borrow_mut().live.insert(AmbientEntity::Vehicle(*id));
+        }
+
+        let exit_lanes = [20u32, 21, 22, 23];
+        let mut crossed: HashMap<u64, bool> = seeded.iter().map(|id| (*id, false)).collect();
+        let mut held: HashMap<(u32, u64), usize> = HashMap::new();
+
+        for step in 0..5400 {
+            manager.update(DT, Vec3::ZERO, Vec3::FORWARD);
+
+            // The game-owned list stays exactly in sync with the manager.
+            let expected: BTreeSet<AmbientEntity> = manager.ambient_entities().collect();
+            let live = list.borrow().live.clone();
+            assert_eq!(live, expected, "ambient list diverged at step {step}");
+
+            for i in 0..manager.vehicles.len() {
+                for j in (i + 1)..manager.vehicles.len() {
+                    assert!(
+                        !vehicles_overlap(
+                            &manager.vehicles[i],
+                            &manager.vehicles[j],
+                            &manager.road_network
+                        ),
+                        "vehicles {} and {} overlap at step {step}",
+                        manager.vehicles[i].id,
+                        manager.vehicles[j].id
+                    );
+                }
+            }
+
+            let occupants = manager
+                .vehicles
+                .iter()
+                .filter(|vehicle| vehicle.position.length() < INTERSECTION_CELL_RADIUS)
+                .count();
+            assert!(
+                occupants <= 1,
+                "{occupants} vehicles in the intersection cell at step {step}"
+            );
+
+            // A reservation that never changes holder is a deadlock.
+            let mut present = Vec::new();
+            for (node, vehicle) in &manager.intersection_reservations {
+                let pair = (*node, *vehicle);
+                present.push(pair);
+                let count = held.entry(pair).or_insert(0);
+                *count += 1;
+                assert!(*count < 2400, "reservation {pair:?} held for {count} steps");
+            }
+            held.retain(|pair, _| present.contains(pair));
+
+            for vehicle in &manager.vehicles {
+                if exit_lanes.contains(&vehicle.current_lane_id) {
+                    if let Some(flag) = crossed.get_mut(&vehicle.id) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            crossed.values().all(|crossed| *crossed),
+            "a seeded vehicle never crossed: {crossed:?}"
+        );
+        let list = list.borrow();
+        assert!(!list.spawned.is_empty(), "no spawns were observed");
+        assert!(!list.despawned.is_empty(), "no despawns were observed");
+        for entity in &list.spawned {
+            let live = list.live.contains(entity);
+            let despawned = list.despawned.contains(entity);
+            assert!(
+                live ^ despawned,
+                "{entity:?} live={live} despawned={despawned}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_spawn_leaves_population_and_id_unchanged() {
+        let network = straight_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        let (list, observer) = shared_observer(true);
+        manager.set_observer(Some(Box::new(observer)));
+
+        let player = Vec3::new(0.0, 0.0, 50.0);
+        let id_before = manager.next_entity_id;
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        manager.attempt_spawn(player, Vec3::FORWARD);
+
+        assert_eq!(manager.vehicle_count(), 0);
+        assert_eq!(manager.pedestrian_count(), 0);
+        assert_eq!(
+            manager.next_entity_id, id_before,
+            "a refusal must not consume an id"
+        );
+        assert!(list.borrow().spawned.is_empty());
+
+        // An accepting observer receives the same ids the refusals proposed.
+        let (accepted, observer) = shared_observer(false);
+        manager.set_observer(Some(Box::new(observer)));
+        manager.attempt_spawn(player, Vec3::FORWARD);
+        assert_eq!(manager.vehicle_count(), 1);
+        assert_eq!(manager.pedestrian_count(), 1);
+        let accepted = accepted.borrow();
+        assert_eq!(accepted.spawned[0], AmbientEntity::Vehicle(id_before));
+        assert_eq!(
+            accepted.spawned[1],
+            AmbientEntity::Pedestrian(id_before + 1)
+        );
+    }
+
+    #[test]
+    fn despawn_callbacks_report_every_removal() {
+        let network = long_straight_network(2000.0);
+        let config = PopulationConfig {
+            despawn_radius: 100.0,
+            max_vehicles: 1,
+            max_pedestrians: 0,
+            ..PopulationConfig::default()
+        };
+        let mut manager = PopulationManager::new(config, network);
+        let (list, observer) = shared_observer(false);
+        manager.set_observer(Some(Box::new(observer)));
+
+        // Kept: inside the despawn radius and within capacity.
+        manager
+            .vehicles
+            .push(test_vehicle(1, 10, 2, Vec3::new(0.875, 0.0, 10.0), 0.0));
+        // Removed by the despawn radius.
+        manager
+            .vehicles
+            .push(test_vehicle(2, 10, 2, Vec3::new(0.875, 0.0, 500.0), 0.0));
+        // Removed by capacity eviction: farther from the player than id 1.
+        manager
+            .vehicles
+            .push(test_vehicle(3, 10, 2, Vec3::new(0.875, 0.0, 60.0), 0.0));
+        // The seeded entities were added directly, so mirror them in the
+        // game-owned list the observer tracks.
+        for id in [1u64, 2, 3] {
+            list.borrow_mut().live.insert(AmbientEntity::Vehicle(id));
+        }
+
+        manager.update(0.0, Vec3::ZERO, Vec3::FORWARD);
+
+        assert_eq!(manager.vehicle_count(), 1);
+        assert_eq!(manager.vehicles[0].id, 1);
+        let list = list.borrow();
+        assert_eq!(
+            list.despawned,
+            vec![AmbientEntity::Vehicle(2), AmbientEntity::Vehicle(3)]
+        );
+        let live: BTreeSet<AmbientEntity> = [AmbientEntity::Vehicle(1)].into_iter().collect();
+        assert_eq!(list.live, live);
     }
 }

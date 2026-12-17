@@ -13,6 +13,12 @@
 //!   exactly zero) keeps full base accuracy.
 //! - [`WeaponEvent`] turns shots, reloads and (via [`Weapon::record_hit`]) hits
 //!   into a small enum the mission and FX layer can consume.
+//!
+//! [`WeaponClass`] is the weapon catalog: every class owns its spec, fire mode,
+//! recoil, bloom and delivery (hitscan, explosive [`Blast`], or a melee
+//! reach-and-cone with no ray). [`Loadout`] carries one weapon per class and
+//! [`ClassPickup`] feeds it. The legacy [`WeaponKind`]/[`Inventory`] API is kept
+//! unchanged for the mission's three kind-keyed slots.
 
 use ow_math::Vec3;
 
@@ -28,6 +34,15 @@ pub enum WeaponKind {
 }
 
 impl WeaponKind {
+    /// The class this legacy kind belongs to.
+    pub fn class(self) -> WeaponClass {
+        match self {
+            WeaponKind::Pistol => WeaponClass::Pistol,
+            WeaponKind::Rifle => WeaponClass::Rifle,
+            WeaponKind::Shotgun => WeaponClass::Shotgun,
+        }
+    }
+
     /// Inventory slot this weapon belongs to by default.
     pub fn default_slot(self) -> WeaponSlot {
         match self {
@@ -38,8 +53,96 @@ impl WeaponKind {
     }
 
     pub fn spec(self) -> WeaponSpec {
+        self.class().spec()
+    }
+
+    /// Per-shot recoil impulse `(pitch, yaw)` in radians per second, fed into
+    /// the spring-damper. The carbine kicks harder per shot than the pistol.
+    pub fn recoil_impulse(self) -> (f32, f32) {
+        self.class().recoil_impulse()
+    }
+
+    /// Bloom gained per shot, in 0..1 units.
+    pub fn bloom_per_shot(self) -> f32 {
+        self.class().bloom_per_shot()
+    }
+
+    /// Bloom units recovered per second.
+    pub fn bloom_decay(self) -> f32 {
+        self.class().bloom_decay()
+    }
+
+    /// Spread multiplier at full bloom.
+    pub fn max_bloom_mult(self) -> f32 {
+        self.class().max_bloom_mult()
+    }
+
+    /// Fire mode the weapon ships with.
+    pub fn default_fire_mode(self) -> FireMode {
+        self.class().fire_mode()
+    }
+}
+
+/// Behavioural class of a weapon: the catalog entry that owns its numbers.
+///
+/// The three legacy [`WeaponKind`]s map to [`WeaponClass::Pistol`],
+/// [`WeaponClass::Rifle`] and [`WeaponClass::Shotgun`], so the mission keeps
+/// working through the same enums. The other classes are reached through
+/// [`Weapon::of_class`] and the class-keyed [`Loadout`].
+///
+/// The class also selects the delivery:
+/// - firearms are hitscan rays resolved by [`hitscan`] (the shotgun still fires
+///   one ray: pellet fanning is not modelled);
+/// - [`WeaponClass::Explosive`] delivers a [`Blast`], resolved radially against
+///   the level colliders and the actors the caller passes in;
+/// - [`WeaponClass::Melee`] has **no ray**: it resolves a short ground-plane
+///   cone through [`melee_strike`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeaponClass {
+    Pistol,
+    Smg,
+    Rifle,
+    Sniper,
+    Shotgun,
+    Explosive,
+    Melee,
+}
+
+impl WeaponClass {
+    pub const COUNT: usize = 7;
+    pub const ALL: [WeaponClass; Self::COUNT] = [
+        Self::Pistol,
+        Self::Smg,
+        Self::Rifle,
+        Self::Sniper,
+        Self::Shotgun,
+        Self::Explosive,
+        Self::Melee,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Pistol),
+            1 => Some(Self::Smg),
+            2 => Some(Self::Rifle),
+            3 => Some(Self::Sniper),
+            4 => Some(Self::Shotgun),
+            5 => Some(Self::Explosive),
+            6 => Some(Self::Melee),
+            _ => None,
+        }
+    }
+
+    /// The class's numbers. Falloff, spread and the headshot multiplier are the
+    /// same [`WeaponSpec`] fields every weapon uses; the values for the three
+    /// legacy classes are exactly the ones the shipped mission was tuned with.
+    pub fn spec(self) -> WeaponSpec {
         match self {
-            WeaponKind::Pistol => WeaponSpec {
+            Self::Pistol => WeaponSpec {
                 name: "COMBAT PISTOL",
                 damage: 34.0,
                 headshot_mult: 2.0,
@@ -53,7 +156,21 @@ impl WeaponKind {
                 range: 90.0,
                 reload_time: 1.45,
             },
-            WeaponKind::Rifle => WeaponSpec {
+            Self::Smg => WeaponSpec {
+                name: "MICRO SMG",
+                damage: 18.0,
+                headshot_mult: 1.75,
+                rpm: 900.0,
+                magazine: 30,
+                reserve: 180,
+                spread_hip: 0.026,
+                spread_aim: 0.009,
+                recoil_pitch: 0.010,
+                recoil_yaw: 0.004,
+                range: 80.0,
+                reload_time: 1.7,
+            },
+            Self::Rifle => WeaponSpec {
                 name: "CARBINE RIFLE",
                 damage: 25.0,
                 headshot_mult: 2.0,
@@ -67,7 +184,21 @@ impl WeaponKind {
                 range: 140.0,
                 reload_time: 2.1,
             },
-            WeaponKind::Shotgun => WeaponSpec {
+            Self::Sniper => WeaponSpec {
+                name: "MARKSMAN RIFLE",
+                damage: 110.0,
+                headshot_mult: 2.5,
+                rpm: 48.0,
+                magazine: 5,
+                reserve: 25,
+                spread_hip: 0.075,
+                spread_aim: 0.0012,
+                recoil_pitch: 0.090,
+                recoil_yaw: 0.018,
+                range: 400.0,
+                reload_time: 3.0,
+            },
+            Self::Shotgun => WeaponSpec {
                 name: "PUMP SHOTGUN",
                 damage: 55.0,
                 headshot_mult: 1.5,
@@ -81,55 +212,197 @@ impl WeaponKind {
                 range: 40.0,
                 reload_time: 2.6,
             },
+            Self::Explosive => WeaponSpec {
+                name: "ROCKET LAUNCHER",
+                damage: 90.0,
+                headshot_mult: 1.0,
+                rpm: 40.0,
+                magazine: 1,
+                reserve: 4,
+                spread_hip: 0.020,
+                spread_aim: 0.010,
+                recoil_pitch: 0.100,
+                recoil_yaw: 0.020,
+                range: 200.0,
+                reload_time: 2.8,
+            },
+            Self::Melee => WeaponSpec {
+                name: "PATROL BATON",
+                damage: 26.0,
+                headshot_mult: 1.0,
+                rpm: 110.0,
+                magazine: 1,
+                reserve: 0,
+                spread_hip: 0.0,
+                spread_aim: 0.0,
+                recoil_pitch: 0.0,
+                recoil_yaw: 0.0,
+                range: MELEE_REACH.reach,
+                reload_time: 0.0,
+            },
         }
     }
 
-    /// Per-shot recoil impulse `(pitch, yaw)` in radians per second, fed into
-    /// the spring-damper. The carbine kicks harder per shot than the pistol.
+    /// Fire mode the class ships with.
+    pub fn fire_mode(self) -> FireMode {
+        match self {
+            Self::Smg | Self::Rifle => FireMode::Auto,
+            Self::Pistol | Self::Sniper | Self::Shotgun | Self::Explosive | Self::Melee => {
+                FireMode::Semi
+            }
+        }
+    }
+
+    /// Per-shot recoil impulse `(pitch, yaw)` in radians per second.
+    ///
+    /// Every value stays far below [`Recoil::MAX_KICK`], so the boundary cap
+    /// never touches legitimate fire.
     pub fn recoil_impulse(self) -> (f32, f32) {
         match self {
-            WeaponKind::Pistol => (0.30, 0.10),
-            WeaponKind::Rifle => (0.42, 0.14),
-            WeaponKind::Shotgun => (0.65, 0.22),
+            Self::Pistol => (0.30, 0.10),
+            Self::Smg => (0.16, 0.05),
+            Self::Rifle => (0.42, 0.14),
+            Self::Sniper => (0.95, 0.24),
+            Self::Shotgun => (0.65, 0.22),
+            Self::Explosive => (1.20, 0.30),
+            Self::Melee => (0.06, 0.02),
         }
     }
 
     /// Bloom gained per shot, in 0..1 units.
     pub fn bloom_per_shot(self) -> f32 {
         match self {
-            WeaponKind::Pistol => 0.20,
-            WeaponKind::Rifle => 0.12,
-            WeaponKind::Shotgun => 0.35,
+            Self::Pistol => 0.20,
+            Self::Smg => 0.09,
+            Self::Rifle => 0.12,
+            Self::Sniper => 0.60,
+            Self::Shotgun => 0.35,
+            Self::Explosive => 0.50,
+            Self::Melee => 0.0,
         }
     }
 
     /// Bloom units recovered per second.
     pub fn bloom_decay(self) -> f32 {
         match self {
-            WeaponKind::Pistol => 0.70,
-            WeaponKind::Rifle => 0.80,
-            WeaponKind::Shotgun => 0.55,
+            Self::Pistol => 0.70,
+            Self::Smg => 1.20,
+            Self::Rifle => 0.80,
+            Self::Sniper => 0.35,
+            Self::Shotgun => 0.55,
+            Self::Explosive => 0.50,
+            Self::Melee => 1.0,
         }
     }
 
     /// Spread multiplier at full bloom.
     pub fn max_bloom_mult(self) -> f32 {
         match self {
-            WeaponKind::Pistol => 2.2,
-            WeaponKind::Rifle => 2.6,
-            WeaponKind::Shotgun => 1.8,
+            Self::Pistol => 2.2,
+            Self::Smg => 2.5,
+            Self::Rifle => 2.6,
+            Self::Sniper => 1.6,
+            Self::Shotgun => 1.8,
+            Self::Explosive => 1.2,
+            Self::Melee => 1.0,
         }
     }
 
-    /// Fire mode the weapon ships with.
-    pub fn default_fire_mode(self) -> FireMode {
+    /// How the class delivers its damage.
+    pub fn delivery(self) -> Delivery {
         match self {
-            WeaponKind::Pistol => FireMode::Semi,
-            WeaponKind::Rifle => FireMode::Auto,
-            WeaponKind::Shotgun => FireMode::Semi,
+            Self::Explosive => Delivery::Explosive {
+                radius: BLAST_RADIUS,
+            },
+            Self::Melee => Delivery::Melee { reach: MELEE_REACH },
+            Self::Pistol | Self::Smg | Self::Rifle | Self::Sniper | Self::Shotgun => {
+                Delivery::Hitscan
+            }
+        }
+    }
+
+    /// Whether firing consumes a round. Melee is the only class that does not:
+    /// its swing is gated by the fire interval alone.
+    pub fn uses_ammo(self) -> bool {
+        self != Self::Melee
+    }
+
+    /// The legacy kind that carries this class through the kind-keyed APIs
+    /// (save packing, [`Inventory`], [`WeaponEvent::Pickup`]).
+    ///
+    /// This is a compatibility tag, not an identity: several classes share one
+    /// kind (the SMG and the sniper both report [`WeaponKind::Rifle`]), so a
+    /// class weapon belongs in the class-keyed [`Loadout`] and must not be
+    /// mixed into the kind-keyed [`Inventory`].
+    pub fn legacy_kind(self) -> WeaponKind {
+        match self {
+            Self::Pistol => WeaponKind::Pistol,
+            Self::Smg | Self::Rifle | Self::Sniper => WeaponKind::Rifle,
+            Self::Shotgun | Self::Explosive | Self::Melee => WeaponKind::Shotgun,
+        }
+    }
+
+    /// The blast this class delivers at `center`, or `None` when it is not
+    /// explosive.
+    pub fn blast(self, center: Vec3) -> Option<Blast> {
+        match self.delivery() {
+            Delivery::Explosive { radius } => Some(Blast {
+                center,
+                radius,
+                damage: self.spec().damage,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The reach volume of a melee class, or `None` when the class has none.
+    pub fn melee_reach(self) -> Option<MeleeReach> {
+        match self.delivery() {
+            Delivery::Melee { reach } => Some(reach),
+            _ => None,
         }
     }
 }
+
+/// How a class delivers its damage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Delivery {
+    /// A hitscan ray resolved by [`hitscan`] / [`fire`].
+    Hitscan,
+    /// Radial damage, resolved by [`Blast::resolve`].
+    Explosive { radius: f32 },
+    /// A reach-and-cone strike with no ray, resolved by [`melee_strike`].
+    Melee { reach: MeleeReach },
+}
+
+/// Reach volume of a melee strike.
+///
+/// Policy (there is deliberately no ray): the strike is a ground-plane cone.
+/// - `reach` is the maximum XZ distance from the attacker to the target's
+///   capsule axis;
+/// - `half_angle` is the maximum angle between the attacker's forward
+///   (projected onto the ground plane) and the direction to the target;
+/// - `vertical` is the maximum feet-to-feet height difference.
+///
+/// It does not test occlusion: a wall does not block a swing. That is the
+/// documented contract, not an accident -- melee is resolved without a ray.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeleeReach {
+    pub reach: f32,
+    pub half_angle: f32,
+    pub vertical: f32,
+}
+
+/// Blast radius of the explosive class, in metres.
+pub const BLAST_RADIUS: f32 = 6.0;
+
+/// Reach volume of the melee class: a 45 degree half-angle cone, 1.8 m deep,
+/// with at most 1.2 m of feet-to-feet vertical separation.
+pub const MELEE_REACH: MeleeReach = MeleeReach {
+    reach: 1.8,
+    half_angle: std::f32::consts::FRAC_PI_4,
+    vertical: 1.2,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct WeaponSpec {
@@ -425,6 +698,9 @@ impl Hit {
 #[derive(Clone, Debug)]
 pub struct Weapon {
     pub kind: WeaponKind,
+    /// Class override for weapons built by [`Weapon::of_class`]. `None` keeps
+    /// the legacy behaviour driven by [`Self::kind`].
+    class: Option<WeaponClass>,
     pub in_magazine: u32,
     pub reserve: u32,
     /// Time accumulated toward the next shot. While the trigger is held the
@@ -460,16 +736,31 @@ impl Weapon {
     const MAX_QUEUED_EVENTS: usize = 32;
 
     pub fn new(kind: WeaponKind) -> Self {
-        let spec = kind.spec();
+        Self::build(kind, None)
+    }
+
+    /// A weapon driven by the class catalog instead of a legacy kind.
+    ///
+    /// The stored [`Self::kind`] is [`WeaponClass::legacy_kind`], a
+    /// compatibility tag for the kind-keyed APIs; [`Self::class`] is
+    /// authoritative for the spec, fire mode, recoil and bloom.
+    pub fn of_class(class: WeaponClass) -> Self {
+        Self::build(class.legacy_kind(), Some(class))
+    }
+
+    fn build(kind: WeaponKind, class: Option<WeaponClass>) -> Self {
+        let profile = class.unwrap_or_else(|| kind.class());
+        let spec = profile.spec();
         Self {
             kind,
+            class,
             in_magazine: spec.magazine,
             reserve: spec.reserve,
             fire_accum: spec.fire_interval(),
             reload_left: 0.0,
             bloom: 0.0,
             recoil: Recoil::new(),
-            mode: kind.default_fire_mode(),
+            mode: profile.fire_mode(),
             trigger_latch: false,
             trigger_blocked: false,
             queued_press: false,
@@ -481,8 +772,14 @@ impl Weapon {
         }
     }
 
+    /// The class driving this weapon: the explicit catalog class for a
+    /// [`Self::of_class`] weapon, otherwise the legacy kind's class.
+    pub fn class(&self) -> WeaponClass {
+        self.class.unwrap_or_else(|| self.kind.class())
+    }
+
     pub fn spec(&self) -> WeaponSpec {
-        self.kind.spec()
+        self.class().spec()
     }
 
     /// Seconds between shots at the nominal rate of fire.
@@ -505,10 +802,15 @@ impl Weapon {
     pub fn can_fire(&self) -> bool {
         self.fire_accum >= self.fire_interval() - 1e-6
             && self.reload_left <= 0.0
-            && self.in_magazine > 0
+            && (self.in_magazine > 0 || !self.class().uses_ammo())
     }
 
     pub fn begin_reload(&mut self) {
+        if !self.class().uses_ammo() {
+            // Melee has no magazine to refill; a swing is gated by the fire
+            // interval alone, so a reload request is a documented no-op.
+            return;
+        }
         if self.is_reloading() || self.in_magazine >= self.spec().magazine || self.reserve == 0 {
             return;
         }
@@ -560,7 +862,7 @@ impl Weapon {
             self.fire_accum = self.fire_accum.min(interval);
         }
         let bloom = if self.bloom.is_finite() { self.bloom } else { 0.0 };
-        self.bloom = (bloom - dt * self.kind.bloom_decay()).max(0.0);
+        self.bloom = (bloom - dt * self.class().bloom_decay()).max(0.0);
         self.recoil.tick(dt);
         if self.reload_left > 0.0 {
             self.reload_left -= dt;
@@ -577,11 +879,17 @@ impl Weapon {
     }
 
     /// Consumes a round and returns the cone half-angle to fire with.
+    ///
+    /// A class that does not use ammo (melee) keeps its round: the swing is
+    /// limited by the fire interval, never by the magazine.
     pub fn consume_shot(&mut self, aiming: bool) -> Option<f32> {
         if !self.can_fire() {
             return None;
         }
-        self.in_magazine -= 1;
+        let uses_ammo = self.class().uses_ammo();
+        if uses_ammo {
+            self.in_magazine -= 1;
+        }
         // The subtraction is deliberately not clamped: a slightly negative
         // remainder is debt the next shot has to earn back, which keeps the
         // long-run rate exact.
@@ -590,12 +898,12 @@ impl Weapon {
         // settled weapon (bloom exactly zero) is exactly base accuracy.
         let spread = self.current_spread(aiming);
         let bloom = if self.bloom.is_finite() { self.bloom } else { 0.0 };
-        self.bloom = (bloom + self.kind.bloom_per_shot()).min(1.0);
+        self.bloom = (bloom + self.class().bloom_per_shot()).min(1.0);
         self.shots_fired += 1;
-        let (pitch, yaw) = self.kind.recoil_impulse();
+        let (pitch, yaw) = self.class().recoil_impulse();
         self.recoil.kick(pitch, yaw);
         self.push_event(WeaponEvent::MuzzleFlash);
-        if self.in_magazine == 0 && self.reserve > 0 {
+        if uses_ammo && self.in_magazine == 0 && self.reserve > 0 {
             self.begin_reload();
         }
         Some(spread)
@@ -719,8 +1027,8 @@ impl Weapon {
         } else {
             0.0
         };
-        let mult = 1.0 + bloom * (self.kind.max_bloom_mult() - 1.0);
-        (base * mult).min(base * self.kind.max_bloom_mult())
+        let mult = 1.0 + bloom * (self.class().max_bloom_mult() - 1.0);
+        (base * mult).min(base * self.class().max_bloom_mult())
     }
 
     /// Queued events, oldest first.
@@ -1272,6 +1580,404 @@ impl WeaponPickup {
 }
 
 // ---------------------------------------------------------------------------
+// Class-keyed loadout and pickups
+// ---------------------------------------------------------------------------
+
+/// Outcome of a request to change the equipped class.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LoadoutSwitch {
+    Switched { from: WeaponClass, to: WeaponClass },
+    /// The requested class is already equipped.
+    AlreadyCurrent,
+    /// The requested class is not carried.
+    Empty,
+    /// The switch cooldown has not elapsed yet.
+    CoolingDown { remaining: f32 },
+    /// The equipped weapon is reloading; cancel the reload first.
+    Reloading,
+}
+
+impl LoadoutSwitch {
+    pub fn switched(self) -> bool {
+        matches!(self, Self::Switched { .. })
+    }
+}
+
+/// Class-keyed inventory: at most one complete [`Weapon`] per [`WeaponClass`].
+///
+/// The legacy [`Inventory`] is keyed by [`WeaponSlot`], and its three slots are
+/// pinned by the save packing in `app.rs` (three 19-bit records), so it cannot
+/// grow a slot per class. The loadout keeps one weapon per class instead and
+/// reuses the same switch rules: a cooldown, a refusal while reloading, and a
+/// trigger re-base on both weapons so neither fires without a fresh press.
+#[derive(Clone, Debug)]
+pub struct Loadout {
+    slots: [Option<Weapon>; WeaponClass::COUNT],
+    current: usize,
+    switch_cooldown: f32,
+}
+
+impl Loadout {
+    /// Seconds a switch locks out further switches.
+    pub const SWITCH_COOLDOWN: f32 = Inventory::SWITCH_COOLDOWN;
+    /// Residual below which the switch cooldown counts as elapsed. Mirrors the
+    /// fire-rate epsilon so f32 subtraction residue cannot make
+    /// [`Self::can_switch`] disagree with [`Self::switch_to`].
+    const SWITCH_EPSILON: f32 = 1e-6;
+
+    /// Pistol and rifle carried, pistol equipped (the mission's starting pair).
+    pub fn new() -> Self {
+        let mut loadout = Self::with_only(WeaponClass::Pistol);
+        loadout.give_weapon(WeaponClass::Rifle);
+        loadout
+    }
+
+    /// Loadout carrying exactly one class weapon.
+    pub fn with_only(class: WeaponClass) -> Self {
+        let mut slots: [Option<Weapon>; WeaponClass::COUNT] = std::array::from_fn(|_| None);
+        slots[class.index()] = Some(Weapon::of_class(class));
+        Self {
+            slots,
+            current: class.index(),
+            switch_cooldown: 0.0,
+        }
+    }
+
+    /// The equipped weapon. The current class is never empty.
+    pub fn current(&self) -> &Weapon {
+        self.slots[self.current]
+            .as_ref()
+            .expect("the current class is never empty")
+    }
+
+    /// The equipped weapon, mutably.
+    pub fn current_mut(&mut self) -> &mut Weapon {
+        self.slots[self.current]
+            .as_mut()
+            .expect("the current class is never empty")
+    }
+
+    pub fn current_class(&self) -> WeaponClass {
+        WeaponClass::from_index(self.current).expect("the current index is a valid class")
+    }
+
+    pub fn slot(&self, class: WeaponClass) -> Option<&Weapon> {
+        self.slots[class.index()].as_ref()
+    }
+
+    pub fn slot_mut(&mut self, class: WeaponClass) -> Option<&mut Weapon> {
+        self.slots[class.index()].as_mut()
+    }
+
+    pub fn has_class(&self, class: WeaponClass) -> bool {
+        self.slots[class.index()].is_some()
+    }
+
+    /// Seconds left on the switch cooldown.
+    pub fn switch_cooldown(&self) -> f32 {
+        self.switch_cooldown
+    }
+
+    /// Whether a switch is possible right now: cooldown elapsed and the
+    /// equipped weapon is not reloading.
+    pub fn can_switch(&self) -> bool {
+        self.switch_cooldown <= Self::SWITCH_EPSILON && !self.current().is_reloading()
+    }
+
+    /// Whether `class` can be switched to right now.
+    pub fn can_switch_to(&self, class: WeaponClass) -> bool {
+        self.slot(class).is_some() && class != self.current_class() && self.can_switch()
+    }
+
+    /// Switches to `class` if it is carried, off cooldown and the equipped
+    /// weapon is not reloading.
+    pub fn switch_to(&mut self, class: WeaponClass) -> LoadoutSwitch {
+        self.switch_to_inner(class, false)
+    }
+
+    /// Switches to `class`, cancelling a reload in progress on the equipped
+    /// weapon when the switch succeeds instead of refusing it.
+    pub fn switch_to_cancelling_reload(&mut self, class: WeaponClass) -> LoadoutSwitch {
+        self.switch_to_inner(class, true)
+    }
+
+    fn switch_to_inner(&mut self, class: WeaponClass, cancel_reload: bool) -> LoadoutSwitch {
+        if self.slots[class.index()].is_none() {
+            return LoadoutSwitch::Empty;
+        }
+        let from = self.current_class();
+        if class == from {
+            return LoadoutSwitch::AlreadyCurrent;
+        }
+        if self.current().is_reloading() && !cancel_reload {
+            return LoadoutSwitch::Reloading;
+        }
+        if self.switch_cooldown > Self::SWITCH_EPSILON {
+            return LoadoutSwitch::CoolingDown {
+                remaining: self.switch_cooldown,
+            };
+        }
+        if cancel_reload {
+            self.current_mut().cancel_reload();
+        }
+        // A switch never carries trigger state across: buffered presses and
+        // stale latches are dropped on both weapons, exactly like `Inventory`.
+        let held = self.slots[from.index()]
+            .as_ref()
+            .is_some_and(|weapon| weapon.trigger_latch);
+        if let Some(weapon) = self.slots[from.index()].as_mut() {
+            weapon.reset_trigger_for_switch(held);
+        }
+        if let Some(weapon) = self.slots[class.index()].as_mut() {
+            weapon.reset_trigger_for_switch(held);
+        }
+        self.current = class.index();
+        self.switch_cooldown = Self::SWITCH_COOLDOWN;
+        LoadoutSwitch::Switched { from, to: class }
+    }
+
+    /// Switches to the next carried class in [`WeaponClass::ALL`] order,
+    /// wrapping around.
+    pub fn next_weapon(&mut self) -> LoadoutSwitch {
+        self.cycle(1)
+    }
+
+    /// Switches to the previous carried class, wrapping around.
+    pub fn previous_weapon(&mut self) -> LoadoutSwitch {
+        self.cycle(-1)
+    }
+
+    fn cycle(&mut self, direction: isize) -> LoadoutSwitch {
+        let count = WeaponClass::COUNT as isize;
+        let start = self.current as isize;
+        for step in 1..=count {
+            let index = (start + direction * step).rem_euclid(count) as usize;
+            if index == self.current {
+                return LoadoutSwitch::AlreadyCurrent;
+            }
+            if self.slots[index].is_some() {
+                let class = WeaponClass::from_index(index).expect("cycle indices stay in range");
+                return self.switch_to(class);
+            }
+        }
+        LoadoutSwitch::AlreadyCurrent
+    }
+
+    /// Advances the switch cooldown and every carried weapon.
+    ///
+    /// Holstered weapons keep recovering bloom and recoil (and finish any
+    /// reload), but their fire debt is capped at one shot, exactly like
+    /// [`Inventory::tick`]. Hostile frame times are sanitized the same way.
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let remaining = (self.switch_cooldown - dt).max(0.0);
+        self.switch_cooldown = if remaining <= Self::SWITCH_EPSILON {
+            0.0
+        } else {
+            remaining
+        };
+        let current = self.current;
+        for (index, weapon) in self.slots.iter_mut().enumerate() {
+            let Some(weapon) = weapon else {
+                continue;
+            };
+            weapon.tick(dt);
+            if index != current {
+                weapon.fire_accum = weapon.fire_accum.min(weapon.fire_interval());
+            }
+        }
+    }
+
+    /// Adds reserve rounds to the carried class, saturating at `u32::MAX`.
+    ///
+    /// Returns the class and how many rounds were accepted, or `None` when the
+    /// class is not carried or does not use ammo (melee).
+    pub fn give_ammo(&mut self, class: WeaponClass, amount: u32) -> Option<(WeaponClass, u32)> {
+        let weapon = self.slots[class.index()].as_mut()?;
+        if !weapon.class().uses_ammo() {
+            return None;
+        }
+        Some((class, weapon.add_reserve(amount)))
+    }
+
+    /// Adds `class` to the loadout and returns it, or `None` when it is
+    /// already carried.
+    pub fn give_weapon(&mut self, class: WeaponClass) -> Option<WeaponClass> {
+        let slot = &mut self.slots[class.index()];
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(Weapon::of_class(class));
+        Some(class)
+    }
+
+    /// Drains the event queues of every carried weapon, in class order.
+    pub fn take_events(&mut self) -> Vec<WeaponEvent> {
+        let mut events = Vec::new();
+        self.drain_events_into(&mut events);
+        events
+    }
+
+    /// Appends the queued events of every carried weapon to `out`, in class
+    /// order, without allocating.
+    pub fn drain_events_into(&mut self, out: &mut Vec<WeaponEvent>) {
+        for weapon in self.slots.iter_mut().flatten() {
+            weapon.drain_events_into(out);
+        }
+    }
+
+    /// Events evicted by the per-weapon bounded queues since construction,
+    /// summed over every carried weapon.
+    pub fn events_dropped(&self) -> u32 {
+        self.slots
+            .iter()
+            .flatten()
+            .fold(0u32, |sum, weapon| sum.saturating_add(weapon.events_dropped()))
+    }
+}
+
+impl Default for Loadout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The outcome of collecting a [`ClassPickup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassPickupEvent {
+    pub class: WeaponClass,
+    /// Reserve rounds granted; zero when the weapon itself was granted.
+    pub ammo: u32,
+}
+
+/// A class weapon lying on the ground.
+///
+/// Same collection rule as [`WeaponPickup`]: walking inside [`Self::radius`]
+/// grants the weapon when the loadout does not carry it yet, or reserve ammo
+/// when it does. A carried class that does not use ammo (melee) has nothing to
+/// top up, so its pickup is left on the ground instead of being consumed for
+/// nothing. After a successful pickup the item disappears for
+/// [`Self::respawn_time`] seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassPickup {
+    pub class: WeaponClass,
+    pub position: Vec3,
+    pub radius: f32,
+    /// Reserve rounds granted when `class` is already carried.
+    pub ammo: u32,
+    /// Seconds before the pickup returns after being collected.
+    pub respawn_time: f32,
+    respawn_left: f32,
+}
+
+impl ClassPickup {
+    pub const DEFAULT_RADIUS: f32 = WeaponPickup::DEFAULT_RADIUS;
+    pub const DEFAULT_AMMO: u32 = WeaponPickup::DEFAULT_AMMO;
+    pub const DEFAULT_RESPAWN: f32 = WeaponPickup::DEFAULT_RESPAWN;
+
+    pub fn new(class: WeaponClass, position: Vec3) -> Self {
+        Self {
+            class,
+            position,
+            radius: Self::DEFAULT_RADIUS,
+            ammo: Self::DEFAULT_AMMO,
+            respawn_time: Self::DEFAULT_RESPAWN,
+            respawn_left: 0.0,
+        }
+    }
+
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    pub fn with_ammo(mut self, ammo: u32) -> Self {
+        self.ammo = ammo;
+        self
+    }
+
+    pub fn with_respawn(mut self, seconds: f32) -> Self {
+        // A non-finite or negative delay would make the pickup available again
+        // immediately (or never), so it falls back to the default instead.
+        self.respawn_time = if seconds.is_finite() && seconds >= 0.0 {
+            seconds
+        } else {
+            Self::DEFAULT_RESPAWN
+        };
+        self
+    }
+
+    /// Whether the pickup can be collected (not waiting to respawn).
+    pub fn is_available(&self) -> bool {
+        self.respawn_left <= 0.0
+    }
+
+    /// Seconds until the pickup returns; zero when it is available.
+    pub fn respawn_left(&self) -> f32 {
+        self.respawn_left
+    }
+
+    /// Whether `player` stands inside the pickup radius.
+    ///
+    /// Only the ground-plane distance counts, and a non-finite or
+    /// non-positive radius never matches, exactly like [`WeaponPickup`].
+    pub fn in_range(&self, player: Vec3) -> bool {
+        self.radius.is_finite()
+            && self.radius > 0.0
+            && is_finite_vec(self.position)
+            && is_finite_vec(player)
+            && dist_xz(self.position, player) <= self.radius
+    }
+
+    /// Advances the respawn timer. Hostile frame times are ignored.
+    pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        self.respawn_left = (self.respawn_left - dt).max(0.0);
+    }
+
+    /// Tries to collect the pickup for `loadout` from `player`.
+    ///
+    /// Returns the granted [`ClassPickupEvent`], or `None` when out of range,
+    /// still respawning, or when the loadout cannot take it.
+    pub fn try_collect(
+        &mut self,
+        loadout: &mut Loadout,
+        player: Vec3,
+    ) -> Option<ClassPickupEvent> {
+        if !self.is_available() || !self.in_range(player) {
+            return None;
+        }
+        let event = if loadout.has_class(self.class) {
+            let (_, granted) = loadout.give_ammo(self.class, self.ammo)?;
+            if granted == 0 && self.ammo > 0 {
+                // A saturated reserve would waste the pickup: leave it on the
+                // ground instead of consuming it for nothing.
+                return None;
+            }
+            ClassPickupEvent {
+                class: self.class,
+                ammo: granted,
+            }
+        } else {
+            loadout.give_weapon(self.class)?;
+            ClassPickupEvent {
+                class: self.class,
+                ammo: 0,
+            }
+        };
+        // A non-finite respawn time would make the pickup available again on
+        // the next frame (an infinite ammo farm), so it falls back to the
+        // default. Zero is honoured as "respawn immediately".
+        self.respawn_left = if self.respawn_time.is_finite() {
+            self.respawn_time.max(0.0)
+        } else {
+            Self::DEFAULT_RESPAWN
+        };
+        Some(event)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hit resolution
 // ---------------------------------------------------------------------------
 
@@ -1566,6 +2272,229 @@ pub fn hitscan(
         headshot: hit.headshot,
         damage,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Explosive blasts and melee strikes
+// ---------------------------------------------------------------------------
+
+/// One actor caught by a [`Blast`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlastHit {
+    /// Index into the target slice.
+    pub actor: usize,
+    /// Closest point on the actor's capsule axis to the blast center.
+    pub point: Vec3,
+    /// Distance from the center to that point.
+    pub distance: f32,
+    /// Damage after radial falloff; always finite and positive.
+    pub damage: f32,
+}
+
+/// A radial explosion at a point.
+///
+/// [`Self::resolve`] is a pure query: it reads the level colliders and the
+/// actor capsules it is given and returns the hit list. It never applies
+/// damage, spawns FX or touches global state -- the caller does that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Blast {
+    pub center: Vec3,
+    pub radius: f32,
+    /// Damage at the center; falls off quadratically to zero at `radius`.
+    pub damage: f32,
+}
+
+impl Blast {
+    /// Resolves the blast against `level` colliders and `targets`.
+    ///
+    /// Boundary policy: a non-finite center, a non-finite or non-positive
+    /// radius, and non-finite or non-positive damage resolve to no hits.
+    /// Targets are filtered exactly like [`hitscan`] targets (alive, finite
+    /// capsule, positive radius and height) and keep their slice order, so the
+    /// result is deterministic. Distance is measured to the capsule's vertical
+    /// axis, not its surface. A target is shielded when level geometry blocks
+    /// the segment from the center to it; the occlusion probe starts just off
+    /// the center so an explosion sitting on a wall still reaches the space in
+    /// front of it. Only targets taking positive damage are reported, and every
+    /// returned distance and damage is finite.
+    pub fn resolve(&self, level: &Level, targets: &[(Vec3, f32, f32, bool)]) -> Vec<BlastHit> {
+        let mut hits = Vec::new();
+        if !is_finite_vec(self.center)
+            || !self.radius.is_finite()
+            || self.radius <= 0.0
+            || !self.damage.is_finite()
+            || self.damage <= 0.0
+        {
+            return hits;
+        }
+        for (actor, (feet, radius, height, alive)) in targets.iter().enumerate() {
+            if !*alive
+                || !is_finite_vec(*feet)
+                || !radius.is_finite()
+                || !height.is_finite()
+                || *radius <= 0.0
+                || *height <= 0.0
+            {
+                continue;
+            }
+            let a = *feet + Vec3::new(0.0, *radius, 0.0);
+            let b = *feet + Vec3::new(0.0, (*height - *radius).max(*radius), 0.0);
+            let point = closest_on_segment(self.center, a, b);
+            if !is_finite_vec(point) {
+                continue;
+            }
+            let distance = (point - self.center).length();
+            if !distance.is_finite() || distance > self.radius {
+                continue;
+            }
+            if !self.exposed(level, point, distance) {
+                continue;
+            }
+            let damage = self.damage * blast_falloff(distance, self.radius);
+            if !damage.is_finite() || damage <= 0.0 {
+                continue;
+            }
+            hits.push(BlastHit {
+                actor,
+                point,
+                distance,
+                damage,
+            });
+        }
+        hits
+    }
+
+    /// Whether level geometry leaves the segment center -> `point` clear.
+    fn exposed(&self, level: &Level, point: Vec3, distance: f32) -> bool {
+        if distance <= 1e-4 {
+            return true;
+        }
+        let dir = (point - self.center) / distance;
+        if !is_finite_vec(dir) {
+            return false;
+        }
+        // Start just past the center: an explosion resting on a wall must not
+        // block itself with a t=0 hit, while the wall still shields the far
+        // side. `raycast_level` keeps its own boundary policy.
+        let offset = 0.05f32.min(distance * 0.5);
+        let origin = self.center + dir * offset;
+        if !is_finite_vec(origin) {
+            return false;
+        }
+        let max_dist = distance - offset;
+        if max_dist <= 0.0 {
+            return true;
+        }
+        raycast_level(level, origin, dir, max_dist).is_none()
+    }
+}
+
+/// Closest point on segment `a..b` to `point`, robust to hostile magnitudes.
+fn closest_on_segment(point: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let denom = ab.dot(&ab);
+    if !denom.is_finite() || denom <= 1e-12 {
+        return a;
+    }
+    let t = (point - a).dot(&ab) / denom;
+    if !t.is_finite() {
+        return a;
+    }
+    a + ab * t.clamp(0.0, 1.0)
+}
+
+/// Radial falloff: 1 at the center, 0 at the edge, quadratic in between.
+fn blast_falloff(distance: f32, radius: f32) -> f32 {
+    let t = (distance / radius).clamp(0.0, 1.0);
+    (1.0 - t) * (1.0 - t)
+}
+
+/// One actor hit by a melee strike.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeleeHit {
+    pub actor: usize,
+    /// Ground-plane distance from the attacker to the target.
+    pub distance: f32,
+    pub damage: f32,
+}
+
+/// Resolves a melee swing as a reach-and-cone query -- there is no ray.
+///
+/// Policy, pinned by the tests:
+/// - the attacker's forward is projected onto the ground plane; a zero
+///   horizontal forward never hits;
+/// - a target is in reach when its XZ distance to the attacker is `<=
+///   reach.reach` (inclusive) and it lies within `reach.half_angle` of forward;
+/// - `reach.vertical` bounds the feet-to-feet height difference (capsule height
+///   is not considered);
+/// - only alive targets with a valid capsule, nearest first, ties by slice
+///   order; damage is the full strike damage (no distance falloff);
+/// - there is no occlusion test: walls do not block a swing.
+///
+/// Boundary policy: non-finite inputs, a non-positive reach/angle/damage and a
+/// negative vertical budget resolve to no hit.
+pub fn melee_strike(
+    attacker: Vec3,
+    forward: Vec3,
+    reach: MeleeReach,
+    damage: f32,
+    targets: &[(Vec3, f32, f32, bool)],
+) -> Option<MeleeHit> {
+    if !is_finite_vec(attacker)
+        || !is_finite_vec(forward)
+        || !reach.reach.is_finite()
+        || reach.reach <= 0.0
+        || !reach.half_angle.is_finite()
+        || reach.half_angle <= 0.0
+        || !reach.vertical.is_finite()
+        || reach.vertical < 0.0
+        || !damage.is_finite()
+        || damage <= 0.0
+    {
+        return None;
+    }
+    let flat = Vec3::new(forward.x, 0.0, forward.z);
+    let flat_len = flat.length();
+    if !flat_len.is_finite() || flat_len <= 1e-6 {
+        return None;
+    }
+    let forward = flat / flat_len;
+    let cos_cone = reach.half_angle.clamp(0.0, std::f32::consts::PI).cos();
+
+    let mut best: Option<MeleeHit> = None;
+    for (actor, (feet, radius, height, alive)) in targets.iter().enumerate() {
+        if !*alive
+            || !is_finite_vec(*feet)
+            || !radius.is_finite()
+            || !height.is_finite()
+            || *radius <= 0.0
+            || *height <= 0.0
+        {
+            continue;
+        }
+        if (feet.y - attacker.y).abs() > reach.vertical {
+            continue;
+        }
+        let to = Vec3::new(feet.x - attacker.x, 0.0, feet.z - attacker.z);
+        let distance = to.length();
+        if !distance.is_finite() || distance > reach.reach {
+            continue;
+        }
+        if distance > 1e-6 {
+            let dir = to / distance;
+            if dir.dot(&forward) < cos_cone {
+                continue;
+            }
+        }
+        if best.as_ref().is_none_or(|b| distance < b.distance) {
+            best = Some(MeleeHit {
+                actor,
+                distance,
+                damage,
+            });
+        }
+    }
+    best
 }
 
 /// Largest spread sampled by [`spread_dir`], as a radial tangent offset.
@@ -3322,5 +4251,567 @@ mod tests {
             has_los(&level, origin, Vec3::new(0.0, 1.0, 5.0)),
             "finite endpoints on an empty level still see each other"
         );
+    }
+
+    // -- Weapon class catalog ---------------------------------------------
+
+    #[test]
+    fn class_catalog_is_complete_indexed_and_finite() {
+        assert_eq!(WeaponClass::ALL.len(), WeaponClass::COUNT);
+        for (i, class) in WeaponClass::ALL.into_iter().enumerate() {
+            assert_eq!(class.index(), i);
+            assert_eq!(WeaponClass::from_index(i), Some(class));
+
+            let spec = class.spec();
+            assert!(spec.damage.is_finite() && spec.damage > 0.0, "{class:?}");
+            assert!(spec.rpm.is_finite() && spec.rpm > 0.0, "{class:?}");
+            assert!(spec.magazine > 0, "{class:?}");
+            assert!(
+                spec.reload_time.is_finite() && spec.reload_time >= 0.0,
+                "{class:?}"
+            );
+            assert!(spec.range.is_finite() && spec.range > 0.0, "{class:?}");
+
+            // The boundary cap stays above every shipped impulse.
+            let (pitch, yaw) = class.recoil_impulse();
+            assert!(
+                pitch.is_finite() && (0.0..=Recoil::MAX_KICK).contains(&pitch),
+                "{class:?} pitch {pitch}"
+            );
+            assert!(
+                yaw.is_finite() && (0.0..=Recoil::MAX_KICK).contains(&yaw),
+                "{class:?} yaw {yaw}"
+            );
+            assert!(class.bloom_per_shot().is_finite() && class.bloom_per_shot() >= 0.0);
+            assert!(class.bloom_decay().is_finite() && class.bloom_decay() > 0.0);
+            assert!(class.max_bloom_mult().is_finite() && class.max_bloom_mult() >= 1.0);
+
+            match class.delivery() {
+                Delivery::Hitscan => assert!(matches!(
+                    class,
+                    WeaponClass::Pistol
+                        | WeaponClass::Smg
+                        | WeaponClass::Rifle
+                        | WeaponClass::Sniper
+                        | WeaponClass::Shotgun
+                )),
+                Delivery::Explosive { radius } => {
+                    assert_eq!(class, WeaponClass::Explosive);
+                    assert!(radius.is_finite() && radius > 0.0);
+                }
+                Delivery::Melee { reach } => {
+                    assert_eq!(class, WeaponClass::Melee);
+                    assert!(reach.reach.is_finite() && reach.reach > 0.0);
+                }
+            }
+        }
+        assert_eq!(WeaponClass::from_index(WeaponClass::COUNT), None);
+
+        // Every class has its own display name.
+        for a in WeaponClass::ALL {
+            for b in WeaponClass::ALL {
+                if a != b {
+                    assert_ne!(a.spec().name, b.spec().name, "{a:?} and {b:?}");
+                }
+            }
+        }
+    }
+
+    /// The class catalog is now the single source of the weapon numbers: pin
+    /// the three shipped weapons field by field so the move cannot drift one.
+    #[test]
+    fn legacy_kinds_keep_their_exact_catalog_spec() {
+        let pistol = WeaponKind::Pistol.spec();
+        assert_eq!(pistol.name, "COMBAT PISTOL");
+        assert_eq!((pistol.damage, pistol.headshot_mult), (34.0, 2.0));
+        assert_eq!(
+            (pistol.rpm, pistol.magazine, pistol.reserve),
+            (260.0, 12, 120)
+        );
+        assert_eq!((pistol.spread_hip, pistol.spread_aim), (0.030, 0.007));
+        assert_eq!((pistol.recoil_pitch, pistol.recoil_yaw), (0.030, 0.008));
+        assert_eq!((pistol.range, pistol.reload_time), (90.0, 1.45));
+
+        let rifle = WeaponKind::Rifle.spec();
+        assert_eq!(rifle.name, "CARBINE RIFLE");
+        assert_eq!((rifle.damage, rifle.headshot_mult), (25.0, 2.0));
+        assert_eq!((rifle.rpm, rifle.magazine, rifle.reserve), (620.0, 30, 240));
+        assert_eq!((rifle.spread_hip, rifle.spread_aim), (0.022, 0.0045));
+        assert_eq!((rifle.recoil_pitch, rifle.recoil_yaw), (0.014, 0.005));
+        assert_eq!((rifle.range, rifle.reload_time), (140.0, 2.1));
+
+        let shotgun = WeaponKind::Shotgun.spec();
+        assert_eq!(shotgun.name, "PUMP SHOTGUN");
+        assert_eq!((shotgun.damage, shotgun.headshot_mult), (55.0, 1.5));
+        assert_eq!(
+            (shotgun.rpm, shotgun.magazine, shotgun.reserve),
+            (75.0, 6, 36)
+        );
+        assert_eq!((shotgun.spread_hip, shotgun.spread_aim), (0.055, 0.040));
+        assert_eq!((shotgun.recoil_pitch, shotgun.recoil_yaw), (0.060, 0.020));
+        assert_eq!((shotgun.range, shotgun.reload_time), (40.0, 2.6));
+
+        // The mission's scripted weapon is the rifle: same VM, same mode.
+        let mut mission_rifle = Weapon::new(WeaponKind::Rifle);
+        assert_eq!(mission_rifle.class(), WeaponClass::Rifle);
+        assert_eq!(mission_rifle.mode, FireMode::Auto);
+        assert!(mission_rifle.try_fire(false, true).is_some());
+    }
+
+    #[test]
+    fn every_class_fires_with_its_fire_mode_and_ammo_policy() {
+        for class in WeaponClass::ALL {
+            let mut w = Weapon::of_class(class);
+            assert_eq!(w.class(), class);
+            assert_eq!(w.mode, class.fire_mode(), "{class:?}");
+
+            let magazine = w.in_magazine;
+            let spread = w.try_fire(false, true).expect("first shot");
+            assert!(spread.is_finite(), "{class:?}");
+            assert_eq!(w.shots_fired, 1);
+            if class.uses_ammo() {
+                assert_eq!(w.in_magazine, magazine - 1, "{class:?}");
+            } else {
+                assert_eq!(w.in_magazine, magazine, "{class:?} melee keeps its round");
+            }
+            let (pitch, yaw) = w.recoil_offset();
+            assert!(pitch.is_finite() && yaw.is_finite(), "{class:?}");
+
+            // A second shot needs the interval back; a spent magazine that
+            // started a reload needs that reload to finish first.
+            assert!(
+                w.try_fire(false, true).is_none(),
+                "{class:?} fired during cooldown"
+            );
+            let wait = if w.is_reloading() {
+                w.spec().reload_time + 0.01
+            } else {
+                w.fire_interval() + 0.01
+            };
+            w.tick(wait);
+            match class.fire_mode() {
+                FireMode::Auto => assert!(
+                    w.try_fire(false, true).is_some(),
+                    "{class:?} auto resumes on a held trigger"
+                ),
+                FireMode::Semi => {
+                    assert!(
+                        w.try_fire(false, true).is_none(),
+                        "{class:?} semi refired on a held trigger"
+                    );
+                    assert!(w.try_fire(false, false).is_none());
+                    assert!(
+                        w.try_fire(false, true).is_some(),
+                        "{class:?} semi refires on release + press"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_class_reloads_or_documents_a_no_reload() {
+        for class in WeaponClass::ALL {
+            let mut w = Weapon::of_class(class);
+            w.begin_reload();
+            if !class.uses_ammo() {
+                assert!(!w.is_reloading(), "{class:?} has no reload");
+                assert!(
+                    !w.take_events().contains(&WeaponEvent::ReloadStarted),
+                    "{class:?} queued a reload event"
+                );
+                // The swing is gated by the interval, not by a magazine.
+                assert!(w.try_fire(false, true).is_some(), "{class:?}");
+                w.tick(w.fire_interval() + 0.01);
+                assert!(w.try_fire(false, false).is_none());
+                assert!(w.try_fire(false, true).is_some(), "{class:?}");
+                continue;
+            }
+
+            w.in_magazine = 0;
+            w.reserve = w.spec().reserve.max(1);
+            let reserve = w.reserve;
+            w.begin_reload();
+            assert!(w.is_reloading(), "{class:?} did not start a reload");
+            assert!(
+                w.try_fire(false, false).is_none(),
+                "{class:?} fired while reloading"
+            );
+            w.tick(w.spec().reload_time + 0.01);
+            assert!(!w.is_reloading(), "{class:?}");
+            assert_eq!(w.in_magazine, w.spec().magazine, "{class:?} magazine");
+            assert!(w.reserve < reserve, "{class:?} reserve");
+            let events = w.take_events();
+            assert!(events.contains(&WeaponEvent::ReloadStarted), "{class:?}");
+            assert!(events.contains(&WeaponEvent::ReloadFinished), "{class:?}");
+            assert!(
+                w.try_fire(false, true).is_some(),
+                "{class:?} cannot fire after reload"
+            );
+        }
+    }
+
+    #[test]
+    fn every_class_switches_in_the_loadout_and_keeps_its_state() {
+        let mut loadout = Loadout::new();
+        for class in WeaponClass::ALL {
+            loadout.give_weapon(class);
+        }
+        assert_eq!(
+            loadout.slots.iter().flatten().count(),
+            WeaponClass::COUNT,
+            "every class is carried"
+        );
+        assert_eq!(loadout.give_weapon(WeaponClass::Smg), None, "no duplicates");
+
+        for class in WeaponClass::ALL {
+            if loadout.current_class() == class {
+                assert_eq!(loadout.switch_to(class), LoadoutSwitch::AlreadyCurrent);
+            } else {
+                assert!(loadout.switch_to(class).switched(), "{class:?} did not switch");
+            }
+            loadout.tick(Loadout::SWITCH_COOLDOWN + 0.01);
+            assert_eq!(loadout.current_class(), class);
+
+            let (magazine, bloom) = {
+                let w = loadout.current_mut();
+                assert!(w.try_fire(false, true).is_some(), "{class:?} could not fire");
+                let state = (w.in_magazine, w.bloom);
+                // Release before switching: a held trigger deliberately blocks
+                // the incoming weapon until it is released.
+                assert!(w.try_fire(false, false).is_none(), "{class:?} release");
+                state
+            };
+            let other = WeaponClass::ALL[(class.index() + 1) % WeaponClass::COUNT];
+            let result = loadout.switch_to(other);
+            if result == LoadoutSwitch::Reloading {
+                assert!(loadout.current().is_reloading(), "{class:?}");
+                assert!(
+                    loadout.switch_to_cancelling_reload(other).switched(),
+                    "{class:?} did not switch after cancelling"
+                );
+            } else {
+                assert!(result.switched(), "{class:?} did not switch");
+            }
+            loadout.tick(Loadout::SWITCH_COOLDOWN + 0.01);
+            assert!(loadout.switch_to(class).switched());
+            loadout.tick(Loadout::SWITCH_COOLDOWN + 0.01);
+
+            let w = loadout.slot(class).expect("class carried");
+            assert_eq!(w.in_magazine, magazine, "{class:?} lost its magazine");
+            assert!(
+                w.bloom <= bloom + 1e-6,
+                "{class:?} gained bloom while holstered"
+            );
+        }
+    }
+
+    #[test]
+    fn loadout_switch_rebases_the_trigger() {
+        let mut loadout = Loadout::with_only(WeaponClass::Pistol);
+        loadout.give_weapon(WeaponClass::Smg);
+        // Hold the trigger on the pistol so the switch carries "held".
+        assert!(loadout.current_mut().try_fire(false, true).is_some());
+        assert!(loadout.switch_to(WeaponClass::Smg).switched());
+        let interval = loadout.current().fire_interval();
+        loadout.tick(interval + 0.01);
+        assert!(
+            loadout.current_mut().try_fire(false, true).is_none(),
+            "a held trigger fired the incoming auto weapon"
+        );
+        assert!(loadout.current_mut().try_fire(false, false).is_none());
+        loadout.tick(interval + 0.01);
+        assert!(loadout.current_mut().try_fire(false, true).is_some());
+    }
+
+    #[test]
+    fn loadout_switch_cooldown_is_partition_independent() {
+        let mut loadout = Loadout::new();
+        assert!(loadout.switch_to(WeaponClass::Rifle).switched());
+        // 0.30 s as three 0.1 s frames must free the switch exactly.
+        for _ in 0..3 {
+            loadout.tick(0.1);
+        }
+        assert_eq!(loadout.switch_cooldown(), 0.0);
+        assert!(loadout.can_switch());
+        assert!(loadout.switch_to(WeaponClass::Pistol).switched());
+    }
+
+    #[test]
+    fn class_pickups_grant_weapons_then_ammo_and_respawn() {
+        for class in [WeaponClass::Smg, WeaponClass::Sniper, WeaponClass::Explosive] {
+            let mut loadout = Loadout::with_only(WeaponClass::Pistol);
+            let mut pickup = ClassPickup::new(class, Vec3::new(4.0, 0.0, 0.0))
+                .with_radius(2.0)
+                .with_ammo(12)
+                .with_respawn(5.0);
+
+            assert_eq!(
+                pickup.try_collect(&mut loadout, Vec3::new(4.0, 0.0, 2.5)),
+                None
+            );
+            assert!(pickup.is_available(), "an out-of-range pass keeps it");
+            let event = pickup
+                .try_collect(&mut loadout, Vec3::new(4.0, 0.0, 1.0))
+                .expect("inside the radius");
+            assert_eq!(event, ClassPickupEvent { class, ammo: 0 });
+            assert!(loadout.has_class(class));
+            assert!(!pickup.is_available());
+
+            // While respawning it cannot be collected again.
+            assert_eq!(pickup.try_collect(&mut loadout, Vec3::new(4.0, 0.0, 0.0)), None);
+            pickup.tick(4.9);
+            assert!(!pickup.is_available());
+            pickup.tick(0.2);
+            assert!(pickup.is_available());
+
+            // The class is carried now, so the same pickup gives ammo.
+            let reserve = loadout.slot(class).unwrap().reserve;
+            let event = pickup
+                .try_collect(&mut loadout, Vec3::new(4.0, 0.0, 0.0))
+                .expect("second collect");
+            assert_eq!(event, ClassPickupEvent { class, ammo: 12 });
+            assert_eq!(loadout.slot(class).unwrap().reserve, reserve + 12);
+        }
+
+        // A carried melee weapon has no reserve: its pickup stays on the
+        // ground instead of being consumed for nothing.
+        let mut loadout = Loadout::with_only(WeaponClass::Melee);
+        let mut pickup = ClassPickup::new(WeaponClass::Melee, Vec3::ZERO);
+        assert_eq!(pickup.try_collect(&mut loadout, Vec3::ZERO), None);
+        assert!(pickup.is_available());
+    }
+
+    #[test]
+    fn melee_is_a_reach_and_cone_with_no_ray() {
+        // Only the melee class has a reach, and it comes from the catalog.
+        for class in WeaponClass::ALL {
+            assert_eq!(
+                class.melee_reach().is_some(),
+                class == WeaponClass::Melee,
+                "{class:?}"
+            );
+        }
+        let reach = WeaponClass::Melee.melee_reach().expect("melee reach");
+        assert_eq!(reach, MELEE_REACH);
+        assert_eq!(WeaponClass::Melee.spec().range, reach.reach);
+
+        let attacker = Vec3::ZERO;
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+        let target = |x: f32, y: f32, z: f32| (Vec3::new(x, y, z), 0.35, 1.8, true);
+
+        // In front, inside reach: hit with full damage.
+        let hit = melee_strike(attacker, forward, reach, 20.0, &[target(0.0, 0.0, 1.0)])
+            .expect("front hit");
+        assert_eq!(hit.actor, 0);
+        assert!((hit.distance - 1.0).abs() < 1e-6);
+        assert_eq!(hit.damage, 20.0, "melee damage has no distance falloff");
+
+        // Behind: miss.
+        assert!(melee_strike(attacker, forward, reach, 20.0, &[target(0.0, 0.0, -1.0)]).is_none());
+
+        // Reach is inclusive, pinned on an exact axis.
+        let exact = MeleeReach {
+            reach: 2.0,
+            half_angle: MELEE_REACH.half_angle,
+            vertical: MELEE_REACH.vertical,
+        };
+        assert!(melee_strike(attacker, forward, exact, 20.0, &[target(0.0, 0.0, 2.0)]).is_some());
+        assert!(melee_strike(attacker, forward, exact, 20.0, &[target(0.0, 0.0, 2.001)]).is_none());
+
+        // Cone: just outside misses, just inside hits.
+        let angle = reach.half_angle;
+        let outside = Vec3::new((angle + 0.05).sin(), 0.0, (angle + 0.05).cos());
+        assert!(
+            melee_strike(attacker, forward, reach, 20.0, &[target(outside.x, 0.0, outside.z)])
+                .is_none()
+        );
+        let inside = Vec3::new((angle - 0.05).sin(), 0.0, (angle - 0.05).cos());
+        assert!(
+            melee_strike(attacker, forward, reach, 20.0, &[target(inside.x, 0.0, inside.z)])
+                .is_some()
+        );
+
+        // Vertical band is feet-to-feet and inclusive.
+        assert!(
+            melee_strike(attacker, forward, reach, 20.0, &[target(0.0, reach.vertical, 1.0)])
+                .is_some()
+        );
+        assert!(melee_strike(
+            attacker,
+            forward,
+            reach,
+            20.0,
+            &[target(0.0, reach.vertical + 0.01, 1.0)]
+        )
+        .is_none());
+
+        // Nearest wins; ties keep slice order.
+        let hit = melee_strike(
+            attacker,
+            forward,
+            reach,
+            20.0,
+            &[target(0.0, 0.0, 1.5), target(0.0, 0.0, 0.5)],
+        )
+        .expect("nearest");
+        assert_eq!(hit.actor, 1);
+        let hit = melee_strike(
+            attacker,
+            forward,
+            reach,
+            20.0,
+            &[target(0.0, 0.0, 0.5), target(0.0, 0.0, 0.5)],
+        )
+        .expect("tie");
+        assert_eq!(hit.actor, 0);
+
+        // Dead or invalid capsules are skipped.
+        assert!(melee_strike(
+            attacker,
+            forward,
+            reach,
+            20.0,
+            &[(Vec3::new(0.0, 0.0, 1.0), 0.35, 1.8, false)]
+        )
+        .is_none());
+        assert!(melee_strike(
+            attacker,
+            forward,
+            reach,
+            20.0,
+            &[(Vec3::new(0.0, 0.0, 1.0), f32::NAN, 1.8, true)]
+        )
+        .is_none());
+
+        // Hostile parameters resolve to no hit instead of a bogus one.
+        let good = [target(0.0, 0.0, 1.0)];
+        assert!(melee_strike(Vec3::new(f32::NAN, 0.0, 0.0), forward, reach, 20.0, &good).is_none());
+        assert!(melee_strike(attacker, Vec3::new(f32::NAN, 0.0, 0.0), reach, 20.0, &good).is_none());
+        assert!(
+            melee_strike(attacker, Vec3::new(0.0, 1.0, 0.0), reach, 20.0, &good).is_none(),
+            "a purely vertical forward has no ground-plane direction"
+        );
+        assert!(melee_strike(
+            attacker,
+            forward,
+            MeleeReach { reach: f32::NAN, ..reach },
+            20.0,
+            &good
+        )
+        .is_none());
+        assert!(melee_strike(
+            attacker,
+            forward,
+            MeleeReach { reach: -1.0, ..reach },
+            20.0,
+            &good
+        )
+        .is_none());
+        assert!(melee_strike(
+            attacker,
+            forward,
+            MeleeReach { half_angle: f32::NAN, ..reach },
+            20.0,
+            &good
+        )
+        .is_none());
+        assert!(melee_strike(attacker, forward, reach, f32::NAN, &good).is_none());
+        assert!(melee_strike(attacker, forward, reach, -1.0, &good).is_none());
+    }
+
+    #[test]
+    fn blast_is_deterministic_and_respects_walls_falloff_and_bounds() {
+        // Only the explosive class delivers a blast, with catalog numbers.
+        for class in WeaponClass::ALL {
+            match class.blast(Vec3::ZERO) {
+                Some(blast) => {
+                    assert_eq!(class, WeaponClass::Explosive);
+                    assert_eq!(blast.radius, BLAST_RADIUS);
+                    assert_eq!(blast.damage, class.spec().damage);
+                }
+                None => assert_ne!(class, WeaponClass::Explosive),
+            }
+        }
+
+        let level = test_level(Vec::new());
+        let blast = Blast {
+            center: Vec3::new(0.0, 1.0, 0.0),
+            radius: 6.0,
+            damage: 100.0,
+        };
+        let near = (Vec3::new(0.0, 0.0, 1.0), 0.35, 1.8, true);
+        let far = (Vec3::new(0.0, 0.0, 5.0), 0.35, 1.8, true);
+        let outside = (Vec3::new(0.0, 0.0, 8.0), 0.35, 1.8, true);
+        let dead = (Vec3::new(0.0, 0.0, 0.5), 0.35, 1.8, false);
+        let hits = blast.resolve(&level, &[near, far, outside, dead]);
+        assert_eq!(hits.len(), 2, "outside the radius and the dead are skipped");
+        assert_eq!((hits[0].actor, hits[1].actor), (0, 1), "slice order is kept");
+        assert!(
+            hits[0].damage > hits[1].damage,
+            "damage falls off with distance"
+        );
+        assert!(hits
+            .iter()
+            .all(|h| h.damage.is_finite() && h.damage > 0.0 && h.damage <= 100.0));
+        assert!(hits.iter().all(|h| h.distance.is_finite() && h.distance <= 6.0));
+        assert_eq!(
+            hits,
+            blast.resolve(&level, &[near, far, outside, dead]),
+            "same input, same output"
+        );
+
+        // A wall between the center and the far actor shields it; the near one
+        // in front of the wall is still hit.
+        let walled = test_level(vec![BoxCollider::solid(
+            Vec3::new(0.0, 1.0, 3.0),
+            Vec3::new(4.0, 2.0, 0.5),
+        )]);
+        let hits = blast.resolve(&walled, &[near, far]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].actor, 0);
+
+        // Boundary policy: hostile fields resolve to no hits.
+        let good = [near];
+        for center in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(f32::INFINITY, 0.0, 0.0),
+        ] {
+            assert!(Blast {
+                center,
+                radius: 6.0,
+                damage: 50.0
+            }
+            .resolve(&level, &good)
+            .is_empty());
+        }
+        for hostile in [
+            Blast {
+                center: blast.center,
+                radius: f32::NAN,
+                damage: 50.0,
+            },
+            Blast {
+                center: blast.center,
+                radius: -1.0,
+                damage: 50.0,
+            },
+            Blast {
+                center: blast.center,
+                radius: 6.0,
+                damage: f32::NAN,
+            },
+            Blast {
+                center: blast.center,
+                radius: 6.0,
+                damage: -5.0,
+            },
+        ] {
+            assert!(hostile.resolve(&level, &good).is_empty());
+        }
+        // A hostile capsule is skipped, never propagated.
+        assert!(blast
+            .resolve(&level, &[(Vec3::new(f32::NAN, 0.0, 0.0), 0.35, 1.8, true)])
+            .is_empty());
     }
 }
