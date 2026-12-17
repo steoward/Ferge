@@ -14,6 +14,12 @@
 //! * The peer calls [`NetplaySession::poll`] each frame, and the decoded deltas
 //!   are accumulated into an internal [`Snapshot`]. [`NetplaySession::apply_remote`]
 //!   copies that state into the caller's entity list.
+//! * A join never waits for world state to consider the session live: while it
+//!   has not heard from the host it sends a bounded liveness probe
+//!   ([`PROBE_INTERVAL_TICKS`] apart), and the host answers each probe with a
+//!   ping echo. A ping carries no state and is never applied to the remote
+//!   snapshot, so a host with an empty world still connects a join, and a later
+//!   first entity still arrives as an ordinary delta.
 //! * Both sides share one tick counter ([`NetplaySession::tick`]) that advances
 //!   from the caller's clock through [`NetplaySession::advance`]; the delta
 //!   carries the tick so a peer can tell a stale packet from a fresh one.
@@ -63,6 +69,14 @@ pub const MAX_NETPLAY_ENTITIES: usize = 64;
 
 /// Upper bound on buffered local input, in bytes.
 pub const MAX_INPUT_BYTES: usize = 256;
+
+/// How many ticks a join waits between liveness probes while it has not heard
+/// from the host yet.
+///
+/// A probe is a `Ping`, not world state: at most one is queued per interval,
+/// the host answers each one with a single echo, and the receiver never applies
+/// it to the remote snapshot. At the default 30 Hz this is one probe per second.
+pub const PROBE_INTERVAL_TICKS: u32 = 30;
 
 /// Which end of a two-peer session this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,7 +250,7 @@ impl NetplayEntity {
 /// deliberately no `Disconnected` variant, so the error stays the one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetplayEvent {
-    /// The first delta arrived: the peer is live.
+    /// The peer was first heard from: a delta or a liveness ping arrived.
     Connected,
     /// A received delta was applied to the remote snapshot.
     Delta {
@@ -336,6 +350,8 @@ pub struct NetplaySession {
     remote: Snapshot,
     input: Vec<u8>,
     connected: bool,
+    /// Tick of the last liveness probe this join queued, if any.
+    last_probe_tick: Option<u32>,
     /// Datagrams the transport discards without the session ending.
     ///
     /// A peer address is not authenticated, so anything that reaches the socket
@@ -418,6 +434,7 @@ impl NetplaySession {
             remote: Snapshot::new(0),
             input: Vec::new(),
             connected: false,
+            last_probe_tick: None,
             dropped_datagrams: 0,
         }
     }
@@ -435,7 +452,7 @@ impl NetplaySession {
         self.mode
     }
 
-    /// True once a delta has been received.
+    /// True once the peer has been heard from (a delta or a liveness ping).
     pub fn is_connected(&self) -> bool {
         self.connected
     }
@@ -491,7 +508,8 @@ impl NetplaySession {
     /// Call this once per frame before [`Self::apply_remote`]. A datagram that
     /// arrives but cannot be used is counted in [`Self::dropped_datagrams`] and
     /// skipped; only conditions that mean the link itself is dead come back as
-    /// an error.
+    /// an error. A join that has not heard from the host yet also queues a
+    /// liveness probe here (see [`PROBE_INTERVAL_TICKS`]); the host echoes it.
     pub fn poll(&mut self, now: f64) -> Result<Vec<NetplayEvent>, NetplayError> {
         let mut events = Vec::new();
         if !self.mode.is_enabled() {
@@ -536,19 +554,65 @@ impl NetplaySession {
                         removed: delta.removed.len(),
                     });
                 }
-                NetMessage::Ping { .. } => {}
+                NetMessage::Ping { id } => {
+                    if !self.connected {
+                        self.connected = true;
+                        events.push(NetplayEvent::Connected);
+                    }
+                    if self.mode == NetplayMode::Host {
+                        // The join probes and the host answers; echoing the id
+                        // keeps the reply tied to its probe. A ping carries no
+                        // state, so nothing is applied to the remote snapshot.
+                        let reply = NetMessage::Ping { id }.encode()?;
+                        // A failed echo is retried by the join's next probe.
+                        let _ = self.queue(&reply);
+                    }
+                }
             }
         }
+        self.maybe_probe()?;
         Ok(events)
+    }
+
+    /// Queues a liveness probe for a join that has not heard from the host.
+    ///
+    /// Probes are rate-limited to one per [`PROBE_INTERVAL_TICKS`] and stop as
+    /// soon as the peer is heard from, so an empty world costs one small
+    /// datagram per interval instead of silence forever. A probe carries no
+    /// state: if the send queue is full it is simply retried on a later poll,
+    /// while a channel that is already dead surfaces like any other terminal
+    /// condition instead of being probed forever.
+    fn maybe_probe(&mut self) -> Result<(), NetplayError> {
+        if self.mode != NetplayMode::Join || self.connected {
+            return Ok(());
+        }
+        if self
+            .last_probe_tick
+            .is_some_and(|last| self.tick.wrapping_sub(last) < PROBE_INTERVAL_TICKS)
+        {
+            return Ok(());
+        }
+        let bytes = NetMessage::Ping { id: self.tick }.encode()?;
+        match self.queue(&bytes) {
+            Ok(()) => {
+                self.last_probe_tick = Some(self.tick);
+                Ok(())
+            }
+            // Backpressure, not a dead link: the send queue clears as the
+            // transport drains, so the probe is retried on a later poll.
+            Err(NetplayError::Transport(TransportError::QueueFull { .. })) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Sends the authoritative state of `entities` at the current tick.
     ///
     /// Only the host may call this; the delta is computed against the state this
     /// host sent last, so repeated calls with unchanged entities send nothing,
-    /// even when the tick has advanced. There is no heartbeat: an idle host
-    /// stays silent, a dead peer surfaces only once the reliable channel has
-    /// data in flight, and a caller that needs liveness must time it out itself.
+    /// even when the tick has advanced. No state is repeated on the delta
+    /// stream: liveness is the join's probe answered by a ping (see
+    /// [`Self::poll`]), so an empty world still connects. A caller that needs a
+    /// timeout for a host that stopped answering must still time it out itself.
     pub fn snapshot(&mut self, entities: &[NetplayEntity]) -> Result<bool, NetplayError> {
         if !self.mode.is_enabled() {
             return Err(NetplayError::Disabled);
@@ -965,6 +1029,83 @@ mod tests {
         let mut world = Vec::new();
         assert_eq!(join.apply_remote(&mut world), 1);
         assert_eq!(world[0], moved);
+    }
+
+    /// An empty world must still connect a join.
+    ///
+    /// The host publishes nothing when its entity set is empty (an empty delta
+    /// carries no state), so connection cannot depend on the first payload: the
+    /// join probes the session and the host answers, which is a no-op for the
+    /// remote snapshot. The first real entity afterwards still arrives.
+    #[test]
+    fn an_empty_world_still_connects_the_join() {
+        let (mut host, mut join) = NetplaySession::pair(30.0, 8).unwrap();
+        let mut clock = 0.0;
+        let mut connected_after = None;
+        for step in 0..64 {
+            clock += 0.05;
+            host.advance(clock).unwrap();
+            join.advance(clock).unwrap();
+            assert!(
+                !host.snapshot(&[]).unwrap(),
+                "an empty world has no state to send"
+            );
+            host.poll(clock).unwrap();
+            let events = join.poll(clock).unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, NetplayEvent::Delta { .. })),
+                "an empty world must not put a delta on the wire: {events:?}"
+            );
+            if join.is_connected() {
+                connected_after = Some(step);
+                break;
+            }
+        }
+        assert!(
+            connected_after.is_some(),
+            "an empty-world host must still let the join connect"
+        );
+        assert_eq!(join.remote_len(), 0, "a liveness ping must not apply anything");
+        assert_eq!(
+            join.remote_tick(),
+            0,
+            "a liveness ping must not move the remote tick"
+        );
+
+        // The first entity after the empty start still arrives as a delta.
+        let first = entity(1, 3.0);
+        assert!(host.snapshot(std::slice::from_ref(&first)).unwrap());
+        let mut events = Vec::new();
+        for _ in 0..64 {
+            clock += 0.05;
+            host.advance(clock).unwrap();
+            join.advance(clock).unwrap();
+            host.poll(clock).unwrap();
+            events.extend(join.poll(clock).unwrap());
+            if events
+                .iter()
+                .any(|event| matches!(event, NetplayEvent::Delta { .. }))
+            {
+                break;
+            }
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                NetplayEvent::Delta {
+                    added: 1,
+                    updated: 0,
+                    removed: 0,
+                    ..
+                }
+            )),
+            "the first entity must arrive after the empty start: {events:?}"
+        );
+        let mut world = Vec::new();
+        join.apply_remote(&mut world);
+        assert_eq!(world, vec![first]);
     }
 
     #[test]
