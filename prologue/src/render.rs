@@ -789,7 +789,8 @@ pub struct Renderer {
     water_batch: MeshBatch,
     /// Procedural normal map used by the water pass.
     water_normal_tex: u32,
-    /// Seconds of simulated time, advanced once per frame; drives the water.
+    /// Seconds of simulated time, advanced once per simulated step; drives
+    /// the water.
     ///
     /// Kept in `f64`: an `f32` clock stops advancing a 1/60 s step after
     /// about three days of play and freezes the water.
@@ -807,6 +808,21 @@ const WATER_TIME_WRAP: f64 = 250.0;
 /// Advances the simulated water clock and wraps it to [`WATER_TIME_WRAP`].
 fn advance_water_clock(elapsed: &mut f64, dt: f64) {
     *elapsed = (*elapsed + dt).rem_euclid(WATER_TIME_WRAP);
+}
+
+/// Advances the water clock by `steps` fixed simulation steps.
+///
+/// The clock follows simulated time, never presentation: a high-refresh
+/// redraw that simulated nothing (`steps == 0`) leaves it where it is, and a
+/// frame that caught up several steps moves it exactly that many. Adding one
+/// step at a time keeps the f64 rounding sequence identical however the steps
+/// are grouped into presented frames, so the water phase after N steps is the
+/// same at 144 Hz, 60 Hz or 30 fps. At 60 Hz (one step per present) the
+/// sequence is exactly the old per-present advance.
+fn advance_water_clock_steps(elapsed: &mut f64, steps: u32) {
+    for _ in 0..steps {
+        advance_water_clock(elapsed, crate::FIXED_DT as f64);
+    }
 }
 
 /// Applies a resize request to the renderer's tracked size.
@@ -1266,7 +1282,13 @@ impl Renderer {
         GpuCascade::from_shadow_pass(&self.shadow_pass)
     }
 
-    pub fn begin_frame(&mut self) {
+    /// Starts a frame.
+    ///
+    /// `sim_steps` is the number of fixed simulation steps that produced the
+    /// state being presented (0 for a pure redraw). Time-driven visuals
+    /// advance by it, never by the present itself, so they run at the same
+    /// speed at any presentation rate.
+    pub fn begin_frame(&mut self, sim_steps: u32) {
         self.dyn_actors.clear();
         self.dyn_textured.clear();
         // GPU skinning only makes sense when the deferred pipeline consumes
@@ -1278,10 +1300,11 @@ impl Renderer {
         self.draw_calls = 0;
         self.triangles = 0;
 
-        // The app runs a fixed 60 Hz simulation, so frame count and game time
-        // agree; advancing here keeps the water in step with the mission. The
-        // clock is wrapped in f64 so hours of play cannot quantise it away.
-        advance_water_clock(&mut self.elapsed, crate::FIXED_DT as f64);
+        // The water follows simulated time: advancing by the steps this frame
+        // actually simulated keeps it in step with the mission at any refresh
+        // rate. The clock is wrapped in f64 so hours of play cannot quantise
+        // it away.
+        advance_water_clock_steps(&mut self.elapsed, sim_steps);
         self.water.animate(self.elapsed as f32);
     }
 
@@ -4257,6 +4280,77 @@ mod tests {
         let f32_before = f32_clock;
         f32_clock += crate::FIXED_DT;
         assert_eq!(f32_before, f32_clock, "f32 clock should have stopped");
+    }
+
+    /// Final water clock after `seconds` of play presented at `hz`, with a
+    /// fixed-step accumulator handing each present its share of the 60 Hz
+    /// simulation steps (0 steps on some high-refresh presents, several on a
+    /// caught-up 30 fps one).
+    fn water_clock_at(hz: u32, seconds: u32) -> f64 {
+        const SIM_HZ: u32 = 60;
+        let mut elapsed = 0.0;
+        let mut budget = 0;
+        for _ in 0..hz * seconds {
+            budget += SIM_HZ;
+            let steps = budget / hz;
+            budget %= hz;
+            advance_water_clock_steps(&mut elapsed, steps);
+        }
+        assert_eq!(budget, 0, "a whole number of seconds must spend the budget");
+        elapsed
+    }
+
+    #[test]
+    fn water_clock_depends_on_steps_not_presentation_rate() {
+        // Five simulated minutes (wrapping the clock at least once) presented
+        // at 144 Hz, 60 Hz and 30 fps: the same 18000 steps in different
+        // groupings.
+        let at_144 = water_clock_at(144, 300);
+        let at_60 = water_clock_at(60, 300);
+        let at_30 = water_clock_at(30, 300);
+        // Premise of the regression: a clock advanced once per *present*
+        // (the old behaviour) drifts badly - at 144 Hz it ages 720 s worth of
+        // water over 300 simulated seconds, and at 30 fps only 150 s.
+        for hz in [144u32, 30] {
+            let mut per_present = 0.0;
+            for _ in 0..hz * 300 {
+                advance_water_clock(&mut per_present, crate::FIXED_DT as f64);
+            }
+            assert!(
+                (per_present - at_60).abs() > 1.0,
+                "{hz} Hz per-present clock should drift from the step clock"
+            );
+        }
+        // f64 ulp at the wrap is ~3e-14 s, so 18000 accumulated steps stay far
+        // inside this bound.
+        for (hz, clock) in [(144, at_144), (30, at_30)] {
+            assert!(
+                (clock - at_60).abs() < 1e-9,
+                "{hz} Hz water clock {clock} drifted from 60 Hz {at_60}"
+            );
+            // The water consumes the clock as f32: the visible phase is equal.
+            assert_eq!(
+                clock as f32, at_60 as f32,
+                "{hz} Hz water phase differs from 60 Hz"
+            );
+        }
+
+        // At 60 Hz one present carries one step, exactly the advance the
+        // renderer made per frame before the clock was step-driven, so the
+        // per-frame visuals there are unchanged.
+        let mut clock = 0.0;
+        let mut old_60hz = 0.0;
+        for _ in 0..600 {
+            advance_water_clock_steps(&mut clock, 1);
+            advance_water_clock(&mut old_60hz, crate::FIXED_DT as f64);
+        }
+        assert_eq!(clock, old_60hz, "60 Hz must keep the per-present advance");
+
+        // A redraw that simulated nothing (a high-refresh present) must not
+        // age the water.
+        let frozen = clock;
+        advance_water_clock_steps(&mut clock, 0);
+        assert_eq!(clock, frozen, "a 0-step present must not advance the water");
     }
 
     #[test]

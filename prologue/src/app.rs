@@ -17,6 +17,7 @@ use ow_platform::settings::{
 };
 use ow_platform::xinput::{Gamepad, GamepadButton};
 use ow_platform::{FileSystem, NativeWindow};
+use ow_render::gpu_deferred::GpuDeferred;
 
 use crate::{
     actors::ActorState,
@@ -326,6 +327,8 @@ pub struct App {
     /// TAA value last applied to the menu row and renderer, so a later save
     /// can tell an explicit toggle from an unrelated settings change.
     taa_row: bool,
+    /// Explicit temporal-history drops requested by the app on restarts.
+    taa_history: TaaHistory,
 
     /// Fixed-timestep simulation clock and presentation limiter.
     pacer: FramePacer,
@@ -465,6 +468,63 @@ fn settle_taa_update(
         None
     };
     (resolved, refusal, persist)
+}
+
+/// Records explicit temporal-history drops requested by the app.
+///
+/// The renderer already drops its history when the camera itself jumps
+/// (`GpuDeferred::render` detects the cut from the view/projection pair). A
+/// checkpoint restart, a loaded save or a mission restart replaces the world
+/// *under* a camera that may keep its pose, which that automatic check cannot
+/// see, so the app requests the drop explicitly on those paths.
+///
+/// The real reset needs the GL-backed deferred pipeline, so the request count
+/// is the headless observable: the tests pin that a restart requests exactly
+/// one drop and that ordinary frames request none.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TaaHistory {
+    /// Drops requested so far.
+    resets: u32,
+}
+
+impl TaaHistory {
+    /// Requests one history drop from `gpu` (when the deferred pipeline
+    /// exists) and records the request.
+    fn reset(&mut self, gpu: Option<&GpuDeferred>) {
+        self.resets = self.resets.saturating_add(1);
+        if let Some(gpu) = gpu {
+            gpu.reset_taa_history();
+        }
+    }
+
+    /// Number of drops requested so far.
+    #[cfg(test)]
+    fn resets(&self) -> u32 {
+        self.resets
+    }
+}
+
+/// Restarts the mission from its checkpoint and drops the temporal history
+/// the restart makes stale.
+///
+/// This is the one entry point for a discontinuous camera/world replacement:
+/// [`Mission::restart_from_checkpoint`] respawns the player and rebuilds the
+/// world, so the previous frame's history would ghost into the restored scene.
+/// The app's checkpoint restart, fail-screen reload and save load all go
+/// through it; future call sites must too instead of calling the mission
+/// directly. The camera returns to third person at the same time, because a
+/// restored spawn has no cutscene or vehicle pose to inherit.
+fn restart_mission(
+    mission: &mut Mission,
+    level: &mut Level,
+    camera: &mut CameraRig,
+    taa: &mut TaaHistory,
+    gpu: Option<&GpuDeferred>,
+) -> Vec<MissionEvent> {
+    let events = mission.restart_from_checkpoint(level);
+    camera.set_mode(CameraMode::ThirdPerson);
+    taa.reset(gpu);
+    events
 }
 
 impl App {
@@ -628,6 +688,7 @@ impl App {
             settings,
             settings_path,
             taa_row: taa,
+            taa_history: TaaHistory::default(),
             pacer,
             gamepad,
             rumble: Rumble::default(),
@@ -692,11 +753,11 @@ impl App {
                             fixed_step_input(&input, index as usize, timing.steps as usize);
                         self.simulate(&step_input);
                     }
-                    self.present(&input);
+                    self.present(&input, timing.steps);
                 } else {
                     // Nothing to simulate yet at a high refresh rate: redraw
                     // the current state so the window keeps presenting.
-                    self.present(&PlayerInput::default());
+                    self.present(&PlayerInput::default(), 0);
                 }
                 self.pacer.end_frame();
             } else {
@@ -775,7 +836,7 @@ impl App {
     /// screenshot frame.
     pub fn step(&mut self, input: &PlayerInput) {
         self.simulate(input);
-        self.present(input);
+        self.present(input, 1);
     }
 
     /// One fixed simulation step: menu, mission, effects, audio and rumble.
@@ -831,22 +892,14 @@ impl App {
                 self.exit_requested = true;
                 return;
             }
-            MenuAction::RestartCheckpoint => {
-                let events = self.mission.restart_from_checkpoint(&mut self.level);
-                self.sim_events = self.apply_events(events);
-                self.camera.set_mode(CameraMode::ThirdPerson);
-                self.reset_hud_animations();
-            }
+            MenuAction::RestartCheckpoint => self.restart_checkpoint(),
             MenuAction::Resume | MenuAction::None => {}
         }
 
         if !self.menu.open {
             // --- Meta input (mission screens) ---
             if self.mission.is_failed() && input.reload {
-                let events = self.mission.restart_from_checkpoint(&mut self.level);
-                self.sim_events = self.apply_events(events);
-                self.camera.set_mode(CameraMode::ThirdPerson);
-                self.reset_hud_animations();
+                self.restart_checkpoint();
             }
             if self.mission.is_finished() && input.enter_exit {
                 self.exit_requested = true;
@@ -913,7 +966,11 @@ impl App {
     }
 
     /// Renders the current state and presents one frame.
-    pub fn present(&mut self, input: &PlayerInput) {
+    ///
+    /// `sim_steps` is the number of fixed simulation steps simulated since
+    /// the previous presented frame (0 for a pure redraw); the renderer
+    /// advances its time-driven visuals by it instead of by the present.
+    pub fn present(&mut self, input: &PlayerInput, sim_steps: u32) {
         let frame_start = Instant::now();
 
         // Keep the viewport and the deferred targets in step with the window.
@@ -925,7 +982,7 @@ impl App {
         }
 
         // --- Frame assembly ---
-        self.renderer.begin_frame();
+        self.renderer.begin_frame(sim_steps);
         // Resolve the view once and reuse it: the rail/look-at/shake layers
         // only exist in `view()`, so the dynamic-geometry LOD anchor must not
         // read the pre-blend rig pose.
@@ -1635,9 +1692,29 @@ impl App {
     /// which also re-enters the stage, restores the vault and respawns police.
     fn apply_save(&mut self, save: &SaveGame) {
         self.mission.checkpoint = Some(checkpoint_from_save(save));
-        let events = self.mission.restart_from_checkpoint(&mut self.level);
+        self.restart_checkpoint();
+    }
+
+    /// Restarts the mission from its checkpoint and drops the temporal history
+    /// the restart makes stale.
+    ///
+    /// The menu's restart row, the fail screen's reload and a loaded save all
+    /// land here, so every discontinuous replacement shares one path. Ordinary
+    /// frames never call it: the renderer's own camera-cut detection covers a
+    /// camera that jumps during continuous play, while a reset every frame
+    /// would throw the history away.
+    fn restart_checkpoint(&mut self) {
+        let events = {
+            let gpu = self.renderer.gpu_deferred.as_ref();
+            restart_mission(
+                &mut self.mission,
+                &mut self.level,
+                &mut self.camera,
+                &mut self.taa_history,
+                gpu,
+            )
+        };
         self.sim_events = self.apply_events(events);
-        self.camera.set_mode(CameraMode::ThirdPerson);
         self.reset_hud_animations();
     }
 
@@ -2677,6 +2754,40 @@ mod tests {
         );
     }
 
+    /// A host with an empty world has no delta to publish (the driver only
+    /// snapshots a `Some` local entity), so the join must connect through the
+    /// session's liveness probe instead of waiting for a payload that never
+    /// comes. The remote world stays empty, and the first entity afterwards
+    /// still replicates.
+    #[test]
+    fn an_empty_world_host_still_connects_the_join_driver() {
+        let (mut host, mut join) = NetplayDriver::pair(30.0, 8).expect("pair");
+        let dt = FIXED_DT as f64;
+
+        let mut steps = 0;
+        while !join.session().is_connected() && steps < 120 {
+            host.step(dt, None).expect("empty host step");
+            join.step(dt, None).expect("join step");
+            steps += 1;
+        }
+        assert!(
+            join.session().is_connected(),
+            "an empty-world host must still connect the join (after {steps} steps)"
+        );
+        assert!(
+            join.remote_world().is_empty(),
+            "a liveness probe must not create remote entities"
+        );
+
+        // The first entity after the empty start still replicates.
+        let first = NetplayEntity::new(1, Vec3::new(2.0, 0.0, -1.0), Vec3::ZERO, 0.0);
+        for _ in 0..240 {
+            host.step(dt, Some(first)).expect("host step");
+            join.step(dt, None).expect("join step");
+        }
+        assert_eq!(join.remote_world(), std::slice::from_ref(&first));
+    }
+
     /// End to end through the app composition: the host moves a replicated
     /// entity, the join's *draw list* follows after the drivers step, and a
     /// local entity passed on the join cannot drive the remote one.
@@ -3271,6 +3382,68 @@ mod tests {
         // And a later unrelated save on the deferred path keeps that value.
         let (_, _, persist) = settle_taa_update(false, false, true);
         assert_eq!(persist, Some(false));
+    }
+
+    /// A checkpoint restart replaces the world under the camera, so it must
+    /// request exactly one TAA history drop: the renderer's automatic
+    /// camera-cut cannot see a restart that keeps the camera pose.
+    #[test]
+    fn a_checkpoint_restart_requests_one_taa_reset() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut camera = CameraRig::default();
+        let mut taa = TaaHistory::default();
+
+        let events = restart_mission(&mut mission, &mut level, &mut camera, &mut taa, None);
+
+        assert_eq!(taa.resets(), 1, "a checkpoint restart must drop TAA history");
+        assert_eq!(camera.mode, CameraMode::ThirdPerson);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, MissionEvent::LevelDirty)),
+            "the restart still reports its level rebuild"
+        );
+    }
+
+    /// Ordinary frames evolve the world continuously and keep the history
+    /// (the renderer's automatic camera-cut owns a camera that jumps during
+    /// play). The only reset request in the app must stay the restart helper:
+    /// a second call site would kill temporal accumulation.
+    #[test]
+    fn ordinary_frames_do_not_request_a_taa_reset() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut camera = CameraRig::default();
+        let mut taa = TaaHistory::default();
+        let mut events = Vec::new();
+
+        for _ in 0..120 {
+            step_mission(
+                &mut mission,
+                FIXED_DT,
+                &PlayerInput::default(),
+                &mut level,
+                &mut camera,
+                &mut events,
+            );
+        }
+
+        assert_eq!(taa.resets(), 0, "an ordinary frame must keep TAA history");
+
+        // One restart is the only thing that moves the counter, which is what
+        // makes the assertion above meaningful.
+        restart_mission(&mut mission, &mut level, &mut camera, &mut taa, None);
+        assert_eq!(taa.resets(), 1);
+
+        // Pin the single production call site of the counter.
+        let source = include_str!("app.rs");
+        let production = &source[..source.find("mod tests {").expect("the test module")];
+        assert_eq!(
+            production.matches("taa.reset(").count(),
+            1,
+            "only the restart helper may request a TAA history drop"
+        );
     }
 
     #[test]
