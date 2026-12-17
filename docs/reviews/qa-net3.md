@@ -10,6 +10,19 @@ sections, running byte accounting, epoch-limit close, gated-frame liveness.
 Read-only review; no source files modified. Only this report was written in
 the repo.
 
+> **Wave-21 note (added 2026-12-15): two statements above and the rekey findings
+> below no longer describe the tree.** (1) "The net crate is unchanged since
+> `2361dc1`" was true when this was written; `git diff 2361dc1 HEAD -- crates/net`
+> is no longer empty (waves 20–21 changed `crates/net/src/*`). (2) `e705470`
+> deleted the in-band rekey — `TAG_REKEY`, `rekey()`, `rotate()`,
+> `install_next_epoch()`, `next_key()`, `REKEY_HIGH_WATER` and the previous-epoch
+> key/window are gone, tag 7 is reserved and refused with a typed fault, and
+> rotation is a caller-driven re-handshake. F8, the epoch-limit-close row, the
+> `TAG_REKEY`-is-meaningful nit and the `install_next_epoch` wrap suggestion are
+> therefore history: they were true of the code this review examined, and they are
+> kept rather than rewritten. The findings on pending expiry, duplicate ACKs,
+> error surfacing, queue bounds and delta sections are unaffected.
+
 Evidence:
 
 ```text
@@ -37,7 +50,7 @@ unauthenticated server-side wedge the earlier rounds missed:
 | F5 | Low | `UdpLink::take_error` still swallows `DeliveredFull` (and oversized/malformed receive errors); only `PeerUnresponsive` ever reaches it, despite the doc promising delivered-queue pressure (P5) |
 | F6 | Low | `Loopback` errors accumulate in an unbounded `Vec` until `take_errors` is called; every retransmit of a refused datagram appends again (P6) |
 | F7 | Low | `close()` from any pre-`Established` state is a silent no-op (does not close), and `SessionTable::close` therefore cannot evict a `WelcomeSent` entry either (P7) |
-| F8 | Low | Reserved rekey window is bypassed by inbound-PING-triggered PONG seals (`seal_frame` direct), and `rekey()` at sequence `u32::MAX` returns `None` without latching `Closed` (code-traced, see F8) |
+| F8 | Low | Reserved rekey window is bypassed by inbound-PING-triggered PONG seals (`seal_frame` direct), and `rekey()` at sequence `u32::MAX` returns `None` without latching `Closed` (code-traced, see F8) *(rekey and its reservation removed in wave 21, `e705470`; historical)* |
 | F9 | Low | `UdpLink::receive` uses a fixed 2048-byte buffer while `max_payload` is configurable above it: the datagram is lost (Windows: `WSAEMSGSIZE` error per retry; truncating platforms: accepted as a shorter complete payload) (P8) |
 
 ## Confirmed bugs
@@ -225,7 +238,7 @@ unauthenticated server-side wedge the earlier rounds missed:
   `SessionTable::close` evicts/handshake-aborts uniformly. Update the doc
   ("moves to the closed state" is currently only true from `Established`).
 
-### F8 — Low: PONG seals bypass the reserved rekey window; `rekey()` at `u32::MAX` does not latch closed
+### F8 — Low: PONG seals bypass the reserved rekey window; `rekey()` at `u32::MAX` does not latch closed *(code removed in wave 21, `e705470`; kept as history — see the note at the top)*
 
 - Where: `crates/net/src/session.rs:542-549` (`seal` guard),
   `:509-514` (PONG arm calls `seal_frame` directly), `:609-624` (`rekey`),
@@ -290,7 +303,7 @@ unauthenticated server-side wedge the earlier rounds missed:
 | Fallible encoders | **Verified.** `Delta::encode_into` checks all three sections before writing anything (199-205), `to_bytes` propagates, `NetMessage::encode` propagates (messages.rs:26); planner clamps and splits (`replication.rs:82-115`) so produced packets round-trip, including the >cap removals test. Nit: `to_bytes` preallocates its capacity estimate (190-192) *before* the cap check inside `encode_into` — wasteful on oversized local deltas, bounded by the caller's own Vec sizes. |
 | Overlapping delta sections | **Verified.** Documented added→updated→removed semantics (`snapshot.rs:122-130`), atomic validate-all-then-apply retained (136-143), tested (540-558). `baseline_tick` mismatch remains tolerated — necessary for multi-packet plans where later packets share the original baseline. |
 | Running byte accounting | **Verified** on all reachable paths: queued (+= at 289, −=/re-+= in the pop/push-front dance 478-484), pending (+= 485, all removals via `remove_pending` 735-739 incl. expiry, give-up, ACK). Probe P1/P2 show counts tracking through drop/latch. Theoretical desync only via `pending.insert` overwrite on sequence wrap (486-498) after 2³² datagrams — see hardening notes. |
-| Epoch-limit close | **Verified.** `rotate()` refuses at `u16::MAX` (592-594, no wrap into nonce reuse); `rekey()` at the limit closes locally (613-616). Improvement available: it could seal a `TAG_CLOSE` first (sequence space was reset at the last rotation) instead of relying on the peer's heartbeat timeout — currently the peer learns only via its own `timeout`. |
+| Epoch-limit close *(rekey path removed in wave 21)* | **Verified, historical.** `rotate()` refuses at `u16::MAX` (592-594, no wrap into nonce reuse); `rekey()` at the limit closes locally (613-616). Improvement available: it could seal a `TAG_CLOSE` first (sequence space was reset at the last rotation) instead of relying on the peer's heartbeat timeout — currently the peer learns only via its own `timeout`. |
 | Gated-frame liveness | **Verified, one nit.** `meaningful` gate (474-488) no longer refreshes `last_received` for pre-establishment DATA/PING/PONG/REKEY/CLOSE, wrong-role CONFIRM/CONFIRM_ACK, or unknown tags; the committed test now proves the handshake still completes after gated frames and early DATA stays replay-rejected. Nit: `TAG_REKEY` is "meaningful" by tag alone while `Established` (481), so an authenticated *previous-epoch* REKEY refreshes liveness even though dispatch ignores it for rotation (519). Mirror the epoch check in `meaningful`. |
 
 Off-by-one spot checks (all clean): queued datagrams allow exactly the cap
@@ -333,7 +346,7 @@ allow exactly `MAX_DELTA_ENTRIES` and reject `+1` (200-204, tested);
   but the legitimate payload is permanently lost). `UdpLink` filters only by
   source address. Worth documenting the trusted-network assumption, or
   authenticating transport headers in a future protocol version.
-- **`install_next_epoch` still wraps** (`wrapping_add(1)`, `session.rs:584`):
+- **`install_next_epoch` still wraps** (`wrapping_add(1)`, `session.rs:584`) *(function removed in wave 21, `e705470`; kept as history)*:
   unreachable today because both callers guard `u16::MAX` (592-594,
   613-616), but the wrap is one future caller away from nonce-domain reuse.
   A `debug_assert!(self.epoch < u16::MAX)` in `install_next_epoch` is cheap

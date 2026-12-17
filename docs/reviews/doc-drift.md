@@ -20,7 +20,7 @@ Produced by a read-only explorer (Muse Ember 1.1) on 2026-12-10. Method: `git lo
 ## Verified — no drift found
 
 - **ROADMAP Done hashes:** all 86 unique commit hashes cited in `docs/ROADMAP.md` resolve in `git log`, and each subject matches its claim (TAA `488be06`/`af2049b`, CSM `7fd052a`/`585eaae`/`a386bf4`, RPF `90fcf58`, vehicle `e19e6c3`/`cef8ab0`, net `d459d81`/`c9c5426`/`2361dc1`, etc.). The problem is missing post-`90fcf58` entries, not wrong ones.
-- **README crate names/count:** the 14 `ow-*` rows match workspace members in `Cargo.toml:9-25`.
+- **README crate names/count:** the 14 `ow-*` rows match workspace members in `Cargo.toml:9-25`. *(True when this was written; wave 19 added `ow-shader` in `58eea00`, so the workspace has 15 members. The crate-count claim at line 76 is fixed at 14 for the same reason.)*
 - **BENCHMARKS BMP provenance** (`BENCHMARKS.md:204`): still accurate — `src/main.rs:274,358` generates `docs/render_frame.bmp` from the synthetic drawable.
 - **ROADMAP Next #3 (VM v2) and #8 (vehicle v2):** correctly still open — no commits since `90fcf58` touch `script.rs` or vehicle handling physics.
 - **Subject-A disclaimers** (README:92, BENCHMARKS:11, COMPARISON §5 header): present and accurate; the drift is in the Ferge-side numbers, not the estimates labelling.
@@ -73,7 +73,9 @@ says something true; where a row pointed at a Lead-only file it was not touched.
   **tracked** (2 files) and `agent-dispatch.md:57-85` documents the OpenCode
   runtime, so "no OpenCode section at HEAD / `.opencode/` untracked" is no
   longer true in either direction.
-- **Crate table vs `Cargo.toml`**: still verified — 14 `ow-*` members match.
+- **Crate table vs `Cargo.toml`**: still verified — 14 `ow-*` members match *at the
+  time of this review*; `ow-shader` has since been added (`58eea00`, wave 19),
+  making 15.
 - **GTA-side "measured" throughput**: no RAGE-side figure remains anywhere in
   `README.md`/`COMPARISON.md`/`BENCHMARKS.md`; the surviving numbers are Ferge
   figures from the benchmark binary, labelled with their run date.

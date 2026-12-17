@@ -140,7 +140,10 @@ owner's commit will need a follow-up doc sync for those two refs).
   `git ls-files '*.rs'`, `git grep -h "pub fn "`). For the record only
   (not written into the docs): 166 tracked `.rs` files at HEAD.
   "14 crates" is correct: 14 `ow-*` members at `Cargo.toml:10-23`, plus
-  `prologue` (`:24`) and the root `ferge` package. "Thousands of public
+  `prologue` (`:24`) and the root `ferge` package. *(True when this review was
+  written; wave 19 added `crates/shader` as `ow-shader` in `58eea00`, so the
+  workspace now has 15 members and both documents point at `Cargo.toml` instead
+  of stating a count — see the wave-21 archaeology record.)* "Thousands of public
   functions" is accurate (2,967 `pub fn` grep hits at HEAD).
 - **DOC-10 (all three nits):** no "100%" anywhere in `README.md`;
   RAGE-Equivalent list numbers 1–20 sequentially (script-checked);

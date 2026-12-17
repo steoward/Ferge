@@ -257,7 +257,9 @@ Evidence:
   does not clear the key at all, and timeout paths set `Closed` without
   clearing (`session.rs:911-913,934-943`). A retained closed/timed-out
   `Session` (or the table entry awaiting tick-eviction) still holds the
-  session key (and `previous_key` after a rekey, `session.rs:848-857`).
+  session key (and `previous_key` after a rekey, `session.rs:848-857` — that
+  second half describes code deleted in wave 21, `e705470`: there is no
+  previous-epoch key any more; the concern for the session key itself stands).
 - `rustcrypto.rs:155-159` acknowledges the limitation ("best available
   erasure without the zeroize feature"); `Cargo.toml:14` enables only
   `static_secrets` on `x25519-dalek`, and no `zeroize` dependency exists in
@@ -267,7 +269,9 @@ Evidence:
 
 Fix: enable `zeroize` on `x25519-dalek`/`chacha20poly1305` or add the crate;
 store keys as `Zeroizing<Vec<u8>>`; zero-and-clear key material in `close()`,
-timeout, `fail()`, and rotation; add `Drop` clearing for `Session`.
+timeout, `fail()`, and rotation (rotation is a fresh handshake since wave 21,
+`e705470`, so it clears key material by building a new session rather than
+through an in-band rekey path); add `Drop` clearing for `Session`.
 
 ## F9 — Low (accepted residual, design finding 3): signing cost before table admission
 
@@ -382,7 +386,8 @@ a v2 regression. Recorded so it is not mistaken for "solved by v2".
   `Reader::read_raw` uses `checked_add` (`serialize.rs:134-142`); huge varint
   lengths truncate-error without allocating (`serialize.rs:134-142,169-186`);
   replay-window shifts are guarded (`session.rs:160-182`); epoch/sequence
-  exhaustion is guarded (`session.rs:445-449,849-872`).
+  exhaustion is guarded (`session.rs:445-449,849-872`; the rekey half of that
+  guard was deleted in wave 21, `e705470`, and exhaustion is now terminal).
   The remaining `expect`s are internal/environmental invariants, not
   peer-controlled: AEAD key length from `derive_key`'s own 32-byte output
   (`rustcrypto.rs:57-58`), OS randomness failure (`crypto.rs:100`,

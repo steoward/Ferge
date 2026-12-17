@@ -5,6 +5,15 @@ Read-only review of the six source commits in `git log --oneline 317b83d..HEAD`
 inspected with `git show <hash>` and the cited HEAD code was re-read at the
 file:line given. Severity counts **real defects only** (not style):
 
+> **Later removals (noted 2026-12-15, wave-21 archaeology).** Two symbols this
+> review cites as current no longer exist, so the `file:line` references below
+> no longer resolve: `SessionTable::allow_hello` (findings at lines 29–73) was
+> replaced by the stateless HELLO cookie challenge in `64ebff1`, and
+> `prologue::render::overlay_projection` plus its test
+> `overlays_use_the_resolved_taa_projection` (lines 96–116 and the evidence row at
+> line 310) were removed by the TAA-projection work in `547f6d4`. The findings
+> are kept as the wave-16 record they are.
+
 | Severity | Count |
 |---|---:|
 | Critical | 0 |

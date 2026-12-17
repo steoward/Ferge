@@ -6,6 +6,22 @@ parsing, atomic deltas, proactive rekey"). Read-only review; no source files
 were modified. Adversarial traces below are deterministic code paths cited by
 file:line; executed evidence is the crate test suite.
 
+> **Wave-21 note (added 2026-12-15): this review describes an in-band rekey that
+> no longer exists.** `e705470` deleted `TAG_REKEY`, `rekey()`, `rotate()`,
+> `install_next_epoch()`, `next_key()`, `REKEY_HIGH_WATER` and the previous-epoch
+> key/window; tag 7 is now reserved as `TAG_RETIRED_REKEY` and refused with a typed
+> fault, and rotation is a caller-driven re-handshake (`docs/design/net-authentication.md`
+> §6, `docs/reviews/wave-20-net.md` #7). Everything below about the high-water mark,
+> the announcement window, `next_key` and `install_next_epoch` — the F2 finding
+> (§"F2"), the "High-water rekey — verified" section, the epoch-wrap bullet and the
+> `tick_rekeys_at_the_high_water_mark` test name — was true when this review was
+> written and is kept as the history it is; the same goes for the two test names
+> below that the removal renamed — `tick_rekeys_at_the_high_water_mark` and
+> `sequence_exhaustion_stops_sealing_until_a_rekey` (today
+> `sequence_exhaustion_stops_sealing_until_a_rehandshake`). Its findings on the
+> queue caps, delta bounds and gating paths are unaffected and remain the record
+> of that review.
+
 Evidence run:
 
 ```text
@@ -42,7 +58,7 @@ caps/rekey trigger, not breaks of the main paths:
 | # | Severity | Finding |
 |---|----------|---------|
 | F1 | Medium | Pending expiry drops a sequence and creates a permanent in-order hole; the channel keeps sending into it |
-| F2 | Medium | High-water rekey is tick-only; `seal()` bursts can burn the 1024-frame announcement window |
+| F2 | Medium | High-water rekey is tick-only; `seal()` bursts can burn the 1024-frame announcement window *(rekey removed in wave 21, `e705470`; historical)* |
 | F3 | Low | `DeliveredFull` is checked before duplicate detection for buffered packets, suppressing duplicate ACKs |
 | F4 | Low | `PeerUnresponsive`/`DeliveredFull` do not surface through `UdpLink`/`Loopback` composition |
 | F5 | Low | A payload larger than `max_pending_bytes` wedges the send queue head-of-line, silently (custom configs) |
@@ -76,7 +92,7 @@ caps/rekey trigger, not breaks of the main paths:
   must be discarded/recreated. At minimum, stop sending new payloads in the
   same `poll_outgoing` call that expires entries.
 
-### F2 — Medium: proactive rekey only fires from `tick()`; DATA bursts via `seal()` bypass the high-water mark
+### F2 — Medium: proactive rekey only fires from `tick()`; DATA bursts via `seal()` bypass the high-water mark *(code removed in wave 21, `e705470`; kept as history — see the note at the top)*
 
 - Where: `crates/net/src/session.rs:599-608` (only `REKEY_HIGH_WATER` check),
   `:520-527` (`seal`), `:325-351` (`seal_frame`, stops only at `u32::MAX`,
@@ -256,6 +272,9 @@ caps/rekey trigger, not breaks of the main paths:
   65,536 rekeys epoch 0 repeats (with a chained new key, so not a nonce-reuse
   break). Closing at epoch `u16::MAX` instead of wrapping would be cleaner;
   reachability needs a malicious/buggy authenticated peer forcing rotations.
+  *(`install_next_epoch` and the rotation that called it were deleted in wave 21,
+  `e705470`; a session now keeps the epoch its handshake installed, so this
+  suggestion has no code to apply to. Kept as history.)*
 
 ## Claim-by-claim verification
 
@@ -356,7 +375,7 @@ caps/rekey trigger, not breaks of the main paths:
   (overlaps, baseline mismatch) are listed as hardening ideas, not atomicity
   breaks: after validation, the apply loops (insert/merge/remove) cannot fail.
 
-### High-water rekey — verified for the tick path (modulo F2/F6)
+### High-water rekey — verified for the tick path (modulo F2/F6) *(code removed in wave 21, `e705470`; kept as history)*
 
 - At `send_sequence >= REKEY_HIGH_WATER` (`MAX-1024`, session.rs:50),
   `tick()` (599-608) calls `rekey()`, which derives the next key *before*
