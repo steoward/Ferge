@@ -512,64 +512,45 @@ implemented, tested and merged.
   (`925a61a`); docs — Next re-audit at `c06b705` (`fbe6ccf`), NG-edge
   resolved marker (`433dfff`), wave-16 QA review archived (`b9fca31`).
 
-## In flight at the 2026-12-13 sync
+## In flight at the 2026-12-18 sync
 
-Tree state at this sync (verified with `git status --short` at HEAD
-`64ebff1`, 2026-12-13, before this sync's own edits): **clean** — no
-modified and no untracked files.
+The tree is deliberately dirty while a swarm wave runs: finished packages are
+committed and pushed in batches, so any "in flight" list is a snapshot, not a
+claim. At this sync:
 
-- **This sync's own edits** — `docs/ROADMAP.md` (modified) and
-  `docs/reviews/roadmap-sync-5.md` (new) appear in `git status` after
-  this sync runs; they are uncommitted until their owner commits them
-  and are not claimed as merged.
-- Everything the previous sync / re-audit listed as in flight has since
-  landed: sync 4's own roadmap edits and report in `2d9faa4`, the
-  Next re-audit at `c06b705` in `fbe6ccf`, the NG-edge stub in
-  `433dfff`, and the wave-16 review in `b9fca31`. The post-`c06b705`
-  HEAD advance (`e1e86b4` onward) is reconciled in this sync's Done
-  range; only `56fe813`/`64ebff1` post-date the wave-16 review point
-  and have no QA review yet.
-- Everything the previous syncs listed as untracked is now tracked,
-  including the wave-9 review (`90d67a8`) and the wave-10 review
-  (`dd03c84`). A clean clone now carries them.
+- **Wave 23** closed the archived audit: every item 1-28 now has an outcome
+  (fixed with a pin, already fixed with evidence, by design with a contract, or
+  routed). Its record is `docs/reviews/wave-23-merges.md`.
+- **Wave 24** is the next backlog, derived from the product comparison:
+  `docs/reviews/wave-24-triage.md` ranks the gaps and proposes 30 packages in
+  five waves. All 30 have been dispatched as their dependencies freed; some are
+  still running when this is read.
+- The HLSL path covers eleven shaders and the ground-shadow arm is **live**
+  (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`) after both GPU oracles measured
+  MAE 0 with identical coverage; see `docs/design/hlsl-shader-path.md`.
+- Nothing here is a final gate result. The Lead re-runs
+  `cargo test --workspace --no-fail-fast` and the workspace clippy after the
+  last child reports; the count below is the latest mechanical anchor, not that
+  run.
 
-## Session baseline (2026-12-13)
+## Session baseline (2026-12-18)
 
-- HEAD `64ebff1` (`feat(net): stateless HELLO cookie challenge and
-  per-source rate buckets`); `git log --oneline 3da867a..HEAD` is the
-  109-commit range: 10 to `dd03c84` (sync 4, `2d9faa4`), 67 to
-  `c06b705` (re-audit `fbe6ccf`, report `docs/reviews/next-reaudit.md`)
-  and 32 to HEAD (this sync). Previous roadmap sync `2d9faa4` (at
-  `dd03c84`, report `docs/reviews/roadmap-sync-4.md`); the 1856-test
-  baseline was recorded by `19d622c`. The tree was clean at this sync
-  (see In flight above).
-- Last measured full suite: **1856 passing, 0 failed, 8 ignored** at
-  `556d0ed` (`cargo test --workspace --no-fail-fast`, 52 test binaries;
-  includes the local gitignored `gta_extract` test) — the last measured
-  pre-wave-17 count. **Wave 18 re-measured at its own commit**: every suite
-  green, 0 failed, the same 8 ignored reports (7 `#[ignore]` attributes plus
-  one ignored doctest), strict workspace clippy clean. Mechanically countable
-  anchors at `547f6d4`: 2,885 `#[test]` attributes (`crates/` 2,027,
-  `prologue/` 680, root `src/`+`tests/` 178 — the parts sum to 2,885; this
-  paragraph said 2,894 until wave 20, and no count of that commit supports it)
-  and 7 `#[ignore]` attributes;
-  attribute counts are not passing counts. The 1295 count at `69ac385`
-  is superseded.
-- Full suite currently passes; no newer passing count is claimed here.
-  The two failing targets behind the earlier not-green note are both
-  fixed: the skinned GLB rejection by `2209574`/`20fa163` (former Next
-  item 1) and `prologue_scan` by `00d419b`. The green claim is the
-  leader-reported result at this sync, not a count measured by this
-  sync. Wave-16's targeted filters all passed (`b9fca31`); that is not a
-  full-suite count. The Blocked SSAO bullet is RESOLVED
-  (`182e6a9`/`670aaff`) and is unchanged by this sync.
+- Older syncs' HEAD hashes are history; use `git log --oneline -1`. The wave-23
+  and wave-24 work is pushed continuously to `origin/main`.
+- Latest mechanical anchor (counted by an independent review during wave 23 at
+  a then-current HEAD): **3,342 `#[test]` attributes** (`crates/` 2,330,
+  `prologue/` 834, root `src/`+`tests/` 178) and **9 `#[ignore]` attributes**.
+  Attribute counts are not passing counts. The 2,885 count at `547f6d4` and the
+  1,856 / 1,295 counts before it are superseded.
+- Crate-level suites reported green throughout the wave (per-package evidence
+  in `.swarm/wave23-results.md`); no workspace-wide passing count is claimed
+  here until the Lead's final run.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
-  `opencode/subq-savant-1.4-free`. The routing plugin is now tracked
-  (`.opencode/plugins/ferge-routing/`, `4e12fd2`), but no tracked
-  OpenCode config in this repo verifies current model availability; do
-  not treat this as a repo fact.
-
+  `opencode/subq-savant-1.4-free`. The routing plugin is tracked
+  (`.opencode/plugins/ferge-routing/`, `4e12fd2`), but no tracked OpenCode
+  config in this repo verifies current model availability; do not treat this
+  as a repo fact.
 ## Current work against GTA V (RAGE)
 
 The [comparison](../COMPARISON.md) and [runtime observations](RAGE_BINARY_NOTES.md#runtime-observations)
