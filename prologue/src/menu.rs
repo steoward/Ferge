@@ -4,6 +4,24 @@
 //! consumes one frame of key state and returns an action for the app. Keeping
 //! it independent of the window makes the navigation and option editing fully
 //! testable without a desktop session.
+//!
+//! On top of the pause list and the settings pages the menu owns the
+//! front-end flows - main menu, mission select, map and save/load slots -
+//! reached through [`PauseMenu::open_main_menu`] and friends. They are
+//! additive: while no front-end screen is open the pause list, its settings
+//! pages and the retained-UI model are unchanged, and the app keeps matching
+//! the same four [`MenuAction`] variants. Front-end outcomes that carry data
+//! are queued as [`MenuCommand`] and polled with
+//! [`PauseMenu::take_command`].
+//!
+//! Hostile input policy (one rule, pinned by tests): every page either fits
+//! its panel or shows its documented compact/placeholder form - it never
+//! paints outside the panel and never panics. Empty lists show one disabled
+//! placeholder row and refuse confirm; a selection past the list is clamped
+//! (a direct slot request is refused as out of range); a corrupt slot header
+//! is shown as `CORRUPT`, is never loaded, and may be overwritten by a save;
+//! and non-finite slider values are sanitised before they reach the widget
+//! tree (NaN falls back to the neutral value, infinities clamp).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -395,6 +413,239 @@ impl MenuItem {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Front-end flows
+// ---------------------------------------------------------------------------
+
+/// Maximum number of entries a front-end list shows.
+///
+/// The pause panel has a fixed height and the full layout does not scroll, so
+/// every front-end list is capped at a size that still fits the panel at the
+/// smallest full-layout window ([`crate::hud::PAUSE_MIN_VIEWPORT_H`]). Stores
+/// and callers hand over at most this many entries; the rest are not shown.
+pub const FRONT_LIST_MAX: usize = 8;
+
+/// Maximum number of save slots the menu lists (see [`FRONT_LIST_MAX`]).
+pub const MAX_SLOTS: usize = FRONT_LIST_MAX;
+
+/// Lowest MAP zoom factor.
+pub const MAP_ZOOM_MIN: f32 = 0.5;
+/// Highest MAP zoom factor.
+pub const MAP_ZOOM_MAX: f32 = 4.0;
+/// MAP zoom change per Left/Right press.
+pub const MAP_ZOOM_STEP: f32 = 0.25;
+
+/// Rows of the main menu, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainMenuEntry {
+    Continue,
+    NewGame,
+    LoadGame,
+    MissionSelect,
+    Map,
+    Settings,
+    Quit,
+}
+
+/// The main menu as it is drawn.
+pub const MAIN_MENU_ENTRIES: [MainMenuEntry; 7] = [
+    MainMenuEntry::Continue,
+    MainMenuEntry::NewGame,
+    MainMenuEntry::LoadGame,
+    MainMenuEntry::MissionSelect,
+    MainMenuEntry::Map,
+    MainMenuEntry::Settings,
+    MainMenuEntry::Quit,
+];
+
+impl MainMenuEntry {
+    pub fn label(self) -> &'static str {
+        match self {
+            MainMenuEntry::Continue => "CONTINUE",
+            MainMenuEntry::NewGame => "NEW GAME",
+            MainMenuEntry::LoadGame => "LOAD GAME",
+            MainMenuEntry::MissionSelect => "MISSION SELECT",
+            MainMenuEntry::Map => "MAP",
+            MainMenuEntry::Settings => "SETTINGS",
+            MainMenuEntry::Quit => "QUIT TO DESKTOP",
+        }
+    }
+}
+
+/// Screen the menu is showing, for the app and for tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuScreen {
+    Pause,
+    Settings,
+    MainMenu,
+    MissionSelect,
+    Map,
+    Slots(SlotMode),
+}
+
+/// Whether the slot screen writes or reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotMode {
+    #[default]
+    Save,
+    Load,
+}
+
+/// One saved game's header, as shown in the slot list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotHeader {
+    pub title: String,
+    pub detail: String,
+    pub play_time_secs: u32,
+}
+
+impl SlotHeader {
+    /// One-line summary for the slot row, sanitised for display.
+    ///
+    /// Slot headers come from a file the game did not necessarily write, so
+    /// the summary is printable and bounded before it reaches the layout.
+    pub fn summary(&self) -> String {
+        let title = printable(&self.title, 24);
+        let detail = printable(&self.detail, 24);
+        let minutes = self.play_time_secs / 60;
+        let seconds = self.play_time_secs % 60;
+        if detail.is_empty() {
+            format!("{title} - {minutes:02}:{seconds:02}")
+        } else {
+            format!("{title} - {detail} - {minutes:02}:{seconds:02}")
+        }
+    }
+}
+
+/// Truncates `text` to printable characters for a menu row.
+///
+/// Control characters become spaces and the result is cut at `max`
+/// characters, so a hostile header cannot smuggle newlines, control glyphs or
+/// an unbounded string into the layout.
+fn printable(text: &str, max: usize) -> String {
+    text.chars()
+        .take(max)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// What the slot list shows for one slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SlotState {
+    #[default]
+    Empty,
+    Occupied(SlotHeader),
+    /// The header or payload could not be read; such a slot is never loaded.
+    Corrupt,
+}
+
+/// Why a slot operation could not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotError {
+    /// The slot index is outside the store.
+    OutOfRange,
+    /// The slot header or payload is unreadable.
+    Corrupt,
+    /// The store refused the write (read-only, full, ...).
+    WriteRefused,
+}
+
+impl SlotError {
+    pub fn text(self) -> &'static str {
+        match self {
+            SlotError::OutOfRange => "SLOT OUT OF RANGE",
+            SlotError::Corrupt => "SLOT DATA IS CORRUPT",
+            SlotError::WriteRefused => "SLOT WRITE REFUSED",
+        }
+    }
+}
+
+/// Storage the save/load screens drive.
+///
+/// The app owns the real save files; the menu only calls
+/// `state`/`read`/`write` with an index below `min(slot_count(), MAX_SLOTS)`,
+/// treats a [`SlotState::Corrupt`] slot as unloadable but overwritable, and
+/// never trusts a header string (it is sanitised before it is drawn).
+pub trait SlotStore {
+    /// Number of slots; the menu lists at most [`MAX_SLOTS`] of them.
+    fn slot_count(&self) -> usize;
+    /// State of slot `index`; `index` is always below `slot_count()`.
+    fn state(&self, index: usize) -> SlotState;
+    /// Opaque payload of an occupied slot.
+    fn read(&self, index: usize) -> Result<Vec<u8>, SlotError>;
+    /// Writes a header and payload. A corrupt slot may be overwritten.
+    fn write(&mut self, index: usize, header: SlotHeader, payload: &[u8]) -> Result<(), SlotError>;
+}
+
+/// Live game state the menu's SAVE action captures and LOAD restores.
+pub trait SaveSession {
+    /// Opaque bytes the app persists for a save.
+    fn snapshot(&self) -> Vec<u8>;
+    /// Restores bytes written by [`SaveSession::snapshot`].
+    fn restore(&mut self, payload: &[u8]) -> Result<(), SlotError>;
+    /// Header shown for a new save; the menu never invents game data.
+    fn header(&self) -> SlotHeader {
+        SlotHeader::default()
+    }
+}
+
+/// Services the save/load screens need for one [`PauseMenu::handle_with`]
+/// frame.
+///
+/// The plain [`PauseMenu::handle`] passes none: the slots still navigate and
+/// render, but a save or load is refused with a message instead of silently
+/// doing nothing. The app supplies its real store and live session here.
+#[derive(Default)]
+pub struct MenuServices<'a> {
+    pub slots: Option<&'a mut dyn SlotStore>,
+    pub session: Option<&'a mut dyn SaveSession>,
+}
+
+/// Front-end outcome carrying data the four [`MenuAction`] variants cannot.
+///
+/// Queued by the menu and polled once with [`PauseMenu::take_command`]. Quit
+/// and continue stay in [`MenuAction`], so the existing app match keeps
+/// working unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCommand {
+    NewGame,
+    /// Index into the list handed to [`PauseMenu::set_missions`].
+    StartMission(usize),
+    /// Index into the list handed to [`PauseMenu::set_map_markers`].
+    SetWaypoint(usize),
+}
+
+/// One entry of the MISSION SELECT list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissionEntry {
+    pub title: String,
+    pub detail: String,
+    pub locked: bool,
+}
+
+/// One marker of the MAP list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MapMarker {
+    pub name: String,
+    pub detail: String,
+    /// World position; non-finite values are replaced with the origin when
+    /// the list is set.
+    pub position: (f32, f32),
+}
+
+/// Screen layered above the pause list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FrontScreen {
+    #[default]
+    None,
+    MainMenu,
+    MissionSelect,
+    Map,
+    Slots,
+}
+
 /// Editable state of the prologue's master bus: EQ gains, limiter and bypass.
 ///
 /// Defaults mirror [`MasterChainSettings::game_default`], the profile the
@@ -636,6 +887,16 @@ fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// Sanitises a slider fraction before it reaches the widget tree.
+///
+/// `Widget::Bar` multiplies its width by the fraction, so a NaN written
+/// straight into a public option field would poison the rect. NaN falls back
+/// to the neutral 0.0 and infinities clamp to 0..=1, matching
+/// [`finite_clamp`]'s policy.
+fn slider_fraction(value: f32) -> f32 {
+    finite_clamp(value, 0.0, 1.0, 0.0)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuKeys {
     pub esc: bool,
@@ -730,6 +991,27 @@ pub struct PauseMenu {
     settings_open: bool,
     settings_page: usize,
     settings_selected: usize,
+    /// Front-end screen above the pause list, if any.
+    front: FrontScreen,
+    /// Cursor inside the active front-end screen.
+    front_selected: usize,
+    /// Last status line shown by a front-end screen (refusals, save result).
+    front_message: Option<String>,
+    /// Mission list shown by MISSION SELECT, capped at [`FRONT_LIST_MAX`].
+    missions: Vec<MissionEntry>,
+    /// Markers shown by MAP, capped at [`FRONT_LIST_MAX`].
+    map_markers: Vec<MapMarker>,
+    /// Marker selected as the active waypoint.
+    active_waypoint: Option<usize>,
+    /// MAP zoom factor, sanitised into `MAP_ZOOM_MIN..=MAP_ZOOM_MAX` on read.
+    map_zoom: f32,
+    /// Whether the slot screen saves or loads.
+    slot_mode: SlotMode,
+    /// Cached slot states, refreshed when the screen opens or after an
+    /// operation.
+    slot_views: Vec<SlotState>,
+    /// One-shot front-end outcome for the app.
+    command: Option<MenuCommand>,
 }
 
 /// Cheap equality fingerprint of the pause screen's inputs.
@@ -763,6 +1045,10 @@ pub struct MenuFingerprint {
     binding_message: Option<BindingMessage>,
     reset_armed: bool,
     restart_enabled: bool,
+    front: FrontScreen,
+    front_selected: usize,
+    /// Hash of the front-end content (lists, waypoint, zoom, slots, message).
+    front_data: u64,
 }
 
 /// Stable hash of a binding map: sorted action names and key codes, FNV-1a.
@@ -820,6 +1106,16 @@ impl PauseMenu {
             settings_open: false,
             settings_page: AUDIO_PAGE,
             settings_selected: 0,
+            front: FrontScreen::None,
+            front_selected: 0,
+            front_message: None,
+            missions: Vec::new(),
+            map_markers: Vec::new(),
+            active_waypoint: None,
+            map_zoom: 1.0,
+            slot_mode: SlotMode::Save,
+            slot_views: Vec::new(),
+            command: None,
         }
     }
 
@@ -853,6 +1149,13 @@ impl PauseMenu {
             self.settings_selected = after.1;
             return;
         }
+        if self.front != FrontScreen::None {
+            let count = self.front_row_count();
+            if count > 0 {
+                self.front_selected = index.min(count - 1);
+            }
+            return;
+        }
         self.selected = index.min(MENU_ITEMS.len() - 1);
     }
 
@@ -873,6 +1176,9 @@ impl PauseMenu {
         self.capturing = false;
         self.reset_armed = false;
         self.binding_message = None;
+        self.front = FrontScreen::None;
+        self.front_selected = 0;
+        self.front_message = None;
     }
 
     /// The settings pages, rebuilt from the live option values.
@@ -894,7 +1200,7 @@ impl PauseMenu {
                                     format!("{:.0}%", self.master_volume * 100.0)
                                 },
                                 kind: SettingsKind::Slider {
-                                    value: self.effective_volume(),
+                                    value: slider_fraction(self.effective_volume()),
                                 },
                             },
                             SettingsRow {
@@ -910,7 +1216,7 @@ impl PauseMenu {
                                 label: "MOUSE SENSITIVITY".to_string(),
                                 value: format!("{:.2}X", self.sensitivity),
                                 kind: SettingsKind::Slider {
-                                    value: sensitivity_fraction,
+                                    value: slider_fraction(sensitivity_fraction),
                                 },
                             },
                         ],
@@ -922,27 +1228,27 @@ impl PauseMenu {
                                 label: "EQ LOW".to_string(),
                                 value: format!("{:+.1} DB", self.master_bus.eq_low_db),
                                 kind: SettingsKind::Slider {
-                                    value: MasterBusOptions::eq_fraction(
+                                    value: slider_fraction(MasterBusOptions::eq_fraction(
                                         self.master_bus.eq_low_db,
-                                    ),
+                                    )),
                                 },
                             },
                             SettingsRow {
                                 label: "EQ MID".to_string(),
                                 value: format!("{:+.1} DB", self.master_bus.eq_mid_db),
                                 kind: SettingsKind::Slider {
-                                    value: MasterBusOptions::eq_fraction(
+                                    value: slider_fraction(MasterBusOptions::eq_fraction(
                                         self.master_bus.eq_mid_db,
-                                    ),
+                                    )),
                                 },
                             },
                             SettingsRow {
                                 label: "EQ HIGH".to_string(),
                                 value: format!("{:+.1} DB", self.master_bus.eq_high_db),
                                 kind: SettingsKind::Slider {
-                                    value: MasterBusOptions::eq_fraction(
+                                    value: slider_fraction(MasterBusOptions::eq_fraction(
                                         self.master_bus.eq_high_db,
-                                    ),
+                                    )),
                                 },
                             },
                             SettingsRow {
@@ -958,8 +1264,10 @@ impl PauseMenu {
                                 label: "LIMITER THRESHOLD".to_string(),
                                 value: format!("{:.2}", self.master_bus.limiter_threshold),
                                 kind: SettingsKind::Slider {
-                                    value: MasterBusOptions::threshold_fraction(
-                                        self.master_bus.limiter_threshold,
+                                    value: slider_fraction(
+                                        MasterBusOptions::threshold_fraction(
+                                            self.master_bus.limiter_threshold,
+                                        ),
                                     ),
                                 },
                             },
@@ -1001,7 +1309,7 @@ impl PauseMenu {
                                 label: "MOUSE SENSITIVITY".to_string(),
                                 value: format!("{:.2}X", self.sensitivity),
                                 kind: SettingsKind::Slider {
-                                    value: sensitivity_fraction,
+                                    value: slider_fraction(sensitivity_fraction),
                                 },
                             },
                             SettingsRow {
@@ -1087,6 +1395,573 @@ impl PauseMenu {
             .find(|item| item.label() == label)
     }
 
+    // -- Front-end flows ---------------------------------------------------
+
+    /// Screen the menu is showing.
+    pub fn screen(&self) -> MenuScreen {
+        if self.settings_open {
+            return MenuScreen::Settings;
+        }
+        match self.front {
+            FrontScreen::None => MenuScreen::Pause,
+            FrontScreen::MainMenu => MenuScreen::MainMenu,
+            FrontScreen::MissionSelect => MenuScreen::MissionSelect,
+            FrontScreen::Map => MenuScreen::Map,
+            FrontScreen::Slots => MenuScreen::Slots(self.slot_mode),
+        }
+    }
+
+    /// Opens the main menu and the pause surface with it.
+    pub fn open_main_menu(&mut self) {
+        self.open = true;
+        self.settings_open = false;
+        self.front = FrontScreen::MainMenu;
+        self.front_selected = 0;
+        self.front_message = None;
+    }
+
+    /// Opens MISSION SELECT. The list comes from [`PauseMenu::set_missions`].
+    pub fn open_mission_select(&mut self) {
+        self.open = true;
+        self.settings_open = false;
+        self.front = FrontScreen::MissionSelect;
+        self.front_selected = 0;
+        self.front_message = None;
+    }
+
+    /// Opens the MAP. Markers come from [`PauseMenu::set_map_markers`].
+    pub fn open_map(&mut self) {
+        self.open = true;
+        self.settings_open = false;
+        self.front = FrontScreen::Map;
+        self.front_selected = 0;
+        self.front_message = None;
+    }
+
+    /// Opens the slot browser and refreshes it from `slots`.
+    pub fn open_slots<S: SlotStore + ?Sized>(&mut self, mode: SlotMode, slots: &S) {
+        self.open = true;
+        self.settings_open = false;
+        self.front = FrontScreen::Slots;
+        self.slot_mode = mode;
+        self.front_selected = 0;
+        self.front_message = None;
+        self.refresh_slots(slots);
+    }
+
+    /// Re-reads the slot list from the store.
+    ///
+    /// The menu refreshes itself after every save or load it performs; call
+    /// this when the store changed behind its back (another process wrote a
+    /// slot, the app switched profiles). At most [`MAX_SLOTS`] slots are read.
+    pub fn refresh_slots<S: SlotStore + ?Sized>(&mut self, slots: &S) {
+        let count = slots.slot_count().min(MAX_SLOTS);
+        self.slot_views = (0..count).map(|index| slots.state(index)).collect();
+        if self.front == FrontScreen::Slots {
+            self.clamp_front_selection();
+        }
+    }
+
+    /// Mission list shown by MISSION SELECT.
+    pub fn missions(&self) -> &[MissionEntry] {
+        &self.missions
+    }
+
+    /// Replaces the mission list; at most [`FRONT_LIST_MAX`] entries are kept.
+    pub fn set_missions(&mut self, missions: Vec<MissionEntry>) {
+        self.missions = missions.into_iter().take(FRONT_LIST_MAX).collect();
+        self.clamp_front_selection();
+    }
+
+    /// Markers shown by MAP.
+    pub fn map_markers(&self) -> &[MapMarker] {
+        &self.map_markers
+    }
+
+    /// Replaces the map markers; at most [`FRONT_LIST_MAX`] entries are kept
+    /// and non-finite positions are replaced with the origin.
+    pub fn set_map_markers(&mut self, markers: Vec<MapMarker>) {
+        self.map_markers = markers
+            .into_iter()
+            .take(FRONT_LIST_MAX)
+            .map(|mut marker| {
+                if !marker.position.0.is_finite() || !marker.position.1.is_finite() {
+                    marker.position = (0.0, 0.0);
+                }
+                marker
+            })
+            .collect();
+        if self
+            .active_waypoint
+            .is_some_and(|index| index >= self.map_markers.len())
+        {
+            self.active_waypoint = None;
+        }
+        self.clamp_front_selection();
+    }
+
+    /// Marker currently set as the waypoint.
+    pub fn active_waypoint(&self) -> Option<usize> {
+        self.active_waypoint
+    }
+
+    /// Sanitised MAP zoom factor.
+    pub fn map_zoom(&self) -> f32 {
+        self.map_zoom_value()
+    }
+
+    /// Whether the slot screen is in save or load mode.
+    pub fn slot_mode(&self) -> SlotMode {
+        self.slot_mode
+    }
+
+    /// Last status line of a front-end screen.
+    pub fn front_message(&self) -> Option<&str> {
+        self.front_message.as_deref()
+    }
+
+    /// Cursor inside the active front-end screen.
+    pub fn front_selected(&self) -> usize {
+        self.front_selected
+    }
+
+    /// Takes the one-shot front-end outcome, if any.
+    ///
+    /// The app polls this after every [`PauseMenu::handle`] /
+    /// [`PauseMenu::handle_with`] call; the menu queues at most one command.
+    pub fn take_command(&mut self) -> Option<MenuCommand> {
+        self.command.take()
+    }
+
+    fn map_zoom_value(&self) -> f32 {
+        finite_clamp(self.map_zoom, MAP_ZOOM_MIN, MAP_ZOOM_MAX, 1.0)
+    }
+
+    fn clamp_front_selection(&mut self) {
+        let count = self.front_row_count();
+        self.front_selected = if count == 0 {
+            0
+        } else {
+            self.front_selected.min(count - 1)
+        };
+    }
+
+    /// Selectable rows of the active front-end screen (a placeholder counts).
+    fn front_row_count(&self) -> usize {
+        match self.front {
+            FrontScreen::None => 0,
+            FrontScreen::MainMenu => MAIN_MENU_ENTRIES.len(),
+            FrontScreen::MissionSelect => self.missions.len().max(1),
+            FrontScreen::Map => self.map_markers.len().max(1),
+            FrontScreen::Slots => self.slot_views.len().max(1),
+        }
+    }
+
+    /// The front-end screen as a plain-data model, or `None` when the pause
+    /// list is showing.
+    fn front_model(&self) -> Option<crate::ui::MenuModel> {
+        use crate::ui::MenuRow;
+
+        let (title, subtitle, rows, hints): (String, String, Vec<MenuRow>, &str) =
+            match self.front {
+                FrontScreen::None => return None,
+                FrontScreen::MainMenu => (
+                    "FERGE".to_string(),
+                    "MAIN MENU - PROLOGUE".to_string(),
+                    MAIN_MENU_ENTRIES
+                        .iter()
+                        .map(|entry| MenuRow {
+                            label: entry.label().to_string(),
+                            value: String::new(),
+                            enabled: true,
+                        })
+                        .collect(),
+                    "UP/DOWN SELECT   ENTER CONFIRM   ESC BACK",
+                ),
+                FrontScreen::MissionSelect => (
+                    "MISSION SELECT".to_string(),
+                    "CHOOSE A MISSION".to_string(),
+                    if self.missions.is_empty() {
+                        vec![MenuRow {
+                            label: "NO MISSIONS".to_string(),
+                            value: String::new(),
+                            enabled: false,
+                        }]
+                    } else {
+                        self.missions
+                            .iter()
+                            .map(|mission| MenuRow {
+                                label: mission.title.clone(),
+                                value: if mission.locked {
+                                    "LOCKED".to_string()
+                                } else {
+                                    mission.detail.clone()
+                                },
+                                enabled: !mission.locked,
+                            })
+                            .collect()
+                    },
+                    "UP/DOWN SELECT   ENTER START   ESC BACK",
+                ),
+                FrontScreen::Map => (
+                    "MAP".to_string(),
+                    format!("LUDENDORFF - ZOOM {:.2}X", self.map_zoom_value()),
+                    if self.map_markers.is_empty() {
+                        vec![MenuRow {
+                            label: "NO MAP MARKERS".to_string(),
+                            value: String::new(),
+                            enabled: false,
+                        }]
+                    } else {
+                        self.map_markers
+                            .iter()
+                            .enumerate()
+                            .map(|(index, marker)| MenuRow {
+                                label: marker.name.clone(),
+                                value: if self.active_waypoint == Some(index) {
+                                    if marker.detail.is_empty() {
+                                        "ACTIVE".to_string()
+                                    } else {
+                                        format!("ACTIVE  {}", marker.detail)
+                                    }
+                                } else {
+                                    marker.detail.clone()
+                                },
+                                enabled: true,
+                            })
+                            .collect()
+                    },
+                    "UP/DOWN MARKER   LEFT/RIGHT ZOOM   ENTER SET WAYPOINT   ESC BACK",
+                ),
+                FrontScreen::Slots => (
+                    match self.slot_mode {
+                        SlotMode::Save => "SAVE GAME",
+                        SlotMode::Load => "LOAD GAME",
+                    }
+                    .to_string(),
+                    if self.slot_views.is_empty() {
+                        "NO SAVE SLOTS".to_string()
+                    } else {
+                        format!(
+                            "SLOT {} OF {}",
+                            self.slot_index().unwrap_or(0) + 1,
+                            self.slot_views.len()
+                        )
+                    },
+                    if self.slot_views.is_empty() {
+                        vec![MenuRow {
+                            label: "NO SAVE SLOTS".to_string(),
+                            value: String::new(),
+                            enabled: false,
+                        }]
+                    } else {
+                        self.slot_views
+                            .iter()
+                            .enumerate()
+                            .map(|(index, state)| MenuRow {
+                                label: format!("SLOT {}", index + 1),
+                                value: match state {
+                                    SlotState::Empty => "EMPTY".to_string(),
+                                    SlotState::Occupied(header) => header.summary(),
+                                    SlotState::Corrupt => "CORRUPT".to_string(),
+                                },
+                                enabled: match self.slot_mode {
+                                    SlotMode::Save => true,
+                                    SlotMode::Load => matches!(state, SlotState::Occupied(_)),
+                                },
+                            })
+                            .collect()
+                    },
+                    "UP/DOWN SLOT   LEFT/RIGHT SAVE OR LOAD   ENTER CONFIRM   ESC BACK",
+                ),
+            };
+
+        Some(crate::ui::MenuModel {
+            title,
+            subtitle,
+            selected: self.front_selected.min(rows.len().saturating_sub(1)),
+            rows,
+            footer: match &self.front_message {
+                Some(message) => format!("{message}   {hints}"),
+                None => hints.to_string(),
+            },
+            settings: None,
+            settings_selected: 0,
+        })
+    }
+
+    /// Consumes one frame of front-end navigation.
+    fn handle_front(
+        &mut self,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        enter: bool,
+        services: &mut MenuServices<'_>,
+    ) -> MenuAction {
+        if up || down || left || right {
+            self.front_message = None;
+        }
+        let count = self.front_row_count();
+        if count > 0 {
+            // Clamp first: a hostile caller can set the cursor past the list,
+            // and `(usize::MAX + 1) % count` would overflow in debug builds.
+            let current = self.front_selected.min(count - 1);
+            if up {
+                self.front_selected = (current + count - 1) % count;
+            } else if down {
+                self.front_selected = (current + 1) % count;
+            } else {
+                self.front_selected = current;
+            }
+        } else {
+            self.front_selected = 0;
+        }
+
+        match self.front {
+            FrontScreen::None => MenuAction::None,
+            FrontScreen::MainMenu => self.activate_main_menu(enter, services),
+            FrontScreen::MissionSelect => {
+                if enter {
+                    self.activate_mission();
+                }
+                MenuAction::None
+            }
+            FrontScreen::Map => {
+                if left || right {
+                    self.adjust_map_zoom(if right { 1.0 } else { -1.0 });
+                }
+                if enter {
+                    self.activate_waypoint();
+                }
+                MenuAction::None
+            }
+            FrontScreen::Slots => {
+                if left || right {
+                    self.slot_mode = match self.slot_mode {
+                        SlotMode::Save => SlotMode::Load,
+                        SlotMode::Load => SlotMode::Save,
+                    };
+                    self.front_message = None;
+                }
+                if enter {
+                    self.activate_slot(services);
+                }
+                MenuAction::None
+            }
+        }
+    }
+
+    fn activate_main_menu(
+        &mut self,
+        enter: bool,
+        services: &mut MenuServices<'_>,
+    ) -> MenuAction {
+        if !enter {
+            return MenuAction::None;
+        }
+        let entry = MAIN_MENU_ENTRIES[self.front_selected.min(MAIN_MENU_ENTRIES.len() - 1)];
+        match entry {
+            MainMenuEntry::Continue => {
+                self.close_menu();
+                MenuAction::Resume
+            }
+            MainMenuEntry::NewGame => {
+                self.command = Some(MenuCommand::NewGame);
+                self.close_menu();
+                MenuAction::None
+            }
+            MainMenuEntry::LoadGame => {
+                match services.slots.as_deref() {
+                    Some(slots) => self.open_slots(SlotMode::Load, slots),
+                    None => {
+                        self.front = FrontScreen::Slots;
+                        self.slot_mode = SlotMode::Load;
+                        self.front_selected = 0;
+                        self.slot_views.clear();
+                        self.front_message = Some("NO SAVE STORE".to_string());
+                    }
+                }
+                MenuAction::None
+            }
+            MainMenuEntry::MissionSelect => {
+                self.front = FrontScreen::MissionSelect;
+                self.front_selected = 0;
+                MenuAction::None
+            }
+            MainMenuEntry::Map => {
+                self.front = FrontScreen::Map;
+                self.front_selected = 0;
+                MenuAction::None
+            }
+            MainMenuEntry::Settings => {
+                self.settings_open = true;
+                self.settings_page = AUDIO_PAGE;
+                self.settings_selected = 0;
+                MenuAction::None
+            }
+            MainMenuEntry::Quit => {
+                self.close_menu();
+                MenuAction::Quit
+            }
+        }
+    }
+
+    fn activate_mission(&mut self) {
+        if self.missions.is_empty() {
+            self.front_message = Some("NO MISSIONS".to_string());
+            return;
+        }
+        let index = self.front_selected.min(self.missions.len() - 1);
+        if self.missions[index].locked {
+            self.front_message = Some("MISSION LOCKED".to_string());
+            return;
+        }
+        self.command = Some(MenuCommand::StartMission(index));
+        self.close_menu();
+    }
+
+    fn adjust_map_zoom(&mut self, direction: f32) {
+        let current = self.map_zoom_value();
+        self.map_zoom = finite_clamp(
+            current + direction * MAP_ZOOM_STEP,
+            MAP_ZOOM_MIN,
+            MAP_ZOOM_MAX,
+            1.0,
+        );
+    }
+
+    fn activate_waypoint(&mut self) {
+        if self.map_markers.is_empty() {
+            self.front_message = Some("NO MAP MARKERS".to_string());
+            return;
+        }
+        let index = self.front_selected.min(self.map_markers.len() - 1);
+        self.active_waypoint = Some(index);
+        self.command = Some(MenuCommand::SetWaypoint(index));
+        self.front_message = Some(format!("WAYPOINT: {}", self.map_markers[index].name));
+    }
+
+    /// Selected slot, or `None` when the store has no slots.
+    fn slot_index(&self) -> Option<usize> {
+        if self.slot_views.is_empty() {
+            None
+        } else {
+            Some(self.front_selected.min(self.slot_views.len() - 1))
+        }
+    }
+
+    fn activate_slot(&mut self, services: &mut MenuServices<'_>) {
+        let Some(index) = self.slot_index() else {
+            self.front_message = Some("NO SAVE SLOTS".to_string());
+            return;
+        };
+        match self.slot_mode {
+            SlotMode::Save => self.save_slot(index, services),
+            SlotMode::Load => self.load_slot(index, services),
+        }
+        if let Some(slots) = services.slots.as_deref() {
+            self.refresh_slots(slots);
+        }
+    }
+
+    fn save_slot(&mut self, index: usize, services: &mut MenuServices<'_>) {
+        let MenuServices { slots, session } = services;
+        let (Some(slots), Some(session)) = (slots.as_deref_mut(), session.as_deref_mut()) else {
+            self.front_message = Some("SAVE UNAVAILABLE".to_string());
+            return;
+        };
+        let payload = session.snapshot();
+        let header = session.header();
+        self.front_message = Some(match slots.write(index, header, &payload) {
+            Ok(()) => format!("SAVED SLOT {}", index + 1),
+            Err(error) => error.text().to_string(),
+        });
+    }
+
+    fn load_slot(&mut self, index: usize, services: &mut MenuServices<'_>) {
+        match self.slot_views.get(index) {
+            Some(SlotState::Occupied(_)) => {}
+            Some(SlotState::Corrupt) => {
+                self.front_message = Some("SLOT IS CORRUPT".to_string());
+                return;
+            }
+            Some(SlotState::Empty) => {
+                self.front_message = Some("SLOT IS EMPTY".to_string());
+                return;
+            }
+            None => {
+                self.front_message = Some(SlotError::OutOfRange.text().to_string());
+                return;
+            }
+        }
+        let MenuServices { slots, session } = services;
+        let (Some(slots), Some(session)) = (slots.as_deref_mut(), session.as_deref_mut()) else {
+            self.front_message = Some("LOAD UNAVAILABLE".to_string());
+            return;
+        };
+        self.front_message = Some(match slots.read(index) {
+            Ok(payload) => match session.restore(&payload) {
+                Ok(()) => format!("LOADED SLOT {}", index + 1),
+                Err(error) => error.text().to_string(),
+            },
+            Err(error) => error.text().to_string(),
+        });
+    }
+
+    /// Hash of every value the front-end rows draw.
+    ///
+    /// [`MenuFingerprint`] is `Copy`, so strings are folded into one stable
+    /// FNV-1a value instead of being stored.
+    fn front_data_fingerprint(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = OFFSET;
+        let mut eat = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(PRIME);
+            }
+        };
+        for mission in &self.missions {
+            eat(mission.title.as_bytes());
+            eat(&[0]);
+            eat(mission.detail.as_bytes());
+            eat(&[u8::from(mission.locked)]);
+        }
+        for marker in &self.map_markers {
+            eat(marker.name.as_bytes());
+            eat(&[0]);
+            eat(marker.detail.as_bytes());
+            eat(&marker.position.0.to_bits().to_le_bytes());
+            eat(&marker.position.1.to_bits().to_le_bytes());
+        }
+        eat(&self.active_waypoint.unwrap_or(usize::MAX).to_le_bytes());
+        eat(&self.map_zoom.to_bits().to_le_bytes());
+        eat(&[match self.slot_mode {
+            SlotMode::Save => 0,
+            SlotMode::Load => 1,
+        }]);
+        for state in &self.slot_views {
+            match state {
+                SlotState::Empty => eat(&[0]),
+                SlotState::Corrupt => eat(&[1]),
+                SlotState::Occupied(header) => {
+                    eat(&[2]);
+                    eat(header.title.as_bytes());
+                    eat(&[0]);
+                    eat(header.detail.as_bytes());
+                    eat(&header.play_time_secs.to_le_bytes());
+                }
+            }
+        }
+        if let Some(message) = &self.front_message {
+            eat(message.as_bytes());
+        }
+        hash
+    }
+
     /// Advances the open/close fade; call once per frame with the frame time.
     ///
     /// The fade follows [`Self::open`] rather than the individual key paths,
@@ -1140,6 +2015,9 @@ impl PauseMenu {
             binding_message: self.binding_message,
             reset_armed: self.reset_armed,
             restart_enabled,
+            front: self.front,
+            front_selected: self.front_selected,
+            front_data: self.front_data_fingerprint(),
         }
     }
 
@@ -1148,18 +2026,44 @@ impl PauseMenu {
     /// The main item list behaves exactly as before. Tab opens the settings
     /// pages; there Tab/Shift-Tab switch pages, Up/Down move the row cursor
     /// and Left/Right edit the row through the same option logic as the main
-    /// items. Escape closes the settings view first.
+    /// items. Escape closes the settings view first. A front-end screen (see
+    /// [`PauseMenu::open_main_menu`]) takes the same navigation before the
+    /// pause list.
     pub fn handle(&mut self, keys: MenuKeys) -> MenuAction {
-        let esc = keys.esc && !self.prev.esc;
-        let up = keys.up && !self.prev.up;
-        let down = keys.down && !self.prev.down;
-        let left = keys.left && !self.prev.left;
-        let right = keys.right && !self.prev.right;
-        let enter = keys.enter && !self.prev.enter;
+        self.handle_with(keys, MenuServices::default())
+    }
+
+    /// [`PauseMenu::handle`] with the services the save/load screens need.
+    ///
+    /// The app keeps calling `handle` (or `update`) for the pause list; it
+    /// passes its slot store and live session here while the front-end save or
+    /// load screens are in use.
+    pub fn handle_with(
+        &mut self,
+        keys: MenuKeys,
+        mut services: MenuServices<'_>,
+    ) -> MenuAction {
+        let esc_key = keys.esc && !self.prev.esc;
+        let up_key = keys.up && !self.prev.up;
+        let down_key = keys.down && !self.prev.down;
+        let left_key = keys.left && !self.prev.left;
+        let right_key = keys.right && !self.prev.right;
+        let enter_key = keys.enter && !self.prev.enter;
         let tab = keys.tab && !self.prev.tab;
         let shift = keys.shift;
         let pressed = keys.held & !self.prev.held;
         self.prev = keys;
+
+        // The pad backend feeds gamepad buttons through `held`; a press is an
+        // edge like any key, so the pad drives the same navigation as the
+        // keyboard without a second code path.
+        let pad = |key: Key| pressed & (1u128 << key.key_code()) != 0;
+        let esc = esc_key || pad(Key::GamepadB);
+        let up = up_key || pad(Key::GamepadDPadUp);
+        let down = down_key || pad(Key::GamepadDPadDown);
+        let left = left_key || pad(Key::GamepadDPadLeft);
+        let right = right_key || pad(Key::GamepadDPadRight);
+        let enter = enter_key || pad(Key::GamepadA);
 
         // Capture mode swallows every key: Escape cancels, anything else is
         // the new binding. Navigation resumes on the next frame. A capture can
@@ -1191,6 +2095,16 @@ impl PauseMenu {
         if esc {
             if self.settings_open {
                 self.settings_open = false;
+                return MenuAction::None;
+            }
+            if self.front != FrontScreen::None {
+                if self.front == FrontScreen::MainMenu {
+                    self.close_menu();
+                    return MenuAction::Resume;
+                }
+                self.front = FrontScreen::MainMenu;
+                self.front_selected = 0;
+                self.front_message = None;
                 return MenuAction::None;
             }
             self.open = !self.open;
@@ -1244,6 +2158,13 @@ impl PauseMenu {
             };
         }
 
+        if self.front != FrontScreen::None {
+            return self.handle_front(up, down, left, right, enter, &mut services);
+        }
+
+        // Clamp first: `selected` is public, so a hostile caller can set it
+        // past the list and the wrap arithmetic below would overflow.
+        self.selected = self.selected.min(MENU_ITEMS.len() - 1);
         if up {
             self.selected = (self.selected + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
         }
@@ -1740,8 +2661,17 @@ impl PauseMenu {
     }
 
     /// Data-driven description of the menu for the retained UI layer.
+    ///
+    /// A front-end screen (main menu, mission select, map, slots) replaces the
+    /// pause list unless the settings pages are open on top of it.
     pub fn model(&self, restart_enabled: bool) -> crate::ui::MenuModel {
         use crate::ui::MenuRow;
+
+        if !self.settings_open {
+            if let Some(model) = self.front_model() {
+                return model;
+            }
+        }
 
         let rows = MENU_ITEMS
             .iter()
@@ -3130,5 +4060,879 @@ limiter=yes
             !menu.is_capturing(),
             "a capture must not consume keys while the menu is hidden"
         );
+    }
+
+    // -- Front-end flows ---------------------------------------------------
+
+    /// In-memory [`SlotStore`] with the same hostile corners a real one can
+    /// report: empty slots, corrupt headers, refused writes and a store that
+    /// claims more slots than it holds.
+    #[derive(Default)]
+    struct FakeSlots {
+        entries: Vec<Option<Vec<u8>>>,
+        headers: Vec<SlotHeader>,
+        corrupt: BTreeSet<usize>,
+        refuse_writes: bool,
+        reported_slots: Option<usize>,
+    }
+
+    impl FakeSlots {
+        fn with_slots(count: usize) -> Self {
+            Self {
+                entries: vec![None; count],
+                headers: vec![SlotHeader::default(); count],
+                ..Self::default()
+            }
+        }
+
+        fn with_saved(count: usize, payload: &[u8]) -> Self {
+            let mut slots = Self::with_slots(count);
+            slots.entries[0] = Some(payload.to_vec());
+            slots.headers[0] = SlotHeader {
+                title: "BANK STREET".to_string(),
+                detail: "STAGE 3".to_string(),
+                play_time_secs: 754,
+            };
+            slots
+        }
+
+        fn mark_corrupt(&mut self, index: usize) {
+            self.corrupt.insert(index);
+        }
+    }
+
+    impl SlotStore for FakeSlots {
+        fn slot_count(&self) -> usize {
+            self.reported_slots.unwrap_or(self.entries.len())
+        }
+
+        fn state(&self, index: usize) -> SlotState {
+            assert!(
+                index < self.slot_count().min(MAX_SLOTS),
+                "the menu asked for slot {index} past its own cap"
+            );
+            if self.corrupt.contains(&index) {
+                return SlotState::Corrupt;
+            }
+            match self.entries.get(index) {
+                Some(Some(_)) => SlotState::Occupied(
+                    self.headers.get(index).cloned().unwrap_or_default(),
+                ),
+                Some(None) | None => SlotState::Empty,
+            }
+        }
+
+        fn read(&self, index: usize) -> Result<Vec<u8>, SlotError> {
+            assert!(
+                index < self.slot_count().min(MAX_SLOTS),
+                "the menu read slot {index} past its own cap"
+            );
+            match self.entries.get(index) {
+                Some(Some(data)) => Ok(data.clone()),
+                _ => Err(SlotError::Corrupt),
+            }
+        }
+
+        fn write(
+            &mut self,
+            index: usize,
+            header: SlotHeader,
+            payload: &[u8],
+        ) -> Result<(), SlotError> {
+            assert!(index < MAX_SLOTS, "the menu wrote slot {index} past its cap");
+            if self.refuse_writes {
+                return Err(SlotError::WriteRefused);
+            }
+            if index >= self.entries.len() {
+                return Err(SlotError::OutOfRange);
+            }
+            self.corrupt.remove(&index);
+            self.entries[index] = Some(payload.to_vec());
+            if index >= self.headers.len() {
+                self.headers.resize(index + 1, SlotHeader::default());
+            }
+            self.headers[index] = header;
+            Ok(())
+        }
+    }
+
+    /// Live session fake: `state` is what a save snapshots and a load restores.
+    struct FakeSession {
+        state: Vec<u8>,
+        loads: usize,
+    }
+
+    impl FakeSession {
+        fn new(state: &[u8]) -> Self {
+            Self {
+                state: state.to_vec(),
+                loads: 0,
+            }
+        }
+    }
+
+    impl SaveSession for FakeSession {
+        fn snapshot(&self) -> Vec<u8> {
+            self.state.clone()
+        }
+
+        fn restore(&mut self, payload: &[u8]) -> Result<(), SlotError> {
+            if payload.first() == Some(&0xff) {
+                return Err(SlotError::Corrupt);
+            }
+            self.state = payload.to_vec();
+            self.loads += 1;
+            Ok(())
+        }
+
+        fn header(&self) -> SlotHeader {
+            SlotHeader {
+                title: "TEST SAVE".to_string(),
+                detail: format!("{} BYTES", self.state.len()),
+                play_time_secs: 61,
+            }
+        }
+    }
+
+    fn mission(title: &str, locked: bool) -> MissionEntry {
+        MissionEntry {
+            title: title.to_string(),
+            detail: "DETAIL".to_string(),
+            locked,
+        }
+    }
+
+    fn marker(name: &str, x: f32, y: f32) -> MapMarker {
+        MapMarker {
+            name: name.to_string(),
+            detail: "120 M".to_string(),
+            position: (x, y),
+        }
+    }
+
+    /// Services for one `handle_with` frame.
+    fn services<'a>(
+        slots: &'a mut FakeSlots,
+        session: &'a mut FakeSession,
+    ) -> MenuServices<'a> {
+        MenuServices {
+            slots: Some(slots),
+            session: Some(session),
+        }
+    }
+
+    /// One press through `handle`: the held frame plus the release frame.
+    fn press_keys(menu: &mut PauseMenu, keys: MenuKeys) {
+        menu.handle(keys);
+        menu.handle(MenuKeys::default());
+    }
+
+    /// One press through `handle_with`, with services.
+    fn press_with(menu: &mut PauseMenu, keys: MenuKeys, services: MenuServices<'_>) {
+        menu.handle_with(keys, services);
+        menu.handle(MenuKeys::default());
+    }
+
+    /// Every command of a tree, as the box it paints.
+    fn command_boxes(
+        tree: &crate::ui::UiTree,
+        viewport: ow_math::Vec2,
+    ) -> Vec<crate::ui::Rect> {
+        use crate::ui::UiCommand;
+        let mut out = Vec::new();
+        for command in tree.layout(viewport) {
+            match command {
+                UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => out.push(rect),
+                UiCommand::Text {
+                    text,
+                    position,
+                    scale,
+                    ..
+                } => out.push(crate::ui::Rect::new(
+                    position.x,
+                    position.y,
+                    crate::hud::text_width(&text, scale),
+                    crate::hud::CHAR_H * scale,
+                )),
+                UiCommand::TextRight {
+                    text,
+                    right,
+                    y,
+                    scale,
+                    ..
+                } => {
+                    let width = crate::hud::text_width(&text, scale);
+                    out.push(crate::ui::Rect::new(
+                        right - width,
+                        y,
+                        width,
+                        crate::hud::CHAR_H * scale,
+                    ));
+                }
+                UiCommand::TextCentered {
+                    text,
+                    center_x,
+                    y,
+                    scale,
+                    ..
+                } => {
+                    let width = crate::hud::text_width(&text, scale);
+                    out.push(crate::ui::Rect::new(
+                        center_x - width * 0.5,
+                        y,
+                        width,
+                        crate::hud::CHAR_H * scale,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// The fit-or-refuse contract for one surface.
+    ///
+    /// Every command - panel, title, rows, footer - stays inside the pause
+    /// panel and the window, and its boxes are finite. On a window below the
+    /// full-layout floor the documented compact layout takes over: it scrolls
+    /// a whole-item window instead of clipping, so the selected row must
+    /// still be emitted whole and highlighted.
+    fn assert_fit_or_refuse(name: &str, menu: &PauseMenu, viewport: ow_math::Vec2) {
+        use crate::hud::{pause_menu_fit, pause_panel_rect, PauseFit};
+        use crate::ui::UiCommand;
+
+        let panel = pause_panel_rect(viewport);
+        let tree = menu.model(true).tree(viewport);
+        for rect in command_boxes(&tree, viewport) {
+            assert!(
+                rect.x.is_finite()
+                    && rect.y.is_finite()
+                    && rect.w.is_finite()
+                    && rect.h.is_finite(),
+                "{name} painted a non-finite box {rect:?} on {viewport:?}"
+            );
+            assert!(
+                rect.x >= -0.001
+                    && rect.y >= -0.001
+                    && rect.x + rect.w <= viewport.x + 0.001
+                    && rect.y + rect.h <= viewport.y + 0.001,
+                "{name} draws {rect:?} outside a {viewport:?} window"
+            );
+            assert!(
+                rect.x >= panel.x - 0.001
+                    && rect.y >= panel.y - 0.001
+                    && rect.x + rect.w <= panel.x + panel.w + 0.001
+                    && rect.y + rect.h <= panel.y + panel.h + 0.001,
+                "{name} draws {rect:?} outside its panel {panel:?} on {viewport:?}"
+            );
+        }
+
+        let interactive = tree.interactive_rects(viewport);
+        assert!(
+            !interactive.is_empty(),
+            "{name} shows no selectable row on {viewport:?}"
+        );
+        if pause_menu_fit(viewport) == PauseFit::TooSmall {
+            let commands = tree.layout(viewport);
+            let selected: Vec<crate::ui::Rect> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    UiCommand::Rect { rect, color } if *color == [0.94, 0.78, 0.32, 0.16] => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                selected.len(),
+                1,
+                "{name} must highlight exactly the selected row on {viewport:?}"
+            );
+            assert!(
+                interactive.iter().any(|rect| crate::ui::Rect::new(
+                    rect.x - 8.0,
+                    rect.y - 4.0,
+                    rect.w + 16.0,
+                    rect.h + 6.0
+                ) == selected[0]),
+                "{name} scrolled the selected row out of the window on {viewport:?}"
+            );
+        }
+    }
+
+    /// DoD: a navigation pass over every page, at the reference size and on a
+    /// window below the full-layout floor, asserting fit-or-refuse each step.
+    #[test]
+    fn navigation_walks_every_page_and_keeps_fit_or_refuse() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let store = FakeSlots::with_saved(3, b"SAVE");
+        menu.open = true;
+
+        for viewport in [
+            ow_math::Vec2::new(320.0, 200.0),
+            ow_math::Vec2::new(1280.0, crate::hud::PAUSE_MIN_VIEWPORT_H),
+            ow_math::Vec2::new(1280.0, 720.0),
+        ] {
+            let fits = crate::hud::pause_menu_fit(viewport) == crate::hud::PauseFit::Fits;
+            assert_eq!(
+                fits,
+                viewport.y >= crate::hud::PAUSE_MIN_VIEWPORT_H,
+                "{viewport:?}"
+            );
+            menu.front = FrontScreen::None;
+            menu.settings_open = false;
+
+            // The pause list, every row.
+            for index in 0..MENU_ITEMS.len() {
+                menu.selected = index;
+                assert_fit_or_refuse("PAUSE", &menu, viewport);
+            }
+
+            // Every settings page, walking every row.
+            menu.selected = 0;
+            press_keys(&mut menu, tab_keys(false)); // open AUDIO
+            for page in 0..4 {
+                let rows = menu.settings().row_count();
+                assert!(rows > 0, "settings page {page} has no rows");
+                for _ in 0..rows {
+                    assert_fit_or_refuse(&format!("SETTINGS PAGE {page}"), &menu, viewport);
+                    press_keys(&mut menu, keys(false, false, true, false, false, false));
+                }
+                press_keys(&mut menu, tab_keys(false));
+            }
+            press_keys(&mut menu, keys(true, false, false, false, false, false));
+            assert!(!menu.settings_open());
+
+            // Main menu, every row.
+            menu.open_main_menu();
+            for _ in 0..MAIN_MENU_ENTRIES.len() {
+                assert_fit_or_refuse("MAIN MENU", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+
+            // Mission select, map and slots, every row.
+            menu.set_missions(vec![mission("BANK HEIST", false), mission("DOCKS", true)]);
+            menu.open_mission_select();
+            for _ in 0..menu.missions().len() {
+                assert_fit_or_refuse("MISSION SELECT", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+
+            menu.set_map_markers(vec![marker("BANK", 10.0, 2.0), marker("DOCKS", -4.0, 8.0)]);
+            menu.open_map();
+            for _ in 0..menu.map_markers().len() {
+                assert_fit_or_refuse("MAP", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+
+            menu.open_slots(SlotMode::Save, &store);
+            for _ in 0..MAX_SLOTS.min(store.slot_count()) {
+                assert_fit_or_refuse("SLOTS SAVE", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+            menu.open_slots(SlotMode::Load, &store);
+            assert_fit_or_refuse("SLOTS LOAD", &menu, viewport);
+
+            // Hostile corners still render inside the panel.
+            menu.set_missions(Vec::new());
+            menu.open_mission_select();
+            assert_fit_or_refuse("EMPTY MISSIONS", &menu, viewport);
+
+            menu.set_map_markers(Vec::new());
+            menu.open_map();
+            assert_fit_or_refuse("EMPTY MAP", &menu, viewport);
+
+            let empty = FakeSlots::with_slots(0);
+            menu.open_slots(SlotMode::Load, &empty);
+            assert_fit_or_refuse("EMPTY SLOTS", &menu, viewport);
+
+            let mut corrupt = FakeSlots::with_slots(2);
+            corrupt.mark_corrupt(1);
+            menu.open_slots(SlotMode::Load, &corrupt);
+            menu.front_selected = 1;
+            assert_fit_or_refuse("CORRUPT SLOT", &menu, viewport);
+        }
+    }
+
+    #[test]
+    fn main_menu_routes_every_entry() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open_main_menu();
+        assert_eq!(menu.screen(), MenuScreen::MainMenu);
+        let labels: Vec<String> = menu
+            .model(true)
+            .rows
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
+        assert_eq!(
+            labels,
+            MAIN_MENU_ENTRIES
+                .iter()
+                .map(|entry| entry.label().to_string())
+                .collect::<Vec<_>>()
+        );
+
+        let row = |entry: MainMenuEntry| {
+            MAIN_MENU_ENTRIES
+                .iter()
+                .position(|candidate| *candidate == entry)
+                .expect("main menu entry")
+        };
+
+        // SETTINGS opens the settings pages; Escape returns to the main menu.
+        menu.front_selected = row(MainMenuEntry::Settings);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::Settings);
+        press_keys(&mut menu, keys(true, false, false, false, false, false));
+        assert_eq!(
+            menu.screen(),
+            MenuScreen::MainMenu,
+            "leaving settings returns to the screen that opened it"
+        );
+
+        // LOAD GAME opens the slots in load mode (no store wired: it says so).
+        menu.front_selected = row(MainMenuEntry::LoadGame);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::Slots(SlotMode::Load));
+        assert_eq!(menu.front_message(), Some("NO SAVE STORE"));
+
+        // MISSION SELECT and MAP are reachable screens.
+        menu.open_main_menu();
+        menu.front_selected = row(MainMenuEntry::MissionSelect);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::MissionSelect);
+        menu.open_main_menu();
+        menu.front_selected = row(MainMenuEntry::Map);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::Map);
+
+        // NEW GAME queues a command and closes the surface.
+        menu.open_main_menu();
+        menu.front_selected = row(MainMenuEntry::NewGame);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.take_command(), Some(MenuCommand::NewGame));
+        assert!(!menu.open);
+
+        // CONTINUE resumes, QUIT is the existing action.
+        menu.open_main_menu();
+        menu.front_selected = row(MainMenuEntry::Continue);
+        assert_eq!(
+            menu.handle(keys(false, false, false, false, false, true)),
+            MenuAction::Resume
+        );
+        menu.handle(MenuKeys::default()); // release Enter
+        menu.open_main_menu();
+        menu.front_selected = row(MainMenuEntry::Quit);
+        assert_eq!(
+            menu.handle(keys(false, false, false, false, false, true)),
+            MenuAction::Quit
+        );
+        assert!(!menu.open);
+
+        // Escape on the main menu closes the surface.
+        menu.open_main_menu();
+        assert_eq!(
+            menu.handle(keys(true, false, false, false, false, false)),
+            MenuAction::Resume
+        );
+        assert!(!menu.open);
+    }
+
+    #[test]
+    fn mission_select_starts_unlocked_missions_and_refuses_locked_or_empty() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.set_missions(vec![mission("BANK HEIST", false), mission("DOCKS", true)]);
+        menu.open_mission_select();
+        assert_eq!(menu.screen(), MenuScreen::MissionSelect);
+
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.take_command(), Some(MenuCommand::StartMission(0)));
+        assert!(!menu.open, "starting a mission closes the pause surface");
+
+        // A locked mission is refused and the menu stays open.
+        menu.open_mission_select();
+        press_keys(&mut menu, keys(false, false, true, false, false, false));
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.front_message(), Some("MISSION LOCKED"));
+        assert_eq!(menu.take_command(), None);
+        assert!(menu.open);
+
+        // No missions: a placeholder row that refuses confirm.
+        menu.set_missions(Vec::new());
+        menu.open_mission_select();
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.front_message(), Some("NO MISSIONS"));
+        assert_eq!(menu.take_command(), None);
+    }
+
+    #[test]
+    fn map_screen_sets_a_waypoint_and_sanitises_zoom_and_positions() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.set_map_markers(vec![
+            marker("BANK", 10.0, 20.0),
+            MapMarker {
+                name: "BROKEN".to_string(),
+                detail: String::new(),
+                position: (f32::NAN, f32::INFINITY),
+            },
+        ]);
+        assert_eq!(
+            menu.map_markers()[1].position,
+            (0.0, 0.0),
+            "non-finite marker positions are replaced on insert"
+        );
+
+        menu.open_map();
+        assert_eq!(menu.map_zoom(), 1.0);
+        press_keys(&mut menu, keys(false, false, false, false, true, false));
+        assert_eq!(menu.map_zoom(), 1.25);
+
+        // A hostile NaN is sanitised before the step is applied.
+        menu.map_zoom = f32::NAN;
+        press_keys(&mut menu, keys(false, false, false, true, false, false));
+        assert_eq!(
+            menu.map_zoom(),
+            0.75,
+            "NaN falls back to 1x before the -0.25 step"
+        );
+
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.active_waypoint(), Some(0));
+        assert_eq!(menu.take_command(), Some(MenuCommand::SetWaypoint(0)));
+        assert!(
+            texts(&menu, viewport)
+                .iter()
+                .any(|text| text == "ACTIVE  120 M"),
+            "the active marker is marked in the row"
+        );
+
+        // Zoom cannot leave its range, even from a hostile start.
+        menu.map_zoom = f32::INFINITY;
+        press_keys(&mut menu, keys(false, false, false, false, true, false));
+        assert_eq!(menu.map_zoom(), MAP_ZOOM_MAX);
+        for _ in 0..40 {
+            press_keys(&mut menu, keys(false, false, false, true, false, false));
+        }
+        assert_eq!(menu.map_zoom(), MAP_ZOOM_MIN);
+
+        // An empty map refuses and drops the now out-of-range waypoint.
+        menu.set_map_markers(Vec::new());
+        assert_eq!(menu.active_waypoint(), None);
+        menu.open_map();
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.front_message(), Some("NO MAP MARKERS"));
+    }
+
+    #[test]
+    fn save_and_load_round_trip_through_the_menu() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut store = FakeSlots::with_slots(3);
+        let mut session = FakeSession::new(b"CHECKPOINT-A");
+
+        // SAVE into slot 1 through the menu.
+        menu.open_slots(SlotMode::Save, &store);
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(
+            store.entries[0].as_deref(),
+            Some(b"CHECKPOINT-A".as_slice()),
+            "the menu wrote the session snapshot"
+        );
+        assert_eq!(store.headers[0].title, "TEST SAVE");
+        assert_eq!(menu.front_message(), Some("SAVED SLOT 1"));
+
+        // The live state moves on, then LOAD restores the saved bytes.
+        session.state = b"MOVED-ON".to_vec();
+        menu.open_slots(SlotMode::Load, &store);
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(session.state, b"CHECKPOINT-A");
+        assert_eq!(session.loads, 1);
+        assert_eq!(menu.front_message(), Some("LOADED SLOT 1"));
+
+        // A second slot round-trips independently.
+        session.state = b"CHECKPOINT-B".to_vec();
+        menu.open_slots(SlotMode::Save, &store);
+        press_with(
+            &mut menu,
+            keys(false, false, true, false, false, false),
+            services(&mut store, &mut session),
+        );
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(store.entries[1].as_deref(), Some(b"CHECKPOINT-B".as_slice()));
+
+        session.state = b"ELSEWHERE".to_vec();
+        menu.open_slots(SlotMode::Load, &store);
+        press_with(
+            &mut menu,
+            keys(false, false, true, false, false, false),
+            services(&mut store, &mut session),
+        );
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(session.state, b"CHECKPOINT-B");
+
+        // Left/Right switches mode on the same screen.
+        menu.open_slots(SlotMode::Load, &store);
+        press_keys(&mut menu, keys(false, false, false, false, true, false));
+        assert_eq!(menu.slot_mode(), SlotMode::Save);
+        press_keys(&mut menu, keys(false, false, false, true, false, false));
+        assert_eq!(menu.slot_mode(), SlotMode::Load);
+    }
+
+    #[test]
+    fn slot_screen_refuses_empty_and_corrupt_slots_and_saves_over_corrupt() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut store = FakeSlots::with_slots(2);
+        store.mark_corrupt(1);
+        store.entries[1] = Some(b"GARBAGE".to_vec());
+        let mut session = FakeSession::new(b"LIVE");
+
+        // Empty slot: refused, session untouched.
+        menu.open_slots(SlotMode::Load, &store);
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(menu.front_message(), Some("SLOT IS EMPTY"));
+        assert_eq!(session.state, b"LIVE");
+
+        // Corrupt slot: refused even though the store holds bytes.
+        press_with(
+            &mut menu,
+            keys(false, false, true, false, false, false),
+            services(&mut store, &mut session),
+        );
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(menu.front_message(), Some("SLOT IS CORRUPT"));
+        assert_eq!(session.state, b"LIVE");
+
+        // Saving over it recovers the slot.
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, true, false),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(menu.slot_mode(), SlotMode::Save);
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(menu.front_message(), Some("SAVED SLOT 2"));
+        assert!(!store.corrupt.contains(&1));
+        assert_eq!(store.entries[1].as_deref(), Some(b"LIVE".as_slice()));
+
+        // A refused write is reported.
+        store.refuse_writes = true;
+        press_with(
+            &mut menu,
+            keys(false, false, false, false, false, true),
+            services(&mut store, &mut session),
+        );
+        assert_eq!(menu.front_message(), Some("SLOT WRITE REFUSED"));
+
+        // No slots at all: placeholder row and a refusal.
+        let empty = FakeSlots::with_slots(0);
+        menu.open_slots(SlotMode::Save, &empty);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.front_message(), Some("NO SAVE SLOTS"));
+
+        // Without services the slots still navigate but refuse the operation.
+        let store = FakeSlots::with_slots(2);
+        menu.open_slots(SlotMode::Save, &store);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.front_message(), Some("SAVE UNAVAILABLE"));
+        assert!(store.entries.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn slot_selection_and_store_sizes_are_clamped() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut store = FakeSlots::with_slots(3);
+        store.reported_slots = Some(usize::MAX);
+        menu.open_slots(SlotMode::Save, &store);
+        assert_eq!(
+            menu.slot_views.len(),
+            MAX_SLOTS,
+            "a store claiming usize::MAX slots still yields a bounded list"
+        );
+
+        menu.front_selected = usize::MAX;
+        press_keys(&mut menu, keys(false, false, true, false, false, false));
+        assert!(
+            menu.front_selected < MAX_SLOTS,
+            "wrapping brings a hostile cursor back in range"
+        );
+
+        menu.set_selected(usize::MAX);
+        assert_eq!(menu.front_selected, MAX_SLOTS - 1, "direct selection clamps");
+
+        // Shrinking the store clamps the cursor instead of panicking.
+        let small = FakeSlots::with_slots(1);
+        menu.open_slots(SlotMode::Load, &small);
+        assert_eq!(menu.front_selected, 0);
+
+        // A header with control characters and a huge string is sanitised.
+        let hostile = SlotHeader {
+            title: "A\nB\tC\u{7}".repeat(100),
+            detail: "D".repeat(1000),
+            play_time_secs: 65,
+        };
+        let summary = hostile.summary();
+        assert!(summary.chars().all(|ch| !ch.is_control()), "{summary:?}");
+        assert!(
+            summary.chars().count() <= 24 + 3 + 24 + 3 + 5,
+            "{summary:?}"
+        );
+
+        // The pause list clamps a hostile cursor before wrapping.
+        menu.front = FrontScreen::None;
+        menu.selected = usize::MAX;
+        press_keys(&mut menu, keys(false, false, true, false, false, false));
+        assert_eq!(menu.selected, 0, "Quit clamped, then wrapped to Resume");
+    }
+
+    #[test]
+    fn non_finite_options_never_reach_the_widget_tree() {
+        use crate::ui::SettingsKind;
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.master_volume = f32::NAN;
+        menu.sensitivity = f32::INFINITY;
+        menu.master_bus.eq_low_db = f32::NAN;
+        menu.master_bus.eq_mid_db = f32::INFINITY;
+        menu.master_bus.eq_high_db = f32::NEG_INFINITY;
+        menu.master_bus.limiter_threshold = f32::NAN;
+
+        for page in menu.settings().pages() {
+            for row in page.rows() {
+                if let SettingsKind::Slider { value } = row.kind {
+                    assert!(value.is_finite(), "{}: {value}", row.label);
+                    assert!((0.0..=1.0).contains(&value), "{}: {value}", row.label);
+                }
+            }
+        }
+        for viewport in [
+            ow_math::Vec2::new(320.0, 200.0),
+            ow_math::Vec2::new(1280.0, 720.0),
+        ] {
+            // Every settings page is laid out, not just the one on screen.
+            for page in 0..menu.settings().pages().len() {
+                menu.settings_open = true;
+                menu.settings_page = page;
+                menu.settings_selected = 0;
+                let rows = menu.settings().row_count();
+                for selected in 0..rows {
+                    menu.settings_selected = selected;
+                    for rect in command_boxes(&menu.model(true).tree(viewport), viewport) {
+                        assert!(
+                            rect.x.is_finite()
+                                && rect.y.is_finite()
+                                && rect.w.is_finite()
+                                && rect.h.is_finite(),
+                            "a non-finite option painted {rect:?} on {viewport:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pad_edges_navigate_like_the_keyboard() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let pad_press = |key: Key| MenuKeys {
+            held: 1u128 << key.key_code(),
+            ..MenuKeys::default()
+        };
+
+        menu.open_main_menu();
+        menu.handle(pad_press(Key::GamepadDPadDown));
+        assert_eq!(menu.front_selected, 1, "d-pad down moves the cursor");
+
+        // A held button is one edge, exactly like a key.
+        menu.handle(pad_press(Key::GamepadDPadDown));
+        assert_eq!(menu.front_selected, 1, "a held button must not repeat");
+        menu.handle(MenuKeys::default());
+
+        menu.handle(pad_press(Key::GamepadA));
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.take_command(), Some(MenuCommand::NewGame));
+
+        // B backs out of a sub-screen and then closes the main menu.
+        menu.open_main_menu();
+        menu.front_selected = 3; // MISSION SELECT
+        menu.handle(pad_press(Key::GamepadA));
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.screen(), MenuScreen::MissionSelect);
+        menu.handle(pad_press(Key::GamepadB));
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.screen(), MenuScreen::MainMenu);
+        assert_eq!(
+            menu.handle(pad_press(Key::GamepadB)),
+            MenuAction::Resume,
+            "B closes the main menu like Escape"
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracks_front_end_state() {
+        let base = PauseMenu::new(0.8, false, 1.0).fingerprint(true);
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open_main_menu();
+        let opened = menu.fingerprint(true);
+        assert_ne!(base, opened, "front screen");
+
+        menu.front_selected = 1;
+        let moved = menu.fingerprint(true);
+        assert_ne!(opened, moved, "front selection");
+
+        menu.set_missions(vec![mission("BANK HEIST", false)]);
+        let with_missions = menu.fingerprint(true);
+        assert_ne!(moved, with_missions, "mission list");
+
+        menu.set_map_markers(vec![marker("BANK", 1.0, 2.0)]);
+        let with_map = menu.fingerprint(true);
+        assert_ne!(with_missions, with_map, "map markers");
+
+        menu.map_zoom = 2.0;
+        let zoomed = menu.fingerprint(true);
+        assert_ne!(with_map, zoomed, "map zoom");
+
+        menu.front_message = Some("STATUS".to_string());
+        assert_ne!(zoomed, menu.fingerprint(true), "status line");
+
+        let mut store = FakeSlots::with_slots(2);
+        menu.open_slots(SlotMode::Load, &store);
+        let slots = menu.fingerprint(true);
+        store.entries[0] = Some(vec![1]);
+        menu.refresh_slots(&store);
+        assert_ne!(slots, menu.fingerprint(true), "slot states");
+
+        let before_mode = menu.fingerprint(true);
+        menu.slot_mode = SlotMode::Save;
+        assert_ne!(before_mode, menu.fingerprint(true), "slot mode");
     }
 }
