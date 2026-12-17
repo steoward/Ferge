@@ -397,6 +397,15 @@ impl SkinnedModel {
                 }
             };
             let local = node_transform(&document.nodes[node]);
+            // A zero or non-finite rotation has no direction, and the
+            // skeleton's bind rule replaces it with the identity. `bind_local`
+            // needs that fallback too: it seeds the clip and is
+            // finiteness-checked below, not just consumed by the bind matrices.
+            let local = Transform::new(
+                local.position,
+                finite_rotation(local.rotation),
+                local.scale,
+            );
             let bone_index = skeleton.bones.len();
             let mut bone = Bone::new(
                 document.nodes[node]
@@ -406,15 +415,14 @@ impl SkinnedModel {
                 parent_bone,
             );
             bone.bind_local = local;
-            bone.bind_model = if parent_bone == NO_PARENT {
-                local
-            } else {
-                skeleton.bones[parent_bone as usize].bind_model * local
-            };
-            bone.inverse_bind = bone.bind_model.inverse();
             skeleton.bones.push(bone);
             node_to_bone.insert(node, bone_index);
         }
+        // Build the bind matrices through the skeleton's rigid pass: a finite
+        // bind rotation is normalised (a non-unit one would scale
+        // `inverse_bind` by `|q|^2`) and a zero or non-finite one falls back to
+        // the identity, so one malformed node rotation cannot poison the pose.
+        skeleton.recompute_bind_pose();
         if skeleton.len() < 4 || !skeleton.is_valid() {
             return Err("recovered skeleton is degenerate".into());
         }
@@ -2484,6 +2492,21 @@ fn node_transform(node: &GltfNode) -> Transform {
     }
 }
 
+/// The fallback half of the skeleton's bind rule: a zero or non-finite
+/// rotation has no direction and becomes the identity. A finite rotation is
+/// returned untouched for [`Skeleton::recompute_bind_pose`] to normalise.
+fn finite_rotation(rotation: Quat) -> Quat {
+    let finite = rotation.x.is_finite()
+        && rotation.y.is_finite()
+        && rotation.z.is_finite()
+        && rotation.w.is_finite();
+    if finite && rotation.length() > 0.0 {
+        rotation
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 /// Default search locations for the animation GLBs.
 pub fn animation_dirs(local: &Path, legacy: &Path) -> Vec<std::path::PathBuf> {
     vec![local.join("animations"), legacy.join("animations")]
@@ -4403,6 +4426,269 @@ mod tests {
             r#"]}]}"#,
         ));
         glb_container(json.as_bytes(), &bin)
+    }
+
+    /// A minimal skinned GLB whose root joint carries `root_rotation` as its
+    /// bind rotation. The clip keys every bone's rotation to identity, so two
+    /// fixtures differing only in the bind rotation sample the same clip and
+    /// differ only in their bind matrices.
+    fn bind_rotation_glb_fixture(root_rotation: Quat) -> Vec<u8> {
+        let mut bin = Vec::new();
+        let positions = push_bytes(
+            &mut bin,
+            &f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+        let joints = push_bytes(&mut bin, &[0u8; 12]);
+        let weights = push_bytes(
+            &mut bin,
+            &f32_bytes(&[
+                1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+            ]),
+        );
+        let indices = push_bytes(&mut bin, &u16_bytes(&[0, 1, 2]));
+        let times = push_bytes(&mut bin, &f32_bytes(&[0.0, 1.0]));
+        let rotations = push_bytes(
+            &mut bin,
+            &f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        );
+
+        // A GLB cannot carry a non-finite node value: the JSON reader rejects
+        // anything that does not narrow to a finite f32 (`JsonValue::as_f32`).
+        let json_f32 = |value: f32| {
+            assert!(value.is_finite(), "GLB JSON cannot carry {value}");
+            format!("{value}")
+        };
+
+        let view = |(offset, length): (usize, usize)| {
+            format!(r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{length}}}"#)
+        };
+        let accessor = |view: usize, kind: u32, count: usize, ty: &str| {
+            format!(
+                r#"{{"bufferView":{view},"componentType":{kind},"count":{count},"type":"{ty}"}}"#
+            )
+        };
+
+        let mut json = String::new();
+        json.push_str(r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,4]}],"#);
+        json.push_str(&format!(
+            r#""nodes":[{{"name":"Hips","rotation":[{},{},{},{}],"children":[1]}},"#,
+            json_f32(root_rotation.x),
+            json_f32(root_rotation.y),
+            json_f32(root_rotation.z),
+            json_f32(root_rotation.w),
+        ));
+        json.push_str(concat!(
+            r#"{"name":"Spine","translation":[0.0,1.0,0.0],"children":[2]},"#,
+            r#"{"name":"Chest","translation":[0.0,1.0,0.0],"children":[3]},"#,
+            r#"{"name":"Arm","translation":[0.5,0.0,0.0]},"#,
+            r#"{"name":"Body","mesh":0,"skin":0}],"#,
+            r#""meshes":[{"name":"Body","primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3}]}],"#,
+            r#""skins":[{"name":"Rig","joints":[0,1,2,3]}],"#,
+        ));
+        json.push_str(r#""accessors":["#);
+        json.push_str(
+            &[
+                accessor(0, 5126, 3, "VEC3"),
+                accessor(1, 5121, 3, "VEC4"),
+                accessor(2, 5126, 3, "VEC4"),
+                accessor(3, 5123, 3, "SCALAR"),
+                accessor(4, 5126, 2, "SCALAR"),
+                accessor(5, 5126, 2, "VEC4"),
+            ]
+            .join(","),
+        );
+        json.push_str(r#"],"bufferViews":["#);
+        json.push_str(
+            &[
+                view(positions),
+                view(joints),
+                view(weights),
+                view(indices),
+                view(times),
+                view(rotations),
+            ]
+            .join(","),
+        );
+        json.push_str(&format!(
+            r#"],"buffers":[{{"byteLength":{}}}],"#,
+            bin.len()
+        ));
+        json.push_str(concat!(
+            r#""animations":[{"name":"aim","samplers":["#,
+            r#"{"input":4,"output":5,"interpolation":"LINEAR"}],"#,
+            r#""channels":["#,
+            r#"{"sampler":0,"target":{"node":0,"path":"rotation"}},"#,
+            r#"{"sampler":0,"target":{"node":1,"path":"rotation"}},"#,
+            r#"{"sampler":0,"target":{"node":2,"path":"rotation"}},"#,
+            r#"{"sampler":0,"target":{"node":3,"path":"rotation"}}"#,
+            r#"]}]}"#,
+        ));
+        glb_container(json.as_bytes(), &bin)
+    }
+
+    /// Replays the hand-built bind chain the GLB loader used before the
+    /// skeleton's rigid helper: parent-first composition of `bind_local`.
+    fn assert_bind_chain_matches_the_manual_recipe(model: &SkinnedModel, check_inverse: bool) {
+        let mut manual: Vec<Transform> = Vec::with_capacity(model.skeleton.len());
+        for bone in &model.skeleton.bones {
+            let local = bone.bind_local;
+            let model_space = if bone.parent == NO_PARENT {
+                local
+            } else {
+                manual[bone.parent as usize] * local
+            };
+            assert_eq!(bone.bind_model, model_space, "{} bind_model", bone.name);
+            if check_inverse {
+                assert_eq!(
+                    bone.inverse_bind,
+                    model_space.inverse(),
+                    "{} inverse_bind",
+                    bone.name
+                );
+            }
+            manual.push(model_space);
+        }
+    }
+
+    /// The normal asset path must keep its exact bits: the rigid pass is only
+    /// allowed to change a bind rotation that was not already unit length.
+    #[test]
+    fn glb_bind_chain_is_bit_identical_to_the_manual_recipe() {
+        let fixture =
+            SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &animation_glb_fixture())
+                .expect("fixture loads");
+        assert_bind_chain_matches_the_manual_recipe(&fixture, true);
+
+        // The shipped Mixamo asset (when present) has real bind rotations. Its
+        // inverse binds come from the skin accessor, so only the chain is
+        // compared.
+        if let Some(model) = load_local() {
+            assert_bind_chain_matches_the_manual_recipe(&model, false);
+        }
+    }
+
+    /// A scaled bind rotation must not scale the skin: the node transform is
+    /// normalised on the way in, and the bind chain stores a unit rotation, so
+    /// the scaled fixture skins exactly like its normalised twin.
+    #[test]
+    fn glb_bind_rotation_is_normalised_before_the_bind_chain() {
+        // Exactly unit and a `normalize` fixed point, so both fixtures reach
+        // the same bits however often the rotation is normalised.
+        let unit = Quat::new(0.5, 0.5, 0.5, 0.5);
+        let scaled = unit * 2.0;
+        let mut normal = SkinnedModel::from_glb(
+            "humanoid",
+            PED_CLIP_AIM,
+            &bind_rotation_glb_fixture(unit),
+        )
+        .expect("unit fixture loads");
+        let mut scaled = SkinnedModel::from_glb(
+            "humanoid",
+            PED_CLIP_AIM,
+            &bind_rotation_glb_fixture(scaled),
+        )
+        .expect("scaled fixture loads");
+
+        for (a, b) in normal
+            .skeleton
+            .bones
+            .iter()
+            .zip(scaled.skeleton.bones.iter())
+        {
+            assert_eq!(a.bind_model, b.bind_model, "{} bind_model", a.name);
+            assert_eq!(a.inverse_bind, b.inverse_bind, "{} inverse_bind", a.name);
+        }
+
+        // The whole skinning path agrees, vertex for vertex.
+        let mut a = MeshBuf::new();
+        let mut b = MeshBuf::new();
+        assert!(normal.append_animated(&mut a, Vec3::ZERO, 0.25, Vec4::ONE, 0.0, PED_CLIP_AIM));
+        assert!(scaled.append_animated(&mut b, Vec3::ZERO, 0.25, Vec4::ONE, 0.0, PED_CLIP_AIM));
+        assert_eq!(a.verts.len(), b.verts.len());
+        for (va, vb) in a.verts.iter().zip(b.verts.iter()) {
+            assert_eq!(va.position, vb.position);
+        }
+    }
+
+    /// A zero bind rotation is the one malformed rotation a GLB container can
+    /// actually deliver: `node_transform` normalises, and `normalize` leaves a
+    /// zero quaternion at zero. The skeleton's rule turns it into the identity,
+    /// so the rig loads and skins exactly like the identity-rotation fixture.
+    #[test]
+    fn glb_zero_bind_rotation_falls_back_to_identity() {
+        let bytes = bind_rotation_glb_fixture(Quat::new(0.0, 0.0, 0.0, 0.0));
+        let mut hostile = SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bytes)
+            .expect("a zero bind rotation must fall back, not reject the rig");
+        let mut identity = SkinnedModel::from_glb(
+            "humanoid",
+            PED_CLIP_AIM,
+            &bind_rotation_glb_fixture(Quat::IDENTITY),
+        )
+        .expect("identity fixture loads");
+
+        for (a, b) in hostile
+            .skeleton
+            .bones
+            .iter()
+            .zip(identity.skeleton.bones.iter())
+        {
+            assert_eq!(a.bind_model, b.bind_model, "{} bind_model", a.name);
+            assert_eq!(a.inverse_bind, b.inverse_bind, "{} inverse_bind", a.name);
+        }
+
+        // Deterministic: loading the same bytes twice gives the same rig.
+        let again = SkinnedModel::from_glb("humanoid", PED_CLIP_AIM, &bytes).expect("loads again");
+        for (a, b) in hostile.skeleton.bones.iter().zip(again.skeleton.bones.iter()) {
+            assert_eq!(a.bind_model, b.bind_model, "{} bind_model", a.name);
+            assert_eq!(a.inverse_bind, b.inverse_bind, "{} inverse_bind", a.name);
+        }
+
+        let mut out = MeshBuf::new();
+        assert!(hostile.append_animated(&mut out, Vec3::ZERO, 0.0, Vec4::ONE, 0.0, PED_CLIP_AIM));
+        assert!(!out.verts.is_empty());
+        for vertex in &out.verts {
+            assert!(
+                vertex.position.x.is_finite()
+                    && vertex.position.y.is_finite()
+                    && vertex.position.z.is_finite(),
+                "zero bind rotation produced {:?}",
+                vertex.position
+            );
+        }
+
+        let mut reference = MeshBuf::new();
+        assert!(identity.append_animated(
+            &mut reference,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            0.0,
+            PED_CLIP_AIM
+        ));
+        for (a, b) in out.verts.iter().zip(reference.verts.iter()) {
+            assert_eq!(a.position, b.position);
+        }
+    }
+
+    /// Non-finite rotations cannot reach a GLB bind chain: the JSON reader
+    /// rejects a value that does not narrow to a finite f32
+    /// (`JsonValue::as_f32`) and matrix decomposition sanitises its output.
+    /// The fallback is still pinned at the helper, because a model built from
+    /// public fields can carry one.
+    #[test]
+    fn finite_rotation_replaces_non_finite_rotations() {
+        for bad in [
+            Quat::new(f32::NAN, 0.0, 0.0, 1.0),
+            Quat::new(f32::INFINITY, 0.0, 0.0, 1.0),
+            Quat::new(0.0, f32::NEG_INFINITY, 0.0, 1.0),
+            Quat::new(0.0, 0.0, 0.0, 0.0),
+        ] {
+            assert_eq!(finite_rotation(bad), Quat::IDENTITY, "{bad:?}");
+        }
+        // A finite (even non-unit) rotation is left for `recompute_bind_pose`
+        // to normalise, so the normal path keeps its exact bits.
+        let scaled = Quat::new(1.0, 1.0, 1.0, 1.0);
+        assert_eq!(finite_rotation(scaled), scaled);
     }
 
     #[test]
