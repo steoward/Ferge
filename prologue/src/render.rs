@@ -15,8 +15,8 @@ use ow_net::state::EntityKind;
 use ow_platform::{gl, GlProgram};
 use ow_render::mesh::{Mesh, Vertex};
 use ow_render::gpu_deferred::{
-    ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred, GpuLighting,
-    GpuMaterial, GpuObject, GroundShadowBlocks,
+    ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred,
+    GpuInstancedObject, GpuLighting, GpuMaterial, GpuObject, GroundShadowBlocks,
 };
 use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
@@ -1248,9 +1248,11 @@ impl Env {
 
 /// Persistent GPU state for one district batch key.
 ///
-/// `InstancedMeshBatch::submit` re-uploads the prototype vertices, so a slot
-/// remembers which scene revision and instance count it already holds and only
-/// re-submits when one of them changed.
+/// Shared by the forward and deferred district paths: either one draws the
+/// slot as a single instanced submission. `InstancedMeshBatch::submit`
+/// re-uploads the prototype vertices, so a slot remembers which scene revision
+/// and instance count it already holds and only re-submits when one of them
+/// changed.
 struct DistrictBatchSlot {
     key: ObjectBatchKey,
     batch: InstancedMeshBatch,
@@ -1269,6 +1271,42 @@ impl DistrictBatchSlot {
             revision: 0,
         }
     }
+}
+
+/// Submits one planned batch into its cached [`InstancedMeshBatch`] slot.
+///
+/// The slot is keyed by the batch identity and remembers the scene revision
+/// and instance count it already holds, so a steady frame re-uploads only the
+/// instance matrices (`InstancedMeshBatch::submit` also rewrites the prototype
+/// vertices, which is why it is skipped when nothing changed). `matrices` is
+/// scratch storage reused by the caller.
+///
+/// Returns the slot index when the batch can draw; the forward and deferred
+/// district paths share this so they can never disagree about what a batch is.
+fn submit_district_batch(
+    slots: &mut Vec<DistrictBatchSlot>,
+    matrices: &mut Vec<Mat4>,
+    revision: u64,
+    batch: &ObjectDrawBatch,
+    vertices: &[Vertex],
+    indices: &[u32],
+) -> Option<usize> {
+    let slot_index = match slots.binary_search_by(|slot| slot.key.cmp(&batch.key)) {
+        Ok(index) => index,
+        Err(index) => {
+            slots.insert(index, DistrictBatchSlot::new(batch.key));
+            index
+        }
+    };
+    matrices.clear();
+    matrices.extend(batch.instances.iter().map(|instance| instance.transform));
+    let slot = &mut slots[slot_index];
+    if slot.revision != revision || slot.submitted as usize != batch.instances.len() {
+        slot.batch.submit(vertices, indices, matrices);
+        slot.submitted = slot.batch.instance_count();
+        slot.revision = revision;
+    }
+    slot.batch.is_ready().then_some(slot_index)
 }
 
 pub struct Renderer {
@@ -1889,39 +1927,22 @@ impl Renderer {
                     textures.surface(DistrictMaterial::from_id(batch.key.material_id));
                 set_district_material(program, texture, metallic, roughness);
 
-                let slot_index = match self
-                    .district_batches
-                    .binary_search_by(|slot| slot.key.cmp(&batch.key))
-                {
-                    Ok(index) => index,
-                    Err(index) => {
-                        self.district_batches
-                            .insert(index, DistrictBatchSlot::new(batch.key));
-                        index
-                    }
-                };
-                self.district_matrices.clear();
-                self.district_matrices
-                    .extend(batch.instances.iter().map(|instance| instance.transform));
                 let revision = self.district.revision;
-                let slot = &mut self.district_batches[slot_index];
-                // `submit` re-uploads the prototype vertices, so it only runs
-                // when the scene or this batch's instance count changed.
-                if slot.revision != revision || slot.submitted as usize != batch.instances.len() {
-                    slot.batch.submit(
-                        &level.mesh.vertex_buffer.vertices,
-                        &level.mesh.index_buffer.indices,
-                        &self.district_matrices,
-                    );
-                    slot.submitted = slot.batch.instance_count();
-                    slot.revision = revision;
-                }
-                if slot.batch.is_ready() {
-                    slot.batch.draw();
-                    self.draw_calls += 1;
-                    self.triangles +=
-                        level.mesh.triangle_count() as u32 * slot.batch.instance_count();
-                }
+                let Some(slot_index) = submit_district_batch(
+                    &mut self.district_batches,
+                    &mut self.district_matrices,
+                    revision,
+                    batch,
+                    &level.mesh.vertex_buffer.vertices,
+                    &level.mesh.index_buffer.indices,
+                ) else {
+                    continue;
+                };
+                let slot = &self.district_batches[slot_index];
+                slot.batch.draw();
+                self.draw_calls += 1;
+                self.triangles +=
+                    level.mesh.triangle_count() as u32 * slot.batch.instance_count();
             }
         } else {
             self.pbr.bind();
@@ -2258,8 +2279,13 @@ impl Renderer {
                         }
                     }
                     // District props: the plan already culled, LOD-selected
-                    // and streamed them, so each surviving instance is one
-                    // deferred object at its own transform.
+                    // and streamed them. When the deferred pipeline can
+                    // consume `InstancedMeshBatch`, each batch is one
+                    // instanced G-buffer draw; otherwise every surviving
+                    // instance stays a deferred object at its own transform.
+                    let instancing = gpu.supports_instancing();
+                    let mut instanced_slots: Vec<(usize, GpuMaterial)> = Vec::new();
+                    let mut instanced_triangles = 0u32;
                     for batch in &district_plan.batches {
                         let Some(group) = self.district.prototype(batch.key.mesh_id) else {
                             continue;
@@ -2271,17 +2297,43 @@ impl Renderer {
                             DistrictMaterial::from_id(batch.key.material_id),
                             district_textures,
                         );
-                        for instance in &batch.instances {
-                            objects.push(GpuObject {
-                                vertices: &level.mesh.vertex_buffer.vertices,
-                                indices: &level.mesh.index_buffer.indices,
-                                model: instance.transform,
-                                bones: None,
-                                bone_count: 0,
-                                material,
-                            });
+                        let submitted = instancing.then(|| {
+                            let revision = self.district.revision;
+                            submit_district_batch(
+                                &mut self.district_batches,
+                                &mut self.district_matrices,
+                                revision,
+                                batch,
+                                &level.mesh.vertex_buffer.vertices,
+                                &level.mesh.index_buffer.indices,
+                            )
+                        });
+                        if let Some(Some(slot)) = submitted {
+                            // The batch may hold fewer instances than the
+                            // plan when hostile matrices were dropped.
+                            instanced_triangles += level.mesh.triangle_count() as u32
+                                * self.district_batches[slot].batch.instance_count();
+                            instanced_slots.push((slot, material));
+                        } else {
+                            for instance in &batch.instances {
+                                objects.push(GpuObject {
+                                    vertices: &level.mesh.vertex_buffer.vertices,
+                                    indices: &level.mesh.index_buffer.indices,
+                                    model: instance.transform,
+                                    bones: None,
+                                    bone_count: 0,
+                                    material,
+                                });
+                            }
                         }
                     }
+                    let instanced: Vec<GpuInstancedObject<'_>> = instanced_slots
+                        .iter()
+                        .map(|(slot, material)| GpuInstancedObject {
+                            batch: &self.district_batches[*slot].batch,
+                            material: *material,
+                        })
+                        .collect();
 
                     let light_direction = -p.sun_dir;
                     let light_color = p.sun_color * p.sun_intensity;
@@ -2297,19 +2349,23 @@ impl Renderer {
                     .with_cascades(&shadow_cascades);
                     // Forward overlays depth-test against this frame's G-buffer.
                     // Keep its exact projection even after a TAA reset or camera cut.
-                    let projection = gpu.render_for_overlays(
+                    let projection = gpu.render_instanced_for_overlays(
                         objects.as_slice(),
+                        &instanced,
                         &view,
                         &proj,
                         &lighting,
                         self.scene_bounds,
                     );
-                    self.draw_calls += objects.len() as u32;
+                    // One draw per object plus one per instanced batch, never
+                    // one per instance.
+                    self.draw_calls += objects.len() as u32 + instanced.len() as u32;
                     self.triangles += objects
                         .as_slice()
                         .iter()
                         .map(|object| object.indices.len() as u32 / 3)
-                        .sum::<u32>();
+                        .sum::<u32>()
+                        + instanced_triangles;
                     projection
                 };
                 unsafe {
@@ -5033,6 +5089,67 @@ mod tests {
             gl::glDeleteFramebuffers(1, &framebuffer);
             gl::glDeleteTextures(1, &color);
         }
+    }
+
+    /// End-to-end pin of the deferred district path: a thousand instances of
+    /// one prototype cost one G-buffer draw (the counter the frame increments
+    /// per instanced batch), not a thousand, and the plan is one batch.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn deferred_district_submits_one_instanced_draw_per_batch() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ferge-prologue deferred instancing probe".to_string(),
+            width: 256,
+            height: 256,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+
+        let level = bare_level();
+        let mut renderer = Renderer::new(256, 256, &level).expect("renderer");
+        renderer.use_gpu_deferred = true;
+
+        // 1,000 instances of one prototype, all inside the view and all on the
+        // same LOD level, so the plan is exactly one batch.
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for i in 0..1_000u32 {
+            let x = (i % 20) as f32 * 0.4 - 4.0;
+            let y = (i / 20) as f32 * 0.05;
+            scene.add_object(DistrictObject::new(
+                prototype,
+                DistrictMaterial::Street,
+                Mat4::translation(Vec3::new(x, y, 8.0 + (i % 7) as f32 * 0.5)),
+                0,
+            ));
+        }
+        renderer.set_district(scene);
+
+        renderer.render(&CameraView::default(), Env::BlizzardDay, 0, 0, 0);
+
+        let stats = renderer.district_stats();
+        assert_eq!(stats.visible, 1_000);
+        assert_eq!(stats.culled, 0);
+        assert_eq!(stats.batches, 1, "one prototype, material and LOD is one batch");
+        let gpu = renderer.gpu_deferred.as_ref().expect("deferred pipeline");
+        assert!(
+            gpu.supports_instancing(),
+            "this GPU/driver must expose the instancing entry points"
+        );
+        let counts = gpu.last_instanced_draws();
+        assert_eq!(counts.batches, 1, "1,000 instances are one G-buffer draw");
+        assert_eq!(counts.instances, 1_000);
+        // Five static groups, the dynamic actor batch and the district batch;
+        // forward overlays do not add to this counter.
+        assert!(
+            renderer.draw_calls <= 8,
+            "1,000 instances cost {} draws",
+            renderer.draw_calls
+        );
     }
 
     /// `NaN <= 0.002` is false, so the early-out alone would upload NaN into GL

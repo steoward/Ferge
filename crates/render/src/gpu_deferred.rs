@@ -15,16 +15,21 @@
 //!
 //! The pipeline draws from client-side vertex arrays through attribute 0-8,
 //! so it needs a compatibility profile (or a pre-3.2 context) and the default
-//! vertex array object: binding a named VAO makes attribute setup fail with
-//! `GL_INVALID_OPERATION` on drivers that enforce the core-profile rule.
+//! vertex array object for those draws: binding a named VAO makes client-array
+//! setup fail with `GL_INVALID_OPERATION` on drivers that enforce the
+//! core-profile rule. Instanced submissions are the exception: an
+//! [`InstancedMeshBatch`] owns a VAO with buffer-backed attributes (0-5 plus
+//! the per-instance matrix columns at 9-12), so a frame binds it only around
+//! that batch's draw and restores the previous VAO immediately.
 //!
 //! Client arrays are stored in whichever VAO is bound, so a frame snapshots
-//! that VAO's attribute enables, layouts and pointers (plus the VAO and array
-//! buffer bindings) and restores them on every exit path. A caller such as
-//! [`crate::gpu_mesh::GpuMesh`] can therefore keep its own VAO bound across a
-//! deferred frame and find it untouched afterwards. Restoring pointers through
-//! `glVertexAttribPointer` requires the compatibility profile: the same call
-//! is `GL_INVALID_OPERATION` for a client array under a core profile.
+//! that VAO's attribute enables, layouts, divisors and pointers (plus the VAO
+//! and array buffer bindings) and restores them on every exit path. A caller
+//! such as [`crate::gpu_mesh::GpuMesh`] can therefore keep its own VAO bound
+//! across a deferred frame and find it untouched afterwards. Restoring
+//! pointers through `glVertexAttribPointer` requires the compatibility
+//! profile: the same call is `GL_INVALID_OPERATION` for a client array under a
+//! core profile.
 //!
 //! Particle instancing stays in the software path ([`crate::particles`]): it
 //! emits CPU-side instance quads, and this module has no particle vertex
@@ -38,6 +43,7 @@ use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_platform::gl;
 use ow_platform::GlProgram;
 
+use crate::gpu_mesh::InstancedMeshBatch;
 use crate::mesh::Vertex;
 use crate::material::{Material, MaterialProperty};
 
@@ -169,6 +175,7 @@ const GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: u32 = 0x886A;
 const GL_VERTEX_ATTRIB_ARRAY_POINTER: u32 = 0x8645;
 const GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: u32 = 0x889F;
 const GL_VERTEX_ATTRIB_ARRAY_INTEGER: u32 = 0x88FD;
+const GL_VERTEX_ATTRIB_ARRAY_DIVISOR: u32 = 0x88FE;
 const GL_ELEMENT_ARRAY_BUFFER_BINDING: u32 = 0x8895;
 
 const GEOMETRY_VERTEX: &str = r#"#version 130
@@ -247,7 +254,11 @@ void main() {
     v_bitangent = normal_matrix * local_bitangent;
     v_color = in_color;
     v_uv = in_uv0;
-    gl_Position = u_mvp * local;
+    // `u_mvp` is the view-projection and `u_model` the object transform: the
+    // product is formed on the GPU so an instanced draw (which swaps the
+    // per-instance matrix into the same place) computes the identical
+    // floating-point result.
+    gl_Position = u_mvp * u_model * local;
 }
 "#;
 
@@ -386,6 +397,188 @@ uniform int u_has_wrinkle;\n\
 uniform vec2 u_detail_scale;\n\
 uniform float u_wrinkle_strength;",
     )
+}
+
+/// Per-instance matrix columns the instanced G-buffer and shadow variants
+/// consume: one `vec4` column each at [`INSTANCE_ATTRIBUTE_BASE`]..`+3`,
+/// advancing once per instance (divisor one).
+///
+/// These are exactly the locations [`crate::gpu_mesh::InstancedMeshBatch`]
+/// uploads, so the deferred variants read the same VAO layout as the forward
+/// instanced district program.
+const INSTANCE_ATTRIB_COLUMNS: [(u32, i32, usize); 4] = [
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE, 4, 0),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 1, 4, 16),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 2, 4, 32),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 3, 4, 48),
+];
+
+/// Attribute names of [`INSTANCE_ATTRIB_COLUMNS`], bound before linking.
+const INSTANCE_ATTRIB_NAMES: [(u32, &str); 4] = [
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE, "in_instance_col0"),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 1, "in_instance_col1"),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 2, "in_instance_col2"),
+    (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 3, "in_instance_col3"),
+];
+
+/// GLSL declarations that reconstruct one instance matrix from
+/// [`INSTANCE_ATTRIB_NAMES`].
+const INSTANCE_GLSL: &str = "\
+in vec4 in_instance_col0;
+in vec4 in_instance_col1;
+in vec4 in_instance_col2;
+in vec4 in_instance_col3;
+mat4 instance_matrix() {
+    return mat4(in_instance_col0, in_instance_col1, in_instance_col2, in_instance_col3);
+}";
+
+/// GLSL helper that transforms a normal by an instance matrix's inverse
+/// transpose.
+///
+/// It mirrors [`normal_matrix`] operation for operation (cofactor columns
+/// divided by the determinant, identity under the same `1.0e-8` threshold) so
+/// an instanced normal matches the per-object CPU one.
+const INSTANCE_NORMAL_GLSL: &str = "\
+mat3 instance_normal_matrix(mat4 model) {
+    mat3 m = mat3(model);
+    vec3 c0 = cross(m[1], m[2]);
+    vec3 c1 = cross(m[2], m[0]);
+    vec3 c2 = cross(m[0], m[1]);
+    float determinant = dot(m[0], c0);
+    if (abs(determinant) < 1.0e-8) {
+        return mat3(1.0);
+    }
+    return mat3(c0, c1, c2) / determinant;
+}";
+
+/// Derives the instanced G-buffer vertex shader from [`GEOMETRY_VERTEX`].
+///
+/// The per-instance matrix replaces the object transform for instanced draws
+/// and is the identity for ordinary ones, so both submit through one program.
+/// Like the forward instanced variant it is derived by anchor and returns
+/// `None` when an anchor is missing - a shader that silently ignored the
+/// instance columns would stack every instance on the first one.
+fn geometry_vertex_instanced() -> Option<String> {
+    geometry_vertex_instanced_from(GEOMETRY_VERTEX)
+}
+
+fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
+    const BITANGENT: &str = "in vec3 in_bitangent;";
+    const WORLD: &str = "vec4 world = u_model * local;";
+    const NORMAL: &str = "mat3 normal_matrix = mat3(u_normal_matrix);";
+    const CLIP: &str = "gl_Position = u_mvp * u_model * local;";
+    if !base.contains(BITANGENT)
+        || !base.contains(WORLD)
+        || !base.contains(NORMAL)
+        || !base.contains(CLIP)
+    {
+        return None;
+    }
+    Some(
+        base.replace(
+            BITANGENT,
+            &format!("{BITANGENT}\n{INSTANCE_GLSL}\n{INSTANCE_NORMAL_GLSL}"),
+        )
+            .replace(
+                WORLD,
+                "mat4 instance_model = instance_matrix();\n    \
+                 vec4 world = u_model * instance_model * local;",
+            )
+            .replace(
+                NORMAL,
+                "mat3 normal_matrix = mat3(u_normal_matrix) * instance_normal_matrix(instance_model);",
+            )
+            .replace(
+                CLIP,
+                "gl_Position = u_mvp * u_model * instance_model * local;",
+            ),
+    )
+}
+
+/// Derives the instanced shadow vertex shader from [`SHADOW_VERTEX`].
+///
+/// The light matrix and the object transform stay in place; the instance
+/// matrix joins them in the same left-to-right order as the per-object draw,
+/// so both compute the identical clip position.
+fn shadow_vertex_instanced() -> Option<String> {
+    const POSITION: &str = "in vec3 in_position;";
+    const CLIP: &str = "gl_Position = u_light_mvp * u_model * vec4(in_position, 1.0);";
+    let base = SHADOW_VERTEX;
+    if !base.contains(POSITION) || !base.contains(CLIP) {
+        return None;
+    }
+    Some(
+        base.replace(POSITION, &format!("{POSITION}\n{INSTANCE_GLSL}"))
+            .replace(
+                CLIP,
+                "mat4 instance_model = instance_matrix();\n    \
+                 gl_Position = u_light_mvp * u_model * instance_model * vec4(in_position, 1.0);",
+            ),
+    )
+}
+
+/// Keeps an optional shader variant's compile error out of [`GpuDeferred::new`].
+///
+/// The per-object programs are required, but the instanced variants only
+/// accelerate draws: a driver that rejects one logs it once and keeps the
+/// per-object path.
+fn compile_optional_program(
+    label: &str,
+    program: Result<GlProgram, String>,
+) -> Option<GlProgram> {
+    match program {
+        Ok(program) => Some(program),
+        Err(error) => {
+            eprintln!("[GPU] {label} disabled, keeping the per-object path: {error}");
+            None
+        }
+    }
+}
+
+/// `glDrawElementsInstanced` entry point.
+type DrawElementsInstancedFn =
+    unsafe extern "system" fn(mode: u32, count: i32, ty: u32, indices: *const std::ffi::c_void, instance_count: u32);
+
+/// `glVertexAttribDivisor` entry point.
+type VertexAttribDivisorFn = unsafe extern "system" fn(index: u32, divisor: u32);
+
+fn draw_elements_instanced_fn() -> Option<DrawElementsInstancedFn> {
+    use std::sync::OnceLock;
+    static FUNCTION: OnceLock<Option<DrawElementsInstancedFn>> = OnceLock::new();
+    *FUNCTION.get_or_init(|| {
+        let address = gl::get_proc_address("glDrawElementsInstanced");
+        if address.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null address returned by the GL loader is the
+            // driver's entry point for the queried name; the signature is the
+            // one the OpenGL specification defines for it.
+            Some(unsafe {
+                std::mem::transmute::<*const std::ffi::c_void, DrawElementsInstancedFn>(address)
+            })
+        }
+    })
+}
+
+fn vertex_attrib_divisor_fn() -> Option<VertexAttribDivisorFn> {
+    use std::sync::OnceLock;
+    static FUNCTION: OnceLock<Option<VertexAttribDivisorFn>> = OnceLock::new();
+    *FUNCTION.get_or_init(|| {
+        let address = gl::get_proc_address("glVertexAttribDivisor");
+        if address.is_null() {
+            None
+        } else {
+            // SAFETY: as for `draw_elements_instanced_fn`.
+            Some(unsafe {
+                std::mem::transmute::<*const std::ffi::c_void, VertexAttribDivisorFn>(address)
+            })
+        }
+    })
+}
+
+/// Whether this driver exposes the instancing entry points.
+fn instancing_entry_points() -> bool {
+    draw_elements_instanced_fn().is_some() && vertex_attrib_divisor_fn().is_some()
 }
 
 const QUAD_VERTEX: &str = r#"#version 130
@@ -1321,6 +1514,50 @@ pub struct GpuObject<'a> {
     pub bone_count: u32,
 }
 
+/// One pre-submitted instanced batch for the deferred geometry and shadow
+/// passes.
+///
+/// The batch owns the prototype mesh and one model matrix per instance in
+/// attribute locations [`crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE`]..`+3`
+/// (divisor one), so the whole batch is one draw call. Submit it with
+/// [`InstancedMeshBatch::submit`] first; a batch that is not ready draws
+/// nothing.
+pub struct GpuInstancedObject<'a> {
+    pub batch: &'a InstancedMeshBatch,
+    pub material: GpuMaterial,
+}
+
+/// Draw counts of the last deferred frame's instanced submissions.
+///
+/// Filled by [`GpuDeferred::render_instanced_for_overlays`] and read back with
+/// [`GpuDeferred::last_instanced_draws`]: ordinary objects draw once with the
+/// identity instance (one entry each), and every ready instanced batch is one
+/// draw covering `instances` instances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstancedDrawCounts {
+    /// Ordinary objects drawn once with the identity instance.
+    pub identity_objects: u32,
+    /// Instanced batches drawn.
+    pub batches: u32,
+    /// Instances covered by those batch draws.
+    pub instances: u32,
+}
+
+impl InstancedDrawCounts {
+    /// Records one ordinary object drawn with the identity instance.
+    fn with_identity_object(mut self) -> Self {
+        self.identity_objects += 1;
+        self
+    }
+
+    /// Records one instanced batch covering `instances` instances.
+    fn with_batch(mut self, instances: u32) -> Self {
+        self.batches += 1;
+        self.instances = self.instances.saturating_add(instances);
+        self
+    }
+}
+
 /// One uniform location resolved once at program creation, so per-draw and
 /// per-light sets skip the string-keyed lookup inside [`GlProgram`].
 #[derive(Clone, Copy)]
@@ -1419,6 +1656,33 @@ impl GeometryUniforms {
             metallic: UniformLocation::resolve(program, "u_metallic"),
         }
     }
+}
+
+/// Uploads one material's G-buffer uniforms and binds its maps.
+///
+/// Shared by the per-object loop and the instanced batch loop so the two
+/// submissions shade identically.
+///
+/// # Safety
+/// Requires the G-buffer program owning `geometry` to be bound.
+unsafe fn upload_geometry_material(geometry: &GeometryUniforms, material: GpuMaterial) {
+    let material = material.sanitized();
+    geometry.has_albedo.set_1i(i32::from(material.albedo != 0));
+    geometry.has_normal.set_1i(i32::from(material.normal != 0));
+    geometry.has_surface.set_1i(i32::from(material.surface != 0));
+    geometry.has_detail.set_1i(i32::from(material.detail != 0));
+    geometry.has_wrinkle.set_1i(i32::from(material.wrinkle != 0));
+    geometry
+        .detail_scale
+        .set_2f(material.detail_scale.x, material.detail_scale.y);
+    geometry.wrinkle_strength.set_1f(material.wrinkle_strength);
+    geometry.roughness.set_1f(material.roughness);
+    geometry.metallic.set_1f(material.metallic);
+    bind_unit(0, material.albedo);
+    bind_unit(1, material.normal);
+    bind_unit(2, material.surface);
+    bind_unit(DETAIL_TEXTURE_UNIT, material.detail);
+    bind_unit(WRINKLE_TEXTURE_UNIT, material.wrinkle);
 }
 
 /// Shadow-program locations (resolved once).
@@ -2016,6 +2280,20 @@ pub struct GpuDeferred {
     /// instead: recovering it as `last_view_projection * view⁻¹` trusts a stale
     /// cell and amplifies error at extreme eye positions (wave-16 F4).
     taa_last_view_projection: Cell<Mat4>,
+    /// Instanced variants of the geometry and shadow programs. `None` when
+    /// the driver or the compiler rejects them; every draw then stays on the
+    /// per-object path.
+    geometry_instanced: Option<GlProgram>,
+    geometry_instanced_uniforms: Option<GeometryUniforms>,
+    shadow_instanced: Option<GlProgram>,
+    shadow_instanced_uniforms: Option<ShadowUniforms>,
+    point_shadow_instanced: Option<GlProgram>,
+    point_shadow_instanced_uniforms: Option<ShadowUniforms>,
+    /// One-element buffer holding the identity instance matrix, the default
+    /// instance source of ordinary objects.
+    identity_instance: u32,
+    /// Draw counts of the last frame's instanced submissions.
+    instanced_counts: Cell<InstancedDrawCounts>,
     quad: [f32; 8],
 }
 
@@ -2040,9 +2318,59 @@ impl GpuDeferred {
             ],
         )
         .map_err(|e| format!("geometry: {e}"))?;
+        // The instanced variants are optional: a driver that lacks the
+        // instancing entry points or rejects the derived shaders keeps the
+        // per-object path instead of failing the whole pipeline.
+        let geometry_instanced = geometry_vertex_instanced().and_then(|source| {
+            let attribs = [
+                (0, "in_position"),
+                (1, "in_normal"),
+                (2, "in_color"),
+                (3, "in_uv0"),
+                (4, "in_tangent"),
+                (5, "in_bitangent"),
+                (7, "in_bone_weights"),
+                (8, "in_bone_indices"),
+                INSTANCE_ATTRIB_NAMES[0],
+                INSTANCE_ATTRIB_NAMES[1],
+                INSTANCE_ATTRIB_NAMES[2],
+                INSTANCE_ATTRIB_NAMES[3],
+            ];
+            compile_optional_program(
+                "instanced G-buffer",
+                GlProgram::from_source_with_attribs(&source, &geometry_source, &attribs),
+            )
+        });
         let shadow_program = GlProgram::from_source(SHADOW_VERTEX, SHADOW_FRAGMENT).map_err(|e| format!("shadow: {e}"))?;
         let point_shadow_program = GlProgram::from_source(SHADOW_VERTEX, POINT_SHADOW_FRAGMENT)
             .map_err(|e| format!("point shadow: {e}"))?;
+        let shadow_instanced_attribs = [
+            (0, "in_position"),
+            INSTANCE_ATTRIB_NAMES[0],
+            INSTANCE_ATTRIB_NAMES[1],
+            INSTANCE_ATTRIB_NAMES[2],
+            INSTANCE_ATTRIB_NAMES[3],
+        ];
+        let shadow_instanced = shadow_vertex_instanced().and_then(|source| {
+            compile_optional_program(
+                "instanced shadow",
+                GlProgram::from_source_with_attribs(
+                    &source,
+                    SHADOW_FRAGMENT,
+                    &shadow_instanced_attribs,
+                ),
+            )
+        });
+        let point_shadow_instanced = shadow_vertex_instanced().and_then(|source| {
+            compile_optional_program(
+                "instanced point shadow",
+                GlProgram::from_source_with_attribs(
+                    &source,
+                    POINT_SHADOW_FRAGMENT,
+                    &shadow_instanced_attribs,
+                ),
+            )
+        });
         let lighting_program = GlProgram::from_source_with_attribs(
             QUAD_VERTEX,
             LIGHTING_FRAGMENT,
@@ -2075,6 +2403,12 @@ impl GpuDeferred {
         let geometry_uniforms = GeometryUniforms::resolve(&geometry);
         let shadow_uniforms = ShadowUniforms::resolve(&shadow_program);
         let point_shadow_uniforms = ShadowUniforms::resolve(&point_shadow_program);
+        let geometry_instanced_uniforms =
+            geometry_instanced.as_ref().map(GeometryUniforms::resolve);
+        let shadow_instanced_uniforms = shadow_instanced.as_ref().map(ShadowUniforms::resolve);
+        let point_shadow_instanced_uniforms = point_shadow_instanced
+            .as_ref()
+            .map(ShadowUniforms::resolve);
         let lighting_uniforms = LightingUniforms::resolve(&lighting_program);
         let taa_uniforms = TaaUniforms::resolve(&taa_program);
         let bright_source = UniformLocation::resolve(&bright_program, "u_source");
@@ -2089,6 +2423,13 @@ impl GpuDeferred {
 
         unsafe {
             let mut resources = GlResources::new();
+            // The default instance source of ordinary objects. Kept even when
+            // the instanced variants failed: one unused static buffer is
+            // cheaper than a conditional deletion path.
+            let identity_instance = create_identity_instance_buffer();
+            if identity_instance != 0 {
+                resources.buffer(identity_instance);
+            }
             let bone_texture = create_bone_texture();
             resources.texture(bone_texture);
             let mut framebuffer = 0u32;
@@ -2343,6 +2684,14 @@ impl GpuDeferred {
                 taa_prev_view: Cell::new(Mat4::IDENTITY),
                 taa_prev_projection: Cell::new(Mat4::IDENTITY),
                 taa_last_view_projection: Cell::new(Mat4::IDENTITY),
+                geometry_instanced,
+                geometry_instanced_uniforms,
+                shadow_instanced,
+                shadow_instanced_uniforms,
+                point_shadow_instanced,
+                point_shadow_instanced_uniforms,
+                identity_instance,
+                instanced_counts: Cell::new(InstancedDrawCounts::default()),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
             })
@@ -2355,6 +2704,31 @@ impl GpuDeferred {
 
     pub fn height(&self) -> u32 {
         self.height as u32
+    }
+
+    /// Whether instanced batches can be submitted this run.
+    ///
+    /// True when the driver exposes the instancing entry points and the
+    /// derived G-buffer and shadow variants all compiled. A caller that gets
+    /// `false` must keep submitting one [`GpuObject`] per instance: passing
+    /// [`GpuInstancedObject`]s to
+    /// [`Self::render_instanced_for_overlays`] would draw nothing.
+    pub fn supports_instancing(&self) -> bool {
+        self.identity_instance != 0
+            && instancing_entry_points()
+            && self.geometry_instanced.is_some()
+            && self.shadow_instanced.is_some()
+            && self.point_shadow_instanced.is_some()
+    }
+
+    /// Draw counts of the last frame's instanced submissions.
+    ///
+    /// All zero until a frame runs through the instanced variants. An
+    /// ordinary object with no instance buffer is one `identity_objects`
+    /// entry; each ready [`GpuInstancedObject`] batch is one `batches` entry
+    /// covering its `instances`.
+    pub fn last_instanced_draws(&self) -> InstancedDrawCounts {
+        self.instanced_counts.get()
     }
 
     /// Enables or disables temporal anti-aliasing.
@@ -2480,6 +2854,33 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
+        self.render_instanced_for_overlays(objects, &[], view, projection, lighting, bounds)
+    }
+
+    /// Renders the scene plus pre-submitted instanced batches.
+    ///
+    /// When at least one batch is given and [`Self::supports_instancing`] is
+    /// true, every draw of this frame goes through the instanced program:
+    /// ordinary [`GpuObject`]s once with the identity instance, and each ready
+    /// [`GpuInstancedObject`] once for all of its instances. The counts of
+    /// that split are reported by [`Self::last_instanced_draws`]. Without
+    /// batches (or without instancing support) the frame is exactly
+    /// [`Self::render_for_overlays`] and instanced batches draw nothing.
+    ///
+    /// `bounds` must cover the instances too: the batch only exposes its
+    /// prototype, so the caller is the one that knows where the instances are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instanced_for_overlays(
+        &self,
+        objects: &[GpuObject],
+        instanced: &[GpuInstancedObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        let instancing = !instanced.is_empty() && self.supports_instancing();
+        self.instanced_counts.set(InstancedDrawCounts::default());
         let light_direction = lighting.direction;
         let light_color = lighting.color;
         let eye = lighting.eye;
@@ -2548,7 +2949,8 @@ impl GpuDeferred {
             // GL mutation and hand them back on every exit path, including a
             // panic (qa-wave6 F3, qa-render-final F12).
             let frame_state = FrameState::capture();
-            let vertex_state = VertexArrayState::capture(&GlVertexArrayApi);
+            let vertex_state =
+                VertexArrayState::capture(&GlVertexArrayApi, instancing_entry_points());
             let draw_state = RestoreGuard::new(move || {
                 if let Some(vertex_state) = &vertex_state {
                     vertex_state.restore(&GlVertexArrayApi);
@@ -2586,7 +2988,7 @@ impl GpuDeferred {
 
             // -- Directional shadow map(s) --
             if cascades_active {
-                self.render_cascade_shadows(objects, lighting.cascades);
+                self.render_cascade_shadows(objects, instanced, instancing, lighting.cascades);
             } else {
                 gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
                 gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
@@ -2597,20 +2999,23 @@ impl GpuDeferred {
                 gl::glClearColor(0.0, 0.0, 0.0, 1.0);
                 gl::glClearDepth(1.0);
                 gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
-                self.shadow_program.bind();
-                for object in objects {
-                    if object.vertices.is_empty() || object.indices.is_empty() {
-                        continue;
-                    }
-                    let light_mvp = light_view_projection;
-                    self.shadow_uniforms.light_mvp.set_mat4(&light_mvp);
-                    self.shadow_uniforms.model.set_mat4(&object.model);
-                    bind_vertex_layout(object.vertices);
-                    gl::glDrawElements(
-                        gl::GL_TRIANGLES,
-                        object.indices.len() as i32,
-                        gl::GL_UNSIGNED_INT,
-                        object.indices.as_ptr() as *const _,
+                if instancing {
+                    self.shadow_instanced.as_ref().expect("instancing is supported").bind();
+                    self.draw_shadow_casters(
+                        objects,
+                        instanced,
+                        instancing,
+                        self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
+                        &light_view_projection,
+                    );
+                } else {
+                    self.shadow_program.bind();
+                    self.draw_shadow_casters(
+                        objects,
+                        instanced,
+                        instancing,
+                        &self.shadow_uniforms,
+                        &light_view_projection,
                     );
                 }
                 disable_vertex_layout();
@@ -2640,21 +3045,23 @@ impl GpuDeferred {
                 gl::glClearColor(0.0, 0.0, 0.0, 1.0);
                 gl::glClearDepth(1.0);
                 gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
-                self.shadow_program.bind();
-                for object in objects {
-                    if object.vertices.is_empty() || object.indices.is_empty() {
-                        continue;
-                    }
-                    // The vertex shader applies u_model itself; folding it into
-                    // the light matrix too would transform every vertex twice.
-                    self.shadow_uniforms.light_mvp.set_mat4(&spot_view_projection);
-                    self.shadow_uniforms.model.set_mat4(&object.model);
-                    bind_vertex_layout(object.vertices);
-                    gl::glDrawElements(
-                        gl::GL_TRIANGLES,
-                        object.indices.len() as i32,
-                        gl::GL_UNSIGNED_INT,
-                        object.indices.as_ptr() as *const _,
+                if instancing {
+                    self.shadow_instanced.as_ref().expect("instancing is supported").bind();
+                    self.draw_shadow_casters(
+                        objects,
+                        instanced,
+                        instancing,
+                        self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
+                        &spot_view_projection,
+                    );
+                } else {
+                    self.shadow_program.bind();
+                    self.draw_shadow_casters(
+                        objects,
+                        instanced,
+                        instancing,
+                        &self.shadow_uniforms,
+                        &spot_view_projection,
                     );
                 }
                 disable_vertex_layout();
@@ -2672,7 +3079,6 @@ impl GpuDeferred {
                 gl::glColorMask(1, 1, 1, 1);
                 gl::glClearColor(0.0, 0.0, 0.0, 1.0);
                 gl::glClearDepth(1.0);
-                self.point_shadow_program.bind();
                 for (face, matrix) in faces.iter().enumerate() {
                     gl::glFramebufferTexture2D(
                         GL_FRAMEBUFFER,
@@ -2682,18 +3088,28 @@ impl GpuDeferred {
                         0,
                     );
                     gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
-                    for object in objects {
-                        if object.vertices.is_empty() || object.indices.is_empty() {
-                            continue;
-                        }
-                        self.point_shadow_uniforms.light_mvp.set_mat4(matrix);
-                        self.point_shadow_uniforms.model.set_mat4(&object.model);
-                        bind_vertex_layout(object.vertices);
-                        gl::glDrawElements(
-                            gl::GL_TRIANGLES,
-                            object.indices.len() as i32,
-                            gl::GL_UNSIGNED_INT,
-                            object.indices.as_ptr() as *const _,
+                    if instancing {
+                        self.point_shadow_instanced
+                            .as_ref()
+                            .expect("instancing is supported")
+                            .bind();
+                        self.draw_shadow_casters(
+                            objects,
+                            instanced,
+                            instancing,
+                            self.point_shadow_instanced_uniforms
+                                .as_ref()
+                                .expect("instancing is supported"),
+                            matrix,
+                        );
+                    } else {
+                        self.point_shadow_program.bind();
+                        self.draw_shadow_casters(
+                            objects,
+                            instanced,
+                            instancing,
+                            &self.point_shadow_uniforms,
+                            matrix,
                         );
                     }
                     disable_vertex_layout();
@@ -2712,8 +3128,23 @@ impl GpuDeferred {
             gl::glClearDepth(1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
-            self.geometry.bind();
-            let geometry = &self.geometry_uniforms;
+            // One program covers both submissions: ordinary objects bind the
+            // identity instance, batches their own instance buffer.
+            let geometry_program = if instancing {
+                self.geometry_instanced
+                    .as_ref()
+                    .expect("instancing is supported")
+            } else {
+                &self.geometry
+            };
+            let geometry = if instancing {
+                self.geometry_instanced_uniforms
+                    .as_ref()
+                    .expect("instancing is supported")
+            } else {
+                &self.geometry_uniforms
+            };
+            geometry_program.bind();
             geometry.albedo_map.set_1i(0);
             geometry.normal_map.set_1i(1);
             geometry.surface_map.set_1i(2);
@@ -2726,8 +3157,10 @@ impl GpuDeferred {
                 if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
                 }
-                let mvp = view_projection * object.model;
-                geometry.mvp.set_mat4(&mvp);
+                // The vertex shader multiplies `u_mvp * u_model * local`, so
+                // the object transform goes through `u_model` alone - the
+                // same order an instanced draw evaluates.
+                geometry.mvp.set_mat4(&view_projection);
                 geometry.model.set_mat4(&object.model);
                 geometry.normal_matrix.set_mat4(&normal_matrix(&object.model));
                 let bone_count = match object.bones {
@@ -2771,30 +3204,31 @@ impl GpuDeferred {
                         geometry.bones.set_mat4_array(&bone_palette, bone_count as i32);
                     }
                 }
-                let material = object.material.sanitized();
-                geometry.has_albedo.set_1i(i32::from(material.albedo != 0));
-                geometry.has_normal.set_1i(i32::from(material.normal != 0));
-                geometry.has_surface.set_1i(i32::from(material.surface != 0));
-                geometry.has_detail.set_1i(i32::from(material.detail != 0));
-                geometry.has_wrinkle.set_1i(i32::from(material.wrinkle != 0));
-                geometry
-                    .detail_scale
-                    .set_2f(material.detail_scale.x, material.detail_scale.y);
-                geometry.wrinkle_strength.set_1f(material.wrinkle_strength);
-                geometry.roughness.set_1f(material.roughness);
-                geometry.metallic.set_1f(material.metallic);
-                bind_unit(0, material.albedo);
-                bind_unit(1, material.normal);
-                bind_unit(2, material.surface);
-                bind_unit(DETAIL_TEXTURE_UNIT, material.detail);
-                bind_unit(WRINKLE_TEXTURE_UNIT, material.wrinkle);
-                bind_vertex_layout(object.vertices);
-                gl::glDrawElements(
-                    gl::GL_TRIANGLES,
-                    object.indices.len() as i32,
-                    gl::GL_UNSIGNED_INT,
-                    object.indices.as_ptr() as *const _,
-                );
+                upload_geometry_material(geometry, object.material);
+                self.draw_object_arrays(object.vertices, object.indices, instancing);
+                if instancing {
+                    self.instanced_counts
+                        .set(self.instanced_counts.get().with_identity_object());
+                }
+            }
+            if instancing {
+                // The per-instance matrix replaces the object transform; the
+                // view-projection stays in `u_mvp` so the product is formed in
+                // the same order as the per-object draw above.
+                geometry.mvp.set_mat4(&view_projection);
+                geometry.model.set_mat4(&Mat4::IDENTITY);
+                geometry.normal_matrix.set_mat4(&Mat4::IDENTITY);
+                geometry.is_skinned.set_1i(0);
+                geometry.use_bone_texture.set_1i(0);
+                for batch in instanced {
+                    if !batch.batch.is_ready() {
+                        continue;
+                    }
+                    upload_geometry_material(geometry, batch.material);
+                    batch.batch.draw();
+                    self.instanced_counts
+                        .set(self.instanced_counts.get().with_batch(batch.batch.instance_count()));
+                }
             }
             disable_vertex_layout();
 
@@ -2985,6 +3419,70 @@ impl GpuDeferred {
         render_projection
     }
 
+    /// Draws one object's indexed geometry.
+    ///
+    /// With `instancing` the instanced program is bound and the object draws
+    /// once with the identity instance (attributes 9-12 read the one-element
+    /// identity buffer); without it the original client-array draw runs
+    /// unchanged.
+    unsafe fn draw_object_arrays(&self, vertices: &[Vertex], indices: &[u32], instancing: bool) {
+        if instancing {
+            bind_vertex_layout(vertices, Some(self.identity_instance));
+            if let Some(draw) = draw_elements_instanced_fn() {
+                draw(
+                    gl::GL_TRIANGLES,
+                    indices.len() as i32,
+                    gl::GL_UNSIGNED_INT,
+                    indices.as_ptr() as *const _,
+                    1,
+                );
+            }
+        } else {
+            bind_vertex_layout(vertices, None);
+            gl::glDrawElements(
+                gl::GL_TRIANGLES,
+                indices.len() as i32,
+                gl::GL_UNSIGNED_INT,
+                indices.as_ptr() as *const _,
+            );
+        }
+    }
+
+    /// Draws every caster of one shadow pass: the objects, then each ready
+    /// instanced batch.
+    ///
+    /// The caller binds the matching program (`shadow_instanced` when
+    /// `instancing`, the per-object one otherwise) and passes its resolved
+    /// uniforms. Depth writes are order-independent, so batches come last.
+    unsafe fn draw_shadow_casters(
+        &self,
+        objects: &[GpuObject],
+        instanced: &[GpuInstancedObject],
+        instancing: bool,
+        uniforms: &ShadowUniforms,
+        light_mvp: &Mat4,
+    ) {
+        uniforms.light_mvp.set_mat4(light_mvp);
+        for object in objects {
+            if object.vertices.is_empty() || object.indices.is_empty() {
+                continue;
+            }
+            uniforms.model.set_mat4(&object.model);
+            self.draw_object_arrays(object.vertices, object.indices, instancing);
+        }
+        if !instancing {
+            return;
+        }
+        // The instance matrix replaces the object transform; leaving the last
+        // object's `u_model` here would transform every instance twice.
+        uniforms.model.set_mat4(&Mat4::IDENTITY);
+        for batch in instanced {
+            if batch.batch.is_ready() {
+                batch.batch.draw();
+            }
+        }
+    }
+
     /// Uploads the uniforms shared by the single-map and cascade lighting
     /// programs: G-buffer samplers, sun, fog, point/spot lights and their
     /// shadow maps. Both shaders use the same names for these, so one
@@ -3130,14 +3628,19 @@ impl GpuDeferred {
     /// Rasterises every object once per cascade layer into its depth-array
     /// slice. Each layer's framebuffer has that slice attached, so layers can
     /// never alias each other.
-    unsafe fn render_cascade_shadows(&self, objects: &[GpuObject], cascades: &[GpuCascade]) {
+    unsafe fn render_cascade_shadows(
+        &self,
+        objects: &[GpuObject],
+        instanced: &[GpuInstancedObject],
+        instancing: bool,
+        cascades: &[GpuCascade],
+    ) {
         let targets = self.cascade_targets.borrow();
         gl::glEnable(gl::GL_DEPTH_TEST);
         gl::glDisable(gl::GL_BLEND);
         gl::glDisable(gl::GL_CULL_FACE);
         gl::glColorMask(0, 0, 0, 0);
         gl::glClearDepth(1.0);
-        self.shadow_program.bind();
         for (layer, framebuffer) in targets.framebuffers.iter().enumerate() {
             let Some(cascade) = cascades.get(layer) else {
                 break;
@@ -3145,20 +3648,23 @@ impl GpuDeferred {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, *framebuffer);
             gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
             gl::glClear(gl::GL_DEPTH_BUFFER_BIT);
-            for object in objects {
-                if object.vertices.is_empty() || object.indices.is_empty() {
-                    continue;
-                }
-                self.shadow_uniforms
-                    .light_mvp
-                    .set_mat4(&cascade.view_projection);
-                self.shadow_uniforms.model.set_mat4(&object.model);
-                bind_vertex_layout(object.vertices);
-                gl::glDrawElements(
-                    gl::GL_TRIANGLES,
-                    object.indices.len() as i32,
-                    gl::GL_UNSIGNED_INT,
-                    object.indices.as_ptr() as *const _,
+            if instancing {
+                self.shadow_instanced.as_ref().expect("instancing is supported").bind();
+                self.draw_shadow_casters(
+                    objects,
+                    instanced,
+                    instancing,
+                    self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
+                    &cascade.view_projection,
+                );
+            } else {
+                self.shadow_program.bind();
+                self.draw_shadow_casters(
+                    objects,
+                    instanced,
+                    instancing,
+                    &self.shadow_uniforms,
+                    &cascade.view_projection,
                 );
             }
             disable_vertex_layout();
@@ -4293,6 +4799,7 @@ pub fn ao_tap_contribution(
 struct GlResources {
     textures: Vec<u32>,
     framebuffers: Vec<u32>,
+    buffers: Vec<u32>,
 }
 
 impl GlResources {
@@ -4300,6 +4807,7 @@ impl GlResources {
         Self {
             textures: Vec::new(),
             framebuffers: Vec::new(),
+            buffers: Vec::new(),
         }
     }
 
@@ -4313,15 +4821,21 @@ impl GlResources {
         framebuffer
     }
 
+    fn buffer(&mut self, buffer: u32) -> u32 {
+        self.buffers.push(buffer);
+        buffer
+    }
+
     fn disarm(&mut self) {
         self.textures.clear();
         self.framebuffers.clear();
+        self.buffers.clear();
     }
 }
 
 impl Drop for GlResources {
     fn drop(&mut self) {
-        if self.textures.is_empty() && self.framebuffers.is_empty() {
+        if self.textures.is_empty() && self.framebuffers.is_empty() && self.buffers.is_empty() {
             return;
         }
         unsafe {
@@ -4332,6 +4846,9 @@ impl Drop for GlResources {
             }
             for texture in &self.textures {
                 gl::glDeleteTextures(1, texture);
+            }
+            for buffer in &self.buffers {
+                gl::glDeleteBuffers(1, buffer);
             }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
@@ -7142,6 +7659,275 @@ mod tests {
         }
     }
 
+    // -- Instanced G-buffer on the GPU --------------------------------------
+
+    /// A coloured quad in the XY plane facing +Z, shared by the instancing
+    /// probes. Its four corners carry distinct colours so an instance that
+    /// reused the wrong matrix would shift the gradient visibly.
+    fn instancing_quad() -> (Vec<Vertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        for (x, y, color) in [
+            (-0.5, -0.5, Vec4::new(1.0, 0.0, 0.0, 1.0)),
+            (0.5, -0.5, Vec4::new(0.0, 1.0, 0.0, 1.0)),
+            (0.5, 0.5, Vec4::new(0.0, 0.0, 1.0, 1.0)),
+            (-0.5, 0.5, Vec4::new(1.0, 1.0, 0.0, 1.0)),
+        ] {
+            let mut vertex = Vertex::new(Vec3::new(x, y, 0.0))
+                .with_normal(Vec3::FORWARD)
+                .with_color(color)
+                .with_uv(Vec2::new(x + 0.5, y + 0.5));
+            vertex.tangent = Vec3::RIGHT;
+            vertex.bitangent = Vec3::UP;
+            vertices.push(vertex);
+        }
+        (vertices, vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// Rotated, non-uniformly scaled and translated instances: the scale makes
+    /// the inverse-transpose normal differ from the plain linear part, so the
+    /// shader's normal helper is exercised against the CPU one.
+    fn instancing_transforms(count: usize) -> Vec<Mat4> {
+        (0..count)
+            .map(|i| {
+                let i = i as f32;
+                Mat4::translation(Vec3::new(
+                    (i % 4.0) * 0.6 - 0.9,
+                    (i / 4.0).rem_euclid(3.0) * 0.6 - 0.6,
+                    (i % 5.0) * 0.1 - 0.2,
+                )) * Mat4::rotation_y(i * 0.37)
+                    * Mat4::scaling(Vec3::new(
+                        1.0 + (i % 3.0) * 0.15,
+                        1.0 + ((i + 1.0) % 3.0) * 0.15,
+                        1.0 + ((i + 2.0) % 3.0) * 0.15,
+                    ))
+            })
+            .collect()
+    }
+
+    fn instancing_camera() -> (Mat4, Mat4, GpuLighting<'static>) {
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let lighting = GpuLighting::new(
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ONE,
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::ZERO,
+        );
+        (view, projection, lighting)
+    }
+
+    /// The final LDR target as bottom-up RGBA bytes.
+    fn read_ldr(gpu: &GpuDeferred) -> Vec<u8> {
+        let mut pixels = vec![0u8; (gpu.width * gpu.height * 4) as usize];
+        unsafe {
+            with_read_framebuffer(gpu.ldr_framebuffer, || {
+                gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+                gl::glReadPixels(
+                    0,
+                    0,
+                    gpu.width,
+                    gpu.height,
+                    gl::GL_RGBA,
+                    gl::GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut _,
+                );
+            });
+        }
+        pixels
+    }
+
+    /// The G-buffer albedo attachment as RGBA bytes.
+    fn read_gbuffer_albedo(gpu: &GpuDeferred) -> Vec<u8> {
+        let mut pixels = vec![0u8; (gpu.width * gpu.height * 4) as usize];
+        unsafe {
+            with_read_framebuffer(gpu.framebuffer, || {
+                gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+                gl::glReadPixels(
+                    0,
+                    0,
+                    gpu.width,
+                    gpu.height,
+                    gl::GL_RGBA,
+                    gl::GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut _,
+                );
+            });
+        }
+        pixels
+    }
+
+    /// Creates the hidden window and pipeline every instancing probe needs.
+    fn instancing_pipeline() -> (ow_platform::NativeWindow, GpuDeferred) {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render instancing probe".to_string(),
+            width: 64,
+            height: 64,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(64, 64).expect("GPU deferred pipeline");
+        assert!(
+            gpu.supports_instancing(),
+            "this GPU/driver must expose the instancing entry points"
+        );
+        (window, gpu)
+    }
+
+    /// The pin: one instanced batch renders exactly the pixels the same
+    /// transforms render as separate objects.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn instanced_gbuffer_matches_the_per_object_output() {
+        let (_window, gpu) = instancing_pipeline();
+        let (view, projection, lighting) = instancing_camera();
+        let bounds = (Vec3::splat(-3.0), Vec3::splat(3.0));
+        let (vertices, indices) = instancing_quad();
+        let instances = instancing_transforms(8);
+        let material = GpuMaterial::flat(0.6, 0.1);
+
+        let objects: Vec<GpuObject> = instances
+            .iter()
+            .map(|model| GpuObject {
+                vertices: &vertices,
+                indices: &indices,
+                model: *model,
+                material,
+                bones: None,
+                bone_count: 0,
+            })
+            .collect();
+        gpu.render_with_bounds(&objects, &view, &projection, &lighting, bounds);
+        gpu.finish();
+        assert_eq!(
+            gpu.last_instanced_draws(),
+            InstancedDrawCounts::default(),
+            "the per-object path does not use instance attributes"
+        );
+        let reference = read_ldr(&gpu);
+        let reference_albedo = read_gbuffer_albedo(&gpu);
+
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit(&vertices, &indices, &instances));
+        let batches = [GpuInstancedObject {
+            batch: &batch,
+            material,
+        }];
+        gpu.render_instanced_for_overlays(
+            &[],
+            &batches,
+            &view,
+            &projection,
+            &lighting,
+            bounds,
+        );
+        gpu.finish();
+        assert_eq!(
+            gpu.last_instanced_draws(),
+            InstancedDrawCounts {
+                identity_objects: 0,
+                batches: 1,
+                instances: instances.len() as u32,
+            }
+        );
+        assert_eq!(
+            reference_albedo,
+            read_gbuffer_albedo(&gpu),
+            "the G-buffer albedo must be identical"
+        );
+        let instanced = read_ldr(&gpu);
+        let mut differing = 0usize;
+        let mut max_diff = 0i32;
+        for (a, b) in reference.iter().zip(&instanced) {
+            let diff = (*a as i32 - *b as i32).abs();
+            if diff != 0 {
+                differing += 1;
+            }
+            max_diff = max_diff.max(diff);
+        }
+        assert_eq!(
+            (differing, max_diff),
+            (0, 0),
+            "the rendered target must be pixel-identical"
+        );
+    }
+
+    /// 1,000 instances of one mesh go through one instanced draw, not 1,000.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn a_thousand_instances_submit_as_one_gbuffer_draw() {
+        let (_window, gpu) = instancing_pipeline();
+        let (view, projection, lighting) = instancing_camera();
+        let bounds = (Vec3::splat(-3.0), Vec3::splat(3.0));
+        let (vertices, indices) = instancing_quad();
+        let instances = instancing_transforms(1_000);
+
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit(&vertices, &indices, &instances));
+        assert_eq!(batch.instance_count(), 1_000);
+        let batches = [GpuInstancedObject {
+            batch: &batch,
+            material: GpuMaterial::flat(0.6, 0.1),
+        }];
+        gpu.render_instanced_for_overlays(&[], &batches, &view, &projection, &lighting, bounds);
+        gpu.finish();
+        let counts = gpu.last_instanced_draws();
+        assert_eq!(counts.batches, 1, "one batch, one draw");
+        assert_eq!(counts.instances, 1_000, "the one draw covers every instance");
+    }
+
+    /// An object with no instance buffer draws once through the identity
+    /// instance and looks exactly like the same object on the shipped path.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn an_object_without_an_instance_buffer_draws_once_with_identity() {
+        let (_window, gpu) = instancing_pipeline();
+        let (view, projection, lighting) = instancing_camera();
+        let bounds = (Vec3::splat(-3.0), Vec3::splat(3.0));
+        let (vertices, indices) = instancing_quad();
+        let material = GpuMaterial::flat(0.6, 0.1);
+        let model = Mat4::translation(Vec3::new(-0.5, 0.25, 0.0)) * Mat4::rotation_y(0.3);
+        let objects = [GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material,
+            bones: None,
+            bone_count: 0,
+        }];
+
+        gpu.render_with_bounds(&objects, &view, &projection, &lighting, bounds);
+        gpu.finish();
+        let reference = read_ldr(&gpu);
+
+        // One off-screen batch forces the frame onto the instanced program;
+        // the object then has no instance buffer and must use the identity.
+        let offscreen = [Mat4::translation(Vec3::new(0.0, 0.0, 1_000.0))];
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit(&vertices, &indices, &offscreen));
+        let batches = [GpuInstancedObject {
+            batch: &batch,
+            material,
+        }];
+        gpu.render_instanced_for_overlays(
+            &objects,
+            &batches,
+            &view,
+            &projection,
+            &lighting,
+            bounds,
+        );
+        gpu.finish();
+        let counts = gpu.last_instanced_draws();
+        assert_eq!(
+            counts.identity_objects, 1,
+            "one object without an instance buffer is one identity draw"
+        );
+        assert_eq!(counts.batches, 1);
+        assert_eq!(reference, read_ldr(&gpu), "the identity instance changes nothing");
+    }
+
     /// New material slots default to neutral values so existing callers that
     /// build a material with `..GpuMaterial::flat(..)` are unaffected.
     #[test]
@@ -7203,6 +7989,153 @@ mod tests {
         }
     }
 
+    // -- Instanced G-buffer variants ----------------------------------------
+
+    /// The instance columns are exactly the locations `InstancedMeshBatch`
+    /// uploads, one `vec4` per matrix column at a 16-byte offset.
+    #[test]
+    fn instance_attribute_layout_reserves_locations_9_to_12() {
+        assert_eq!(
+            INSTANCE_ATTRIB_COLUMNS.map(|(location, ..)| location),
+            [9, 10, 11, 12]
+        );
+        assert_eq!(
+            INSTANCE_ATTRIB_NAMES.map(|(location, _)| location),
+            [9, 10, 11, 12]
+        );
+        assert_eq!(
+            INSTANCE_ATTRIB_COLUMNS.map(|(_, components, offset)| (components, offset)),
+            [(4, 0), (4, 16), (4, 32), (4, 48)],
+            "one vec4 column per location at the Mat4 column offsets"
+        );
+        // Same base the forward instanced district program uses.
+        assert_eq!(
+            INSTANCE_ATTRIB_COLUMNS[0].0,
+            crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE
+        );
+    }
+
+    /// The identity instance the ordinary path binds is exactly the identity
+    /// matrix: a missing instance buffer must not skew an object.
+    #[test]
+    fn identity_instance_columns_reconstruct_the_identity() {
+        let identity = Mat4::IDENTITY;
+        let mut columns = [Vec4::ZERO; 4];
+        for (index, (_, _, offset)) in INSTANCE_ATTRIB_COLUMNS.iter().enumerate() {
+            let start = offset / std::mem::size_of::<f32>();
+            columns[index] = Vec4::new(
+                identity.m[start],
+                identity.m[start + 1],
+                identity.m[start + 2],
+                identity.m[start + 3],
+            );
+        }
+        assert_eq!(
+            columns,
+            [
+                Vec4::new(1.0, 0.0, 0.0, 0.0),
+                Vec4::new(0.0, 1.0, 0.0, 0.0),
+                Vec4::new(0.0, 0.0, 1.0, 0.0),
+                Vec4::new(0.0, 0.0, 0.0, 1.0),
+            ]
+        );
+        let reconstructed = Mat4 {
+            m: [
+                columns[0].x, columns[0].y, columns[0].z, columns[0].w,
+                columns[1].x, columns[1].y, columns[1].z, columns[1].w,
+                columns[2].x, columns[2].y, columns[2].z, columns[2].w,
+                columns[3].x, columns[3].y, columns[3].z, columns[3].w,
+            ],
+        };
+        assert_eq!(reconstructed.m, identity.m);
+    }
+
+    /// The derived G-buffer variant consumes the instance matrix everywhere
+    /// the object transform was used, and the audited base literal stays free
+    /// of instance attributes.
+    #[test]
+    fn instanced_geometry_shader_consumes_the_instance_matrix() {
+        let source = geometry_vertex_instanced().expect("the shipped shader is derivable");
+        for (location, name) in INSTANCE_ATTRIB_NAMES {
+            assert!(
+                source.contains(&format!("in vec4 {name};")),
+                "missing instance column {location} ({name})"
+            );
+        }
+        assert!(source.contains("mat4 instance_model = instance_matrix();"));
+        assert!(source.contains("vec4 world = u_model * instance_model * local;"));
+        assert!(source.contains(
+            "mat3 normal_matrix = mat3(u_normal_matrix) * instance_normal_matrix(instance_model);"
+        ));
+        assert!(source.contains("gl_Position = u_mvp * u_model * instance_model * local;"));
+        // The normal helper mirrors the CPU inverse transpose.
+        assert!(source.contains("vec3 c0 = cross(m[1], m[2]);"));
+        assert!(source.contains("float determinant = dot(m[0], c0);"));
+        assert!(source.contains("abs(determinant) < 1.0e-8"));
+        assert!(
+            !GEOMETRY_VERTEX.contains("in_instance_col"),
+            "the audited base literal must not grow instance attributes"
+        );
+        // It parses as one vertex stage with no conflicting declarations.
+        crate::shader::validate_glsl(&source, crate::shader::ShaderStage::Vertex)
+            .expect("the derived G-buffer vertex shader is valid GLSL");
+    }
+
+    /// The derived shadow variant consumes the instance matrix after the light
+    /// matrix, so a batch casts exactly the shadows its instances would.
+    #[test]
+    fn instanced_shadow_shader_consumes_the_instance_matrix() {
+        let source = shadow_vertex_instanced().expect("the shipped shadow shader is derivable");
+        assert!(source.contains("mat4 instance_model = instance_matrix();"));
+        assert!(source.contains(
+            "gl_Position = u_light_mvp * u_model * instance_model * vec4(in_position, 1.0);"
+        ));
+        crate::shader::validate_glsl(&source, crate::shader::ShaderStage::Vertex)
+            .expect("the derived shadow vertex shader is valid GLSL");
+        assert!(!SHADOW_VERTEX.contains("in_instance_col"));
+    }
+
+    /// A shader that lost an anchor yields no variant: silently keeping the
+    /// old multiply would stack every instance on the first one.
+    #[test]
+    fn instanced_geometry_derivation_fails_closed_on_a_missing_anchor() {
+        for anchor in [
+            "in vec3 in_bitangent;",
+            "vec4 world = u_model * local;",
+            "mat3 normal_matrix = mat3(u_normal_matrix);",
+            "gl_Position = u_mvp * u_model * local;",
+        ] {
+            let broken = GEOMETRY_VERTEX.replace(anchor, "");
+            assert!(
+                geometry_vertex_instanced_from(&broken).is_none(),
+                "anchor {anchor:?} removal must disable the variant"
+            );
+        }
+    }
+
+    /// The draw counter reports one batch draw for a thousand instances and
+    /// one identity draw per ordinary object - never one per instance.
+    #[test]
+    fn instanced_draw_counts_are_per_submission_not_per_instance() {
+        let counts = InstancedDrawCounts::default()
+            .with_identity_object()
+            .with_identity_object()
+            .with_batch(1_000);
+        assert_eq!(
+            counts,
+            InstancedDrawCounts {
+                identity_objects: 2,
+                batches: 1,
+                instances: 1_000,
+            }
+        );
+        assert_eq!(
+            counts.batches + counts.identity_objects,
+            3,
+            "three draws cover 1,002 submissions"
+        );
+    }
+
     #[test]
     fn restore_guard_puts_state_back_on_drop_and_unwind() {
         use std::cell::Cell;
@@ -7233,7 +8166,7 @@ mod tests {
         bound: Cell<u32>,
         array_buffer: Cell<u32>,
         element_buffer: Cell<u32>,
-        arrays: RefCell<std::collections::HashMap<u32, [AttribArrayState; 9]>>,
+        arrays: RefCell<std::collections::HashMap<u32, [AttribArrayState; DRAW_ATTRIBS.len()]>>,
     }
 
     impl VertexArrayApi for MockVertexArray {
@@ -7256,6 +8189,7 @@ mod tests {
                 GL_VERTEX_ATTRIB_ARRAY_STRIDE => state.stride,
                 GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING => state.buffer as i32,
                 GL_VERTEX_ATTRIB_ARRAY_INTEGER => state.integer as i32,
+                GL_VERTEX_ATTRIB_ARRAY_DIVISOR => state.divisor,
                 other => panic!("unexpected attribute query {other:#x}"),
             })
         }
@@ -7294,6 +8228,11 @@ mod tests {
         fn set_attrib_enabled(&self, index: u32, enabled: bool) {
             let mut arrays = self.arrays.borrow_mut();
             arrays.get_mut(&self.bound.get()).unwrap()[index as usize].enabled = enabled;
+        }
+
+        fn set_attrib_divisor(&self, index: u32, divisor: i32) {
+            let mut arrays = self.arrays.borrow_mut();
+            arrays.get_mut(&self.bound.get()).unwrap()[index as usize].divisor = divisor;
         }
     }
 
@@ -7343,10 +8282,11 @@ mod tests {
         mock.bind_array_buffer(5);
         let before = *mock.arrays.borrow().get(&7).unwrap();
 
-        let saved = VertexArrayState::capture(&mock).expect("the mock answers every query");
+        let saved = VertexArrayState::capture(&mock, true).expect("the mock answers every query");
 
         // What the frame does: client arrays written into the same VAO for
-        // attributes 0-5, 7 and 8, then every array disabled.
+        // attributes 0-5, 7 and 8 (and a divisor on the instance columns),
+        // then every array disabled.
         for index in DRAW_ATTRIBS {
             mock.bind_array_buffer(0);
             mock.attrib_pointer(
@@ -7360,9 +8300,11 @@ mod tests {
                 },
             );
             mock.set_attrib_enabled(index, true);
+            mock.set_attrib_divisor(index, 1);
         }
-        for index in (0..=8u32).rev() {
+        for index in (0..=12u32).rev() {
             mock.set_attrib_enabled(index, false);
+            mock.set_attrib_divisor(index, 0);
         }
         mock.bind_array_buffer(0);
         // The frame binds no element buffer while it draws client indices.
@@ -7391,7 +8333,7 @@ mod tests {
         );
         assert_eq!(
             *mock.arrays.borrow().get(&3).unwrap(),
-            [AttribArrayState::default(); 9],
+            [AttribArrayState::default(); DRAW_ATTRIBS.len()],
             "the restore does not write into another VAO"
         );
     }
@@ -7416,7 +8358,7 @@ mod tests {
         );
         let before = *mock.arrays.borrow().get(&4).unwrap();
 
-        let saved = VertexArrayState::capture(&mock).expect("the mock answers every query");
+        let saved = VertexArrayState::capture(&mock, true).expect("the mock answers every query");
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _guard = RestoreGuard::new(|| saved.restore(&mock));
             mock.bind_array_buffer(0);
@@ -7688,6 +8630,9 @@ impl Drop for GpuDeferred {
                 if framebuffer != 0 {
                     gl::glDeleteFramebuffers(1, &framebuffer);
                 }
+            }
+            if self.identity_instance != 0 {
+                gl::glDeleteBuffers(1, &self.identity_instance);
             }
         }
     }
@@ -7997,9 +8942,14 @@ unsafe fn bind_cube_unit(unit: u32, texture: u32) {
 }
 
 /// Generic vertex attributes the deferred frame writes into the bound VAO:
-/// [`bind_vertex_layout`] sets 0-5, 7 and 8, [`draw_quad`] sets 0, and
-/// [`disable_vertex_layout`] clears the enable bit of all of 0-8.
-const DRAW_ATTRIBS: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+/// [`bind_vertex_layout`] sets 0-5, 7 and 8 (plus the instance columns 9-12
+/// when an instance source is bound), [`draw_quad`] sets 0, and
+/// [`disable_vertex_layout`] clears the enable bit of all of 0-12.
+///
+/// The instance columns are included because the frame changes their
+/// pointers, divisors and enable bits; [`VertexArrayState`] must put the
+/// caller's versions back.
+const DRAW_ATTRIBS: [u32; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
 /// One generic vertex attribute array exactly as GL stores it in a VAO.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -8015,15 +8965,17 @@ struct AttribArrayState {
     pointer: *const std::ffi::c_void,
     /// Set when the array was defined with `glVertexAttribIPointer`.
     integer: bool,
+    /// Instances between advances of the array (`glVertexAttribDivisor`).
+    divisor: i32,
 }
 
 /// The caller's vertex-array state, captured before the frame overwrites it.
 ///
 /// Attribute state is stored per VAO, so this is a snapshot of the VAO bound
-/// at entry. The frame deliberately never binds a VAO of its own - the
-/// pipeline must draw through the default/compatibility VAO - but
-/// [`Self::restore`] rebinds the saved one anyway so the contract survives a
-/// future change that does.
+/// at entry. The frame's client-array draws run through that same
+/// default/compatibility VAO; only an [`InstancedMeshBatch`] draw binds its own
+/// VAO, for the duration of that draw. [`Self::restore`] puts the saved one
+/// back on every exit path.
 struct VertexArrayState {
     vertex_array: u32,
     array_buffer: u32,
@@ -8037,10 +8989,14 @@ impl VertexArrayState {
     /// Captures the bound VAO, the array buffer and every attribute in
     /// [`DRAW_ATTRIBS`].
     ///
+    /// `divisor_state` says whether the driver has `glVertexAttribDivisor`:
+    /// asking an older one for the divisor would raise `GL_INVALID_ENUM` (and
+    /// the unit tests have no GL context to resolve the entry point in).
+    ///
     /// Returns `None` when the driver does not expose the attribute queries,
     /// in which case the caller keeps the old behaviour (arrays disabled after
     /// the frame) instead of restoring garbage.
-    fn capture(api: &impl VertexArrayApi) -> Option<Self> {
+    fn capture(api: &impl VertexArrayApi, divisor_state: bool) -> Option<Self> {
         let mut attribs = [(0, AttribArrayState::default()); DRAW_ATTRIBS.len()];
         for (slot, index) in attribs.iter_mut().zip(DRAW_ATTRIBS) {
             *slot = (
@@ -8056,6 +9012,11 @@ impl VertexArrayState {
                         as u32,
                     pointer: api.get_attrib_pointer(index)?,
                     integer: api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_INTEGER)? != 0,
+                    divisor: if divisor_state {
+                        api.get_attrib_integer(index, GL_VERTEX_ATTRIB_ARRAY_DIVISOR)?
+                    } else {
+                        0
+                    },
                 },
             );
         }
@@ -8081,6 +9042,7 @@ impl VertexArrayState {
             api.bind_array_buffer(state.buffer);
             api.attrib_pointer(*index, state);
             api.set_attrib_enabled(*index, state.enabled);
+            api.set_attrib_divisor(*index, state.divisor);
         }
         api.bind_array_buffer(self.array_buffer);
         api.bind_element_buffer(self.element_buffer);
@@ -8100,6 +9062,7 @@ trait VertexArrayApi {
     fn bind_vertex_array(&self, array: u32);
     fn attrib_pointer(&self, index: u32, state: &AttribArrayState);
     fn set_attrib_enabled(&self, index: u32, enabled: bool);
+    fn set_attrib_divisor(&self, index: u32, divisor: i32);
 }
 
 /// Live OpenGL implementation of [`VertexArrayApi`].
@@ -8195,16 +9158,28 @@ impl VertexArrayApi for GlVertexArrayApi {
             }
         }
     }
+
+    fn set_attrib_divisor(&self, index: u32, divisor: i32) {
+        if let Some(set) = vertex_attrib_divisor_fn() {
+            unsafe { set(index, divisor.max(0) as u32) };
+        }
+    }
 }
 
 /// Matches the engine's interleaved `Vertex`: position 0, normal 12,
 /// tangent 24, bitangent 36, colour 48, uv 64, bone weights 80,
 /// bone indices 96.
 ///
+/// `instance_buffer` is the VBO holding one model matrix per instance (the
+/// identity buffer for ordinary objects, or [`InstancedMeshBatch`]'s buffer
+/// through its own VAO). When it is `Some`, the four matrix columns are bound
+/// at locations 9-12 with divisor one; when it is `None` those attributes are
+/// left untouched, exactly like before instancing existed.
+///
 /// Writes into the currently bound VAO. The frame's [`RestoreGuard`] in
 /// `render_with_bounds` snapshots that VAO beforehand, so a caller's own
 /// vertex setup survives the frame.
-unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
+unsafe fn bind_vertex_layout(vertices: &[Vertex], instance_buffer: Option<u32>) {
     let stride = std::mem::size_of::<Vertex>() as i32;
     let base = vertices.as_ptr() as *const u8;
     for (index, components, offset) in [
@@ -8237,12 +9212,69 @@ unsafe fn bind_vertex_layout(vertices: &[Vertex]) {
         stride,
         base.add(96) as *const _,
     );
+    if let Some(instance_buffer) = instance_buffer {
+        bind_instance_columns(instance_buffer);
+    }
+}
+
+/// Points locations 9-12 at `instance_buffer`, one `vec4` column each with
+/// divisor one.
+///
+/// # Safety
+/// Requires a current OpenGL context and a buffer holding at least one matrix.
+unsafe fn bind_instance_columns(instance_buffer: u32) {
+    let previous = get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, instance_buffer);
+    let stride = std::mem::size_of::<Mat4>() as i32;
+    for (location, components, offset) in INSTANCE_ATTRIB_COLUMNS {
+        gl::glEnableVertexAttribArray(location);
+        gl::glVertexAttribPointer(
+            location,
+            components,
+            gl::GL_FLOAT,
+            false,
+            stride,
+            offset as *const _,
+        );
+        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
+            set_divisor(location, 1);
+        }
+    }
+    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous);
 }
 
 unsafe fn disable_vertex_layout() {
-    for index in (0..=8).rev() {
+    for index in (0..=12).rev() {
         gl::glDisableVertexAttribArray(index);
     }
+}
+
+/// Creates the one-element buffer holding the identity instance matrix.
+///
+/// It is the default instance source of every ordinary object drawn through
+/// the instanced variants: with no per-instance buffer, the shader sees the
+/// identity exactly once per object instead of GL's default attribute values
+/// (which would build a nonsense matrix).
+///
+/// # Safety
+/// Requires a current OpenGL context.
+unsafe fn create_identity_instance_buffer() -> u32 {
+    let mut buffer = 0u32;
+    gl::glGenBuffers(1, &mut buffer);
+    if buffer == 0 {
+        return 0;
+    }
+    let previous = get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, buffer);
+    let identity = Mat4::IDENTITY;
+    gl::glBufferData(
+        gl::GL_ARRAY_BUFFER,
+        std::mem::size_of::<Mat4>() as isize,
+        identity.m.as_ptr() as *const _,
+        gl::GL_STATIC_DRAW,
+    );
+    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous);
+    buffer
 }
 
 unsafe fn draw_quad(quad: &[f32; 8]) {
