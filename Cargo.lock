@@ -238,6 +238,7 @@ dependencies = [
 name = "ferge"
 version = "0.1.0"
 dependencies = [
+ "ferge-prologue",
  "ow-animation",
  "ow-asset",
  "ow-audio",

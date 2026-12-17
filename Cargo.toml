@@ -52,4 +52,5 @@ ow-animation = { path = "crates/animation" }
 ow-asset = { path = "crates/asset" }
 ow-world = { path = "crates/world" }
 ow-net = { path = "crates/net" }
+ferge-prologue = { path = "prologue" }
 

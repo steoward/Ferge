@@ -42,22 +42,6 @@ use ow_render::gpu_deferred::{
 };
 use ow_platform::gl;
 
-// The district render path lives in the Prologue app crate, which the `ferge`
-// facade package cannot depend on without a Cargo manifest change. Including
-// the real library source as a module keeps the benchmark on the actual
-// `DistrictScene`/`DistrictPlan` types instead of a copy that would drift.
-// Warnings are allowed only inside this borrowed module: the Prologue's own
-// gate (`cargo clippy -p ferge-prologue`) owns its lint level, and the
-// benchmark target must not fail on a lint in code it merely includes. Tests
-// are excluded so `cargo test --bin benchmark` still runs only its own suite.
-#[cfg(not(test))]
-#[allow(warnings)]
-#[path = "../../prologue/src/lib.rs"]
-mod prologue;
-#[cfg(not(test))]
-#[allow(unused_imports)]
-pub use prologue::*;
-
 struct PositionIntegrator;
 impl System for PositionIntegrator {
     fn stage(&self) -> SystemStage {
@@ -4092,10 +4076,10 @@ fn bench_rasterizer() {
 
 /// District render-path benchmark: the Prologue's `DistrictScene` planner.
 ///
-/// The district path lives in the Prologue app crate, which the `ferge` facade
-/// package cannot depend on without a manifest change, so `prologue` above is
-/// the real library source included as a module: this exercises the actual
-/// `DistrictScene`/`DistrictPlan` types instead of a copy that would drift.
+/// The district path lives in the Prologue app crate, which `ferge` now
+/// depends on directly (`ferge-prologue` in `Cargo.toml`), so this exercises
+/// the actual `DistrictScene`/`DistrictPlan` types instead of a copy that
+/// would drift.
 ///
 /// Everything printed is measured on this host; only deterministic counters
 /// are asserted (visibility against a brute-force reference, batch and
@@ -4107,8 +4091,8 @@ mod district_bench {
     use ow_render::mesh::Mesh;
     use ow_render::renderer::{LodMetric, MeshLodGroup};
 
-    use super::geom::MeshBuf;
-    use super::render::{
+    use ferge_prologue::geom::MeshBuf;
+    use ferge_prologue::render::{
         DistrictCamera, DistrictMaterial, DistrictObject, DistrictPlan, DistrictScene,
         DISTRICT_MAX_LODS,
     };
