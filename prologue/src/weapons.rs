@@ -220,6 +220,17 @@ impl Recoil {
     pub const STIFFNESS: f32 = 170.0;
     /// Damping (rad/s per rad).
     pub const DAMPING: f32 = 19.0;
+    /// Largest angular impulse accepted per axis, in radians per second.
+    ///
+    /// The hardest shipped weapon impulse is 0.65 rad/s, so this never touches
+    /// legitimate fire. It keeps one hostile [`Self::kick`] from driving the
+    /// spring into f32 overflow, and the accumulated velocity is capped to the
+    /// same value so the spring can always settle again.
+    pub const MAX_KICK: f32 = 10.0;
+    /// Largest aim offset the spring state may carry, in radians. The public
+    /// fields can be written directly; clamping them keeps the closed-form
+    /// integration from overflowing.
+    const MAX_OFFSET: f32 = 100.0;
     /// Largest frame time integrated in one call. Recovery is exponential, so
     /// anything past this is already at rest; clamping keeps a clock jump or a
     /// hostile `dt` from producing absurd angles or non-finite intermediates.
@@ -231,16 +242,20 @@ impl Recoil {
 
     /// Adds one shot's angular impulse (radians per second).
     ///
-    /// Non-finite or non-positive components are ignored, and the horizontal
-    /// alternation only advances when a yaw impulse is actually applied, so a
-    /// zero-yaw kick cannot desync the deterministic pattern.
+    /// Boundary policy: non-finite or non-positive components are ignored, and
+    /// the horizontal alternation only advances when a yaw impulse is actually
+    /// applied, so a zero-yaw kick cannot desync the deterministic pattern. A
+    /// finite impulse is capped at [`Self::MAX_KICK`], and the accumulated
+    /// velocity is capped too (a poisoned velocity restarts from rest), so a
+    /// hostile kick can never leave the finite range or wedge the settle
+    /// state.
     pub fn kick(&mut self, pitch: f32, yaw: f32) {
         if pitch.is_finite() && pitch > 0.0 {
-            self.pitch_vel += pitch;
+            self.pitch_vel = add_impulse(self.pitch_vel, pitch.min(Self::MAX_KICK));
         }
         if yaw.is_finite() && yaw > 0.0 {
             self.swing = -self.swing;
-            self.yaw_vel += yaw * self.swing;
+            self.yaw_vel = add_impulse(self.yaw_vel, yaw.min(Self::MAX_KICK) * self.swing);
         }
     }
 
@@ -290,19 +305,44 @@ impl Recoil {
 ///
 /// Position and velocity are updated together from the same closed form, which
 /// makes the integration partition-independent and unconditionally stable.
+/// The state is sanitized first: a poisoned axis resets to rest, and an absurd
+/// but finite one is clamped into the documented range, so the result is
+/// always finite.
 fn integrate_axis(pos: &mut f32, vel: &mut f32, dt: f32, alpha: f32, omega_d: f32) {
-    let x0 = *pos;
-    let v0 = *vel;
-    if !x0.is_finite() || !v0.is_finite() {
+    if !pos.is_finite() || !vel.is_finite() {
         // A poisoned spring resets to rest instead of staying NaN forever.
         *pos = 0.0;
         *vel = 0.0;
         return;
     }
+    let x0 = (*pos).clamp(-Recoil::MAX_OFFSET, Recoil::MAX_OFFSET);
+    let v0 = (*vel).clamp(-Recoil::MAX_KICK, Recoil::MAX_KICK);
     let decay = (-alpha * dt).exp();
     let (sin, cos) = (omega_d * dt).sin_cos();
-    *pos = decay * (x0 * cos + ((v0 + alpha * x0) / omega_d) * sin);
-    *vel = decay * (v0 * cos - ((Recoil::STIFFNESS * x0 + alpha * v0) / omega_d) * sin);
+    *pos = bounded(
+        decay * (x0 * cos + ((v0 + alpha * x0) / omega_d) * sin),
+        Recoil::MAX_OFFSET,
+    );
+    *vel = bounded(
+        decay * (v0 * cos - ((Recoil::STIFFNESS * x0 + alpha * v0) / omega_d) * sin),
+        Recoil::MAX_KICK,
+    );
+}
+
+/// Clamps `value` into `[-limit, limit]`, replacing a non-finite value by zero.
+fn bounded(value: f32, limit: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-limit, limit)
+    } else {
+        0.0
+    }
+}
+
+/// Adds a capped impulse to a velocity, restarting from rest when the stored
+/// velocity was poisoned.
+fn add_impulse(vel: f32, impulse: f32) -> f32 {
+    let base = if vel.is_finite() { vel } else { 0.0 };
+    bounded(base + impulse, Recoil::MAX_KICK)
 }
 
 impl Default for Recoil {
@@ -1272,25 +1312,71 @@ fn is_finite_vec(v: Vec3) -> bool {
 
 /// Validates a shot ray and normalizes its direction.
 ///
-/// The direction is normalized so `range` is always in metres regardless of
-/// what the caller passes; non-finite components, a zero direction or an
-/// unusable range reject the shot outright.
+/// Boundary policy: a direction is scale-invariant, so any finite non-zero
+/// vector is accepted and normalized with the scale-safe [`Vec3::normalize`] --
+/// huge components must not overflow into a rejection or a NaN. Non-finite
+/// origin/direction components, a zero direction and an unusable range reject
+/// the shot outright; callers turn that into a clean miss.
 fn sanitized_ray(origin: Vec3, dir: Vec3, range: f32) -> Option<(Vec3, f32)> {
     if !is_finite_vec(origin) || !is_finite_vec(dir) || !range.is_finite() || range <= 0.0 {
         return None;
     }
-    let len = dir.length();
-    if !len.is_finite() || len <= 1e-6 {
+    let dir = dir.normalize();
+    if dir == Vec3::ZERO {
         return None;
     }
-    Some((dir / len, range))
+    Some((dir, range))
+}
+
+/// `origin + dir * t`, saturated to the finite f32 range.
+///
+/// The ordinary f32 result is returned bit-for-bit when it is finite; only an
+/// overflowing (or NaN) component is recomputed in f64 and clamped, so a huge
+/// but finite origin/range can never leak an infinite tracer or hit point.
+fn ray_point(origin: Vec3, dir: Vec3, t: f32) -> Vec3 {
+    let point = origin + dir * t;
+    if is_finite_vec(point) {
+        return point;
+    }
+    let axis = |o: f32, d: f32| {
+        let value = o as f64 + d as f64 * t as f64;
+        if value.is_nan() {
+            o
+        } else {
+            value.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+        }
+    };
+    Vec3::new(axis(origin.x, dir.x), axis(origin.y, dir.y), axis(origin.z, dir.z))
+}
+
+/// A finite point for a hit: the reported point when it is finite, otherwise
+/// the saturating ray point.
+fn sanitized_point(point: Vec3, origin: Vec3, dir: Vec3, t: f32) -> Vec3 {
+    if is_finite_vec(point) {
+        point
+    } else {
+        ray_point(origin, dir, t)
+    }
+}
+
+/// A unit hit normal that is always finite: non-finite or zero-length normals
+/// are replaced by the deterministic fallback `-dir` (unit, because `dir` is),
+/// and huge finite normals are normalized scale-safely.
+fn sanitized_normal(normal: Vec3, dir: Vec3) -> Vec3 {
+    if is_finite_vec(normal) {
+        let normal = normal.normalize();
+        if normal != Vec3::ZERO {
+            return normal;
+        }
+    }
+    -dir
 }
 
 /// End point for a shot that resolved nothing, without ever producing a
 /// non-finite tracer.
 fn miss_end(origin: Vec3, dir: Vec3, range: f32) -> Vec3 {
     match sanitized_ray(origin, dir, range) {
-        Some((dir, range)) => origin + dir * range,
+        Some((dir, range)) => ray_point(origin, dir, range),
         None if is_finite_vec(origin) => origin,
         None => Vec3::ZERO,
     }
@@ -1306,12 +1392,13 @@ fn nearest_hit(
     targets: &[(Vec3, f32, f32, bool)],
 ) -> Option<NearestHit> {
     let (dir, max_range) = sanitized_ray(origin, dir, max_range)?;
-    let world_hit = raycast_level(level, origin, dir, max_range);
-    let world_t = world_hit.map(|h| h.t).unwrap_or(max_range);
+    let world_hit =
+        raycast_level(level, origin, dir, max_range).filter(|h| h.t.is_finite() && h.t >= 0.0);
+    let world_t = world_hit.map_or(max_range, |h| h.t);
     let mut best = world_hit.map(|h| NearestHit {
         actor: None,
-        point: h.point,
-        normal: h.normal,
+        point: sanitized_point(h.point, origin, dir, h.t),
+        normal: sanitized_normal(h.normal, dir),
         distance: h.t,
         headshot: false,
     });
@@ -1328,13 +1415,16 @@ fn nearest_hit(
         }
         if let Some(t) = ray_capsule(origin, dir, *feet, *radius, *height, world_t) {
             if best.as_ref().is_none_or(|b| t < b.distance) {
-                let point = origin + dir * t;
+                let point = ray_point(origin, dir, t);
                 // Headshot if the impact is in the top 18% of the capsule.
                 let headshot = point.y >= feet.y + height * 0.86;
                 best = Some(NearestHit {
                     actor: Some(i),
                     point,
-                    normal: capsule_normal(point, *feet, *radius, *height, dir),
+                    normal: sanitized_normal(
+                        capsule_normal(point, *feet, *radius, *height, dir),
+                        dir,
+                    ),
                     distance: t,
                     headshot,
                 });
@@ -1478,15 +1568,29 @@ pub fn hitscan(
     })
 }
 
+/// Largest spread sampled by [`spread_dir`], as a radial tangent offset.
+///
+/// The sample is `forward + perpendicular * r` with `r = spread * √u`, so a
+/// spread of 1.0 is already a 45° cone half-angle. Larger values are clamped:
+/// past this a "spread" no longer describes a weapon cone, and clamping keeps
+/// hostile callers inside a documented range.
+pub const MAX_SPREAD: f32 = 1.0;
+
 /// Builds a direction inside a cone around `forward`.
 ///
-/// A non-finite or non-positive `spread` returns `forward` unchanged, and a
-/// non-finite `forward` returns the zero vector.
+/// Boundary policy: a non-finite `forward` returns the zero vector; a
+/// non-finite or non-positive `spread` returns `forward` unchanged without
+/// consuming randomness; a finite positive spread is clamped to
+/// [`MAX_SPREAD`]. The result is always finite (unit for a non-zero forward).
 pub fn spread_dir(forward: Vec3, spread: f32, rng: &mut Rng) -> Vec3 {
     if !is_finite_vec(forward) {
         return Vec3::ZERO;
     }
-    if !spread.is_finite() || spread <= 0.0 {
+    if !spread.is_finite() {
+        return forward;
+    }
+    let spread = spread.clamp(0.0, MAX_SPREAD);
+    if spread <= 0.0 {
         return forward;
     }
     let up = if forward.y.abs() > 0.95 { Vec3::RIGHT } else { Vec3::UP };
@@ -2131,6 +2235,182 @@ mod tests {
         // Non-finite spread falls back to the forward direction.
         let mut rng = Rng::default();
         assert_eq!(spread_dir(forward, f32::NAN, &mut rng), forward);
+    }
+
+    /// Boundary policy (QA-W06): hostile ray inputs are rejected or saturated,
+    /// never propagated, and huge finite values stay finite.
+    #[test]
+    fn ray_boundaries_reject_hostile_inputs_and_saturate_huge_ones() {
+        let level = test_level(Vec::new());
+        let targets = [(Vec3::new(0.0, 0.0, 2.0), 0.35, 1.8, true)];
+        let spec = WeaponKind::Rifle.spec();
+        let origin = Vec3::new(0.0, 1.0, 0.0);
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+
+        // NaN/inf origins are a deterministic clean miss: nothing hits and the
+        // tracer end stays finite.
+        for hostile in [
+            Vec3::new(f32::NAN, 1.0, 0.0),
+            Vec3::new(f32::INFINITY, 1.0, 0.0),
+            Vec3::new(0.0, f32::NEG_INFINITY, 0.0),
+        ] {
+            assert!(hitscan(&level, hostile, forward, &spec, &targets).is_none());
+            let miss = fire(&level, hostile, forward, &spec, &targets);
+            assert!(miss.hit_actor.is_none());
+            assert_eq!(miss.damage, 0.0);
+            assert!(!miss.hit_world);
+            assert!(
+                is_finite_vec(miss.end),
+                "end {:?} from {hostile:?}",
+                miss.end
+            );
+        }
+
+        // A zero direction is rejected instead of resolving a spurious t=0 hit
+        // at the origin.
+        assert!(hitscan(&level, origin, Vec3::ZERO, &spec, &targets).is_none());
+        let miss = fire(&level, origin, Vec3::ZERO, &spec, &targets);
+        assert_eq!(miss.end, origin, "a rejected ray reports its origin");
+        assert!(miss.hit_actor.is_none());
+
+        // Direction is scale-invariant: huge and tiny finite vectors resolve
+        // exactly like the unit vector instead of rescaling the range.
+        let unit = hitscan(&level, origin, forward, &spec, &targets).expect("unit hit");
+        for scale in [1e-30f32, 1e30, f32::MAX] {
+            let scaled = hitscan(&level, origin, forward * scale, &spec, &targets)
+                .unwrap_or_else(|| panic!("scaled hit at {scale}"));
+            assert_eq!(scaled.actor, unit.actor);
+            assert_eq!(scaled.point, unit.point);
+            assert!((scaled.distance - unit.distance).abs() < 1e-4);
+            assert!((scaled.damage - unit.damage).abs() < 1e-4);
+        }
+
+        // Huge-but-finite origin and range saturate the tracer instead of
+        // overflowing it to infinity.
+        let mut huge = spec;
+        huge.range = f32::MAX;
+        let huge_origin = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let outcome = fire(&level, huge_origin, forward, &huge, &targets);
+        assert!(
+            is_finite_vec(outcome.end),
+            "huge finite inputs leaked a non-finite end: {:?}",
+            outcome.end
+        );
+
+        // A non-finite (or zero) normal is replaced deterministically, and a
+        // huge finite one is normalized, never returned as-is.
+        assert_eq!(
+            sanitized_normal(Vec3::new(f32::NAN, 0.0, 0.0), forward),
+            -forward
+        );
+        assert_eq!(sanitized_normal(Vec3::ZERO, forward), -forward);
+        assert_eq!(
+            sanitized_normal(Vec3::new(f32::MAX, 0.0, 0.0), forward),
+            Vec3::RIGHT
+        );
+    }
+
+    /// Boundary policy (QA-W06): spread is clamped to the documented range,
+    /// rejections consume no randomness, and a normal spread is unchanged.
+    #[test]
+    fn spread_dir_clamps_enormous_spread_and_rejects_hostile_values() {
+        let forward = Vec3::new(0.0, 0.0, 1.0);
+
+        // Hostile spread values return the aim unchanged and draw nothing.
+        let mut rng = Rng::new(7);
+        let mut reference = Rng::new(7);
+        for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(spread_dir(forward, hostile, &mut rng), forward);
+            assert_eq!(
+                rng.next_u32(),
+                reference.next_u32(),
+                "spread {hostile} consumed a draw"
+            );
+        }
+
+        // Enormous spread is clamped: same seed, same sample as MAX_SPREAD.
+        let mut capped_rng = Rng::new(11);
+        let mut huge_rng = Rng::new(11);
+        let capped = spread_dir(forward, MAX_SPREAD, &mut capped_rng);
+        let huge = spread_dir(forward, f32::MAX, &mut huge_rng);
+        assert_eq!(huge, capped);
+        assert!(is_finite_vec(huge));
+        assert!((huge.length() - 1.0).abs() < 1e-5);
+        assert!(
+            huge.dot(&forward) >= 0.7,
+            "the clamped sample escaped the 45° cone: {:?}",
+            huge
+        );
+
+        // A normal spread still samples a finite unit direction.
+        let mut rng = Rng::default();
+        let normal = spread_dir(forward, 0.03, &mut rng);
+        assert!(is_finite_vec(normal));
+        assert!((normal.length() - 1.0).abs() < 1e-5);
+    }
+
+    /// Boundary policy (QA-W06): a hostile kick is capped, rejections leave the
+    /// spring (including the alternation) untouched, and the spring always
+    /// settles again with finite intermediates.
+    #[test]
+    fn hostile_kicks_are_capped_and_cannot_wedge_the_spring() {
+        let mut r = Recoil::new();
+        // Rejections are no-ops, including the deterministic alternation.
+        let before = (r.pitch, r.yaw, r.pitch_vel, r.yaw_vel, r.swing);
+        for (pitch, yaw) in [
+            (f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (-1.0, -1.0),
+            (0.0, 0.0),
+        ] {
+            r.kick(pitch, yaw);
+            assert_eq!(
+                (r.pitch, r.yaw, r.pitch_vel, r.yaw_vel, r.swing),
+                before,
+                "kick({pitch}, {yaw}) must be a no-op"
+            );
+        }
+
+        // A legitimate impulse is applied exactly, uncapped.
+        r.kick(0.42, 0.14);
+        assert_eq!(r.pitch_vel, 0.42);
+        assert_eq!(r.yaw_vel, -0.14, "the first yaw kick uses the initial swing");
+
+        // A hostile but finite kick is capped, and every intermediate stays
+        // finite while the spring settles again.
+        r.kick(f32::MAX, f32::MAX);
+        assert!(r.pitch_vel.is_finite() && r.yaw_vel.is_finite());
+        assert!(r.pitch_vel.abs() <= Recoil::MAX_KICK);
+        assert!(r.yaw_vel.abs() <= Recoil::MAX_KICK);
+        let mut settled_at = None;
+        for step in 0..600 {
+            r.tick(1.0 / 60.0);
+            assert!(
+                r.pitch.is_finite()
+                    && r.yaw.is_finite()
+                    && r.pitch_vel.is_finite()
+                    && r.yaw_vel.is_finite(),
+                "step {step}: the spring left the finite range"
+            );
+            assert!(
+                r.pitch.abs() <= 1.0 && r.yaw.abs() <= 1.0,
+                "step {step}: a capped kick produced an absurd aim offset {:?}",
+                (r.pitch, r.yaw)
+            );
+            if settled_at.is_none() && r.is_settled() {
+                settled_at = Some(step);
+            }
+        }
+        assert!(settled_at.is_some(), "the spring never settled");
+        assert!(r.is_settled());
+
+        // Direct writes to the public fields are contained too.
+        r.pitch = f32::MAX;
+        r.pitch_vel = f32::NEG_INFINITY;
+        r.tick(1.0 / 60.0);
+        assert!(r.pitch.is_finite() && r.pitch_vel.is_finite());
+        assert!(r.pitch.abs() <= Recoil::MAX_OFFSET);
+        assert!(r.pitch_vel.abs() <= Recoil::MAX_KICK);
     }
 
     #[test]
