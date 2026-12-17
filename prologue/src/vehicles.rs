@@ -373,8 +373,11 @@ pub struct Car {
     pub vehicle: FourWheelVehicle,
     pub yaw: f32,
     pub model: &'static str,
+    /// Remaining body health; reaching zero latches [`Car::destroyed`].
     pub health: f32,
     pub max_health: f32,
+    /// One-way wreck latch: a destroyed car ignores driver inputs and is held
+    /// on the brake and handbrake (see [`Car::drive`]).
     pub destroyed: bool,
     /// Engine audio pitch 0..1.
     pub throttle: f32,
@@ -468,21 +471,26 @@ impl Car {
         let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let ground_y = if ground_y.is_finite() { ground_y } else { 0.0 };
         self.ground_y = ground_y;
+        // `health` is the resource and `destroyed` its latch: a caller that
+        // drained the public health without setting the flag still gets a
+        // wreck on the next frame. The latch is one-way - a wreck is not
+        // revived by writing health back.
+        if self.health <= 0.0 {
+            self.destroyed = true;
+        }
         if self.destroyed {
             // A wreck keeps sliding on its own momentum: drop the driver
             // inputs, let the brake light fade, and keep the odometer honest
             // so the wheels roll instead of freezing at the crash angle.
-            self.throttle = 0.0;
-            self.steer = 0.0;
+            self.settle_wreck();
             self.update_brake_light(dt, false);
-            self.vehicle.set_inputs(0.0, 1.0, true, 0.0);
             let before = self.vehicle.position;
             self.vehicle.update(dt, ground_y);
-            self.advance_odometer((self.vehicle.position - before).length());
             // The solver still rotates a wreck as it slides, and the kerb
             // bounds are just as load-bearing for it: run the same post-step
             // block as a live car instead of returning at the crash heading.
             self.settle_step();
+            self.advance_travel(dt, before);
             self.emit_skids();
             self.update_wear(dt);
             return;
@@ -516,7 +524,6 @@ impl Car {
         let before = self.vehicle.position;
         let vel_before = self.vehicle.linear_velocity;
         self.vehicle.update(dt, ground_y);
-        self.advance_odometer((self.vehicle.position - before).length());
 
         // Damage comes from impacts, not from travelling fast. Only a violent
         // stop counts (a head-on hit), measured before the kerb helpers below
@@ -536,12 +543,53 @@ impl Car {
         }
 
         self.settle_step();
+        self.advance_travel(dt, before);
         self.emit_skids();
         self.update_wear(dt);
     }
 
+    /// Adds the ground-plane distance the chassis kept over one step to the
+    /// odometer.
+    ///
+    /// The odometer feeds wheel rotation and the HUD, so it counts the travel
+    /// between the pre-step position and the settled one: movement discarded
+    /// by [`Car::settle_step`]'s kerb clamp is not travel, a vertical drop does
+    /// not roll a wheel, and a zero-length (hostile) frame moves nothing.
+    fn advance_travel(&mut self, dt: f32, before: Vec3) {
+        if dt <= 0.0 {
+            return;
+        }
+        let moved = self.vehicle.position - before;
+        self.advance_odometer(Vec2::new(moved.x, moved.z).length());
+    }
+
+    /// Puts the car into the wreck's input state: no driver inputs and the
+    /// service brake plus handbrake held.
+    ///
+    /// Shared by the destruction transition (so the state is settled even when
+    /// the car is never driven again, as at the train finale) and every later
+    /// wreck frame. Idempotent.
+    fn settle_wreck(&mut self) {
+        self.throttle = 0.0;
+        self.steer = 0.0;
+        self.vehicle.set_inputs(0.0, 1.0, true, 0.0);
+        // The reverse latch belongs to the driver: `set_inputs` alone leaves
+        // it set for a zero-length frame, and a wreck is never reversing.
+        self.vehicle.is_reversing = false;
+        // The steer angle is normally rewritten by the next solver step; a
+        // wreck that is never driven again would keep the crash angle.
+        for wheel in &mut self.vehicle.wheels {
+            if wheel.is_steering {
+                wheel.steer_angle = 0.0;
+            }
+        }
+    }
+
     /// Adds travelled distance to the odometer, ignoring a poisoned step and
     /// restarting from it if the public counter was poisoned directly.
+    ///
+    /// The step is an `f32` (a position delta); it is widened before the add
+    /// so the `f64` odometer accumulates at its own precision.
     fn advance_odometer(&mut self, moved: f32) {
         if !moved.is_finite() {
             return;
@@ -593,6 +641,10 @@ impl Car {
         self.health = (self.health - amount).max(0.0);
         if self.health <= 0.0 {
             self.destroyed = true;
+            // The crash inputs must not outlive the car: settle the wreck now
+            // instead of waiting for a drive that may never come (the train
+            // finale destroys the car and stops driving it).
+            self.settle_wreck();
         }
         let wheel_damage = amount * WHEEL_DAMAGE_SHARE;
         for health in &mut self.wheel_health {
@@ -637,7 +689,10 @@ impl Car {
 
     /// Damage-derived visual state for this frame.
     pub fn damage_state(&self) -> DamageState {
-        DamageState::from_health(self.health, self.max_health, self.impact_energy)
+        // `destroyed` is the latch: a wreck always looks wrecked, even if a
+        // caller wrote the public health field back afterwards.
+        let health = if self.destroyed { 0.0 } else { self.health };
+        DamageState::from_health(health, self.max_health, self.impact_energy)
     }
 
     /// Advances the smoke clock while the car is damaged.
@@ -902,11 +957,28 @@ impl Car {
     /// The two silhouettes have fixed wheel sizes. Share immutable geometry
     /// across cars, initializing each size only on its first visible draw.
     ///
+    /// Returns (half track, half wheelbase, axle height, wheel radius, mesh).
+    ///
     /// The cache key is the silhouette bucket, so the bucket owns the radius:
     /// a model that returns `SMALL` must return the small radius (and likewise
     /// for `LARGE`), otherwise the shared mesh no longer matches the radius its
     /// transforms assume. `the_shared_wheel_cache_matches_its_own_bucket` pins
     /// that pairing, which is the invalidation condition for this cache.
+    ///
+    /// # Under the SUV mesh
+    ///
+    /// These are *visual* numbers: the SUV draws a 2.00 m track, 2.90 m
+    /// wheelbase and 0.42 m wheels over a body whose parsed bounds are
+    /// 2.3047 m wide. The simulation's chassis is fixed in
+    /// `ow_gameplay::handling` at a 1.70 m track, 2.70 m wheelbase and 0.34 m
+    /// wheel radius. The mismatch is accepted at this layer: moving only the
+    /// prologue's mounts or radius would desync the weight-transfer
+    /// denominator (still the sim's 2.70 m) and the spawn equilibrium
+    /// (computed for the sim's 0.34 m wheel), so real geometry has to come
+    /// through `HandlingConfig` in the gameplay crate. Measured consequences of
+    /// the current numbers: lateral load transfer is 2.00/1.70 = 1.176x what
+    /// the drawn track implies, pitch transfer 2.90/2.70 = 1.074x, and the
+    /// contact patch sits 0.08 m (19%) inside the drawn tire.
     fn wheel_setup(&self) -> (f32, f32, f32, f32, &'static std::sync::OnceLock<MeshBuf>) {
         static SMALL: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
         static LARGE: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
@@ -928,7 +1000,11 @@ impl Car {
         } else {
             0.05
         };
-        (self.odometer / f64::from(radius)).rem_euclid(std::f64::consts::TAU) as f32
+        // The odometer is f64 so a long drive keeps its precision, and the
+        // wheel angle is its only narrowing consumer: convert once, after the
+        // wrap, never before it.
+        let angle = (self.odometer / f64::from(radius)).rem_euclid(std::f64::consts::TAU);
+        angle as f32
     }
 
     /// One wheel: a treaded cylinder closed on both sidewalls, hub caps and
@@ -1118,7 +1194,27 @@ pub struct PursuitCar {
 
 impl PursuitCar {
     pub fn new(pos: Vec3, yaw: f32, path: Vec<Vec3>, lane: f32) -> Self {
-        let mut car = Car::suv(pos, yaw);
+        Self::with_handling(pos, yaw, path, lane, None)
+    }
+
+    /// Builds a cruiser with `handling` when given (for example its parsed
+    /// `policeold1` row, or the loaded config the player SUV uses), falling
+    /// back to the SUV baseline.
+    ///
+    /// The player SUV already takes a parsed config through
+    /// [`Car::suv_with_handling`]; without this the pursuer and its prey run
+    /// different mass, brake and grip whenever a `handling.dat` is loaded.
+    pub fn with_handling(
+        pos: Vec3,
+        yaw: f32,
+        path: Vec<Vec3>,
+        lane: f32,
+        handling: Option<HandlingConfig>,
+    ) -> Self {
+        let mut car = match handling {
+            Some(handling) => Car::suv_with_handling(pos, yaw, handling),
+            None => Car::suv(pos, yaw),
+        };
         car.model = "policeold1";
         car.health = 320.0;
         car.max_health = 320.0;
@@ -1706,6 +1802,120 @@ mod tests {
     }
 
     #[test]
+    fn becoming_a_wreck_settles_the_car_in_the_same_frame() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        // Hold the pedals and the wheel so the crash frame has live inputs
+        // that a wreck could inherit.
+        for _ in 0..30 {
+            car.drive(1.0 / 60.0, 1.0, 0.0, false, 0.8, 0.0);
+        }
+        assert!(car.throttle > 0.0 && car.steer > 0.0);
+        assert!(car.vehicle.throttle > 0.0 && car.vehicle.steer_input > 0.0);
+        assert!(car.vehicle.wheels[0].steer_angle > 0.0);
+
+        car.damage(car.max_health);
+        assert!(car.destroyed);
+        assert_eq!(car.health, 0.0);
+        // No later drive is guaranteed (the train finale destroys the car and
+        // stops driving it), so the transition itself must drop the inputs.
+        assert_eq!(car.throttle, 0.0, "a wreck must not keep the throttle");
+        assert_eq!(car.steer, 0.0, "a wreck must not keep the steering angle");
+        assert_eq!(car.vehicle.throttle, 0.0);
+        assert_eq!(car.vehicle.steer_input, 0.0);
+        assert_eq!(
+            car.vehicle.wheels[0].steer_angle, 0.0,
+            "the front wheels must not stay at the crash angle"
+        );
+        assert!(car.vehicle.handbrake, "a wreck holds the handbrake");
+        assert!(!car.vehicle.is_reversing, "a wreck is never reversing");
+    }
+
+    #[test]
+    fn zero_health_is_driven_as_a_wreck() {
+        // The public fields can be written out of order: health is the
+        // resource behind the `destroyed` latch, so zero health must win on
+        // the next drive instead of driving a dead car.
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.health = 0.0;
+        assert!(!car.destroyed);
+        car.drive(1.0 / 60.0, 1.0, 0.0, false, 1.0, 0.0);
+        assert!(car.destroyed, "zero health must latch the wreck state");
+        assert_eq!(car.throttle, 0.0);
+        assert_eq!(car.steer, 0.0);
+        assert!(car.vehicle.handbrake);
+    }
+
+    #[test]
+    fn a_wreck_keeps_full_wear_even_if_health_is_written_back() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.damage(car.max_health);
+        let wrecked = car.damage_state();
+        assert_eq!(wrecked.wear, 1.0);
+
+        // The latch is one-way: a caller healing the public field must not
+        // make a destroyed car look pristine while it is still a wreck.
+        car.health = car.max_health;
+        assert_eq!(car.damage_state(), wrecked);
+    }
+
+    #[test]
+    fn odometer_counts_only_settled_ground_travel() {
+        // A wreck dropped straight down rolls no wheels: the odometer feeds
+        // the wheel spin, so it must count ground-plane distance, not fall.
+        let mut falling = Car::suv(Vec3::new(0.0, 5.0, 0.0), 0.0);
+        falling.destroyed = true;
+        falling.health = 0.0;
+        let odometer = falling.odometer;
+        for _ in 0..60 {
+            falling.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+        }
+        assert_eq!(
+            falling.odometer, odometer,
+            "a vertical drop must not roll the wheels"
+        );
+
+        // One frame pushed into the kerb: the solver moves the body past the
+        // bound, the clamp puts it back, and the odometer must not count the
+        // movement the body never kept.
+        let limit = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
+        let mut pinned = Car::suv(Vec3::new(limit, 0.0, 0.0), 0.0);
+        pinned.destroyed = true;
+        pinned.health = 0.0;
+        pinned.vehicle.linear_velocity = Vec3::new(8.0, 0.0, 0.0);
+        let odometer = pinned.odometer;
+        pinned.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+        assert!(
+            (pinned.odometer - odometer).abs() < 0.01,
+            "discarded wall movement counted as travel: {} m",
+            pinned.odometer - odometer
+        );
+    }
+
+    #[test]
+    fn odometer_accumulates_in_f64_across_the_f32_step() {
+        // The step is an f32 (a position delta), but the odometer is f64 so a
+        // long drive keeps its precision. 2^24 is where an f32 can no longer
+        // represent +0.01 at all: adding there in f32 would silently drop the
+        // step, so this pins the conversion before the add.
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        car.odometer = 16_777_216.0;
+        let step: f32 = 0.01;
+        car.advance_odometer(step);
+        assert_eq!(car.odometer, 16_777_216.0 + f64::from(step));
+        assert_eq!(
+            16_777_216.0_f32 + step,
+            16_777_216.0_f32,
+            "an f32 accumulator would lose the step"
+        );
+
+        // The only narrowing consumer is the wheel angle, narrowed after the
+        // wrap, so the spin stays in one turn.
+        let radius = car.wheel_setup().3;
+        let spin: f32 = car.wheel_spin(radius);
+        assert!((0.0..std::f32::consts::TAU).contains(&spin));
+    }
+
+    #[test]
     fn destroyed_car_syncs_yaw_and_stays_in_bounds_while_sliding() {
         let limit = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
         // A wreck already pushed past both bounds, with the solver heading
@@ -1797,6 +2007,45 @@ mod tests {
             dark.verts.len() < red.verts.len(),
             "a wrecked cruiser drops the siren bar"
         );
+    }
+
+    #[test]
+    fn pursuit_car_can_use_the_parsed_handling_the_player_suv_uses() {
+        use ow_gameplay::handling_data::HandlingData;
+
+        // A police row: mass and brake are mapped, drive force is not, so the
+        // overlay must keep the shared baseline's engine rather than the
+        // parser default.
+        let row = "POLICEOLD1 2600.0 1.0 85 0.0 0.0 -0.1 0.5 6 0.5 1.0 150.0 1.2 0.35 1.0 32.0 1.6\n";
+        let data = HandlingData::parse(row).expect("row should parse");
+        let parsed =
+            crate::handling::handling_for(Some(&data), "policeold1").expect("policeold1 row");
+
+        let pursuit =
+            PursuitCar::with_handling(Vec3::ZERO, 0.0, vec![Vec3::ZERO], 0.0, Some(parsed));
+        assert_eq!(pursuit.car.vehicle.handling.mass, 2600.0);
+        assert!((pursuit.car.vehicle.handling.brake_force - 1.2 * 8500.0).abs() < 1e-3);
+        assert_eq!(
+            pursuit.car.vehicle.handling.drive_force,
+            Car::suv_handling().drive_force,
+            "unmapped fields inherit the shared baseline"
+        );
+        assert_ne!(
+            pursuit.car.vehicle.handling.drive_force,
+            HandlingConfig::default().drive_force
+        );
+        // The cruiser identity is still applied over the SUV constructor.
+        assert_eq!(pursuit.car.model, "policeold1");
+        assert_eq!(pursuit.car.max_health, 320.0);
+    }
+
+    #[test]
+    fn pursuit_car_without_handling_keeps_the_suv_baseline() {
+        let pursuit = PursuitCar::new(Vec3::ZERO, 0.0, vec![], 0.0);
+        let baseline = Car::suv_handling();
+        assert_eq!(pursuit.car.vehicle.handling.mass, baseline.mass);
+        assert_eq!(pursuit.car.vehicle.handling.drive_force, baseline.drive_force);
+        assert_eq!(pursuit.car.model, "policeold1");
     }
 
     #[test]

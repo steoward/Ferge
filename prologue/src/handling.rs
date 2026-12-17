@@ -1,17 +1,21 @@
 //! Classic RAGE `handling.dat` resolution for the prologue's getaway SUV.
 //!
 //! The parser itself lives in [`ow_gameplay::handling_data`]; this module only
-//! decides which local file to read (if any) and maps an entry onto a
-//! [`HandlingConfig`]. Nothing is shipped: when no file is found the vehicles
-//! keep their engine-authored defaults.
+//! decides which local file to read (if any) and lays an entry over the
+//! prologue car's baseline [`HandlingConfig`]. Nothing is shipped: when no file
+//! is found the vehicles keep their engine-authored defaults.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use ow_gameplay::handling::HandlingConfig;
-use ow_gameplay::handling_data::HandlingData;
+use ow_gameplay::handling_data::{
+    HandlingData, HandlingEntry, COL_BRAKE_FORCE, COL_DRIVE_BIAS, COL_GEAR_COUNT, COL_MASS,
+    COL_STEERING_LOCK, COL_TRACTION_MAX,
+};
 
 use crate::assets::AssetRoots;
+use crate::vehicles::Car;
 
 /// Conventional locations of a classic `handling.dat` relative to an asset
 /// pool or a GTA install root. The first one that exists wins.
@@ -136,16 +140,68 @@ fn oversized(size: u64, limit: u64) -> std::io::Error {
     )
 }
 
-/// Looks up `model` in a parsed table, returning `None` when no table was
-/// loaded or the model has no row.
+/// Looks up `model` in a parsed table and lays its documented columns over the
+/// prologue car's baseline, returning `None` when no table was loaded or the
+/// model has no row.
+///
+/// # Semantics: overlay, not replace
+///
+/// A `handling.dat` row only carries the columns the parser maps (see
+/// [`ow_gameplay::handling_data`]). Everything else in a [`HandlingConfig`] -
+/// engine drive force, gear ratios, final drive, suspension, handbrake, drag -
+/// is left at [`HandlingConfig::default`] by the parser. Returning that config
+/// wholesale would silently drop the SUV's engine-authored 8200 N drive force,
+/// 12000 N brakes and 1.15 lateral grip for parser defaults whenever a file is
+/// present. Instead every mapped column *overrides* its baseline field and
+/// unmapped fields *inherit* the baseline, so loading a file only changes what
+/// the file actually specifies.
+///
+/// Column presence decides what overrides, not the value: a row that writes
+/// the parser default (brake `1.0` -> 8500 N) still means it, so the SUV's
+/// 12000 N must not win just because the numbers happen to match a default.
+///
+/// The prologue's cars share one chassis, so the SUV baseline is the baseline
+/// for every model looked up here, not only `rancherxl`.
 pub fn handling_for(data: Option<&HandlingData>, model: &str) -> Option<HandlingConfig> {
-    data?.get(model).map(|entry| entry.config.clone())
+    let entry = data?.get(model)?;
+    Some(overlay(Car::suv_handling(), entry))
+}
+
+/// Applies one parsed entry's documented columns to `base`.
+///
+/// The per-field mapping mirrors [`ow_gameplay::handling_data`]'s column
+/// table; the conversions and clamps stay in the parser, this only decides
+/// which fields the row spoke for.
+fn overlay(mut base: HandlingConfig, entry: &HandlingEntry) -> HandlingConfig {
+    let parsed = &entry.config;
+    let has = |column: usize| entry.columns.get(column).is_some();
+
+    if has(COL_MASS) {
+        base.mass = parsed.mass;
+    }
+    if has(COL_DRIVE_BIAS) {
+        base.drive_bias_front = parsed.drive_bias_front;
+        base.drivetrain = parsed.drivetrain;
+    }
+    if has(COL_GEAR_COUNT) {
+        base.gear_count = parsed.gear_count;
+    }
+    if has(COL_BRAKE_FORCE) {
+        base.brake_force = parsed.brake_force;
+    }
+    if has(COL_STEERING_LOCK) {
+        base.steering_lock = parsed.steering_lock;
+    }
+    if has(COL_TRACTION_MAX) {
+        base.tire_grip_lateral = parsed.tire_grip_lateral;
+        base.tire_grip_longitudinal = parsed.tire_grip_longitudinal;
+    }
+    base
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vehicles::Car;
     use ow_gameplay::handling::DrivetrainType;
     use ow_math::Vec3;
 
@@ -262,10 +318,57 @@ ADDER     1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 1
             DrivetrainType::AllWheelDrive
         );
 
-        // An explicit override replaces the baseline tuning.
+        // An explicit override is laid over the baseline tuning, not
+        // substituted for it.
         let parsed = handling_for(Some(&data()), "rancherxl").unwrap();
         let suv = Car::suv_with_handling(Vec3::ZERO, 0.0, parsed);
         assert_eq!(suv.vehicle.handling.mass, 2600.0);
         assert_eq!(suv.vehicle.handling.gear_count, 6);
+    }
+
+    #[test]
+    fn parsed_rows_overlay_the_suv_baseline_instead_of_replacing_it() {
+        let baseline = Car::suv_handling();
+        let suv = handling_for(Some(&data()), "rancherxl").expect("rancherxl row");
+
+        // Overridden: every field the row has a column for.
+        assert_eq!(suv.mass, 2600.0);
+        assert_eq!(suv.gear_count, 6);
+        assert_eq!(suv.drive_bias_front, 0.5);
+        assert_eq!(suv.drivetrain, DrivetrainType::AllWheelDrive);
+        assert!((suv.brake_force - 1.2 * 8500.0).abs() < 1e-3);
+        assert!((suv.steering_lock - 32.0_f32.to_radians()).abs() < 1e-6);
+        assert!((suv.tire_grip_lateral - 1.6).abs() < 1e-6);
+        assert!((suv.tire_grip_longitudinal - 1.6).abs() < 1e-6);
+
+        // Inherited: fields the parser never maps keep the SUV's tuning.
+        assert_eq!(suv.drive_force, baseline.drive_force);
+        assert_eq!(suv.gear_ratios, baseline.gear_ratios);
+        assert_eq!(suv.final_drive_ratio, baseline.final_drive_ratio);
+        assert_eq!(suv.handbrake_force, baseline.handbrake_force);
+        assert_eq!(suv.suspension_stiffness, baseline.suspension_stiffness);
+        assert_eq!(
+            suv.suspension_rest_length,
+            baseline.suspension_rest_length
+        );
+        assert_eq!(
+            suv.anti_roll_bar_stiffness,
+            baseline.anti_roll_bar_stiffness
+        );
+        assert_eq!(suv.drag_coefficient, baseline.drag_coefficient);
+    }
+
+    #[test]
+    fn an_explicit_column_overrides_even_when_it_equals_the_parser_default() {
+        // Brake column 1.0 maps to the parser's default 8500 N while the SUV
+        // baseline is 12000 N: a value-based overlay would wrongly keep the
+        // latter. Presence, not value, is what the row spoke for.
+        let row = "RANCHERXL 2600.0 1.0 85 0.0 0.0 -0.1 0.5 6 0.5 1.0 150.0 1.0 0.35 1.0 32.0 1.6\n";
+        let data = HandlingData::parse(row).expect("row should parse");
+        let suv = handling_for(Some(&data), "rancherxl").expect("rancherxl row");
+
+        assert_eq!(suv.brake_force, HandlingConfig::default().brake_force);
+        assert_ne!(suv.brake_force, Car::suv_handling().brake_force);
+        assert_eq!(suv.mass, 2600.0);
     }
 }
