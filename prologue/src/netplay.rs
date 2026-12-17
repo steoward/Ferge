@@ -26,16 +26,60 @@
 //! * Single-player is untouched: [`NetplayMode::Disabled`] sessions own no
 //!   transport, produce no events and refuse to author state.
 //!
+//! # Co-op slice
+//!
+//! On top of the two-peer session this module carries a small co-op protocol
+//! on the same reliable channel, as tagged messages the session multiplexes
+//! next to [`NetMessage`]:
+//!
+//! * The joining peer samples its input ([`CoopInput`]) into numbered
+//!   [`InputFrame`]s, predicts its own player locally ([`PredictedPlayer`])
+//!   and repeats the unacknowledged window until the host acknowledges it.
+//! * The host applies each sequence exactly once, keeps the authoritative copy
+//!   of the joining player, and answers with an [`AuthorityState`] carrying
+//!   the acknowledged sequence and the exact pose.
+//! * The joining peer rebases its prediction on that authority and replays the
+//!   still-unacknowledged inputs, so the prediction converges to the
+//!   authoritative pose instead of drifting.
+//! * The host's world (its own player, cops, vehicles) is replicated as
+//!   ordinary deltas; the joining peer interpolates between received snapshots
+//!   ([`RemoteInterpolator`]) and derives a locomotion pose for animation
+//!   ([`RemoteAnimation`]).
+//!
+//! # Hostile input policy
+//!
+//! A peer address is not authenticated, so every input is treated as hostile.
+//! One policy covers all of it:
+//!
+//! * Input is integer-only on the wire: [`InputFrame`] carries fixed-point axes
+//!   and a quantized heading, so a decoded input can never be non-finite. The
+//!   axes are clamped to the unit stick and the movement to unit length by the
+//!   same function on both sides, so a hostile frame cannot teleport a player.
+//!   A non-finite [`CoopInput`] is zeroed before it is ever encoded.
+//! * A payload over [`MAX_INPUT_PACKET_BYTES`], a packet with more than
+//!   [`MAX_INPUTS_PER_PACKET`] frames, a truncated packet or one with trailing
+//!   bytes is refused by the decoder and counted as one dropped datagram; the
+//!   session never ends for it.
+//! * A replayed or out-of-order sequence is ignored by the host, which applies
+//!   `last + 1` exactly once. A join ignores authority that acknowledges an
+//!   input it never authored, is not newer than the last one applied, or
+//!   carries a non-finite pose.
+//! * The join's unacknowledged window is bounded ([`MAX_PENDING_INPUTS`]).
+//!   When it is full the *new* input is refused, never the history, so a
+//!   latency spike cannot make the peers disagree about which inputs happened;
+//!   the window drains as acknowledgements arrive.
+//!
 //! # Honest limits
 //!
 //! * Two peers only. There is no server loop, no matchmaking and no relay.
-//! * Snapshot replication only: no interest management, no priority, no
-//!   compression beyond the field-mask delta, and no client-side prediction or
-//!   reconciliation. A peer renders the last state it received, so remote
-//!   entities lag by one round trip.
-//! * `local_input` buffers opaque bytes. There is no input protocol in
-//!   `ow_net` and this module does not invent one; a caller that wants input
-//!   replication must encode and send it itself.
+//! * Snapshot replication only: no interest management, no priority and no
+//!   compression beyond the field-mask delta. A peer renders the last state it
+//!   received, so remote entities lag by one round trip; the co-op layer
+//!   interpolates between the last snapshots rather than extrapolating.
+//! * The co-op slice has no combat simulation: `fire` is carried to the host
+//!   and reported as an event, and the mission owns what a shot does.
+//! * `local_input` still buffers opaque bytes for callers that want their own
+//!   channel; the co-op protocol above uses its own tagged messages instead.
 //! * No NAT traversal, no encryption beyond what the transport's reliable
 //!   channel already provides, and no guarantee a peer is who it claims to be.
 //! * The in-process transport ([`NetplaySession::pair`]) is for tests and demos:
@@ -43,15 +87,18 @@
 //!   [`SimulatedLink`](ow_net::transport::SimulatedLink) configuration says.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
 use ow_math::Vec3;
 use ow_net::messages::NetMessage;
-use ow_net::serialize::NetError;
+use ow_net::serialize::{NetError, Reader, Writer};
 use ow_net::snapshot::Snapshot;
-use ow_net::state::{EntityFlags, EntityKind, EntityState};
+use ow_net::state::{
+    dequantize_heading, quantize_heading, EntityFlags, EntityKind, EntityState,
+};
 use ow_net::transport::{
     LinkConfig, Loopback, ReliableChannelConfig, TransportError, UdpLink,
 };
@@ -77,6 +124,46 @@ pub const MAX_INPUT_BYTES: usize = 256;
 /// the host answers each one with a single echo, and the receiver never applies
 /// it to the remote snapshot. At the default 30 Hz this is one probe per second.
 pub const PROBE_INTERVAL_TICKS: u32 = 30;
+
+/// Fixed-point scale of a replicated movement axis: one unit of `move_x` or
+/// `move_z` on the wire is `1 / INPUT_SCALE` of the full stick.
+pub const INPUT_SCALE: f32 = 1024.0;
+
+/// Default planar speed of a co-op player, in metres per second.
+pub const PLAYER_SPEED: f32 = 5.0;
+
+/// Entity id the host uses for its own player in a co-op slice.
+pub const HOST_PLAYER_ID: u32 = 1;
+
+/// Entity id reserved for the joining player in both peers' worlds.
+pub const JOIN_PLAYER_ID: u32 = 2;
+
+/// Most input frames one input packet may carry.
+pub const MAX_INPUTS_PER_PACKET: usize = 32;
+
+/// Most bytes one encoded input packet may occupy.
+pub const MAX_INPUT_PACKET_BYTES: usize = 1024;
+
+/// Most unacknowledged inputs a join keeps for replay.
+pub const MAX_PENDING_INPUTS: usize = 32;
+
+/// Most co-op protocol messages a session buffers between drains.
+pub const MAX_COOP_INBOX: usize = 64;
+
+/// Most replicated snapshots an interpolator keeps.
+pub const MAX_INTERPOLATION_SAMPLES: usize = 32;
+
+/// Ticks between authoritative heartbeats from the host.
+pub const AUTHORITY_HEARTBEAT_TICKS: u32 = 30;
+
+/// Message tag of an [`InputPacket`] on the session's channel.
+///
+/// `ow_net`'s own message tags are 1 and 2; the co-op protocol lives in its own
+/// range so the two can share one reliable channel without a format change.
+const COOP_TAG_INPUT: u8 = 0x40;
+
+/// Message tag of an [`AuthorityState`] on the session's channel.
+const COOP_TAG_AUTHORITY: u8 = 0x41;
 
 /// Which end of a two-peer session this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +446,9 @@ pub struct NetplaySession {
     /// datagrams are counted here instead of returning an error that would stop
     /// the frame.
     dropped_datagrams: u64,
+    /// Co-op protocol messages received since the last
+    /// [`NetplaySession::take_coop_messages`].
+    coop_inbox: Vec<CoopMessage>,
 }
 
 impl NetplaySession {
@@ -385,12 +475,27 @@ impl NetplaySession {
     /// Builds two sessions wired to each other in this process.
     ///
     /// This is the deterministic transport used by tests and by the two-window
-    /// demo; it never touches a socket.
+    /// demo; it never touches a socket. The link is the default in-process
+    /// link with a fixed seed, so a run is reproducible.
     pub fn pair(tick_rate: f64, max_entities: usize) -> Result<(Self, Self), NetplayError> {
+        Self::pair_with(tick_rate, max_entities, LinkConfig::default(), 0x5eed_1234)
+    }
+
+    /// [`Self::pair`] with an explicit link configuration and seed.
+    ///
+    /// Tests and the co-op slice use this to run the same session under
+    /// simulated latency, jitter, loss or reordering: the link's RNG is
+    /// seeded, so two runs with the same parameters are identical.
+    pub fn pair_with(
+        tick_rate: f64,
+        max_entities: usize,
+        link_config: LinkConfig,
+        seed: u32,
+    ) -> Result<(Self, Self), NetplayError> {
         let link = Rc::new(RefCell::new(Loopback::new(
             ReliableChannelConfig::default(),
-            LinkConfig::default(),
-            0x5eed_1234,
+            link_config,
+            seed,
         )));
         let host_config = NetplayConfig {
             mode: NetplayMode::Host,
@@ -436,6 +541,7 @@ impl NetplaySession {
             connected: false,
             last_probe_tick: None,
             dropped_datagrams: 0,
+            coop_inbox: Vec::new(),
         }
     }
 
@@ -520,10 +626,33 @@ impl NetplaySession {
             let message = match NetMessage::decode(&bytes) {
                 Ok(message) => message,
                 Err(_) => {
-                    // Delivered, but not a netplay message: a codec mismatch
-                    // (or an injected payload) is one lost datagram, not a
-                    // reason to end the session. The counter keeps it visible.
-                    self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+                    // Delivered, but not an `ow_net` message: the co-op
+                    // protocol this module layers on the same channel may own
+                    // it. Anything else is one lost datagram, not a reason to
+                    // end the session; the counter keeps it visible.
+                    match CoopMessage::decode(&bytes) {
+                        Ok(message) => {
+                            if !self.connected {
+                                self.connected = true;
+                                events.push(NetplayEvent::Connected);
+                            }
+                            if self.coop_inbox.len() < MAX_COOP_INBOX {
+                                self.coop_inbox.push(message);
+                            } else {
+                                // A bounded inbox loses the message like a
+                                // dropped datagram; the sender repeats
+                                // unacknowledged state, so nothing is lost for
+                                // good.
+                                self.dropped_datagrams =
+                                    self.dropped_datagrams.saturating_add(1);
+                            }
+                        }
+                        Err(_) => {
+                            // A codec mismatch (or an injected payload) is one
+                            // lost datagram, not a reason to end the session.
+                            self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+                        }
+                    }
                     continue;
                 }
             };
@@ -695,6 +824,28 @@ impl NetplaySession {
         std::mem::take(&mut self.input)
     }
 
+    /// Queues one co-op protocol message on this session's channel.
+    ///
+    /// Returns `Ok(false)` when the channel is under backpressure: the message
+    /// was not queued and can be retried on a later tick. A dead channel is
+    /// still an error, like every other send.
+    pub fn send_coop(&mut self, message: &CoopMessage) -> Result<bool, NetplayError> {
+        if !self.mode.is_enabled() {
+            return Err(NetplayError::Disabled);
+        }
+        let bytes = message.encode()?;
+        match self.queue(&bytes) {
+            Ok(()) => Ok(true),
+            Err(NetplayError::Transport(TransportError::QueueFull { .. })) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Takes the co-op protocol messages received since the last call.
+    pub fn take_coop_messages(&mut self) -> Vec<CoopMessage> {
+        std::mem::take(&mut self.coop_inbox)
+    }
+
     /// Queues `bytes` on the session's own channel.
     fn queue(&mut self, bytes: &[u8]) -> Result<(), NetplayError> {
         match &mut self.transport {
@@ -812,6 +963,1120 @@ fn wrap_heading(yaw: f32) -> f32 {
         yaw.rem_euclid(std::f32::consts::TAU)
     } else {
         0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Co-op slice: input protocol, prediction, reconciliation and interpolation
+// ---------------------------------------------------------------------------
+
+/// Whether every component of `value` is finite.
+fn finite_vec(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+/// Clamps a movement intent to the unit stick disc.
+///
+/// Non-finite components are zeroed first, the vertical component is dropped
+/// (co-op movement is planar) and a vector longer than one is normalized.
+/// Every producer and consumer of an input runs this same function, so the
+/// input the host applies is exactly the input the join predicted.
+fn sanitize_movement(movement: Vec3) -> Vec3 {
+    let finite = finite_or_zero(movement);
+    let planar = Vec3::new(finite.x, 0.0, finite.z);
+    if planar.length_squared() > 1.0 {
+        planar.normalize()
+    } else {
+        planar
+    }
+}
+
+/// Quantizes one movement axis to fixed point.
+fn quantize_axis(value: f32) -> i16 {
+    (value * INPUT_SCALE)
+        .round()
+        .clamp(-INPUT_SCALE, INPUT_SCALE) as i16
+}
+
+/// One numbered sample of the joining player's input.
+///
+/// The fields are integers on purpose: a decoded frame is finite by
+/// construction, so no hostile payload can put a NaN into the simulation. The
+/// axes are fixed point ([`INPUT_SCALE`]) and the heading reuses `ow_net`'s
+/// 1/65536-turn quantization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputFrame {
+    /// Monotonic sequence number; the host applies each `seq` exactly once.
+    pub seq: u32,
+    /// The join's tick when the frame was sampled. Diagnostic, not
+    /// authoritative: the host never uses it to order input.
+    pub tick: u32,
+    pub move_x: i16,
+    pub move_z: i16,
+    pub aim: u16,
+    pub fire: bool,
+}
+
+impl InputFrame {
+    /// Samples `movement`, `aim_yaw` and `fire` as sequence `seq`.
+    ///
+    /// Movement is sanitized and quantized here, so the value the join
+    /// predicts with is exactly the value the host will apply.
+    pub fn new(seq: u32, tick: u32, movement: Vec3, aim_yaw: f32, fire: bool) -> Self {
+        let movement = sanitize_movement(movement);
+        Self {
+            seq,
+            tick,
+            move_x: quantize_axis(movement.x),
+            move_z: quantize_axis(movement.z),
+            aim: quantize_heading(aim_yaw),
+            fire,
+        }
+    }
+
+    /// The planar movement this frame carries, clamped to the unit stick.
+    pub fn movement(self) -> Vec3 {
+        let x = (self.move_x as f32 / INPUT_SCALE).clamp(-1.0, 1.0);
+        let z = (self.move_z as f32 / INPUT_SCALE).clamp(-1.0, 1.0);
+        let planar = Vec3::new(x, 0.0, z);
+        if planar.length_squared() > 1.0 {
+            planar.normalize()
+        } else {
+            planar
+        }
+    }
+
+    /// The aim heading in radians, wrapped into `0..TAU`.
+    pub fn aim_yaw(self) -> f32 {
+        dequantize_heading(self.aim)
+    }
+
+    fn write(self, w: &mut Writer) {
+        w.write_varint(self.seq);
+        w.write_varint(self.tick);
+        w.write_zigzag(self.move_x as i32);
+        w.write_zigzag(self.move_z as i32);
+        w.write_u16(self.aim);
+        w.write_u8(u8::from(self.fire));
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, NetError> {
+        let seq = r.read_varint()?;
+        let tick = r.read_varint()?;
+        // The axes are i16 on the wire; a longer zigzag varint is clamped
+        // rather than refused, and `movement` clamps again, so the value is
+        // bounded either way.
+        let move_x = r.read_zigzag()?.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let move_z = r.read_zigzag()?.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let aim = r.read_u16()?;
+        let fire = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(NetError::InvalidField("input fire flag")),
+        };
+        Ok(Self {
+            seq,
+            tick,
+            move_x,
+            move_z,
+            aim,
+            fire,
+        })
+    }
+}
+
+/// A bounded window of input frames, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputPacket {
+    pub frames: Vec<InputFrame>,
+}
+
+impl InputPacket {
+    /// Wraps `frames`, refusing more than [`MAX_INPUTS_PER_PACKET`].
+    pub fn new(frames: Vec<InputFrame>) -> Result<Self, NetError> {
+        if frames.len() > MAX_INPUTS_PER_PACKET {
+            return Err(NetError::InvalidField("too many input frames"));
+        }
+        Ok(Self { frames })
+    }
+
+    /// Encodes the packet with its co-op tag.
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        if self.frames.len() > MAX_INPUTS_PER_PACKET {
+            return Err(NetError::InvalidField("too many input frames"));
+        }
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_INPUT);
+        w.write_varint(self.frames.len() as u32);
+        for frame in &self.frames {
+            frame.write(&mut w);
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Decodes a tagged input packet.
+    ///
+    /// Refuses a payload over [`MAX_INPUT_PACKET_BYTES`], a frame count over
+    /// [`MAX_INPUTS_PER_PACKET`], truncation and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        if bytes.len() > MAX_INPUT_PACKET_BYTES {
+            return Err(NetError::InvalidField("input packet too large"));
+        }
+        let mut r = Reader::new(bytes);
+        if r.read_u8()? != COOP_TAG_INPUT {
+            return Err(NetError::InvalidField("input packet tag"));
+        }
+        let count = r.read_varint()? as usize;
+        if count > MAX_INPUTS_PER_PACKET {
+            return Err(NetError::InvalidField("too many input frames"));
+        }
+        let mut frames = Vec::with_capacity(count);
+        for _ in 0..count {
+            frames.push(InputFrame::read(&mut r)?);
+        }
+        if !r.is_empty() {
+            return Err(NetError::InvalidField("trailing bytes"));
+        }
+        Ok(Self { frames })
+    }
+}
+
+/// The host's answer to applied input: the newest applied sequence and the
+/// authoritative pose at that point.
+///
+/// The pose is sent as raw `f32` bits, not the snapshot's 1/32 m quantization,
+/// so the join can rebase its prediction exactly and its replay converges to
+/// the host's own value instead of to a rounded copy of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuthorityState {
+    pub ack_seq: u32,
+    pub tick: u32,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+}
+
+impl AuthorityState {
+    /// The authoritative pose.
+    pub fn pose(self) -> PlayerPose {
+        PlayerPose {
+            position: self.position,
+            velocity: self.velocity,
+            yaw: wrap_heading(self.yaw),
+        }
+    }
+
+    /// Whether every floating-point field is finite.
+    pub fn is_finite(self) -> bool {
+        finite_vec(self.position) && finite_vec(self.velocity) && self.yaw.is_finite()
+    }
+
+    /// Encodes the state with its co-op tag.
+    pub fn encode(self) -> Result<Vec<u8>, NetError> {
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_AUTHORITY);
+        w.write_varint(self.ack_seq);
+        w.write_varint(self.tick);
+        for value in [
+            self.position.x,
+            self.position.y,
+            self.position.z,
+            self.velocity.x,
+            self.velocity.y,
+            self.velocity.z,
+            self.yaw,
+        ] {
+            w.write_u32(value.to_bits());
+        }
+        Ok(w.into_inner())
+    }
+
+    /// Decodes a tagged authority message, refusing a non-finite pose.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        let mut r = Reader::new(bytes);
+        if r.read_u8()? != COOP_TAG_AUTHORITY {
+            return Err(NetError::InvalidField("authority tag"));
+        }
+        let ack_seq = r.read_varint()?;
+        let tick = r.read_varint()?;
+        let mut values = [0.0f32; 7];
+        for value in &mut values {
+            *value = f32::from_bits(r.read_u32()?);
+        }
+        if !r.is_empty() {
+            return Err(NetError::InvalidField("trailing bytes"));
+        }
+        let state = Self {
+            ack_seq,
+            tick,
+            position: Vec3::new(values[0], values[1], values[2]),
+            velocity: Vec3::new(values[3], values[4], values[5]),
+            yaw: values[6],
+        };
+        if !state.is_finite() {
+            return Err(NetError::InvalidField("authority pose is not finite"));
+        }
+        Ok(state)
+    }
+}
+
+/// Application messages the co-op slice multiplexes on a session's channel.
+///
+/// The session decodes these next to [`NetMessage`]'s deltas and pings; a
+/// datagram that is neither is still just one dropped datagram.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoopMessage {
+    /// Joining peer -> host: a window of input frames.
+    Input(InputPacket),
+    /// Host -> joining peer: acknowledgement and authoritative pose.
+    Authority(AuthorityState),
+}
+
+impl CoopMessage {
+    /// Encodes the message for the session's channel.
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        match self {
+            CoopMessage::Input(packet) => packet.encode(),
+            CoopMessage::Authority(state) => state.encode(),
+        }
+    }
+
+    /// Decodes one tagged co-op message.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        match bytes.first().copied() {
+            Some(COOP_TAG_INPUT) => Ok(CoopMessage::Input(InputPacket::decode(bytes)?)),
+            Some(COOP_TAG_AUTHORITY) => Ok(CoopMessage::Authority(AuthorityState::decode(bytes)?)),
+            _ => Err(NetError::InvalidField("coop message tag")),
+        }
+    }
+}
+
+/// Kinematic state of one player, in engine units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerPose {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+}
+
+impl PlayerPose {
+    /// A pose standing at `position`, facing `yaw`.
+    pub fn at(position: Vec3, yaw: f32) -> Self {
+        Self {
+            position: finite_or_zero(position),
+            velocity: Vec3::ZERO,
+            yaw: wrap_heading(yaw),
+        }
+    }
+
+    /// The replicated entity for this pose.
+    pub fn entity(self, id: u32) -> NetplayEntity {
+        NetplayEntity::new(id, self.position, self.velocity, self.yaw)
+            .with_kind(EntityKind::Player)
+    }
+}
+
+/// One deterministic input step, shared by prediction and the host's copy.
+///
+/// Both sides run exactly this function on exactly the same quantized frame
+/// and `dt`, which is what makes a replayed prediction equal the authority.
+pub fn step_player(pose: &mut PlayerPose, frame: &InputFrame, speed: f32, dt: f32) {
+    pose.yaw = frame.aim_yaw();
+    pose.velocity = frame.movement() * speed;
+    pose.position += pose.velocity * dt;
+}
+
+/// One sample of local input for the co-op slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoopInput {
+    /// Planar movement intent; `y` is ignored.
+    pub movement: Vec3,
+    /// Aim heading in radians.
+    pub aim_yaw: f32,
+    /// Whether the fire button is held for this sample.
+    pub fire: bool,
+}
+
+impl CoopInput {
+    pub fn new(movement: Vec3, aim_yaw: f32, fire: bool) -> Self {
+        Self {
+            movement,
+            aim_yaw,
+            fire,
+        }
+    }
+}
+
+/// The joining peer's predicted copy of its own player.
+///
+/// Every accepted input is applied locally and kept until the host
+/// acknowledges it. An authority message rebases the pose and replays the
+/// still-unacknowledged window, so the prediction converges to the host's
+/// authoritative pose instead of drifting away.
+#[derive(Debug, Clone)]
+pub struct PredictedPlayer {
+    id: u32,
+    pose: PlayerPose,
+    pending: Vec<InputFrame>,
+    next_seq: u32,
+    last_acked: Option<u32>,
+    max_pending: usize,
+    dropped: u64,
+}
+
+impl PredictedPlayer {
+    /// A player at `spawn` with room for `max_pending` unacknowledged inputs.
+    pub fn new(id: u32, spawn: Vec3, max_pending: usize) -> Self {
+        Self {
+            id,
+            pose: PlayerPose::at(spawn, 0.0),
+            pending: Vec::new(),
+            next_seq: 1,
+            last_acked: None,
+            max_pending: max_pending.clamp(1, MAX_PENDING_INPUTS),
+            dropped: 0,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn pose(&self) -> PlayerPose {
+        self.pose
+    }
+
+    /// The unacknowledged input window, oldest first.
+    pub fn pending(&self) -> &[InputFrame] {
+        &self.pending
+    }
+
+    pub fn last_acked(&self) -> Option<u32> {
+        self.last_acked
+    }
+
+    /// Inputs refused because the unacknowledged window was full.
+    pub fn dropped_inputs(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The replicated entity for the predicted pose.
+    pub fn entity(&self) -> NetplayEntity {
+        self.pose.entity(self.id)
+    }
+
+    /// Predicts and queues one input.
+    ///
+    /// Returns `None` when the input was refused: the unacknowledged window is
+    /// full (see the policy in the module docs) or the sequence space is
+    /// exhausted. A refused input is never applied locally either, so the
+    /// prediction keeps describing exactly the inputs the host can still
+    /// receive.
+    pub fn record(
+        &mut self,
+        input: CoopInput,
+        tick: u32,
+        speed: f32,
+        dt: f32,
+    ) -> Option<InputFrame> {
+        if self.next_seq == u32::MAX || self.pending.len() >= self.max_pending {
+            self.dropped += 1;
+            return None;
+        }
+        let frame = InputFrame::new(self.next_seq, tick, input.movement, input.aim_yaw, input.fire);
+        self.next_seq += 1;
+        step_player(&mut self.pose, &frame, speed, dt);
+        self.pending.push(frame);
+        Some(frame)
+    }
+
+    /// The window of unacknowledged inputs to send, oldest first.
+    pub fn input_packet(&self) -> Option<InputPacket> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let start = self.pending.len().saturating_sub(MAX_INPUTS_PER_PACKET);
+        Some(InputPacket {
+            frames: self.pending[start..].to_vec(),
+        })
+    }
+
+    /// Rebases the prediction on `authority` and replays what it does not cover.
+    ///
+    /// Returns the distance, in metres, the predicted position moved, or
+    /// `None` when the message was ignored: a non-finite pose, a sequence this
+    /// join never authored, or one not newer than the last acknowledgement
+    /// already applied.
+    pub fn reconcile(
+        &mut self,
+        authority: &AuthorityState,
+        speed: f32,
+        dt: f32,
+    ) -> Option<f32> {
+        if !authority.is_finite() || authority.ack_seq >= self.next_seq {
+            return None;
+        }
+        if self
+            .last_acked
+            .is_some_and(|last| authority.ack_seq <= last)
+        {
+            return None;
+        }
+        let before = self.pose.position;
+        self.pending.retain(|frame| frame.seq > authority.ack_seq);
+        self.pose = authority.pose();
+        for frame in &self.pending {
+            step_player(&mut self.pose, frame, speed, dt);
+        }
+        self.last_acked = Some(authority.ack_seq);
+        Some((self.pose.position - before).length())
+    }
+}
+
+/// The host's authoritative copy of the joining player.
+#[derive(Debug, Clone)]
+struct RemotePlayer {
+    id: u32,
+    pose: PlayerPose,
+    last_seq: Option<u32>,
+}
+
+impl RemotePlayer {
+    fn new(id: u32, spawn: Vec3) -> Self {
+        Self {
+            id,
+            pose: PlayerPose::at(spawn, 0.0),
+            last_seq: None,
+        }
+    }
+
+    /// Applies `frame` only if it is exactly the next sequence.
+    fn apply(&mut self, frame: &InputFrame, speed: f32, dt: f32) -> bool {
+        if self
+            .last_seq
+            .is_some_and(|last| frame.seq != last.saturating_add(1))
+        {
+            return false;
+        }
+        step_player(&mut self.pose, frame, speed, dt);
+        self.last_seq = Some(frame.seq);
+        true
+    }
+
+    fn authority(&self, tick: u32) -> Option<AuthorityState> {
+        let ack_seq = self.last_seq?;
+        Some(AuthorityState {
+            ack_seq,
+            tick,
+            position: self.pose.position,
+            velocity: self.pose.velocity,
+            yaw: self.pose.yaw,
+        })
+    }
+
+    fn entity(&self) -> NetplayEntity {
+        self.pose.entity(self.id)
+    }
+}
+
+/// Co-op slice configuration.
+#[derive(Debug, Clone)]
+pub struct CoopConfig {
+    /// Session snapshot rate, in ticks per second.
+    pub tick_rate: f64,
+    /// Replicated entity cap; the joining player counts as one.
+    pub max_entities: usize,
+    /// Simulation step of one input frame, in seconds.
+    pub input_dt: f32,
+    /// Planar player speed, in metres per second.
+    pub player_speed: f32,
+    /// Ticks of interpolation delay applied to remote entities.
+    pub interpolation_delay_ticks: u32,
+    /// Unacknowledged inputs the join keeps for replay.
+    pub max_pending_inputs: usize,
+    /// Spawn of the joining player, shared by both peers.
+    pub spawn: Vec3,
+    /// In-process link used by [`CoopHost::pair`].
+    pub link: LinkConfig,
+    /// Seed of the in-process link.
+    pub seed: u32,
+}
+
+impl Default for CoopConfig {
+    fn default() -> Self {
+        Self {
+            tick_rate: DEFAULT_TICK_RATE,
+            max_entities: MAX_NETPLAY_ENTITIES,
+            input_dt: 1.0 / 60.0,
+            player_speed: PLAYER_SPEED,
+            interpolation_delay_ticks: 2,
+            max_pending_inputs: MAX_PENDING_INPUTS,
+            spawn: Vec3::ZERO,
+            link: LinkConfig::default(),
+            seed: 0x5eed_1234,
+        }
+    }
+}
+
+impl CoopConfig {
+    /// Rejects a configuration the co-op slice cannot honour.
+    pub fn validate(&self) -> Result<(), NetplayError> {
+        if !self.tick_rate.is_finite() || !(1.0..=MAX_TICK_RATE).contains(&self.tick_rate) {
+            return Err(NetplayError::InvalidConfig(
+                "co-op tick_rate must be finite and within 1..=240",
+            ));
+        }
+        if self.max_entities == 0 || self.max_entities > MAX_NETPLAY_ENTITIES {
+            return Err(NetplayError::InvalidConfig(
+                "co-op max_entities must be within 1..=MAX_NETPLAY_ENTITIES",
+            ));
+        }
+        if !self.input_dt.is_finite() || !(0.0..=1.0).contains(&self.input_dt) || self.input_dt == 0.0
+        {
+            return Err(NetplayError::InvalidConfig(
+                "co-op input_dt must be finite and within 0..=1",
+            ));
+        }
+        if !self.player_speed.is_finite() || !(0.0..=100.0).contains(&self.player_speed) {
+            return Err(NetplayError::InvalidConfig(
+                "co-op player_speed must be finite and within 0..=100",
+            ));
+        }
+        if self.interpolation_delay_ticks > 30 {
+            return Err(NetplayError::InvalidConfig(
+                "co-op interpolation delay is capped at 30 ticks",
+            ));
+        }
+        if self.max_pending_inputs == 0 || self.max_pending_inputs > MAX_PENDING_INPUTS {
+            return Err(NetplayError::InvalidConfig(
+                "co-op max_pending_inputs must be within 1..=MAX_PENDING_INPUTS",
+            ));
+        }
+        if !finite_vec(self.spawn) {
+            return Err(NetplayError::InvalidConfig("co-op spawn must be finite"));
+        }
+        let link = self.link;
+        let rate_ok = |value: f64| value.is_finite() && value >= 0.0;
+        let probability_ok = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
+        if !rate_ok(link.latency)
+            || !rate_ok(link.jitter)
+            || !rate_ok(link.reorder)
+            || !probability_ok(link.loss)
+            || !probability_ok(link.duplicate)
+        {
+            return Err(NetplayError::InvalidConfig(
+                "co-op link parameters must be finite and non-negative, loss/duplicate within 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Something the co-op layer observed in one step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoopEvent {
+    /// The peer was first heard from.
+    Connected,
+    /// Host: an input frame was applied to the joining player.
+    RemoteInput { seq: u32, fire: bool },
+    /// Host: an input frame was ignored (replayed, gapped or duplicate).
+    RemoteInputRejected { seq: u32 },
+    /// Join: the prediction was rebased on authority; `correction` is the
+    /// distance, in metres, the predicted position moved.
+    Reconciled { ack_seq: u32, correction: f32 },
+}
+
+/// The authoritative end of a co-op slice.
+///
+/// Owns the session, the authoritative copy of the joining player and the
+/// input policy. The caller supplies its own world (its player, cops,
+/// vehicles) each step; the host replicates that world plus the joining player
+/// and answers input with authority.
+pub struct CoopHost {
+    session: NetplaySession,
+    remote: RemotePlayer,
+    speed: f32,
+    input_dt: f32,
+    now: f64,
+    last_heartbeat: u32,
+    events: Vec<CoopEvent>,
+    applied: u64,
+    ignored: u64,
+}
+
+impl CoopHost {
+    /// Wraps a host-mode session.
+    pub fn from_session(session: NetplaySession, config: &CoopConfig) -> Result<Self, NetplayError> {
+        config.validate()?;
+        if session.mode() != NetplayMode::Host {
+            return Err(NetplayError::InvalidConfig(
+                "a co-op host needs a host session",
+            ));
+        }
+        Ok(Self {
+            session,
+            remote: RemotePlayer::new(JOIN_PLAYER_ID, config.spawn),
+            speed: config.player_speed,
+            input_dt: config.input_dt,
+            now: 0.0,
+            last_heartbeat: 0,
+            events: Vec::new(),
+            applied: 0,
+            ignored: 0,
+        })
+    }
+
+    /// Two peers wired together in-process, under `config.link`.
+    pub fn pair(config: &CoopConfig) -> Result<(Self, CoopJoin), NetplayError> {
+        config.validate()?;
+        let (host, join) = NetplaySession::pair_with(
+            config.tick_rate,
+            config.max_entities,
+            config.link,
+            config.seed,
+        )?;
+        Ok((
+            Self::from_session(host, config)?,
+            CoopJoin::from_session(join, config)?,
+        ))
+    }
+
+    pub fn session(&self) -> &NetplaySession {
+        &self.session
+    }
+
+    /// The authoritative joining player as replicated.
+    pub fn remote_player(&self) -> NetplayEntity {
+        self.remote.entity()
+    }
+
+    /// The authoritative joining player's pose.
+    pub fn remote_pose(&self) -> PlayerPose {
+        self.remote.pose
+    }
+
+    /// Input frames applied to the joining player.
+    pub fn applied_inputs(&self) -> u64 {
+        self.applied
+    }
+
+    /// Input frames ignored as replays, gaps or duplicates.
+    pub fn ignored_inputs(&self) -> u64 {
+        self.ignored
+    }
+
+    /// Events produced since the last [`Self::step`] (or direct packet call).
+    pub fn events(&self) -> &[CoopEvent] {
+        &self.events
+    }
+
+    /// Applies one input packet; returns the newest applied sequence.
+    ///
+    /// This is the transport-independent entry point [`Self::step`] uses for
+    /// every decoded packet, exposed so an integration can feed input from a
+    /// different channel, or test the loss policy by simply not delivering a
+    /// packet.
+    pub fn apply_input_packet(&mut self, packet: &InputPacket) -> Option<u32> {
+        let mut newest = None;
+        for frame in &packet.frames {
+            if self.remote.apply(frame, self.speed, self.input_dt) {
+                self.applied += 1;
+                newest = Some(frame.seq);
+                self.events.push(CoopEvent::RemoteInput {
+                    seq: frame.seq,
+                    fire: frame.fire,
+                });
+            } else {
+                self.ignored += 1;
+                self.events.push(CoopEvent::RemoteInputRejected { seq: frame.seq });
+            }
+        }
+        newest
+    }
+
+    /// One fixed step: advance the clock, pump the transport, apply input,
+    /// publish the world and answer the join.
+    ///
+    /// `world` is the host's authoritative entity list (its player, cops,
+    /// vehicles). The joining player is appended to it, so `world` must not
+    /// contain [`JOIN_PLAYER_ID`].
+    pub fn step(&mut self, dt: f64, world: &[NetplayEntity]) -> Result<&[CoopEvent], NetplayError> {
+        if dt.is_finite() && dt > 0.0 {
+            self.now += dt;
+        }
+        self.session.advance(self.now)?;
+        self.events.clear();
+
+        let events = self.session.poll(self.now)?;
+        for event in events {
+            if let NetplayEvent::Connected = event {
+                self.events.push(CoopEvent::Connected);
+            }
+        }
+
+        let mut authority_due = false;
+        for message in self.session.take_coop_messages() {
+            // Authority is only ever host -> join; a join cannot send it.
+            let CoopMessage::Input(packet) = message else {
+                continue;
+            };
+            authority_due |= self.apply_input_packet(&packet).is_some();
+        }
+
+        if world.iter().any(|entity| entity.id == self.remote.id) {
+            return Err(NetplayError::DuplicateEntity(self.remote.id));
+        }
+        let mut entities = Vec::with_capacity(world.len() + 1);
+        entities.extend_from_slice(world);
+        entities.push(self.remote.entity());
+        self.session.snapshot(&entities)?;
+
+        let tick = self.session.tick();
+        if authority_due || tick.wrapping_sub(self.last_heartbeat) >= AUTHORITY_HEARTBEAT_TICKS {
+            if let Some(authority) = self.remote.authority(tick) {
+                // Backpressure leaves the heartbeat due; it is retried next step.
+                if self.session.send_coop(&CoopMessage::Authority(authority))? {
+                    self.last_heartbeat = tick;
+                }
+            }
+        }
+        Ok(&self.events)
+    }
+}
+
+/// The joining end of a co-op slice.
+///
+/// Owns the session, its predicted player and the remote-world interpolator.
+pub struct CoopJoin {
+    session: NetplaySession,
+    predicted: PredictedPlayer,
+    interpolator: RemoteInterpolator,
+    remote_world: Vec<NetplayEntity>,
+    last_sample: Option<u32>,
+    speed: f32,
+    input_dt: f32,
+    now: f64,
+    events: Vec<CoopEvent>,
+    reconciliations: u64,
+}
+
+impl CoopJoin {
+    /// Wraps a join-mode session.
+    pub fn from_session(session: NetplaySession, config: &CoopConfig) -> Result<Self, NetplayError> {
+        config.validate()?;
+        if session.mode() != NetplayMode::Join {
+            return Err(NetplayError::InvalidConfig(
+                "a co-op join needs a join session",
+            ));
+        }
+        Ok(Self {
+            session,
+            predicted: PredictedPlayer::new(
+                JOIN_PLAYER_ID,
+                config.spawn,
+                config.max_pending_inputs,
+            ),
+            interpolator: RemoteInterpolator::new(
+                config.interpolation_delay_ticks,
+                config.tick_rate,
+            ),
+            remote_world: Vec::new(),
+            last_sample: None,
+            speed: config.player_speed,
+            input_dt: config.input_dt,
+            now: 0.0,
+            events: Vec::new(),
+            reconciliations: 0,
+        })
+    }
+
+    pub fn session(&self) -> &NetplaySession {
+        &self.session
+    }
+
+    pub fn predicted_player(&self) -> &PredictedPlayer {
+        &self.predicted
+    }
+
+    /// The predicted local player as a replicated entity.
+    pub fn predicted_entity(&self) -> NetplayEntity {
+        self.predicted.entity()
+    }
+
+    /// The host world as last applied, without this peer's own player.
+    pub fn remote_world(&self) -> &[NetplayEntity] {
+        &self.remote_world
+    }
+
+    /// Remote entities interpolated at the current tick.
+    pub fn render_entities(&self) -> Vec<InterpolatedEntity> {
+        self.interpolator.sample(self.session.tick() as f64)
+    }
+
+    pub fn interpolator(&self) -> &RemoteInterpolator {
+        &self.interpolator
+    }
+
+    /// Authority messages that rebased the prediction.
+    pub fn reconciliations(&self) -> u64 {
+        self.reconciliations
+    }
+
+    pub fn events(&self) -> &[CoopEvent] {
+        &self.events
+    }
+
+    /// One fixed step: sample input, send the unacknowledged window, pump the
+    /// transport, apply replication, interpolate and reconcile.
+    pub fn step(&mut self, dt: f64, input: Option<CoopInput>) -> Result<&[CoopEvent], NetplayError> {
+        if dt.is_finite() && dt > 0.0 {
+            self.now += dt;
+        }
+        self.session.advance(self.now)?;
+        self.events.clear();
+
+        if let Some(input) = input {
+            self.predicted
+                .record(input, self.session.tick(), self.speed, self.input_dt);
+        }
+        if let Some(packet) = self.predicted.input_packet() {
+            // The window is repeated until acknowledged. Backpressure leaves it
+            // pending, so it is simply retried on the next tick.
+            self.session.send_coop(&CoopMessage::Input(packet))?;
+        }
+
+        let events = self.session.poll(self.now)?;
+        let mut delta = false;
+        for event in events {
+            match event {
+                NetplayEvent::Connected => self.events.push(CoopEvent::Connected),
+                NetplayEvent::Delta { .. } => delta = true,
+            }
+        }
+
+        self.remote_world.clear();
+        self.session.apply_remote(&mut self.remote_world);
+        // The host replicates the authoritative copy of this peer too; the
+        // join renders its own player from the prediction, not from the wire.
+        self.remote_world.retain(|entity| entity.id != JOIN_PLAYER_ID);
+        let remote_tick = self.session.remote_tick();
+        if delta && self.last_sample != Some(remote_tick) {
+            self.last_sample = Some(remote_tick);
+            self.interpolator
+                .push(remote_tick, self.remote_world.iter().copied());
+        }
+
+        for message in self.session.take_coop_messages() {
+            // Input is only ever join -> host; the host cannot send it.
+            let CoopMessage::Authority(authority) = message else {
+                continue;
+            };
+            if let Some(correction) =
+                self.predicted.reconcile(&authority, self.speed, self.input_dt)
+            {
+                self.reconciliations += 1;
+                self.events.push(CoopEvent::Reconciled {
+                    ack_seq: authority.ack_seq,
+                    correction,
+                });
+            }
+        }
+        Ok(&self.events)
+    }
+}
+
+/// One received remote world, keyed by its host tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteSample {
+    pub tick: u32,
+    pub entities: Vec<NetplayEntity>,
+}
+
+/// Locomotion state derived from replicated motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteLocomotion {
+    Idle,
+    Walk,
+    Run,
+    Drive,
+}
+
+/// Animation pose for one remote entity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemoteAnimation {
+    pub locomotion: RemoteLocomotion,
+    /// Normalised cycle phase in `0..1`.
+    pub phase: f32,
+    /// Planar speed, in metres per second, the state was chosen from.
+    pub speed: f32,
+}
+
+/// One remote entity interpolated to a render tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterpolatedEntity {
+    pub id: u32,
+    pub kind: EntityKind,
+    pub model: u32,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub yaw: f32,
+    pub animation: RemoteAnimation,
+}
+
+/// Cycle length, in metres, used to derive the animation phase.
+const ANIMATION_STRIDE: f32 = 2.0;
+
+/// Derives a locomotion pose from replicated motion.
+///
+/// `seconds` is the time the pose is sampled at; the phase is the distance
+/// travelled over one stride, wrapped into `0..1`, so a faster entity cycles
+/// faster and a still one holds its phase.
+pub fn animation_for(kind: EntityKind, velocity: Vec3, seconds: f32) -> RemoteAnimation {
+    let speed = Vec3::new(velocity.x, 0.0, velocity.z).length();
+    let locomotion = match kind {
+        EntityKind::Vehicle => RemoteLocomotion::Drive,
+        _ if speed < 0.1 => RemoteLocomotion::Idle,
+        _ if speed < 4.0 => RemoteLocomotion::Walk,
+        _ => RemoteLocomotion::Run,
+    };
+    let phase = if speed > 0.0 && seconds.is_finite() {
+        (seconds * speed / ANIMATION_STRIDE).rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    RemoteAnimation {
+        locomotion,
+        phase,
+        speed,
+    }
+}
+
+/// Blends two headings along the shorter arc.
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    let mut delta = (b - a).rem_euclid(std::f32::consts::TAU);
+    if delta > std::f32::consts::PI {
+        delta -= std::f32::consts::TAU;
+    }
+    (a + delta * t).rem_euclid(std::f32::consts::TAU)
+}
+
+/// Blends the world of two samples at `t` and derives each entity's animation.
+fn blend_world(a: &RemoteSample, b: &RemoteSample, t: f32, tick_rate: f64) -> Vec<InterpolatedEntity> {
+    let tick = a.tick as f32 + (b.tick - a.tick) as f32 * t;
+    let seconds = tick / tick_rate as f32;
+    let mut out = Vec::with_capacity(b.entities.len());
+    for newer in &b.entities {
+        let older = a.entities.iter().find(|entity| entity.id == newer.id);
+        let (position, velocity, yaw) = match older {
+            Some(older) => (
+                older.position.lerp(&newer.position, t),
+                older.velocity.lerp(&newer.velocity, t),
+                lerp_angle(older.yaw, newer.yaw, t),
+            ),
+            // An entity the older sample did not have simply appears at its
+            // newer state; there is nothing to interpolate from.
+            None => (newer.position, newer.velocity, newer.yaw),
+        };
+        out.push(InterpolatedEntity {
+            id: newer.id,
+            kind: newer.kind,
+            model: newer.model,
+            position,
+            velocity,
+            yaw,
+            animation: animation_for(newer.kind, velocity, seconds),
+        });
+    }
+    out
+}
+
+/// Interpolates the remote world between the last received snapshots.
+///
+/// Remote state arrives at the host's snapshot rate and in bursts, so it is
+/// rendered slightly in the past: the sampler picks the two samples around
+/// `now - delay` and blends them. It never extrapolates past the newest
+/// sample; when the render time is beyond it the newest state is held.
+#[derive(Debug, Clone)]
+pub struct RemoteInterpolator {
+    samples: VecDeque<RemoteSample>,
+    delay_ticks: f64,
+    tick_rate: f64,
+}
+
+impl RemoteInterpolator {
+    /// An interpolator delaying by `delay_ticks` (capped at 30) at `tick_rate`.
+    pub fn new(delay_ticks: u32, tick_rate: f64) -> Self {
+        Self {
+            samples: VecDeque::new(),
+            delay_ticks: delay_ticks.min(30) as f64,
+            tick_rate: if tick_rate.is_finite() && tick_rate > 0.0 {
+                tick_rate
+            } else {
+                DEFAULT_TICK_RATE
+            },
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn oldest_tick(&self) -> Option<u32> {
+        self.samples.front().map(|sample| sample.tick)
+    }
+
+    pub fn newest_tick(&self) -> Option<u32> {
+        self.samples.back().map(|sample| sample.tick)
+    }
+
+    /// Adds one sample; a tick not newer than the newest one is refused.
+    pub fn push(&mut self, tick: u32, entities: impl IntoIterator<Item = NetplayEntity>) -> bool {
+        if self
+            .samples
+            .back()
+            .is_some_and(|newest| tick <= newest.tick)
+        {
+            return false;
+        }
+        self.samples.push_back(RemoteSample {
+            tick,
+            entities: entities.into_iter().collect(),
+        });
+        while self.samples.len() > MAX_INTERPOLATION_SAMPLES {
+            self.samples.pop_front();
+        }
+        true
+    }
+
+    /// The remote world blended at `now_tick` (a session tick).
+    pub fn sample(&self, now_tick: f64) -> Vec<InterpolatedEntity> {
+        let (Some(first), Some(last)) = (self.samples.front(), self.samples.back()) else {
+            return Vec::new();
+        };
+        let now = if now_tick.is_finite() { now_tick } else { 0.0 };
+        let render = now - self.delay_ticks;
+        if render <= first.tick as f64 {
+            return blend_world(first, first, 0.0, self.tick_rate);
+        }
+        if render >= last.tick as f64 {
+            return blend_world(last, last, 0.0, self.tick_rate);
+        }
+        for (a, b) in self.samples.iter().zip(self.samples.iter().skip(1)) {
+            if render >= a.tick as f64 && render <= b.tick as f64 {
+                let span = (b.tick - a.tick) as f64;
+                let t = if span > 0.0 {
+                    ((render - a.tick as f64) / span) as f32
+                } else {
+                    1.0
+                };
+                return blend_world(a, b, t, self.tick_rate);
+            }
+        }
+        blend_world(last, last, 0.0, self.tick_rate)
     }
 }
 
@@ -1460,6 +2725,645 @@ mod tests {
             assert!(
                 !is_discarded_datagram(&fatal),
                 "{fatal:?} means the channel is dead"
+            );
+        }
+    }
+
+    // -- Co-op slice -------------------------------------------------------
+
+    /// A co-op config with a deterministic in-process link of `latency`.
+    fn coop_config(latency: f64) -> CoopConfig {
+        CoopConfig {
+            link: LinkConfig {
+                latency,
+                jitter: 0.0,
+                loss: 0.0,
+                duplicate: 0.0,
+                reorder: 0.0,
+            },
+            seed: 7,
+            ..CoopConfig::default()
+        }
+    }
+
+    /// One session tick per step at the default rate.
+    fn coop_dt() -> f64 {
+        1.0 / DEFAULT_TICK_RATE
+    }
+
+    fn cop(id: u32, x: f32) -> NetplayEntity {
+        NetplayEntity::new(id, Vec3::new(x, 0.0, 0.0), Vec3::ZERO, 0.0)
+            .with_kind(EntityKind::Ped)
+            .with_model(4)
+    }
+
+    fn car(id: u32, x: f32) -> NetplayEntity {
+        NetplayEntity::new(id, Vec3::new(x, 0.0, 2.0), Vec3::ZERO, 0.0)
+            .with_kind(EntityKind::Vehicle)
+            .with_model(2)
+    }
+
+    /// The host's world: its player, a cop and a vehicle.
+    fn host_world() -> Vec<NetplayEntity> {
+        vec![
+            NetplayEntity::new(HOST_PLAYER_ID, Vec3::new(-2.0, 0.0, 0.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Player),
+            cop(10, 3.0),
+            car(11, -4.0),
+        ]
+    }
+
+    /// Queues `bytes` on `session`'s own channel, as the peer would have sent
+    /// them. Tests only: the transport is in-process and private.
+    fn inject_datagram(session: &mut NetplaySession, bytes: Vec<u8>) {
+        match &mut session.transport {
+            Transport::InProcess { link, side } => {
+                let side = *side;
+                let mut loopback = link.borrow_mut();
+                let channel = match side {
+                    Side::Client => &mut loopback.client,
+                    Side::Server => &mut loopback.server,
+                };
+                channel.queue(bytes).expect("the injected payload fits");
+            }
+            _ => panic!("only the in-process transport is injectable"),
+        }
+    }
+
+    #[test]
+    fn input_frames_round_trip_and_sanitize() {
+        // Non-finite and vertical movement is sanitized before it is encoded.
+        let frame = InputFrame::new(7, 3, Vec3::new(f32::NAN, 9.0, f32::INFINITY), f32::NAN, true);
+        assert_eq!(frame.movement(), Vec3::ZERO);
+        assert_eq!(frame.aim_yaw(), 0.0);
+
+        let frame = InputFrame::new(8, 4, Vec3::new(0.5, 5.0, 0.5), 1.25, false);
+        let packet = InputPacket::new(vec![frame]).unwrap();
+        let decoded = InputPacket::decode(&packet.encode().unwrap()).unwrap();
+        assert_eq!(decoded.frames, vec![frame]);
+        // Planar and within the unit stick.
+        assert_eq!(decoded.frames[0].movement().y, 0.0);
+        assert!(decoded.frames[0].movement().length() <= 1.0 + 1e-6);
+
+        // A full-stick diagonal is clamped to unit length by both sides.
+        let frame = InputFrame::new(9, 0, Vec3::ONE, 0.0, false);
+        assert!(frame.movement().length() <= 1.0 + 1e-6);
+    }
+
+    #[test]
+    fn input_packets_are_bounded_and_reject_garbage() {
+        let many = vec![InputFrame::new(1, 0, Vec3::ZERO, 0.0, false); MAX_INPUTS_PER_PACKET + 1];
+        assert!(InputPacket::new(many).is_err());
+
+        // An oversized payload is refused before it is parsed.
+        let oversized = vec![COOP_TAG_INPUT; MAX_INPUT_PACKET_BYTES + 1];
+        assert!(InputPacket::decode(&oversized).is_err());
+
+        // A frame count over the cap is refused before the frames are read.
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_INPUT);
+        w.write_varint(MAX_INPUTS_PER_PACKET as u32 + 1);
+        assert!(InputPacket::decode(w.as_slice()).is_err());
+
+        let good = InputPacket::new(vec![InputFrame::new(1, 0, Vec3::ZERO, 0.0, false)])
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(InputPacket::decode(&good[..good.len() - 1]).is_err());
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(InputPacket::decode(&trailing).is_err());
+
+        // The fire flag is a strict boolean on the wire.
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_INPUT);
+        w.write_varint(1);
+        InputFrame::new(1, 0, Vec3::ZERO, 0.0, false).write(&mut w);
+        let mut bytes = w.into_inner();
+        *bytes.last_mut().unwrap() = 2;
+        assert_eq!(
+            InputPacket::decode(&bytes),
+            Err(NetError::InvalidField("input fire flag"))
+        );
+    }
+
+    #[test]
+    fn coop_messages_dispatch_on_their_tag() {
+        let packet = CoopMessage::Input(
+            InputPacket::new(vec![InputFrame::new(1, 0, Vec3::new(1.0, 0.0, 0.0), 0.0, true)])
+                .unwrap(),
+        );
+        assert_eq!(
+            CoopMessage::decode(&packet.encode().unwrap()).unwrap(),
+            packet
+        );
+
+        let authority = CoopMessage::Authority(AuthorityState {
+            ack_seq: 3,
+            tick: 9,
+            position: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::ZERO,
+            yaw: 1.0,
+        });
+        assert_eq!(
+            CoopMessage::decode(&authority.encode().unwrap()).unwrap(),
+            authority
+        );
+
+        assert!(CoopMessage::decode(&[0x99]).is_err());
+        assert!(CoopMessage::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn a_replayed_input_sequence_is_applied_once() {
+        let config = coop_config(0.0);
+        let (mut host, _join) = CoopHost::pair(&config).unwrap();
+        let packet = InputPacket::new(vec![
+            InputFrame::new(1, 0, Vec3::new(1.0, 0.0, 0.0), 0.0, false),
+            InputFrame::new(2, 0, Vec3::new(0.0, 0.0, 1.0), 0.5, true),
+        ])
+        .unwrap();
+        assert_eq!(host.apply_input_packet(&packet), Some(2));
+        let pose = host.remote_pose();
+        assert_eq!(host.applied_inputs(), 2);
+
+        // Replaying the same sequence changes nothing.
+        assert_eq!(host.apply_input_packet(&packet), None);
+        assert_eq!(host.remote_pose(), pose);
+        assert_eq!(host.applied_inputs(), 2);
+        assert_eq!(host.ignored_inputs(), 2);
+    }
+
+    #[test]
+    fn a_gapped_sequence_waits_for_the_missing_frame() {
+        let config = coop_config(0.0);
+        let (mut host, _join) = CoopHost::pair(&config).unwrap();
+        let frame = |seq| InputFrame::new(seq, 0, Vec3::new(1.0, 0.0, 0.0), 0.0, false);
+        assert_eq!(
+            host.apply_input_packet(&InputPacket::new(vec![frame(1)]).unwrap()),
+            Some(1)
+        );
+        let pose = host.remote_pose();
+
+        // Sequence 3 arrives before 2: nothing is applied out of order.
+        assert_eq!(
+            host.apply_input_packet(&InputPacket::new(vec![frame(3)]).unwrap()),
+            None
+        );
+        assert_eq!(host.remote_pose(), pose);
+
+        // The repeated window fills the gap, in order.
+        assert_eq!(
+            host.apply_input_packet(&InputPacket::new(vec![frame(2), frame(3)]).unwrap()),
+            Some(3)
+        );
+        assert_eq!(host.applied_inputs(), 3);
+    }
+
+    /// A packet the application never delivers is covered by the next one:
+    /// the unacknowledged window is repeated until it is acknowledged, so the
+    /// host still applies every frame exactly once and agrees with the join.
+    #[test]
+    fn a_dropped_input_packet_does_not_desync() {
+        let dt = 1.0 / 60.0;
+        let mut predicted = PredictedPlayer::new(JOIN_PLAYER_ID, Vec3::ZERO, MAX_PENDING_INPUTS);
+        let mut remote = RemotePlayer::new(JOIN_PLAYER_ID, Vec3::ZERO);
+
+        for index in 0..4u32 {
+            assert!(predicted
+                .record(
+                    CoopInput::new(
+                        Vec3::new(1.0, 0.0, (index % 2) as f32),
+                        0.25 * index as f32,
+                        index == 3,
+                    ),
+                    index,
+                    PLAYER_SPEED,
+                    dt,
+                )
+                .is_some());
+        }
+        // This packet is dropped at the application boundary.
+        let dropped = predicted.input_packet().unwrap();
+        assert_eq!(dropped.frames.len(), 4);
+
+        // More input arrives before the next send.
+        assert!(predicted
+            .record(CoopInput::new(Vec3::new(0.0, 0.0, -1.0), 1.0, false), 4, PLAYER_SPEED, dt)
+            .is_some());
+        let next = predicted.input_packet().unwrap();
+        assert_eq!(
+            next.frames.len(),
+            5,
+            "the next packet repeats the unacknowledged window"
+        );
+        for frame in &next.frames {
+            assert!(remote.apply(frame, PLAYER_SPEED, dt));
+        }
+        assert_eq!(remote.pose, predicted.pose());
+        assert!(remote.authority(0).is_some());
+    }
+
+    #[test]
+    fn authority_cannot_ack_input_that_was_never_authored() {
+        let mut predicted = PredictedPlayer::new(JOIN_PLAYER_ID, Vec3::ZERO, 8);
+        let frame = predicted
+            .record(
+                CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.0, false),
+                0,
+                PLAYER_SPEED,
+                1.0 / 60.0,
+            )
+            .unwrap();
+        let authority = AuthorityState {
+            ack_seq: frame.seq + 1,
+            tick: 0,
+            position: Vec3::new(99.0, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+        };
+        assert_eq!(
+            predicted.reconcile(&authority, PLAYER_SPEED, 1.0 / 60.0),
+            None
+        );
+        assert_eq!(predicted.pending().len(), 1);
+        assert_ne!(predicted.pose().position, Vec3::new(99.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_non_finite_authority_pose_is_never_applied() {
+        let dt = 1.0 / 60.0;
+        let mut predicted = PredictedPlayer::new(JOIN_PLAYER_ID, Vec3::ZERO, 8);
+        assert!(predicted
+            .record(CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.0, false), 0, PLAYER_SPEED, dt)
+            .is_some());
+        let pose = predicted.pose();
+
+        // A raw authority message with a NaN position is refused by the decoder.
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_AUTHORITY);
+        w.write_varint(1);
+        w.write_varint(0);
+        for value in [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            w.write_u32(value.to_bits());
+        }
+        assert!(AuthorityState::decode(w.as_slice()).is_err());
+
+        // And a caller-built state is refused by the reconciler.
+        let authority = AuthorityState {
+            ack_seq: 1,
+            tick: 0,
+            position: Vec3::new(f32::INFINITY, 0.0, 0.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+        };
+        assert_eq!(predicted.reconcile(&authority, PLAYER_SPEED, dt), None);
+        assert_eq!(predicted.pose(), pose);
+    }
+
+    #[test]
+    fn a_huge_input_payload_is_one_dropped_datagram() {
+        let config = coop_config(0.01);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let mut oversized = vec![COOP_TAG_INPUT];
+        oversized.resize(MAX_INPUT_PACKET_BYTES + 8, 0);
+        inject_datagram(&mut join.session, oversized);
+
+        let mut dropped = false;
+        for _ in 0..64 {
+            host.step(0.01, &[]).unwrap();
+            join.step(0.01, None).unwrap();
+            if host.session().dropped_datagrams() > 0 {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "the oversized payload must be counted and skipped");
+        // The session survives the hostile payload.
+        assert!(host.session().mode().is_enabled());
+        assert_eq!(host.remote_pose(), PlayerPose::at(Vec3::ZERO, 0.0));
+    }
+
+    #[test]
+    fn prediction_converges_to_the_host_authority_under_latency() {
+        let config = coop_config(0.05);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+
+        for step in 0..90u32 {
+            let movement = Vec3::new(1.0, 0.0, if step % 2 == 0 { 0.5 } else { -0.5 });
+            host.step(dt, &world).unwrap();
+            join.step(
+                dt,
+                Some(CoopInput::new(movement, step as f32 * 0.05, step % 7 == 0)),
+            )
+            .unwrap();
+        }
+        // Stop producing input and let the last acknowledgements land.
+        for _ in 0..180 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+
+        assert!(join.reconciliations() > 0, "no authority ever arrived");
+        let authority = host.remote_pose();
+        let predicted = join.predicted_player().pose();
+        assert!(
+            (authority.position - predicted.position).length() < 1e-4,
+            "prediction {:?} did not converge to authority {:?}",
+            predicted.position,
+            authority.position
+        );
+        assert_eq!(authority.yaw, predicted.yaw);
+        // The join's own player is predicted, never applied from the wire.
+        assert!(join
+            .remote_world()
+            .iter()
+            .all(|entity| entity.id != JOIN_PLAYER_ID));
+    }
+
+    #[test]
+    fn the_join_replicates_the_hosts_player_cop_and_vehicle() {
+        let config = coop_config(0.02);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+        for _ in 0..120 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, Some(CoopInput::new(Vec3::ZERO, 0.0, false)))
+                .unwrap();
+        }
+
+        let rendered = join.render_entities();
+        for expected in &world {
+            let found = rendered
+                .iter()
+                .find(|entity| entity.id == expected.id)
+                .unwrap_or_else(|| panic!("entity {} missing from {rendered:?}", expected.id));
+            assert_eq!(found.kind, expected.kind);
+            assert_eq!(found.model, expected.model);
+            // A static host world interpolates to exactly the replicated pose.
+            assert!((found.position - expected.position).length() < 1e-4);
+        }
+        assert!(rendered.iter().all(|entity| entity.id != JOIN_PLAYER_ID));
+    }
+
+    #[test]
+    fn remote_entities_interpolate_between_snapshots() {
+        let mut interp = RemoteInterpolator::new(0, 30.0);
+        assert!(interp.push(10, vec![cop(1, 0.0)]));
+        assert!(interp.push(12, vec![cop(1, 4.0)]));
+        // A duplicate or stale tick is refused.
+        assert!(!interp.push(12, vec![cop(1, 9.0)]));
+        assert!(!interp.push(8, vec![cop(1, 9.0)]));
+
+        let middle = interp.sample(11.0);
+        assert_eq!(middle.len(), 1);
+        assert!((middle[0].position.x - 2.0).abs() < 1e-6, "{middle:?}");
+
+        // Past the newest sample the newest state is held: no extrapolation.
+        let held = interp.sample(99.0);
+        assert!((held[0].position.x - 4.0).abs() < 1e-6);
+        assert_eq!(held[0].kind, EntityKind::Ped);
+        assert_eq!(held[0].model, 4);
+
+        // A delayed sampler renders in the past instead: at now = 12 with a
+        // 2-tick delay it renders tick 10, the first sample.
+        let mut delayed = RemoteInterpolator::new(2, 30.0);
+        assert!(delayed.push(10, vec![cop(1, 0.0)]));
+        assert!(delayed.push(12, vec![cop(1, 4.0)]));
+        assert_eq!(delayed.sample(12.0)[0].position.x, 0.0);
+    }
+
+    #[test]
+    fn interpolated_headings_take_the_short_arc() {
+        let mut a = cop(1, 0.0);
+        a.yaw = 6.0;
+        let mut b = cop(1, 1.0);
+        b.yaw = 0.5;
+        let mut interp = RemoteInterpolator::new(0, 30.0);
+        interp.push(0, vec![a]);
+        interp.push(2, vec![b]);
+
+        let middle = interp.sample(1.0)[0].yaw;
+        // The short arc from 6.0 to 0.5 crosses TAU, so the midpoint is near
+        // 0.109, not the 3.25 a linear blend would give.
+        assert!((middle - 0.1086).abs() < 0.01, "{middle}");
+    }
+
+    #[test]
+    fn animation_follows_replicated_motion() {
+        let idle = animation_for(EntityKind::Player, Vec3::ZERO, 1.0);
+        assert_eq!(idle.locomotion, RemoteLocomotion::Idle);
+        assert_eq!(idle.phase, 0.0);
+
+        let walk = animation_for(EntityKind::Ped, Vec3::new(2.0, 0.0, 0.0), 0.3);
+        assert_eq!(walk.locomotion, RemoteLocomotion::Walk);
+        assert!((walk.speed - 2.0).abs() < 1e-6);
+        assert!((0.0..1.0).contains(&walk.phase));
+
+        let later = animation_for(EntityKind::Ped, Vec3::new(2.0, 0.0, 0.0), 0.7);
+        assert_ne!(later.phase, walk.phase, "the phase must advance with time");
+
+        let run = animation_for(EntityKind::Player, Vec3::new(6.0, 0.0, 0.0), 1.0);
+        assert_eq!(run.locomotion, RemoteLocomotion::Run);
+
+        let drive = animation_for(EntityKind::Vehicle, Vec3::new(6.0, 0.0, 0.0), 1.0);
+        assert_eq!(drive.locomotion, RemoteLocomotion::Drive);
+    }
+
+    #[test]
+    fn a_latency_spike_is_bounded_and_recovers() {
+        let config = coop_config(0.05);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+
+        // The host stops stepping: nothing is acknowledged while the join
+        // keeps producing input. The unacknowledged window is capped and new
+        // input is refused, never the history.
+        for _ in 0..(MAX_PENDING_INPUTS as u32 * 3) {
+            join.step(dt, Some(CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.0, false)))
+                .unwrap();
+        }
+        assert_eq!(join.predicted_player().pending().len(), MAX_PENDING_INPUTS);
+        assert!(join.predicted_player().dropped_inputs() > 0);
+
+        // Input stops; once the host catches up, the prediction converges.
+        for _ in 0..400 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+        let authority = host.remote_pose();
+        let predicted = join.predicted_player().pose();
+        assert!(
+            (authority.position - predicted.position).length() < 1e-4,
+            "spike did not recover: {:?} vs {:?}",
+            predicted.position,
+            authority.position
+        );
+    }
+
+    /// Final state of one deterministic run, comparable bit for bit.
+    #[derive(Debug, PartialEq)]
+    struct SeededRun {
+        authority: Vec3,
+        predicted: Vec3,
+        remote: Vec<(u32, Vec3)>,
+    }
+
+    fn seeded_run(config: &CoopConfig) -> SeededRun {
+        let (mut host, mut join) = CoopHost::pair(config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+        for step in 0..120u32 {
+            host.step(dt, &world).unwrap();
+            join.step(
+                dt,
+                Some(CoopInput::new(
+                    Vec3::new(1.0, 0.0, 0.25),
+                    step as f32 * 0.1,
+                    false,
+                )),
+            )
+            .unwrap();
+        }
+        for _ in 0..120 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+        SeededRun {
+            authority: host.remote_pose().position,
+            predicted: join.predicted_player().pose().position,
+            remote: join
+                .remote_world()
+                .iter()
+                .map(|entity| (entity.id, entity.position))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_seeded_transport_is_deterministic() {
+        let config = CoopConfig {
+            link: LinkConfig {
+                latency: 0.03,
+                jitter: 0.01,
+                loss: 0.2,
+                duplicate: 0.1,
+                reorder: 0.02,
+            },
+            seed: 0x0c0f_ffee,
+            ..CoopConfig::default()
+        };
+        assert_eq!(seeded_run(&config), seeded_run(&config));
+    }
+
+    #[test]
+    fn authority_heartbeats_do_not_put_empty_deltas_on_the_wire() {
+        let config = coop_config(0.02);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+
+        // One input establishes the joining player, then everything settles.
+        for _ in 0..60 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, Some(CoopInput::new(Vec3::ZERO, 0.0, false)))
+                .unwrap();
+        }
+        for _ in 0..60 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+        let remote_tick = join.session.remote_tick();
+        let heartbeat = host.last_heartbeat;
+        let tick_before = host.session.tick();
+
+        // A static world for 120 steps: the heartbeat keeps flowing, deltas do not.
+        for _ in 0..120 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+        assert_eq!(
+            join.session.remote_tick(),
+            remote_tick,
+            "a static world must not send a delta"
+        );
+        assert!(host.session.tick() > tick_before);
+        assert!(
+            host.last_heartbeat > heartbeat,
+            "the authority heartbeat must flow without world changes"
+        );
+    }
+
+    #[test]
+    fn the_host_reserves_the_joining_player_id() {
+        let config = coop_config(0.0);
+        let (mut host, _join) = CoopHost::pair(&config).unwrap();
+        let world = [NetplayEntity::new(
+            JOIN_PLAYER_ID,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            0.0,
+        )];
+        assert!(matches!(
+            host.step(0.01, &world),
+            Err(NetplayError::DuplicateEntity(id)) if id == JOIN_PLAYER_ID
+        ));
+    }
+
+    #[test]
+    fn coop_configuration_rules_are_enforced() {
+        assert!(CoopConfig::default().validate().is_ok());
+        for bad in [
+            CoopConfig {
+                tick_rate: 0.0,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                max_entities: 0,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                input_dt: f32::NAN,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                player_speed: -1.0,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                interpolation_delay_ticks: 31,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                max_pending_inputs: 0,
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                spawn: Vec3::new(f32::NAN, 0.0, 0.0),
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                link: LinkConfig {
+                    latency: f64::NAN,
+                    ..LinkConfig::default()
+                },
+                ..CoopConfig::default()
+            },
+            CoopConfig {
+                link: LinkConfig {
+                    loss: 1.5,
+                    ..LinkConfig::default()
+                },
+                ..CoopConfig::default()
+            },
+        ] {
+            assert!(
+                matches!(bad.validate(), Err(NetplayError::InvalidConfig(_))),
+                "{bad:?}"
             );
         }
     }
