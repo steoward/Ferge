@@ -644,6 +644,10 @@ out vec4 fragColor;
 // Receiver normal offset for a shadow texel, mirroring
 // crate::deferred::shadow_normal_offset: at least one texel, floored at the
 // legacy offset so a very small texel still clears the depth bias.
+// tests::shadow_offset_mirror_matches_the_software_formula pins both the floor
+// and the expression to the Rust function; the mirror covers finite texels
+// only, since GLSL max propagates +inf and leaves NaN undefined where the
+// Rust function degrades non-finite input to the floor.
 float shadow_normal_offset(float texel_world) {
     return max(0.02, max(texel_world, 0.0));
 }
@@ -881,10 +885,13 @@ void main() {
 /// [`tests::cascade_shader_floor_matches_the_software_shadow_offset`] asserts
 /// that the two constants are equal *and* that the number reaching the
 /// generated shader source is that constant, so a drift in either declaration
-/// or in the substitution fails the suite. Every per-light-type offset below is
-/// `max(this, one shadow texel at the receiver)`. The literal is spelled out
-/// because [`cascade_lighting_fragment`] substitutes this constant into the
-/// generated cascade variant.
+/// or in the substitution fails the suite. The standalone GLSL mirror in
+/// [`LIGHTING_FRAGMENT`] is pinned the same way by
+/// [`tests::shadow_offset_mirror_matches_the_software_formula`]. Every
+/// per-light-type offset below is `max(this, one shadow texel at the
+/// receiver)`. The literal is spelled out because
+/// [`cascade_lighting_fragment`] substitutes this constant into the generated
+/// cascade variant.
 const MIN_SHADOW_NORMAL_OFFSET: f32 = 0.02;
 
 /// The single-map directional shadow function of [`LIGHTING_FRAGMENT`].
@@ -4892,6 +4899,53 @@ mod tests {
             crate::deferred::MIN_SHADOW_NORMAL_OFFSET,
             "the GLSL that reaches the compiler must use the software floor: {line}"
         );
+    }
+
+    /// The single-map `shadow_normal_offset` is a second, standalone GLSL copy
+    /// of the floor (the cascade variant generates its line from
+    /// [`MIN_SHADOW_NORMAL_OFFSET`] instead). Pin it to the Rust canonical
+    /// function: the exact expression, the exact floor, and the resulting
+    /// numbers for the finite texels a fitted map can produce.
+    #[test]
+    fn shadow_offset_mirror_matches_the_software_formula() {
+        let body = LIGHTING_FRAGMENT
+            .split("float shadow_normal_offset(float texel_world) {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the lighting shader must declare the normal-offset mirror");
+        let compact: String = body.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let floor = crate::deferred::MIN_SHADOW_NORMAL_OFFSET;
+        assert_eq!(
+            compact,
+            format!("returnmax({floor},max(texel_world,0.0));"),
+            "the GLSL mirror must stay `max(floor, max(texel, 0))` with the software floor"
+        );
+
+        // Same formula, same numbers: for every finite texel the shader's
+        // expression and the Rust function agree exactly. Non-finite input is
+        // deliberately outside the claim: Rust floors it, while GLSL max
+        // propagates +inf and leaves NaN undefined.
+        let glsl = |texel: f32| floor.max(texel.max(0.0));
+        for texel in [
+            -1.0,
+            0.0,
+            1.0e-9,
+            0.01,
+            0.019_999,
+            0.02,
+            0.020_001,
+            0.25,
+            1.0,
+            1.0e9,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+        ] {
+            assert_eq!(
+                glsl(texel),
+                crate::deferred::shadow_normal_offset(texel),
+                "texel {texel}"
+            );
+        }
     }
 
     /// Item 23 L7: the GPU material must read the same authored detail
