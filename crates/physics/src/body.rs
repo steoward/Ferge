@@ -1,6 +1,19 @@
 use ow_math::{Vec3, Quat};
 use crate::collider::ColliderShape;
 
+/// How long a body must stay slow before it is put to sleep.
+///
+/// A thrown body is only slow for the step or two it spends crossing its apex
+/// (at Earth gravity a 1/60 s step changes its speed by 0.16 m/s), so a short
+/// window there never reaches this; a body resting on a surface keeps a
+/// near-zero post-solve speed for as long as it rests.
+const SLEEP_TIME: f32 = 0.5;
+
+/// True when every component is finite.
+fn is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BodyType {
     Static,
@@ -25,6 +38,8 @@ pub struct RigidBody {
     pub gravity_scale: f32,
     pub is_sleeping: bool,
     pub sleep_threshold: f32,
+    /// Seconds the body has continuously been slow; see [`RigidBody::integrate`].
+    pub sleep_timer: f32,
     pub collider_shape: Option<ColliderShape>,
     pub user_data: u64,
 }
@@ -48,6 +63,7 @@ impl RigidBody {
             gravity_scale: 1.0,
             is_sleeping: false,
             sleep_threshold: 0.1,
+            sleep_timer: 0.0,
             collider_shape: None,
             user_data: 0,
         }
@@ -58,29 +74,81 @@ impl RigidBody {
         self.inv_mass = if self.mass > 0.0 { 1.0 / self.mass } else { 0.0 };
     }
 
+    /// Inverse mass an applied force/impulse/torque may use, or `None` when
+    /// the body cannot move.
+    ///
+    /// This is the same gate as the solver's `effective_inv_mass` (minus its
+    /// sleep check): only a dynamic body with a finite, positive `inv_mass`
+    /// responds. A negative public `inv_mass` would otherwise *reverse* the
+    /// applied vector for direct callers even though the solver treats the
+    /// body as immovable.
+    fn usable_inv_mass(&self) -> Option<f32> {
+        (self.body_type == BodyType::Dynamic && self.inv_mass.is_finite() && self.inv_mass > 0.0)
+            .then_some(self.inv_mass)
+    }
+
+    /// An applied force/impulse/torque wakes a sleeping body.
+    ///
+    /// It deliberately does not reset an awake body's sleep timer: the solver
+    /// delivers contact impulses through these same methods every step, and a
+    /// resting body must still be allowed to fall asleep.
+    fn wake_for_applied_vector(&mut self) {
+        if self.is_sleeping {
+            self.wake_up();
+        }
+    }
+
     pub fn apply_force(&mut self, force: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
+        let Some(inv_mass) = self.usable_inv_mass() else {
+            return;
+        };
+        if !is_finite(force) {
             return;
         }
-        self.velocity += force * self.inv_mass;
+        self.wake_for_applied_vector();
+        self.velocity += force * inv_mass;
     }
 
     pub fn apply_impulse(&mut self, impulse: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
+        let Some(inv_mass) = self.usable_inv_mass() else {
+            return;
+        };
+        if !is_finite(impulse) {
             return;
         }
-        self.velocity += impulse * self.inv_mass;
+        self.wake_for_applied_vector();
+        self.velocity += impulse * inv_mass;
     }
 
     pub fn apply_torque(&mut self, torque: Vec3) {
-        if self.body_type != BodyType::Dynamic || self.is_sleeping || !self.inv_mass.is_finite() {
+        let Some(inv_mass) = self.usable_inv_mass() else {
+            return;
+        };
+        if !is_finite(torque) {
             return;
         }
-        self.angular_velocity += torque * self.inv_mass;
+        self.wake_for_applied_vector();
+        self.angular_velocity += torque * inv_mass;
     }
 
+    /// Integrates one step and updates sleep state.
+    ///
+    /// Sleep is decided on the velocity left behind by the previous step's
+    /// solver, *before* gravity is added: a body resting on a surface is
+    /// re-accelerated every step but solved back to ~zero, while a thrown body
+    /// merely passes through the threshold near its apex. The body must stay
+    /// slow for longer than half a second before it sleeps; a sleeping body is
+    /// frozen (velocity is cleared) until [`wake_up`](Self::wake_up) or an
+    /// applied force/impulse/torque.
     pub fn integrate(&mut self, dt: f32, gravity: Vec3) {
         if self.body_type != BodyType::Dynamic || self.is_sleeping {
+            return;
+        }
+
+        if self.settle(dt) {
+            self.is_sleeping = true;
+            self.velocity = Vec3::ZERO;
+            self.angular_velocity = Vec3::ZERO;
             return;
         }
 
@@ -101,14 +169,25 @@ impl RigidBody {
             let delta_rotation = Quat::from_axis_angle(axis, angle);
             self.rotation = (delta_rotation * self.rotation).normalize();
         }
+    }
 
-        if self.velocity.length() < self.sleep_threshold {
-            self.is_sleeping = true;
+    /// Accumulates how long the body has been slow and reports whether that
+    /// has lasted longer than [`SLEEP_TIME`].
+    fn settle(&mut self, dt: f32) -> bool {
+        let threshold = self.sleep_threshold;
+        let slow =
+            self.velocity.length() < threshold && self.angular_velocity.length() < threshold;
+        if slow && dt.is_finite() && dt > 0.0 {
+            self.sleep_timer += dt;
+        } else {
+            self.sleep_timer = 0.0;
         }
+        self.sleep_timer > SLEEP_TIME
     }
 
     pub fn wake_up(&mut self) {
         self.is_sleeping = false;
+        self.sleep_timer = 0.0;
     }
 
     /// World-space bounds of this body's collider, or `None` without one.
@@ -242,6 +321,153 @@ mod tests {
                 assert!(v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
             }
         }
+    }
+
+    /// Sleep must not be entered on speed alone: a thrown body is briefly slow
+    /// at its apex but is still accelerating, so it must keep falling, land on
+    /// the plane and only then settle to sleep.
+    #[test]
+    fn thrown_body_does_not_sleep_at_apex_and_lands() {
+        use crate::world::{PhysicsConfig, PhysicsWorld};
+
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let ball = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(ball).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 1.0, 0.0);
+            body.velocity = Vec3::new(0.0, 20.0, 0.0);
+        }
+
+        let mut highest = 0.0f32;
+        for step in 0..360 {
+            world.step(1.0 / 60.0);
+            let body = world.get_body(ball).unwrap();
+            highest = highest.max(body.position.y);
+            assert!(
+                !body.is_sleeping || body.position.y < 1.1,
+                "ball slept in mid-air at step {step}: y = {}",
+                body.position.y
+            );
+        }
+
+        let body = world.get_body(ball).unwrap();
+        assert!(highest > 10.0, "ball never left the ground: apex {highest}");
+        assert!(
+            (body.position.y - 1.0).abs() < 0.05,
+            "ball did not land on the plane: y = {}",
+            body.position.y
+        );
+        assert!(body.is_sleeping, "landed ball never settled to sleep");
+    }
+
+    /// A body resting on a plane under gravity never has a low *post-gravity*
+    /// speed (9.81/60 = 0.1635 > the 0.1 default threshold), but its
+    /// post-solve speed is ~zero. It must eventually sleep, and once asleep it
+    /// must stay exactly put instead of sinking.
+    #[test]
+    fn resting_body_sleeps_and_stays_put() {
+        use crate::world::{PhysicsConfig, PhysicsWorld};
+
+        let mut world = PhysicsWorld::new(PhysicsConfig::default());
+        let plane = world.create_body(BodyType::Static);
+        world.get_body_mut(plane).unwrap().collider_shape =
+            Some(ColliderShape::Plane(Vec3::UP, 0.0));
+        let ball = world.create_body(BodyType::Dynamic);
+        {
+            let body = world.get_body_mut(ball).unwrap();
+            body.collider_shape = Some(ColliderShape::Sphere(1.0));
+            body.position = Vec3::new(0.0, 1.0, 0.0);
+        }
+
+        let mut slept_at = None;
+        for step in 0..120 {
+            world.step(1.0 / 60.0);
+            if world.get_body(ball).unwrap().is_sleeping {
+                slept_at = Some(step);
+                break;
+            }
+        }
+        let slept_at = slept_at.expect("resting body never slept");
+        assert!(slept_at < 90, "resting body took {slept_at} steps to sleep");
+        let settled = world.get_body(ball).unwrap().position;
+        assert!(
+            (settled.y - 1.0).abs() < 0.05,
+            "body slept away from the plane: {settled:?}"
+        );
+
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+        }
+        let body = world.get_body(ball).unwrap();
+        assert!(body.is_sleeping, "supported body woke up on its own");
+        assert_eq!(body.position, settled, "sleeping body moved");
+    }
+
+    /// An applied force, impulse or torque must wake a sleeping body, and the
+    /// wake must not be undone by the next idle step.
+    #[test]
+    fn applied_force_wakes_a_sleeping_body() {
+        let mut body = RigidBody::new(1, BodyType::Dynamic);
+        body.set_mass(2.0);
+        body.is_sleeping = true;
+        body.apply_impulse(Vec3::new(4.0, 0.0, 0.0));
+        assert!(!body.is_sleeping, "impulse did not wake the body");
+        assert_eq!(body.velocity, Vec3::new(2.0, 0.0, 0.0));
+
+        body.is_sleeping = true;
+        body.apply_force(Vec3::new(0.0, 4.0, 0.0));
+        assert!(!body.is_sleeping, "force did not wake the body");
+        assert_eq!(body.velocity, Vec3::new(2.0, 2.0, 0.0));
+
+        body.is_sleeping = true;
+        body.apply_torque(Vec3::new(0.0, 0.0, 4.0));
+        assert!(!body.is_sleeping, "torque did not wake the body");
+        assert_eq!(body.angular_velocity, Vec3::new(0.0, 0.0, 2.0));
+    }
+
+    /// A negative (or non-finite) public `inv_mass` is immovable, exactly as
+    /// the solver's `effective_inv_mass` treats it: applying a vector must
+    /// never *reverse* it for direct callers.
+    #[test]
+    fn invalid_inv_mass_never_reverses_applied_vectors() {
+        for inv_mass in [-1.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+            let mut body = RigidBody::new(1, BodyType::Dynamic);
+            body.inv_mass = inv_mass;
+            body.apply_force(Vec3::new(1.0, 0.0, 0.0));
+            body.apply_impulse(Vec3::new(1.0, 0.0, 0.0));
+            body.apply_torque(Vec3::new(1.0, 0.0, 0.0));
+            assert_eq!(body.velocity, Vec3::ZERO, "inv_mass {inv_mass} moved velocity");
+            assert_eq!(
+                body.angular_velocity,
+                Vec3::ZERO,
+                "inv_mass {inv_mass} moved angular velocity"
+            );
+        }
+
+        // A positive finite inverse mass still applies normally.
+        let mut body = RigidBody::new(1, BodyType::Dynamic);
+        body.inv_mass = 0.5;
+        body.apply_impulse(Vec3::new(2.0, 0.0, 0.0));
+        assert_eq!(body.velocity, Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    /// Direct callers integrate a body themselves: a single large frame must
+    /// still move a fresh body (the sleep timer only expires *past*
+    /// `SLEEP_TIME`, and this is the contract `tests/engine_systems_tests.rs`
+    /// pins with `integrate(0.5, ...)`).
+    #[test]
+    fn direct_integrate_with_a_large_frame_still_moves_the_body() {
+        let mut body = RigidBody::new(0, BodyType::Dynamic);
+        body.set_mass(1.0);
+        let start = body.position;
+        body.integrate(0.5, Vec3::new(0.0, -10.0, 0.0));
+        assert!(body.position.y < start.y);
+        assert!(body.velocity.y < 0.0);
+        assert!(!body.is_sleeping);
     }
 
     /// Hostile input: a non-finite transform propagates (so the broadphase can

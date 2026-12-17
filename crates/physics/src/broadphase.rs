@@ -573,6 +573,40 @@ mod tests {
         assert!(!hash.query(Vec3::new(1.0, 0.0, 0.0)).contains(&9));
     }
 
+    /// V2-21: a body with a non-finite position must never reach the hash as a
+    /// phantom finite box. `RigidBody::get_aabb` propagates the NaN/infinity,
+    /// `Aabb::new` keeps it, and `insert` rejects the box.
+    #[test]
+    fn non_finite_body_position_is_rejected_not_phantom() {
+        use crate::body::{BodyType, RigidBody};
+        use crate::collider::ColliderShape;
+
+        let mut body = RigidBody::new(9, BodyType::Dynamic);
+        body.collider_shape = Some(ColliderShape::Sphere(1.0));
+        for position in [
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::new(0.0, f32::NAN, 0.0),
+            Vec3::new(0.0, 0.0, f32::INFINITY),
+            Vec3::splat(f32::NEG_INFINITY),
+        ] {
+            body.position = position;
+            let (min, max) = body.get_aabb().expect("collider bodies have bounds");
+            let aabb = Aabb::new(min, max);
+            assert!(
+                !aabb.is_finite(),
+                "phantom finite box for position {position:?}: {aabb:?}"
+            );
+
+            let mut hash = SpatialHash::new(1.0);
+            hash.insert(9, aabb);
+            assert_eq!(hash.body_count(), 0, "position {position:?} was inserted");
+            assert!(
+                !hash.query(Vec3::ZERO).contains(&9),
+                "position {position:?} was queryable"
+            );
+        }
+    }
+
     /// V2-21: the large-object path deliberately treats the caller's map as
     /// authoritative (documented contract), unlike the cell path.
     #[test]
