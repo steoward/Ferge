@@ -935,9 +935,10 @@ unsafe fn reset_program_material(program: &GlProgram) {
 ///
 /// `draw_textured` sets these per material range and its tail resets them, but
 /// every other forward block exists precisely to not depend on that tail reset
-/// (see the comment at the static-group block in [`Renderer::render`]). Detail
-/// and wrinkle are only ever enabled by `draw_textured`, so they are always
-/// zero here; carrying them in one value makes that impossible to omit.
+/// (see the comment at the static-group block in [`Renderer::render`]). The
+/// non-textured blocks bind no detail/wrinkle maps, so [`ForwardMapFlags::new`]
+/// keeps those two zero; carrying every flag in one value makes an omission
+/// impossible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ForwardMapFlags {
     has_texture: i32,
@@ -950,12 +951,24 @@ struct ForwardMapFlags {
 impl ForwardMapFlags {
     /// Flags for a pass binding the given maps; detail/wrinkle stay off.
     const fn new(has_texture: bool, has_normal_map: bool, has_specular_map: bool) -> Self {
+        Self::textured(has_texture, has_normal_map, has_specular_map, false, false)
+    }
+
+    /// Flags for one [`draw_textured`] range, including the detail/wrinkle
+    /// pair it binds on units 7/8.
+    const fn textured(
+        has_texture: bool,
+        has_normal_map: bool,
+        has_specular_map: bool,
+        has_detail: bool,
+        has_wrinkle: bool,
+    ) -> Self {
         Self {
             has_texture: has_texture as i32,
             has_normal_map: has_normal_map as i32,
             has_specular_map: has_specular_map as i32,
-            has_detail: 0,
-            has_wrinkle: 0,
+            has_detail: has_detail as i32,
+            has_wrinkle: has_wrinkle as i32,
         }
     }
 
@@ -2182,6 +2195,24 @@ fn forward_detail_inputs(material: &MaterialTextures) -> ForwardDetailInputs {
     }
 }
 
+/// Flag state for one [`draw_textured`] range.
+///
+/// Derived from the same inputs that bind the range's maps, so a bound map and
+/// its `u_has_*` flag can never disagree: the shader samples unit 7/8 only when
+/// the matching texture was actually bound there.
+fn forward_textured_flags(
+    material: &MaterialTextures,
+    detail: ForwardDetailInputs,
+) -> ForwardMapFlags {
+    ForwardMapFlags::textured(
+        material.diffuse != 0,
+        material.normal != 0,
+        material.specular != 0,
+        detail.has_detail != 0,
+        detail.has_wrinkle != 0,
+    )
+}
+
 /// Index slice and element count for one material range.
 ///
 /// [`TexturedBatch`]'s fields are public, so a range can claim more indices
@@ -2227,15 +2258,11 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
             continue;
         };
         let detail = forward_detail_inputs(material);
-        program.set_uniform_1i("u_has_texture", i32::from(material.diffuse != 0));
-        program.set_uniform_1i("u_has_normal_map", i32::from(material.normal != 0));
-        program.set_uniform_1i("u_has_specular_map", i32::from(material.specular != 0));
+        apply_forward_map_flags(program, forward_textured_flags(material, detail));
         // Set every sampler this draw relies on, not just the flags: the tail
         // reset happens after the last range, so a stale albedo unit from an
         // earlier pass would otherwise apply to the first range.
         program.set_uniform_1i("u_albedo_map", 0);
-        program.set_uniform_1i("u_has_detail", detail.has_detail);
-        program.set_uniform_1i("u_has_wrinkle", detail.has_wrinkle);
         program.set_uniform_2f(
             "u_detail_scale",
             detail.detail_scale.x,
@@ -4227,10 +4254,12 @@ mod tests {
         // Same math as the deferred path: clamped albedo multiplier at the
         // scaled UV, wrinkle through the raw TBN blended by strength.
         assert!(PBR_FRAGMENT_SHADER.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
-        // The wrinkle map is sampled at the unscaled UV like the GPU G-buffer
-        // path; the software path scales it too, which is the tracked
-        // divergence (wave-11 L2) - pin the exact line so a change is noticed.
-        assert!(PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv)"));
+        // The wrinkle map resolves through the same `uv * scale` as the detail
+        // map, matching `DetailBinding::sample` in deferred.rs (one scaled UV
+        // feeds both fetches). Pin the exact expression so the unscaled lookup
+        // cannot silently come back.
+        assert!(PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv * u_detail_scale)"));
+        assert!(!PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv)"));
         assert!(PBR_FRAGMENT_SHADER.contains("albedo *= clamp(detail.rgb, 0.0, 1.0);"));
         assert!(PBR_FRAGMENT_SHADER.contains("T * wrinkle.x + B * wrinkle.y + N * wrinkle.z"));
         assert!(PBR_FRAGMENT_SHADER.contains("clamp(u_wrinkle_strength, 0.0, 1.0)"));
@@ -4318,6 +4347,60 @@ mod tests {
             assert_eq!(flags.has_detail, 0);
             assert_eq!(flags.has_wrinkle, 0);
         }
+    }
+
+    /// The textured draw writes every `u_has_*` the forward shader declares,
+    /// with detail/wrinkle enabled exactly when the range binds those maps.
+    ///
+    /// The declared set is parsed out of the shader like the wave-11 L4 pin, so
+    /// a new flag cannot be added without the textured path covering it.
+    #[test]
+    fn textured_forward_draw_sets_every_declared_has_flag() {
+        use std::collections::BTreeSet;
+
+        let declared: BTreeSet<&str> = PBR_FRAGMENT_SHADER
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("uniform int ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+                    .filter(|name| name.starts_with("u_has_"))
+            })
+            .collect();
+
+        // A fully populated range writes every flag once, all enabled.
+        let full = MaterialTextures {
+            diffuse: 1,
+            normal: 2,
+            specular: 3,
+            detail: 4,
+            wrinkle: 5,
+            ..MaterialTextures::default()
+        };
+        let flags = forward_textured_flags(&full, forward_detail_inputs(&full));
+        let uploads = flags.uploads();
+        let names: BTreeSet<&str> = uploads.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names, declared,
+            "a textured draw must write every declared flag"
+        );
+        assert_eq!(uploads.len(), declared.len(), "duplicate writes");
+        assert_eq!(
+            (
+                flags.has_texture,
+                flags.has_normal_map,
+                flags.has_specular_map
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!((flags.has_detail, flags.has_wrinkle), (1, 1));
+
+        // An absent map still gets its flag written, just disabled: the shader
+        // must never sample unit 7/8 when the range bound nothing there.
+        let neutral = MaterialTextures::default();
+        let flags = forward_textured_flags(&neutral, forward_detail_inputs(&neutral));
+        assert_eq!(flags.uploads().len(), declared.len());
+        assert_eq!((flags.has_detail, flags.has_wrinkle), (0, 0));
     }
 
     #[test]
