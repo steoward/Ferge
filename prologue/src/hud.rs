@@ -3291,6 +3291,101 @@ mod tests {
     }
 
     #[test]
+    fn minimap_clamp_sweep_keeps_every_offset_on_the_disc() {
+        let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
+        let limit = map.radius - MinimapLayout::RIM_INSET;
+        let limit64 = f64::from(limit);
+        let radius64 = f64::from(map.radius);
+
+        // Every decade from 1e-6 to 1e38, along the axes and in all four
+        // quadrants. A finite-but-huge offset must keep its bearing: the old
+        // clamp measured the length naively, overflowed to infinity and
+        // returned `offset * (limit / inf) = (0, 0)` or `inf * 0 = NaN`.
+        for exponent in -6..=38 {
+            let magnitude = 10f32.powi(exponent);
+            for (sx, sy) in [
+                (1.0f32, 1.0f32),
+                (-1.0, 1.0),
+                (-1.0, -1.0),
+                (1.0, -1.0),
+                (1.0, 0.0),
+                (-1.0, 0.0),
+                (0.0, 1.0),
+                (0.0, -1.0),
+            ] {
+                let offset = Vec2::new(sx * magnitude, sy * magnitude);
+                let (point, clamped) = map.clamp_to_disc(offset, MinimapLayout::RIM_INSET);
+                let placed = point - map.center;
+                let context = format!("offset {offset:?} placed {placed:?}");
+                assert!(placed.x.is_finite() && placed.y.is_finite(), "{context}");
+                let distance = f64::from(placed.x).hypot(f64::from(placed.y));
+                assert!(distance <= limit64 + 1e-3, "{context}");
+                assert!(distance <= radius64, "{context}");
+
+                // Expected: the offset shortened to the rim, same bearing.
+                let raw = f64::from(magnitude) * f64::from(sx * sx + sy * sy).sqrt();
+                assert_eq!(clamped, raw > limit64, "{context}");
+                let expected = raw.min(limit64);
+                assert!((distance - expected).abs() <= 1e-3, "{context}");
+                let dir = Vec2::new(sx, sy).normalize();
+                assert!(
+                    (f64::from(placed.x) - f64::from(dir.x) * expected).abs() <= 1e-3,
+                    "{context}"
+                );
+                assert!(
+                    (f64::from(placed.y) - f64::from(dir.y) * expected).abs() <= 1e-3,
+                    "{context}"
+                );
+
+                // The full blip path (projection then clamp) also stays on
+                // the disc for every rotation and the live 0.85 px/m scale.
+                for yaw in [0.0, 0.7, -2.5] {
+                    let (blip, _) = map.blip_relative(offset, yaw, 0.85);
+                    let placed = blip - map.center;
+                    let context = format!("offset {offset:?} yaw {yaw} placed {placed:?}");
+                    assert!(placed.x.is_finite() && placed.y.is_finite(), "{context}");
+                    assert!(placed.length() <= map.radius, "{context}");
+                }
+            }
+        }
+
+        // Zero has no bearing and stays at the centre, unclamped.
+        let (centre, clamped) = map.clamp_to_disc(Vec2::ZERO, MinimapLayout::RIM_INSET);
+        assert!(!clamped);
+        assert_eq!(centre, map.center);
+
+        // One documented policy for non-finite offsets: never the centre,
+        // never NaN. They pin the rim along their signs; a NaN axis
+        // contributes nothing and an all-NaN offset takes a stable fallback.
+        let cases = [
+            (Vec2::new(f32::INFINITY, 0.0), Vec2::new(1.0, 0.0)),
+            (Vec2::new(f32::NEG_INFINITY, 0.0), Vec2::new(-1.0, 0.0)),
+            (Vec2::new(0.0, f32::INFINITY), Vec2::new(0.0, 1.0)),
+            (Vec2::new(0.0, f32::NEG_INFINITY), Vec2::new(0.0, -1.0)),
+            (
+                Vec2::new(f32::INFINITY, f32::INFINITY),
+                Vec2::new(1.0, 1.0).normalize(),
+            ),
+            (
+                Vec2::new(f32::NEG_INFINITY, f32::INFINITY),
+                Vec2::new(-1.0, 1.0).normalize(),
+            ),
+            (Vec2::new(f32::NAN, f32::INFINITY), Vec2::new(0.0, 1.0)),
+            (Vec2::new(f32::NEG_INFINITY, f32::NAN), Vec2::new(-1.0, 0.0)),
+            (Vec2::new(f32::NAN, f32::NAN), Vec2::new(0.0, -1.0)),
+        ];
+        for (offset, dir) in cases {
+            let (point, clamped) = map.clamp_to_disc(offset, MinimapLayout::RIM_INSET);
+            let context = format!("offset {offset:?} point {point:?}");
+            assert!(clamped, "{context}");
+            assert!(point.x.is_finite() && point.y.is_finite(), "{context}");
+            let placed = point - map.center;
+            assert!((placed.length() - limit).abs() < 1e-4, "{context}");
+            assert!((placed - dir * limit).length() < 1e-4, "{context}");
+        }
+    }
+
+    #[test]
     fn minimap_projection_survives_positions_whose_difference_overflows_f32() {
         let map = MinimapLayout::for_viewport(Vec2::new(1280.0, 720.0));
         let limit = map.radius - MinimapLayout::RIM_INSET;
