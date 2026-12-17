@@ -1333,9 +1333,11 @@ mod tests {
 
     #[test]
     fn exact_determinant_test_agrees_with_exact_arithmetic() {
-        // Integer entries make `row 3 = row 0 + row 1` exact, so the exact
-        // determinant is zero even though the plain f64 cofactor expansion can
-        // round to a non-zero value. Perturbing one entry breaks the dependence.
+        // Integer entries make `column 3 = column 0 + column 1` exact (the
+        // matrix below is column-major: col 3 = [3,5,2,4] = [2,1,0,3] + [1,4,2,1]),
+        // so the exact determinant is zero even though the plain f64 cofactor
+        // expansion can round to a non-zero value. Perturbing one entry breaks
+        // the dependence.
         let m: [f32; 16] = [
             2.0, 1.0, 0.0, 3.0,
             1.0, 4.0, 2.0, 1.0,
