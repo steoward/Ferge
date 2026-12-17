@@ -28,12 +28,16 @@
 //!   ladder; wave and bribe prices are clamped to their caps.
 //! * Money: the bribe takes a signed amount, so negative money cannot pay, and
 //!   the price is a `u32` no larger than [`MAX_BRIBE_COST`].
+//! * Saved state: [`Wanted::restore`] adopts a snapshot only when every field
+//!   is representable (see its docs); a corrupt or out-of-range snapshot is
+//!   rejected whole and the authority keeps its state exactly.
 //!
 //! Wave ordering is deterministic: active waves keep ascending index order,
 //! each wave lists cruisers before foot cops and then by slot, and despawns are
 //! reported newest wave first. Two identical sessions therefore produce
 //! identical event streams.
 
+use ow_gameplay::save::WantedSnapshot;
 use ow_math::Vec3;
 
 /// Highest star level the module tracks (the HUD shows five).
@@ -339,6 +343,43 @@ fn positive_or(value: f32, fallback: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// Restore
+// ---------------------------------------------------------------------------
+
+/// Why [`Wanted::restore`] rejected a snapshot.
+///
+/// A rejected snapshot is a typed no-op: the authority keeps its state
+/// exactly (see the module's hostile input policy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WantedRestoreError {
+    /// The star level is above [`MAX_STARS`].
+    LevelOutOfRange,
+    /// Heat is non-finite, negative or above [`WantedRules::max_heat`].
+    HeatOutOfRange,
+    /// The search centre is not a finite point.
+    SearchCenterNotFinite,
+    /// A timer is non-finite, negative or above the escape cap.
+    TimerOutOfRange,
+    /// The snapshot cannot come from a live authority: its level is not the
+    /// one its heat produces, or evasion is flagged with no wanted level.
+    Inconsistent,
+}
+
+impl std::fmt::Display for WantedRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::LevelOutOfRange => "the wanted level is outside 0..=MAX_STARS",
+            Self::HeatOutOfRange => "the wanted heat is outside 0..=max_heat",
+            Self::SearchCenterNotFinite => "the search centre is not a finite point",
+            Self::TimerOutOfRange => "an evasion timer is outside 0..=escape cap",
+            Self::Inconsistent => "the snapshot cannot come from a live wanted state",
+        })
+    }
+}
+
+impl std::error::Error for WantedRestoreError {}
+
+// ---------------------------------------------------------------------------
 // Wanted
 // ---------------------------------------------------------------------------
 
@@ -636,6 +677,80 @@ impl Wanted {
         }
     }
 
+    // -- Restore -----------------------------------------------------------
+
+    /// Adopts a saved wanted state exactly, or rejects it whole.
+    ///
+    /// The snapshot is the persistent part of the authority: star level, heat,
+    /// search centre, hidden and evading flags and both evasion timers. It is
+    /// adopted only when it is a state this authority can actually reach:
+    ///
+    /// - the level is at most [`MAX_STARS`] and is the level its heat produces
+    ///   on the installed threshold ladder,
+    /// - the heat is finite and inside `0..=`[`WantedRules::max_heat`],
+    /// - the search centre is a finite point,
+    /// - both timers are finite, non-negative and at most the escape cap
+    ///   (`escape_delay.max(evasion_delay)`),
+    /// - evasion is never flagged with no wanted level.
+    ///
+    /// A rejected snapshot is a typed no-op ([`WantedRestoreError`]): not one
+    /// field changes, and the queued events stay. On success the state is
+    /// exactly the snapshot's, so the response is re-established from it
+    /// alone: active waves are dropped (the payload does not carry them;
+    /// reconcile units with [`Self::pending_spawns`]), the wave timer restarts
+    /// at zero and the pending event queue is cleared. The next wave id stays
+    /// monotonic, so an id is never reused across a restore.
+    pub fn restore(&mut self, snapshot: WantedSnapshot) -> Result<(), WantedRestoreError> {
+        self.check_snapshot(&snapshot)?;
+        self.level = u32::from(snapshot.level);
+        self.heat = snapshot.heat;
+        self.hidden = snapshot.hidden;
+        self.search_center = Vec3::new(
+            snapshot.search_center[0],
+            snapshot.search_center[1],
+            snapshot.search_center[2],
+        );
+        self.evasion_time = snapshot.search_time;
+        self.outside_time = snapshot.escape_time;
+        self.evading = snapshot.evading;
+        self.waves.clear();
+        self.wave_timer = 0.0;
+        self.events.clear();
+        Ok(())
+    }
+
+    /// Why `snapshot` cannot be adopted by [`Self::restore`], if it cannot.
+    fn check_snapshot(&self, snapshot: &WantedSnapshot) -> Result<(), WantedRestoreError> {
+        if u32::from(snapshot.level) > MAX_STARS {
+            return Err(WantedRestoreError::LevelOutOfRange);
+        }
+        let heat_cap = self.rules.max_heat();
+        if !snapshot.heat.is_finite() || !(0.0..=heat_cap).contains(&snapshot.heat) {
+            return Err(WantedRestoreError::HeatOutOfRange);
+        }
+        let centre = Vec3::new(
+            snapshot.search_center[0],
+            snapshot.search_center[1],
+            snapshot.search_center[2],
+        );
+        if !position_is_finite(centre) {
+            return Err(WantedRestoreError::SearchCenterNotFinite);
+        }
+        let time_cap = self.rules.escape_delay.max(self.rules.evasion_delay);
+        if !capped_time(snapshot.search_time, time_cap)
+            || !capped_time(snapshot.escape_time, time_cap)
+        {
+            return Err(WantedRestoreError::TimerOutOfRange);
+        }
+        if snapshot.evading && snapshot.level == 0 {
+            return Err(WantedRestoreError::Inconsistent);
+        }
+        if self.level_for_heat(snapshot.heat) != u32::from(snapshot.level) {
+            return Err(WantedRestoreError::Inconsistent);
+        }
+        Ok(())
+    }
+
     // -- Internals ---------------------------------------------------------
 
     /// Heat decays while evading; the level follows the heat and higher-level
@@ -764,6 +879,11 @@ impl Wanted {
 
 fn position_is_finite(position: Vec3) -> bool {
     position.x.is_finite() && position.y.is_finite() && position.z.is_finite()
+}
+
+/// A saved timer value the tick could have produced: finite and inside the cap.
+fn capped_time(value: f32, cap: f32) -> bool {
+    value.is_finite() && (0.0..=cap).contains(&value)
 }
 
 /// Ground-plane distance, computed in `f64` so huge coordinates cannot
@@ -1207,5 +1327,181 @@ mod tests {
         assert_eq!(wanted.search_time(), 0.0);
         wanted.tick(-1.0, Vec3::ZERO, true);
         assert_eq!(wanted.search_time(), 0.0);
+    }
+
+    // -- Save restore ------------------------------------------------------
+
+    /// The save payload for `wanted`, exactly as `FreeRoam::write_save` builds it.
+    fn snapshot(wanted: &Wanted) -> WantedSnapshot {
+        WantedSnapshot {
+            level: wanted.level() as u8,
+            heat: wanted.heat(),
+            search_center: [
+                wanted.search_center().x,
+                wanted.search_center().y,
+                wanted.search_center().z,
+            ],
+            search_time: wanted.search_time(),
+            escape_time: wanted.escape_time(),
+            hidden: wanted.hidden(),
+            evading: wanted.phase() == WantedPhase::Evasion,
+        }
+    }
+
+    /// Bitwise equality of every field a snapshot carries.
+    fn assert_same_state(a: &Wanted, b: &Wanted) {
+        assert_eq!(a.level(), b.level(), "level");
+        assert_eq!(a.heat().to_bits(), b.heat().to_bits(), "heat");
+        assert_eq!(
+            a.search_time().to_bits(),
+            b.search_time().to_bits(),
+            "search time"
+        );
+        assert_eq!(
+            a.escape_time().to_bits(),
+            b.escape_time().to_bits(),
+            "escape time"
+        );
+        assert_eq!(
+            a.search_center().x.to_bits(),
+            b.search_center().x.to_bits(),
+            "search centre x"
+        );
+        assert_eq!(
+            a.search_center().y.to_bits(),
+            b.search_center().y.to_bits(),
+            "search centre y"
+        );
+        assert_eq!(
+            a.search_center().z.to_bits(),
+            b.search_center().z.to_bits(),
+            "search centre z"
+        );
+        assert_eq!(a.hidden(), b.hidden(), "hidden");
+        assert_eq!(a.phase(), b.phase(), "phase");
+    }
+
+    #[test]
+    fn a_live_snapshot_round_trips_bit_exactly() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(3);
+        wanted.tick(DT, Vec3::new(7.0, 0.0, -3.0), false);
+        // Hidden and outside the search area: both timers accumulate and the
+        // heat decays once evasion starts.
+        tick_seconds(&mut wanted, 1.2, Vec3::new(7.0, 0.0, 200.0), true);
+        assert_eq!(wanted.phase(), WantedPhase::Evasion);
+        assert!(wanted.search_time() > 0.0);
+        assert!(wanted.escape_time() > 0.0);
+        let saved = snapshot(&wanted);
+
+        // A live target with another level, a queued wave and a queued event.
+        let mut restored = Wanted::with_rules(fast_rules());
+        restored.force_level(1);
+        tick_seconds(&mut restored, 1.1, Vec3::ZERO, false);
+        assert!(!restored.waves().is_empty());
+        assert!(!restored.events().is_empty());
+
+        restored
+            .restore(saved)
+            .expect("a state the authority can reach restores");
+
+        assert_same_state(&wanted, &restored);
+        // The response is not part of the payload: it restarts from the
+        // snapshot alone instead of keeping the target's old waves/events.
+        assert!(restored.waves().is_empty());
+        assert!(restored.events().is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_snapshot_is_rejected_without_changing_anything() {
+        let mut wanted = Wanted::with_rules(fast_rules());
+        wanted.force_level(3);
+        wanted.tick(DT, Vec3::new(7.0, 0.0, -3.0), false);
+        tick_seconds(&mut wanted, 0.5, Vec3::new(7.0, 0.0, 200.0), true);
+        let before = wanted.clone();
+        let good = snapshot(&wanted);
+        let cap = wanted.rules().escape_delay.max(wanted.rules().evasion_delay);
+
+        let rejected = [
+            (
+                WantedSnapshot {
+                    level: MAX_STARS as u8 + 1,
+                    ..good
+                },
+                WantedRestoreError::LevelOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    heat: f32::NAN,
+                    ..good
+                },
+                WantedRestoreError::HeatOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    heat: -1.0,
+                    ..good
+                },
+                WantedRestoreError::HeatOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    heat: wanted.rules().max_heat() + 1.0,
+                    ..good
+                },
+                WantedRestoreError::HeatOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    search_center: [0.0, f32::INFINITY, 0.0],
+                    ..good
+                },
+                WantedRestoreError::SearchCenterNotFinite,
+            ),
+            (
+                WantedSnapshot {
+                    search_time: f32::NAN,
+                    ..good
+                },
+                WantedRestoreError::TimerOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    escape_time: -1.0,
+                    ..good
+                },
+                WantedRestoreError::TimerOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    search_time: cap + 1.0,
+                    ..good
+                },
+                WantedRestoreError::TimerOutOfRange,
+            ),
+            (
+                WantedSnapshot {
+                    level: 0,
+                    heat: 0.0,
+                    evading: true,
+                    ..good
+                },
+                WantedRestoreError::Inconsistent,
+            ),
+            (
+                WantedSnapshot { level: 1, ..good },
+                WantedRestoreError::Inconsistent,
+            ),
+        ];
+        for (bad, error) in rejected {
+            assert_eq!(wanted.restore(bad), Err(error), "for {bad:?}");
+            assert_same_state(&wanted, &before);
+            assert_eq!(wanted.waves(), before.waves(), "a rejection keeps waves");
+            assert_eq!(
+                wanted.events(),
+                before.events(),
+                "a rejection keeps queued events"
+            );
+        }
     }
 }

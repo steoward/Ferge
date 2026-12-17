@@ -3,6 +3,7 @@
 //! The binary in `main.rs` only parses arguments and calls [`run`]; everything
 //! else lives here so the loop can be exercised without duplicating setup.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,24 +21,28 @@ use ow_platform::settings::{
 use ow_platform::xinput::{Gamepad, GamepadButton};
 use ow_platform::{FileSystem, NativeWindow};
 use ow_render::gpu_deferred::GpuDeferred;
-use ow_world::streaming::StreamRequest;
+use ow_world::streaming::{SectorId, StreamRequest};
 
 use crate::{
+    activities::{ActivityOutcome, SideActivities},
     actors::ActorState,
-    ambient::{AmbientConfig, AmbientLife},
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
+    free_roam::{FreeRoam, FreeRoamConfig, MissionMarker, WorldMode},
     fx::Fx,
     geom::MeshBuf,
     hud::{self, AmmoGauge, HudExtras, HudState},
     input::{InputState, PlayerInput, Rumble},
-    level::{Level, CASH_REQUIRED},
+    interiors::{DoorUpdate, InteriorError, InteriorSession, InteriorSet, PortalTransition},
+    level::{District, Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, SavedMissionPosition,
         Stage, WeaponSnapshot,
     },
+    missions::{Status, CHASE_MISSION_ID, STEALTH_MISSION_ID},
+    navigator::Navigator,
     netplay::{
         NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
     },
@@ -494,8 +499,21 @@ pub struct App {
     world_stream: WorldStream,
     /// Stream requests waiting for the renderer/collision adoption.
     stream_queue: StreamQueue,
-    /// Ambient crowd and traffic; `None` when the ambient module is off.
-    ambient: Option<AmbientLife>,
+    /// The free-roam world: its own wanted/ambient authority, the parked
+    /// vehicle catalog, map waypoints, activities and the mission markers a
+    /// run starts from. It owns the street's ambient life in every mode.
+    free_roam: FreeRoam,
+    /// Hosts the mission behind a started free-roam activity.
+    side_activities: SideActivities,
+    /// Scratch mission the running activity drives; the heist keeps its own.
+    activity_host: Option<Mission>,
+    /// Portal and door runtime for the loaded district.
+    interiors: InteriorSession,
+    /// Sector metadata (portals) and interior declarations of the level.
+    district: District,
+    /// Previous interact state, so a door or marker is used on the press edge
+    /// instead of every held frame.
+    prev_interact: bool,
     /// Last dynamic music/ambience state pushed to the audio director.
     director_state: Option<(MusicState, Ambient)>,
 
@@ -586,14 +604,29 @@ impl Toast {
 /// ([`Renderer::apply_stream_requests`]). The app drains this queue into that
 /// path once per fixed step, inside the `stream` system.
 ///
-/// Bounded so a consumer that never drains cannot grow it forever; the oldest
-/// request is dropped first and counted.
+/// # Overflow policy
+///
+/// A request is never queued twice for one sector: a later request for a
+/// sector already pending is folded into it ([`merge_pending`], latest state
+/// wins). When the backlog is full, a request that could only be a typed
+/// no-op for the mirror is dropped first; an Unload of a sector the mirror
+/// holds is *never* dropped - losing it would leave that sector resident
+/// forever (its buffers never freed until the next `upload_level`). A request
+/// that still cannot be kept is the newest one, so the drop is visible in
+/// [`Self::dropped`].
+///
+/// The app does not rely on that policy: it drains in chunks while pushing
+/// ([`push_stream_requests`]), so a teleport larger than [`Self::CAPACITY`]
+/// is applied in pieces and nothing is lost.
 #[derive(Debug, Default)]
 struct StreamQueue {
     pending: Vec<StreamRequest>,
     /// Requests recorded since startup.
     total: u64,
-    /// Requests dropped because the backlog was full.
+    /// Requests folded into an earlier pending request for the same sector.
+    coalesced: u64,
+    /// Requests refused because the backlog was full and they could not be
+    /// kept without breaking the mirror.
     dropped: u64,
     /// Requests whose outcome changed the renderer (load/unload/LOD).
     applied: u64,
@@ -603,19 +636,98 @@ struct StreamQueue {
     no_ops: u64,
     /// Pending requests discarded because their level was replaced.
     discarded: u64,
+    /// Sectors the renderer mirror holds resident, replayed from the applied
+    /// outcomes. The overflow policy consults it so a real Unload outranks a
+    /// no-op.
+    resident: BTreeSet<SectorId>,
+}
+
+/// The sector a request is about.
+fn request_sector(request: StreamRequest) -> SectorId {
+    match request {
+        StreamRequest::Load { id, .. }
+        | StreamRequest::Unload { id }
+        | StreamRequest::SetLod { id, .. } => id,
+    }
+}
+
+/// Folds `new` into the pending intent `old` for the same sector: the latest
+/// state wins.
+///
+/// A Load followed by an Unload keeps the Unload (applying it is a no-op when
+/// the mirror never held the sector), and the reverse keeps the Load; a SetLod
+/// upgrades a pending Load and is a no-op after an Unload.
+fn merge_pending(old: StreamRequest, new: StreamRequest) -> StreamRequest {
+    match (old, new) {
+        // A later state-setting request replaces the earlier one.
+        (_, StreamRequest::Load { id, lod }) => StreamRequest::Load { id, lod },
+        (_, StreamRequest::Unload { id }) => StreamRequest::Unload { id },
+        // SetLod only re-tiers a resident sector.
+        (StreamRequest::Load { id, .. }, StreamRequest::SetLod { lod, .. }) => {
+            StreamRequest::Load { id, lod }
+        }
+        (StreamRequest::Unload { id }, StreamRequest::SetLod { .. }) => {
+            StreamRequest::Unload { id }
+        }
+        (_, new @ StreamRequest::SetLod { .. }) => new,
+    }
 }
 
 impl StreamQueue {
-    /// Maximum backlog kept for the consumer.
+    /// Maximum backlog kept for the consumer before the overflow policy runs.
     const CAPACITY: usize = 256;
 
+    /// Records `request`, folding it into an earlier pending request for the
+    /// same sector instead of queueing a second one.
+    ///
+    /// See the type docs for the overflow policy: it degrades by dropping
+    /// no-ops first, never a resident Unload, and only then the newest.
     fn push(&mut self, request: StreamRequest) {
         self.total = self.total.saturating_add(1);
-        if self.pending.len() >= Self::CAPACITY {
-            self.pending.remove(0);
+        let id = request_sector(request);
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| request_sector(*pending) == id)
+        {
+            self.coalesced = self.coalesced.saturating_add(1);
+            let old = self.pending.remove(index);
+            // Keep the sector's original position: coalescing changes the
+            // intent, not the fairness order.
+            self.pending.insert(index, merge_pending(old, request));
+            return;
+        }
+        if self.pending.len() < Self::CAPACITY || self.make_room_for(request) {
+            self.pending.push(request);
+        } else {
             self.dropped = self.dropped.saturating_add(1);
         }
-        self.pending.push(request);
+    }
+
+    /// Whether a full backlog can accept `request`, dropping the oldest entry
+    /// that cannot change the mirror to make room.
+    ///
+    /// A resident Unload is the one request that must never be lost, so it is
+    /// kept even when nothing can be evicted (a soft overflow); every other
+    /// request is refused when the backlog holds only real changes.
+    fn make_room_for(&mut self, request: StreamRequest) -> bool {
+        let essential = matches!(request, StreamRequest::Unload { id } if self.resident.contains(&id));
+        if let Some(index) = self.pending.iter().position(|r| self.is_mirror_noop(*r)) {
+            self.pending.remove(index);
+            self.dropped = self.dropped.saturating_add(1);
+            return true;
+        }
+        essential
+    }
+
+    /// Whether applying `request` to the current mirror would be a typed
+    /// no-op.
+    fn is_mirror_noop(&self, request: StreamRequest) -> bool {
+        match request {
+            StreamRequest::Load { id, .. } => self.resident.contains(&id),
+            StreamRequest::Unload { id } => !self.resident.contains(&id),
+            StreamRequest::SetLod { id, .. } => !self.resident.contains(&id),
+        }
     }
 
     /// Requests recorded but not yet applied, oldest first.
@@ -636,6 +748,9 @@ impl StreamQueue {
     fn discard_pending(&mut self) {
         self.discarded = self.discarded.saturating_add(self.pending.len() as u64);
         self.pending.clear();
+        // `upload_level` reset the mirror: nothing is resident through the
+        // stream any more, so the policy's view must reset with it.
+        self.resident.clear();
     }
 }
 
@@ -648,8 +763,9 @@ impl StreamQueue {
 ///
 /// [`StreamApply`] is a total outcome type - a stale or duplicate request is
 /// `UnknownSector`, `AlreadyResident` or `LodUnchanged`, never an error - so
-/// every outcome is matched and counted instead of panicking. The request
-/// buffer keeps its capacity for the next drain.
+/// every outcome is matched and counted instead of panicking. The applied
+/// outcomes also replay the mirror's residency for the overflow policy. The
+/// request buffer keeps its capacity for the next drain.
 fn apply_stream_queue(
     queue: &mut StreamQueue,
     mut apply: impl FnMut(&[StreamRequest]) -> Vec<StreamApply>,
@@ -658,7 +774,8 @@ fn apply_stream_queue(
         return;
     }
     let mut requests = std::mem::take(&mut queue.pending);
-    for outcome in apply(&requests) {
+    let outcomes = apply(&requests);
+    for outcome in &outcomes {
         match outcome {
             StreamApply::Loaded { .. }
             | StreamApply::Unloaded { .. }
@@ -672,8 +789,46 @@ fn apply_stream_queue(
             }
         }
     }
+    for (request, outcome) in requests.iter().zip(&outcomes) {
+        match (request, outcome) {
+            (
+                StreamRequest::Load { id, .. },
+                StreamApply::Loaded { .. } | StreamApply::AlreadyResident,
+            ) => {
+                queue.resident.insert(*id);
+            }
+            (
+                StreamRequest::Unload { id },
+                StreamApply::Unloaded { .. } | StreamApply::UnknownSector,
+            ) => {
+                queue.resident.remove(id);
+            }
+            _ => {}
+        }
+    }
     requests.clear();
     queue.pending = requests;
+}
+
+/// Pushes `requests` in order, draining through `apply` whenever the backlog
+/// reaches [`StreamQueue::CAPACITY`], then drains the rest.
+///
+/// This is the app's hand-off: chunked draining means the queue never has to
+/// choose between dropping a Load (a permanent draw hole) and an Unload (a
+/// permanent mirror leak) when one update emits more requests than the
+/// backlog holds.
+fn push_stream_requests(
+    queue: &mut StreamQueue,
+    requests: impl IntoIterator<Item = StreamRequest>,
+    mut apply: impl FnMut(&[StreamRequest]) -> Vec<StreamApply>,
+) {
+    for request in requests {
+        queue.push(request);
+        if queue.pending.len() >= StreamQueue::CAPACITY {
+            apply_stream_queue(queue, &mut apply);
+        }
+    }
+    apply_stream_queue(queue, &mut apply);
 }
 
 /// Advances sector streaming from one camera pose and records its requests.
@@ -856,7 +1011,7 @@ impl App {
         let assets = AssetLibrary::load(roots);
 
         let base = assets_base(&assets);
-        let level = Level::load(&base);
+        let (level, district, interior_set) = load_world(&base);
 
         println!(
             "[LEVEL] source: {} | batches: {} | colliders: {} | markers: {} | triangles: {}",
@@ -963,6 +1118,16 @@ impl App {
         let mission = Mission::with_suv_handling(&level, assets.vehicle_handling("rancherxl"));
         let camera = CameraRig::new();
 
+        // The world composes the wanted authority, the street's ambient life,
+        // the vehicle catalog, activities and mission markers. Both world
+        // modules are installed according to the app's own flags, so
+        // `--without ambient` (or wanted) removes exactly that system.
+        let mut free_roam = FreeRoam::new(&level, free_roam_config(opts.systems));
+        let side_activities = SideActivities::new();
+        side_activities.register(&mut free_roam);
+        register_world_markers(&mut free_roam, &level);
+        let interiors = InteriorSession::new(interior_set);
+
         let pacer = FramePacer::with_config(PacerConfig {
             cap: settings.video.frame_cap,
             simulation_hz: 60,
@@ -985,13 +1150,6 @@ impl App {
         // what is drawn until the renderer consumes the requests.
         let world_stream = WorldStream::for_level(&level);
 
-        // Ambient life bakes the street graph and a collision-only level
-        // snapshot at construction, so it is only built when its module runs.
-        let ambient = opts
-            .systems
-            .enabled(SystemId::Ambient)
-            .then(|| AmbientLife::from_level(&level, AmbientConfig::default()));
-
         Ok(Self {
             renderer,
             assets,
@@ -1005,7 +1163,12 @@ impl App {
             netplay,
             world_stream,
             stream_queue: StreamQueue::default(),
-            ambient,
+            free_roam,
+            side_activities,
+            activity_host: None,
+            interiors,
+            district,
+            prev_interact: false,
             director_state: None,
             frames: 0,
             frame_time_sum: 0.0,
@@ -1264,6 +1427,11 @@ impl App {
     /// systems but not the ones in [`runs_while_paused`].
     fn run_step_schedule(&mut self, dt: f32, input: &PlayerInput) {
         let paused = self.menu.open;
+        // One edge for every interact consumer this step (interior doors, world
+        // activities, mission markers): the press is consumed once, not by
+        // each system that reads the held key.
+        let interact = input.interact && !self.prev_interact;
+        self.prev_interact = input.interact;
         let flags = self.systems;
         run_schedule(flags, |system| {
             if paused && !runs_while_paused(system) {
@@ -1271,13 +1439,30 @@ impl App {
             }
             match system {
                 SystemId::Stream => self.drive_world_stream(),
-                SystemId::Ambient => self.step_ambient(dt),
+                // The free-roam world is one tick over both its wanted
+                // authority and its ambient life; it runs at the first of its
+                // two owning modules that is enabled, exactly once per step.
+                SystemId::Ambient | SystemId::Wanted => {
+                    if world_tick_owner(flags) == Some(system) {
+                        self.step_world(dt);
+                    }
+                }
                 SystemId::Navigator => self.sync_navigator(),
-                // Actors and wanted simulate inside `Mission::update`; the app
-                // owns only their presentation adoption (actor geometry, HUD
-                // stars), which their flags gate in `present`/`hud_state`.
-                SystemId::Actors | SystemId::Wanted => {}
-                SystemId::Mission => self.step_mission_system(dt, input),
+                // Actors simulate inside `Mission::update`; the app owns only
+                // their presentation adoption (actor geometry), which the flag
+                // gates in `present`.
+                SystemId::Actors => {}
+                SystemId::Mission => {
+                    self.step_mission_system(dt, input);
+                    // The interior poll reads the position the mission just
+                    // moved the player to: a crossing places the player at the
+                    // arrival point and re-centres the stream there.
+                    self.poll_interiors();
+                    self.drain_stream_requests();
+                    self.step_activities(dt);
+                    self.step_world_mission();
+                    self.step_world_input(interact);
+                }
                 SystemId::Audio => self.update_audio(),
                 SystemId::Hud => self.step_hud(dt),
                 // The 3D frame is assembled in `present`; nothing to do here.
@@ -1301,19 +1486,22 @@ impl App {
         self.sim_events = self.apply_events(events);
     }
 
-    /// One fixed step of ambient life around the camera focus.
+    /// One fixed step of the free-roam world around the player.
     ///
     /// The player position (the truck while driving) is the spawn focus and
     /// the resolved camera view gives the street a facing, exactly like the
     /// audio listener: a cinematic rail keeps the crowd around what is on
-    /// screen.
-    fn step_ambient(&mut self, dt: f32) {
+    /// screen. The world ticks its own wanted authority and ambient life;
+    /// the scripted heist wanted stays on the mission, so the two never fight
+    /// over one level.
+    fn step_world(&mut self, dt: f32) {
         let view = self.camera.view();
         let forward = (view.look - view.pos).normalize();
         let player = minimap_anchor(&self.mission);
-        if let Some(ambient) = self.ambient.as_mut() {
-            ambient.update(dt, player, forward);
-        }
+        // The mission owns police detection while a run plays; the free-roam
+        // authority is only ever fed the world's own state.
+        let hidden = false;
+        self.free_roam.update(dt, player, forward, hidden);
     }
 
     /// Re-syncs the mission's shared navigator with the live level.
@@ -1333,8 +1521,24 @@ impl App {
     /// failure and a HUD failure can be told apart.
     fn step_hud(&mut self, dt: f32) {
         feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
+        // Once the heist has ended the free-roam world owns the wanted level.
+        // Its authority is a whole star, not a scripted fractional beat.
+        if self.mission.stage == Stage::Passed {
+            self.hud_extras.wanted_exact =
+                self.free_roam.wanted().map(|wanted| wanted.level() as f32);
+        }
         if !self.systems.enabled(SystemId::Wanted) {
             self.hud_extras.wanted_exact = None;
+        }
+    }
+
+    /// The wanted level the HUD shows: the free-roam world's after the heist
+    /// ends, the scripted mission's while a run owns the frame.
+    fn hud_wanted_level(&self) -> u32 {
+        if self.mission.stage == Stage::Passed {
+            self.free_roam.wanted().map_or(0, |wanted| wanted.level())
+        } else {
+            self.mission.wanted.level()
         }
     }
 
@@ -1347,14 +1551,125 @@ impl App {
         } else {
             self.mission.player.actor.vel
         };
-        drive_world_stream(
+        self.world_stream
+            .update_from_camera(&self.camera, velocity, self.frames);
+        let requests = self.world_stream.drain_requests();
+        let App {
+            renderer,
+            world_stream,
+            stream_queue,
+            ..
+        } = self;
+        // Chunked: a teleport can decide more transitions than the backlog
+        // holds, and dropping one would desync the mirror for good.
+        push_stream_requests(stream_queue, requests, |requests| {
+            renderer.apply_stream_requests(requests, &*world_stream)
+        });
+    }
+
+    /// Polls the interior session at the player's position after the mission
+    /// moved them.
+    ///
+    /// A crossing is applied whole: the player stands at the arrival point,
+    /// the camera snaps there (so the next stream step does not immediately
+    /// leave again), and the stream re-centres on the arrival point and hands
+    /// its sector swap to the queue. The caller drains it.
+    fn poll_interiors(&mut self) {
+        let transition = step_interiors(
+            &mut self.interiors,
+            &self.district,
+            &mut self.mission.player.actor.feet,
+            &mut self.camera,
             &mut self.world_stream,
             &mut self.stream_queue,
-            &self.camera,
-            velocity,
             self.frames,
         );
-        self.drain_stream_requests();
+        if let Some(transition) = transition {
+            println!(
+                "[INTERIOR] crossed '{}' into {:?}",
+                transition.portal, transition.interior
+            );
+        }
+    }
+
+    /// One fixed step of the running side activity, driven by the live player
+    /// and vehicle through its scratch host.
+    fn step_activities(&mut self, dt: f32) {
+        let Some(outcome) = step_activity(
+            &mut self.side_activities,
+            &mut self.free_roam,
+            &mut self.activity_host,
+            &self.mission,
+            dt,
+        ) else {
+            return;
+        };
+        match outcome {
+            ActivityOutcome::Passed { id, cash } => {
+                self.mission.cash = self.mission.cash.saturating_add(cash);
+                self.flash(format!("ACTIVITY PASSED: {id} +${cash}"));
+            }
+            ActivityOutcome::Failed { id, reason } => {
+                self.flash(format!("ACTIVITY FAILED: {id} ({reason})"));
+            }
+            ActivityOutcome::Abandoned { id } => {
+                self.flash(format!("ACTIVITY ABANDONED: {id}"));
+            }
+        }
+    }
+
+    /// Ends a world-started mission on the mission side once its run passes, so
+    /// the world returns to free roam and its markers can start the next one.
+    fn step_world_mission(&mut self) {
+        if self.free_roam.mode() != WorldMode::Mission {
+            return;
+        }
+        // Only content missions are started from the world; the heist is the
+        // boot run and keeps its own stage machine.
+        if !self.mission.content_mission_active() {
+            return;
+        }
+        if matches!(self.mission.director().status(), Some(Status::Passed)) {
+            self.free_roam.end_mission(true);
+        }
+    }
+
+    /// Uses the interact press once: an interior door first, then a free-roam
+    /// activity or mission marker.
+    fn step_world_input(&mut self, interact: bool) {
+        if !interact {
+            return;
+        }
+        let player = self.mission.player.position();
+        let door = interact_with_interior_door(
+            &mut self.interiors,
+            &mut self.level,
+            self.mission.navigator_mut(),
+            player,
+        );
+        if let Some(result) = door {
+            match result {
+                Ok(update) if update.changed => {
+                    self.flash(format!("DOOR: {:?}", update.nav));
+                }
+                Ok(_) => {}
+                Err(error) => self.flash(format!("DOOR: {error}")),
+            }
+            return;
+        }
+        if self.free_roam.mode() != WorldMode::FreeRoam {
+            return;
+        }
+        if self.side_activities.active_id().is_none() {
+            if let Ok(id) = self.side_activities.start(&mut self.free_roam, player) {
+                self.activity_host = Some(Mission::new(&self.level));
+                self.flash(format!("ACTIVITY: {id}"));
+                return;
+            }
+        }
+        if let Ok(id) = self.free_roam.use_marker(player, &mut self.mission) {
+            self.flash(format!("MISSION: {id}"));
+        }
     }
 
     /// Applies the queued stream requests to the renderer.
@@ -1720,7 +2035,7 @@ impl App {
                 4,
             );
         }
-        if let Some(ambient) = self.ambient.as_ref() {
+        if let Some(ambient) = self.free_roam.ambient() {
             ambient.draw(&mut self.renderer.dyn_actors);
         }
         let assets = &self.assets;
@@ -1863,13 +2178,15 @@ impl App {
             magazine: self.mission.weapon().in_magazine,
             weapon: self.mission.hud_weapon(),
             cops_remaining: self.mission.cops_remaining(),
-            // The scripted beat owns the wanted level; end screens show none.
-            // The wanted flag removes the row entirely so a wanted failure and
-            // a HUD failure can be bisected.
+            // The scripted beat owns the wanted level while a run plays; after
+            // it passes, the free-roam world's authority takes over. The
+            // wanted flag removes the row entirely so a wanted failure and a
+            // HUD failure can be bisected.
             wanted: if self.systems.enabled(SystemId::Wanted) {
+                let world_owns = self.mission.stage == Stage::Passed;
                 hud::wanted_stars(
-                    self.mission.stage.is_playing(),
-                    self.mission.wanted.level(),
+                    self.mission.stage.is_playing() || world_owns,
+                    self.hud_wanted_level(),
                 )
             } else {
                 0
@@ -1915,18 +2232,14 @@ impl App {
                 }
                 MissionEvent::StopLoop(s) => self.audio.stop_loop(s),
                 MissionEvent::Explosion(pos) => {
-                    if let Some(ambient) = self.ambient.as_mut() {
-                        ambient.on_gunshot(pos);
-                    }
+                    self.free_roam.on_gunshot(pos);
                     self.fx.explosion(pos);
                     self.camera.add_shake(0.9);
                     self.rumble.kick(1.0, 1.0, 0.35);
                 }
                 MissionEvent::CashBurst(pos) => self.fx.cash_burst(pos),
                 MissionEvent::MuzzleFlash(origin, dir) => {
-                    if let Some(ambient) = self.ambient.as_mut() {
-                        ambient.on_gunshot(origin);
-                    }
+                    self.free_roam.on_gunshot(origin);
                     self.fx.muzzle_smoke(origin, dir);
                 }
                 MissionEvent::Blood(pos, dir) => {
@@ -2677,6 +2990,187 @@ fn assets_base(assets: &AssetLibrary) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("prologue/assets"))
 }
 
+// ---------------------------------------------------------------------------
+// World composition
+// ---------------------------------------------------------------------------
+
+/// Loads the world: the flattened level, its district metadata and its
+/// interior declarations.
+///
+/// Mirrors [`Level::load`]'s historical policy (authored manifest when it
+/// exists, procedural Ludendorff otherwise or when it is rejected), but keeps
+/// the sector/portal metadata and the `interiors` declarations the interior
+/// runtime needs. A revision-1 level is one `"street"` sector with no portals
+/// and no interiors, so the default game is unchanged.
+fn load_world(base: &Path) -> (Level, District, InteriorSet) {
+    match crate::level_data::load_district_with_interiors_from_json(base) {
+        Ok(Some((district, interiors))) => {
+            println!("[LEVEL] Loaded Blender-authored level from {}", base.display());
+            (district.level.clone(), district, interiors)
+        }
+        Ok(None) => {
+            println!("[LEVEL] No level.json found - building procedural Ludendorff");
+            procedural_world()
+        }
+        Err(error) => {
+            eprintln!("[LEVEL] level.json rejected ({error}), using procedural");
+            procedural_world()
+        }
+    }
+}
+
+/// The procedural world as one district sector and no interiors.
+fn procedural_world() -> (Level, District, InteriorSet) {
+    let level = Level::procedural();
+    let district = District::single_sector(level.clone(), "street");
+    (level, district, InteriorSet::default())
+}
+
+/// Free-roam configuration mirroring the app's module flags.
+///
+/// Wanted and ambient are the world's own copies of the two modules: the
+/// mission owns the scripted wanted authority while a run plays, and ambient
+/// life lives in the world so there is exactly one street population.
+fn free_roam_config(systems: SystemFlags) -> FreeRoamConfig {
+    FreeRoamConfig {
+        wanted: systems.enabled(SystemId::Wanted),
+        ambient: systems.enabled(SystemId::Ambient),
+        ..FreeRoamConfig::default()
+    }
+}
+
+/// The system that steps the free-roam world this step: the first of its two
+/// owning modules that is enabled.
+///
+/// The world's wanted authority and ambient life advance together in
+/// [`FreeRoam::update`], so exactly one of the `ambient`/`wanted` schedule
+/// slots may drive it; running both would tick the world twice.
+fn world_tick_owner(flags: SystemFlags) -> Option<SystemId> {
+    if flags.enabled(SystemId::Ambient) {
+        Some(SystemId::Ambient)
+    } else if flags.enabled(SystemId::Wanted) {
+        Some(SystemId::Wanted)
+    } else {
+        None
+    }
+}
+
+/// Registers the mission markers the free-roam world offers once the heist
+/// ends: one per authored content mission, at the level marker it starts at.
+fn register_world_markers(world: &mut FreeRoam, level: &Level) {
+    for (id, title, marker) in [
+        (CHASE_MISSION_ID, "District chase", "suv"),
+        (STEALTH_MISSION_ID, "Bank ambush", "teller"),
+    ] {
+        if let Some(marker) = level.marker(marker) {
+            world.add_mission_marker(MissionMarker::new(id, title, marker.pos, 3.0));
+        }
+    }
+}
+
+/// Ticks the running side activity with the live player and vehicle mirrored
+/// into its scratch host.
+///
+/// The activity's mission hooks measure whoever is playing, so the host is a
+/// view of the live mission (position, health, vehicle), not a second
+/// simulation. The activity's own heat is handed to the free-roam wanted
+/// authority so the robbery raises the world's level and losing the police
+/// clears it. Returns the outcome on the step that ends the run.
+fn step_activity(
+    side: &mut SideActivities,
+    world: &mut FreeRoam,
+    host: &mut Option<Mission>,
+    live: &Mission,
+    dt: f32,
+) -> Option<ActivityOutcome> {
+    let host_mission = host.as_mut()?;
+    host_mission.player.actor.feet = live.player.position();
+    host_mission.player.health = live.player.health;
+    host_mission.player.alive = live.player.alive;
+    host_mission.in_vehicle = live.in_vehicle;
+    if live.in_vehicle {
+        host_mission.car = crate::vehicles::Car::suv(live.car.pos(), live.car.yaw);
+    }
+    if let Some(wanted) = world.wanted_mut() {
+        let heat = host_mission.wanted.level();
+        if wanted.level() < heat {
+            wanted.force_level(heat);
+        }
+        host_mission.wanted.force_level(wanted.level());
+    }
+    let outcome = side.update(world, host_mission, dt);
+    if outcome.is_some() {
+        *host = None;
+    }
+    outcome
+}
+
+/// Polls the interior session at the player's position.
+///
+/// A crossing places `player` at the arrival point, snaps the camera there
+/// (it is the stream's focus, so a follow camera would otherwise stream the
+/// player straight back out) and advances `stream` from the arrival point with
+/// zero velocity. The caller drains `queue`: swallowing the requests here
+/// would hide the sector swap from the renderer.
+fn step_interiors(
+    session: &mut InteriorSession,
+    district: &District,
+    player: &mut Vec3,
+    camera: &mut CameraRig,
+    stream: &mut WorldStream,
+    queue: &mut StreamQueue,
+    frame: u64,
+) -> Option<PortalTransition> {
+    if session.set().is_empty() {
+        return None;
+    }
+    let transition = session.poll(*player, district)?;
+    *player = transition.arrival;
+    camera.pos = transition.arrival;
+    camera.pivot = transition.arrival;
+    stream.update(transition.arrival, Vec3::ZERO, frame);
+    for request in stream.drain_requests() {
+        queue.push(request);
+    }
+    Some(transition)
+}
+
+/// Opens or closes the nearest declared door of the interior the player is in,
+/// retagging its collider and re-syncing the navigator.
+///
+/// `None` when the player is not in an interior or it declares no doors. The
+/// returned result is the door runtime's own: an unknown name or a missing
+/// collider is a typed [`InteriorError`], never a panic.
+fn interact_with_interior_door(
+    session: &mut InteriorSession,
+    level: &mut Level,
+    nav: &mut Navigator,
+    player: Vec3,
+) -> Option<Result<DoorUpdate, InteriorError>> {
+    let (interior, door) = {
+        let current = session.current()?;
+        let index = current
+            .doors
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let distance = |candidate: &crate::interiors::InteriorDoor| {
+                    level
+                        .colliders
+                        .get(candidate.collider)
+                        .map_or(f32::INFINITY, |collider| {
+                            (collider.center - player).length_squared()
+                        })
+                };
+                distance(a).total_cmp(&distance(b))
+            })
+            .map(|(index, _)| index)?;
+        (current.id.clone(), current.doors[index].name.clone())
+    };
+    let open = session.door_is_open(&interior, &door, level)?;
+    Some(session.set_door(&interior, &door, !open, level, nav))
+}
+
 /// Whether the cached pause screen still describes the current stack.
 ///
 /// The key alone is not enough: if the pause screen was popped or replaced,
@@ -3252,13 +3746,21 @@ pub fn run(opts: Options) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activities::{RACE_COURSE, RACE_REWARD, STREET_RACE_ID};
     use crate::actors::Cop;
     use crate::camera::Ease;
-    use crate::level::{CameraKey, CameraPath, Level, StaticBatch, TextureSlot};
+    use crate::interiors::{Interior, InteriorDoor};
+    use crate::level::{
+        BoxCollider, CameraKey, CameraPath, ColliderTag, Level, Portal, Sector, StaticBatch,
+        TextureSlot, SUV_SPAWN,
+    };
     use crate::mission::HEIST_MISSION_ID;
     use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
+    use crate::navigator::NavSync;
     use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
+    use crate::wanted::Crime;
+    use ow_world::navigation::NavBakeConfig;
     use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
     use std::collections::BTreeMap;
 
@@ -5033,7 +5535,7 @@ mod tests {
             .colliders
             .push(crate::level::BoxCollider::solid(far_pos, Vec3::splat(1.0)));
 
-        let mut stream = WorldStream::for_level(&level);
+        let mut stream = tight_stream(&level);
         let near = stream.sector_of(near_pos);
         let far = stream.sector_of(far_pos);
         assert_ne!(near, far, "the fixture needs two distinct sectors");
@@ -5067,11 +5569,12 @@ mod tests {
 
         // Move the camera across the level: the far sector is requested and
         // the near one is given back. The queue is what the renderer and the
-        // collision world will consume once they adopt the stream.
-        let before = queue.pending().len();
+        // collision world will consume once they adopt the stream. The near
+        // Load was never applied, so its Unload folds into it (one entry for
+        // the sector, latest state) instead of queueing a second one.
         camera.pos = far_pos;
         drive_world_stream(&mut stream, &mut queue, &camera, Vec3::ZERO, 2);
-        let fresh = &queue.pending()[before..];
+        let fresh = queue.pending();
         assert!(
             fresh
                 .iter()
@@ -5084,24 +5587,132 @@ mod tests {
                 .any(|r| matches!(r, StreamRequest::Unload { id } if *id == near)),
             "the sector left behind must be given back: {fresh:?}"
         );
-        assert_eq!(queue.total, queue.pending().len() as u64 + queue.dropped);
+        assert_eq!(
+            fresh
+                .iter()
+                .filter(|r| request_sector(**r) == near)
+                .count(),
+            1,
+            "one sector keeps one pending intent: {fresh:?}"
+        );
+        assert_eq!(queue.coalesced, 1);
+        assert_stream_counters_account(&queue);
+    }
+
+    /// Every counter an entry can end in, asserted as one sum: each queued
+    /// request is applied, answered as a no-op, coalesced into another, dropped
+    /// by the overflow policy, discarded by a level swap, or still pending.
+    fn assert_stream_counters_account(queue: &StreamQueue) {
+        assert_eq!(
+            queue.total,
+            queue.applied
+                + queue.no_ops
+                + queue.coalesced
+                + queue.dropped
+                + queue.discarded
+                + queue.pending().len() as u64,
+            "the stream counters must account for every request"
+        );
     }
 
     #[test]
-    fn the_stream_queue_drops_oldest_requests_when_full() {
+    fn the_stream_queue_coalesces_one_sectors_requests_to_their_latest_state() {
         let mut queue = StreamQueue::default();
-        let sector = |x| ow_world::streaming::SectorId::new(x, 0);
-        for x in 0..StreamQueue::CAPACITY as i32 + 3 {
-            queue.push(StreamRequest::Unload { id: sector(x) });
+        let sector = SectorId::new(0, 0);
+        queue.push(StreamRequest::Load {
+            id: sector,
+            lod: ChunkLod::Low,
+        });
+        queue.push(StreamRequest::SetLod {
+            id: sector,
+            lod: ChunkLod::High,
+        });
+        assert_eq!(
+            queue.pending(),
+            [StreamRequest::Load {
+                id: sector,
+                lod: ChunkLod::High
+            }],
+            "a LOD change on a pending load keeps the load at the new tier"
+        );
+        assert_eq!((queue.total, queue.coalesced), (2, 1));
+
+        // A load and an unload of the same sector keep the later state; the
+        // unload is a typed no-op if the sector was never resident.
+        queue.push(StreamRequest::Unload { id: sector });
+        assert_eq!(queue.pending(), [StreamRequest::Unload { id: sector }]);
+        assert_eq!((queue.total, queue.coalesced), (3, 2));
+        assert_stream_counters_account(&queue);
+    }
+
+    #[test]
+    fn the_stream_queue_never_drops_an_unload_of_a_resident_sector() {
+        let mut queue = StreamQueue::default();
+        let home = SectorId::new(0, 0);
+        queue.push(StreamRequest::Load {
+            id: home,
+            lod: ChunkLod::High,
+        });
+        apply_stream_queue(&mut queue, |_| vec![StreamApply::Loaded { batches: 1 }]);
+        assert!(queue.resident.contains(&home), "the mirror holds the sector");
+
+        // Fill the backlog with unloads that cannot change the mirror.
+        for x in 0..StreamQueue::CAPACITY as i32 {
+            queue.push(StreamRequest::Unload {
+                id: SectorId::new(x + 1, 0),
+            });
         }
         assert_eq!(queue.pending().len(), StreamQueue::CAPACITY);
-        assert_eq!(queue.dropped, 3);
-        assert_eq!(queue.total, StreamQueue::CAPACITY as u64 + 3);
-        // Oldest first: the first three requests are gone, not the newest.
-        assert_eq!(
-            queue.pending().first(),
-            Some(&StreamRequest::Unload { id: sector(3) })
+
+        // Losing this one would leak the resident sector forever.
+        queue.push(StreamRequest::Unload { id: home });
+        assert!(
+            queue.pending().contains(&StreamRequest::Unload { id: home }),
+            "a resident unload must survive a full backlog"
         );
+        assert_eq!(queue.dropped, 1, "a no-op unload made room instead");
+        assert_stream_counters_account(&queue);
+
+        // It is really applied: the sector leaves the mirror exactly once.
+        apply_stream_queue(&mut queue, |requests| {
+            requests
+                .iter()
+                .map(|request| match request {
+                    StreamRequest::Unload { id } if *id == home => {
+                        StreamApply::Unloaded { batches: 1 }
+                    }
+                    StreamRequest::Unload { .. } => StreamApply::UnknownSector,
+                    _ => StreamApply::LodUnchanged,
+                })
+                .collect()
+        });
+        assert!(!queue.resident.contains(&home));
+        assert_stream_counters_account(&queue);
+    }
+
+    #[test]
+    fn the_stream_queue_drops_the_newest_request_when_nothing_can_be_evicted() {
+        let mut queue = StreamQueue::default();
+        for x in 0..StreamQueue::CAPACITY as i32 {
+            queue.push(StreamRequest::Load {
+                id: SectorId::new(x, 0),
+                lod: ChunkLod::High,
+            });
+        }
+        let newest = SectorId::new(999, 0);
+        queue.push(StreamRequest::Load {
+            id: newest,
+            lod: ChunkLod::High,
+        });
+        assert_eq!(queue.dropped, 1, "the newest request is the one refused");
+        assert!(
+            !queue
+                .pending()
+                .iter()
+                .any(|r| request_sector(*r) == newest),
+            "a dropped request must not be queued"
+        );
+        assert_stream_counters_account(&queue);
     }
 
     /// An empty queue must not reach the renderer at all: no request, no
@@ -5126,17 +5737,31 @@ mod tests {
     #[test]
     fn a_level_swap_discards_pending_stream_requests() {
         let mut queue = StreamQueue::default();
-        let sector = SectorId::new(0, 0);
+        let applied = SectorId::new(0, 0);
         queue.push(StreamRequest::Load {
-            id: sector,
+            id: applied,
             lod: ChunkLod::High,
         });
-        queue.push(StreamRequest::Unload { id: sector });
+        apply_stream_queue(&mut queue, |_| vec![StreamApply::Loaded { batches: 1 }]);
+        assert!(queue.resident.contains(&applied));
+
+        let a = SectorId::new(1, 0);
+        let b = SectorId::new(2, 0);
+        queue.push(StreamRequest::Load {
+            id: a,
+            lod: ChunkLod::High,
+        });
+        queue.push(StreamRequest::Unload { id: b });
         queue.discard_pending();
         assert!(queue.pending().is_empty());
         assert_eq!(queue.discarded, 2);
+        assert!(
+            queue.resident.is_empty(),
+            "the mirror was reset by the level swap"
+        );
         // The lifetime counter still records what the stream decided.
-        assert_eq!(queue.total, 2);
+        assert_eq!(queue.total, 3);
+        assert_stream_counters_account(&queue);
     }
 
     /// One static quad batch centred at `at`, small enough to live in one
@@ -5414,6 +6039,7 @@ mod tests {
             queue.total,
             queue.applied
                 + queue.no_ops
+                + queue.coalesced
                 + queue.dropped
                 + queue.discarded
                 + queue.pending().len() as u64,
@@ -5578,5 +6204,417 @@ mod tests {
             "the authenticated handshake never completed"
         );
         assert_eq!(join.remote_world(), std::slice::from_ref(&entity));
+    }
+
+    // -- World integration -------------------------------------------------
+
+    /// An empty level built from the public fields, for fixtures that only
+    /// need the geometry they push themselves.
+    fn empty_test_level() -> Level {
+        Level {
+            source: crate::level::LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders: Vec::new(),
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ZERO,
+            terrain: None,
+            terrain_revision: 0,
+        }
+    }
+
+    /// One stream update, pushed through the app's chunked drain.
+    fn drive_and_apply(
+        stream: &mut WorldStream,
+        queue: &mut StreamQueue,
+        backend: &mut CountedBatches,
+        camera: &CameraRig,
+        frame: u64,
+    ) {
+        stream.update_from_camera(camera, Vec3::ZERO, frame);
+        push_stream_requests(queue, stream.drain_requests(), |requests| {
+            backend.apply(requests)
+        });
+    }
+
+    #[test]
+    fn free_roam_starts_with_the_live_wanted_and_ambient_systems() {
+        let level = Level::procedural();
+        let mut world = FreeRoam::new(&level, free_roam_config(SystemFlags::all()));
+        assert_eq!(world.mode(), WorldMode::FreeRoam);
+        assert!(world.wanted().is_some(), "the wanted authority is live");
+        assert!(world.ambient().is_some(), "ambient life is live");
+        assert_eq!(world.commit_crime(Crime::Gunfire), Ok(1));
+
+        // Each flag removes exactly its module.
+        let no_ambient = FreeRoam::new(
+            &level,
+            free_roam_config(SystemFlags::all().with(SystemId::Ambient, false)),
+        );
+        assert!(no_ambient.wanted().is_some());
+        assert!(no_ambient.ambient().is_none());
+        let no_wanted = FreeRoam::new(
+            &level,
+            free_roam_config(SystemFlags::all().with(SystemId::Wanted, false)),
+        );
+        assert!(no_wanted.wanted().is_none());
+        assert!(no_wanted.ambient().is_some());
+
+        // One world tick, at the first enabled owner in the fixed order.
+        assert_eq!(world_tick_owner(SystemFlags::all()), Some(SystemId::Ambient));
+        assert_eq!(
+            world_tick_owner(SystemFlags::all().with(SystemId::Ambient, false)),
+            Some(SystemId::Wanted)
+        );
+        assert_eq!(
+            world_tick_owner(
+                SystemFlags::all()
+                    .with(SystemId::Ambient, false)
+                    .with(SystemId::Wanted, false)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mission_starts_from_a_world_marker() {
+        let level = Level::procedural();
+        let mut world = FreeRoam::new(&level, free_roam_config(SystemFlags::all()));
+        let mut mission = Mission::new(&level);
+        let player = mission.player.position();
+        world.add_mission_marker(MissionMarker::new(
+            HEIST_MISSION_ID,
+            "Prologue heist",
+            player,
+            3.0,
+        ));
+
+        assert_eq!(world.use_marker(player, &mut mission), Ok(HEIST_MISSION_ID));
+        assert_eq!(world.mode(), WorldMode::Mission);
+        assert_eq!(mission.director().active_id(), Some(HEIST_MISSION_ID));
+
+        assert_eq!(world.end_mission(true), Some(HEIST_MISSION_ID.to_string()));
+        assert_eq!(world.mode(), WorldMode::FreeRoam);
+        assert!(world
+            .completed_missions()
+            .iter()
+            .any(|id| id == HEIST_MISSION_ID));
+    }
+
+    #[test]
+    fn an_activity_starts_and_completes_from_its_marker() {
+        let level = Level::procedural();
+        let mut world = FreeRoam::new(&level, free_roam_config(SystemFlags::all()));
+        let mut side = SideActivities::new();
+        side.register(&mut world);
+        world
+            .enter_vehicle(SUV_SPAWN)
+            .expect("the SUV is parked at the marker");
+        assert_eq!(side.start(&mut world, SUV_SPAWN), Ok(STREET_RACE_ID));
+
+        // The live mission drives the race: the activity's scratch host reads
+        // the player's vehicle position every step.
+        let mut host = Some(Mission::new(&level));
+        let mut live = Mission::new(&level);
+        live.in_vehicle = true;
+        let mut outcome = None;
+        for checkpoint in RACE_COURSE {
+            live.car = Car::suv(checkpoint, 0.0);
+            outcome = step_activity(&mut side, &mut world, &mut host, &live, FIXED_DT).or(outcome);
+        }
+        assert_eq!(
+            outcome,
+            Some(ActivityOutcome::Passed {
+                id: STREET_RACE_ID,
+                cash: RACE_REWARD,
+            })
+        );
+        assert!(host.is_none(), "the host is released with the run");
+        assert_eq!(side.bank(), RACE_REWARD);
+        assert_eq!(world.active_activity(), None);
+    }
+
+    /// Two far-apart sectors and a street portal into an enterable shop.
+    fn interior_fixture() -> (District, InteriorSession, Vec3, Vec3) {
+        let street_pos = Vec3::new(50.0, 0.0, 0.0);
+        let shop_pos = Vec3::new(450.0, 0.0, 0.0);
+        let mut level = empty_test_level();
+        level.bounds_min = Vec3::new(-100.0, -50.0, -100.0);
+        level.bounds_max = Vec3::new(600.0, 50.0, 100.0);
+        level.batches.push(static_quad("street", street_pos));
+        level.batches.push(static_quad("shop", shop_pos));
+
+        let mut district = District::single_sector(level, "street");
+        district.sectors[0].portals.push(Portal {
+            name: "to_shop".to_string(),
+            from: street_pos + Vec3::new(0.0, 0.0, 2.0),
+            to: shop_pos,
+            target: "shop".to_string(),
+            radius: 1.0,
+        });
+        district.sectors.push(Sector {
+            name: "shop".to_string(),
+            bounds: None,
+            batches: 0..0,
+            colliders: 0..0,
+            markers: 0..0,
+            spawn_points: Vec::new(),
+            portals: vec![Portal {
+                name: "shop_out".to_string(),
+                from: shop_pos,
+                to: street_pos,
+                target: "street".to_string(),
+                radius: 1.0,
+            }],
+        });
+        let session = InteriorSession::new(InteriorSet::from_interiors(vec![Interior {
+            id: "shop".to_string(),
+            name: "Corner Shop".to_string(),
+            sectors: vec!["shop".to_string()],
+            doors: Vec::new(),
+        }]));
+        (district, session, street_pos, shop_pos)
+    }
+
+    #[test]
+    fn entering_an_interior_swaps_the_streamed_sectors() {
+        let (district, mut session, street_pos, shop_pos) = interior_fixture();
+        let mut stream = tight_stream(&district.level);
+        let street = stream.sector_of(street_pos);
+        let shop = stream.sector_of(shop_pos);
+        assert_ne!(street, shop, "the fixture spans streaming sectors");
+        let plan = [
+            (street, stream.sector_batches(street)),
+            (shop, stream.sector_batches(shop)),
+        ];
+        let mut backend = CountedBatches::new(plan, district.level.batches.len());
+        let mut queue = StreamQueue::default();
+        let mut camera = CameraRig {
+            pos: street_pos,
+            ..CameraRig::default()
+        };
+        // The street sector is resident and drawing before the crossing.
+        drive_and_apply(&mut stream, &mut queue, &mut backend, &camera, 1);
+        assert!(stream.is_resident(street));
+        assert_eq!(backend.draw_run, vec![0]);
+
+        // The player steps onto the entrance portal: the poll teleports them,
+        // snaps the camera and re-centres the stream on the arrival point.
+        let mut player = district.sectors[0].portals[0].from;
+        let transition = step_interiors(
+            &mut session,
+            &district,
+            &mut player,
+            &mut camera,
+            &mut stream,
+            &mut queue,
+            2,
+        )
+        .expect("the street portal triggers");
+        assert_eq!(transition.interior.as_deref(), Some("shop"));
+        assert_eq!(player, shop_pos);
+        assert_eq!(camera.pos, shop_pos, "the camera crosses with the player");
+        assert!(stream.is_resident(shop), "the arrived sector loads");
+        assert!(!stream.is_resident(street), "the left sector unloads");
+
+        apply_stream_queue(&mut queue, |requests| backend.apply(requests));
+        let mut mirror: Vec<SectorId> = backend.sectors.keys().copied().collect();
+        mirror.sort();
+        assert_eq!(mirror, stream.resident_sectors());
+        assert_eq!(backend.deleted, vec![0], "the street buffer is freed once");
+        assert_eq!(backend.live_buffers(), 1);
+        assert_eq!(backend.draw_run, vec![1]);
+        assert_stream_counters_account(&queue);
+    }
+
+    /// A shop split by a wall whose only gap is a closed door at collider 3.
+    fn door_fixture() -> (District, InteriorSession) {
+        let mut level = empty_test_level();
+        level.bounds_min = Vec3::new(-8.0, -5.0, -8.0);
+        level.bounds_max = Vec3::new(8.0, 5.0, 8.0);
+        level.colliders.push(BoxCollider::floor(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(8.0, 0.5, 8.0),
+        ));
+        level.colliders.push(BoxCollider::solid(
+            Vec3::new(-4.5, 1.0, 0.0),
+            Vec3::new(3.5, 1.0, 0.5),
+        ));
+        level.colliders.push(BoxCollider::solid(
+            Vec3::new(4.5, 1.0, 0.0),
+            Vec3::new(3.5, 1.0, 0.5),
+        ));
+        level.colliders.push(BoxCollider {
+            center: Vec3::new(0.0, 1.0, 0.0),
+            half: Vec3::new(1.0, 1.0, 0.5),
+            tag: ColliderTag::Door,
+            id: 0,
+        });
+
+        let mut district = District::single_sector(level, "shop");
+        district.sectors[0].portals.push(Portal {
+            name: "shop_in".to_string(),
+            from: Vec3::new(0.0, 0.0, -6.0),
+            to: Vec3::new(0.0, 0.0, -3.0),
+            target: "shop".to_string(),
+            radius: 1.0,
+        });
+        let session = InteriorSession::new(InteriorSet::from_interiors(vec![Interior {
+            id: "shop".to_string(),
+            name: "Shop".to_string(),
+            sectors: vec!["shop".to_string()],
+            doors: vec![InteriorDoor {
+                name: "back".to_string(),
+                sector: "shop".to_string(),
+                collider: 3,
+            }],
+        }]));
+        (district, session)
+    }
+
+    #[test]
+    fn opening_an_interior_door_updates_the_nav_grid() {
+        let (district, mut session) = door_fixture();
+        let mut level = district.level.clone();
+        let mut nav = Navigator::new(
+            &level,
+            NavBakeConfig {
+                cell_size: 1.0,
+                agent_radius: 0.35,
+                ..NavBakeConfig::default()
+            },
+        );
+        let entrance = district.sectors[0].portals[0].from;
+        let transition = session.poll(entrance, &district).expect("the entrance crosses");
+        assert_eq!(transition.interior.as_deref(), Some("shop"));
+
+        let front = Vec3::new(0.0, 0.0, -4.0);
+        let back = Vec3::new(0.0, 0.0, 4.0);
+        assert!(
+            nav.find_path(front, back).is_none(),
+            "the closed door seals the back room"
+        );
+
+        let update = interact_with_interior_door(&mut session, &mut level, &mut nav, Vec3::ZERO)
+            .expect("the interior declares a door")
+            .expect("the door resolves");
+        assert!(update.changed);
+        assert!(
+            matches!(update.nav, NavSync::Incremental { updated_cells } if updated_cells > 0),
+            "expected an incremental update, got {:?}",
+            update.nav
+        );
+        assert!(
+            nav.find_path(front, back).is_some(),
+            "the opened door connects the rooms"
+        );
+
+        let closed = interact_with_interior_door(&mut session, &mut level, &mut nav, Vec3::ZERO)
+            .expect("the interior declares a door")
+            .expect("the door resolves");
+        assert!(closed.changed);
+        assert!(
+            nav.find_path(front, back).is_none(),
+            "closing the door seals the room again"
+        );
+    }
+
+    /// The synthetic teleport: one stream update decides more transitions
+    /// than the queue holds. The chunked drain must leave the renderer mirror
+    /// exactly on the stream's resident set - no leaked buffer, no draw hole -
+    /// and account for every request.
+    #[test]
+    fn a_teleport_larger_than_the_queue_capacity_stays_in_sync() {
+        let mut level = empty_test_level();
+        level.bounds_min = Vec3::new(-1500.0, -50.0, -1500.0);
+        level.bounds_max = Vec3::new(1500.0, 50.0, 1500.0);
+        let mut plan = BTreeMap::new();
+        let mut batch = 0u32;
+        for x in -15..15 {
+            for z in -15..15 {
+                let pos = Vec3::new(x as f32 * 100.0 + 50.0, 0.0, z as f32 * 100.0 + 50.0);
+                level.batches.push(static_quad(&format!("s{x}_{z}"), pos));
+                plan.insert(SectorId::new(x, z), vec![batch]);
+                batch += 1;
+            }
+        }
+        let mut stream = WorldStream::new(
+            StreamingConfig {
+                sector_size: 100.0,
+                high_lod_radius: 1000.0,
+                medium_lod_radius: 1000.0,
+                low_lod_radius: 1000.0,
+                max_streaming_radius: 1000.0,
+                velocity_anticipation_seconds: 0.0,
+            },
+            StreamingBudget {
+                max_memory_bytes: usize::MAX,
+                current_memory_bytes: 0,
+                max_loading_per_frame: 64,
+            },
+        );
+        stream.register_level(&level);
+        let batch_count = level.batches.len();
+        let mut backend = CountedBatches::new(plan, batch_count);
+        let mut queue = StreamQueue::default();
+        let mut camera = CameraRig {
+            pos: Vec3::ZERO,
+            ..CameraRig::default()
+        };
+
+        // Warm up the 21x21 block around the origin.
+        for frame in 1..=16u64 {
+            drive_and_apply(&mut stream, &mut queue, &mut backend, &camera, frame);
+        }
+        assert!(
+            stream.resident_sectors().len() > StreamQueue::CAPACITY,
+            "the fixture needs more resident sectors than the backlog holds: {}",
+            stream.resident_sectors().len()
+        );
+
+        // One teleport re-decides the whole block.
+        let before = queue.total;
+        camera.pos = Vec3::new(1450.0, 0.0, 0.0);
+        drive_and_apply(&mut stream, &mut queue, &mut backend, &camera, 100);
+        assert!(
+            queue.total - before > StreamQueue::CAPACITY as u64,
+            "the teleport must exceed the backlog: {} requests",
+            queue.total - before
+        );
+        assert_eq!(queue.dropped, 0, "the chunked drain loses nothing");
+
+        // Mirror residency equals the stream's resident set.
+        let mut mirror: Vec<SectorId> = backend.sectors.keys().copied().collect();
+        mirror.sort();
+        assert_eq!(mirror, stream.resident_sectors());
+
+        // No draw hole: every resident batch is in the draw run, with one
+        // live buffer.
+        let mut expected: Vec<u32> = stream.resident_batch_ids();
+        expected.sort_unstable();
+        assert_eq!(backend.draw_run, expected);
+        assert_eq!(backend.live_buffers(), expected.len());
+
+        // No leak: every created buffer is live exactly once or deleted once.
+        for buffer in &backend.created {
+            let live = backend
+                .buffers
+                .iter()
+                .flatten()
+                .filter(|candidate| *candidate == buffer)
+                .count();
+            let deleted = backend
+                .deleted
+                .iter()
+                .filter(|candidate| *candidate == buffer)
+                .count();
+            assert_eq!(live + deleted, 1, "buffer {buffer} leaked or was double-freed");
+        }
+
+        assert_stream_counters_account(&queue);
     }
 }

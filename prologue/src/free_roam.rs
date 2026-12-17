@@ -849,7 +849,9 @@ impl FreeRoam {
     ///
     /// Every field is written from the live authority, so the payload is
     /// exact. A module that is absent writes its documented default (a calm
-    /// wanted snapshot, the configured ambient seed at time zero).
+    /// wanted snapshot, the configured ambient seed at time zero). When
+    /// ambient life is live, its snapshot carries the generator's current seed
+    /// and clock, so a restore resumes the same deterministic stream.
     ///
     /// The mission id is the world's mode, so it is written through the save
     /// rule ([`SavedMissionPosition::adopting`]): the progress word keeps its
@@ -873,7 +875,10 @@ impl FreeRoam {
             None => WantedSnapshot::default(),
         };
         save.ambient = AmbientSnapshot {
-            seed: self.config.ambient_config.seed,
+            seed: self
+                .ambient
+                .as_ref()
+                .map_or(self.config.ambient_config.seed, AmbientLife::rng_seed),
             sim_time: self.ambient.as_ref().map_or(0.0, AmbientLife::sim_time),
         };
         SavedMissionPosition::adopting(save, self.active_mission.as_deref()).write(save);
@@ -884,17 +889,18 @@ impl FreeRoam {
 
     /// Adopts the version-2 save state this module owns.
     ///
-    /// Exact: the mission id (mode), map waypoints, completed missions and
-    /// unlocked activities. The mission id is read through the save rule
-    /// ([`SavedMissionPosition`]), so a heist id and a content id are both
-    /// adopted as the active mission; the objective index is the mission
-    /// authority's state, not the world's. The wanted star level is restored
-    /// through the authority's own scripted override and its search centre
-    /// through a zero-time tick, but the exact heat and evasion timers have no
-    /// restore entry point in [`Wanted`] yet, so they are re-derived from the
-    /// level (a cross-scope gap, reported to the Lead). Ambient bodies respawn
-    /// from the configured seed, so the ambient snapshot is not applied
-    /// either.
+    /// Exact: the mission id (mode), map waypoints, completed missions,
+    /// unlocked activities, and - through the modules' own restore entries -
+    /// the wanted state (star level, heat, evasion timers, search centre,
+    /// hidden/evading flags) and the ambient generator seed and clock. The
+    /// mission id is read through the save rule ([`SavedMissionPosition`]), so
+    /// a heist id and a content id are both adopted as the active mission; the
+    /// objective index is the mission authority's state, not the world's.
+    ///
+    /// A corrupt or out-of-range snapshot is a typed no-op in its module (see
+    /// [`Wanted::restore`] and [`AmbientLife::restore`]): that module keeps its
+    /// current state instead of half-adopting the save, and the rest of the
+    /// payload still loads.
     pub fn read_save(&mut self, save: &SaveGame) {
         self.load_waypoints(&save.map_waypoints);
         self.completed_missions = save.completed_missions.clone();
@@ -905,19 +911,10 @@ impl FreeRoam {
         };
 
         if let Some(wanted) = self.wanted.as_mut() {
-            let level = u32::from(save.wanted.level).min(crate::wanted::MAX_STARS);
-            wanted.force_level(level);
-            let centre = Vec3::new(
-                save.wanted.search_center[0],
-                save.wanted.search_center[1],
-                save.wanted.search_center[2],
-            );
-            if level > 0 && vec3_finite(centre) {
-                // First a visible zero-time tick to place the search centre,
-                // then the saved hidden flag without moving it.
-                wanted.tick(0.0, centre, false);
-                wanted.tick(0.0, centre, save.wanted.hidden);
-            }
+            let _ = wanted.restore(save.wanted);
+        }
+        if let Some(ambient) = self.ambient.as_mut() {
+            let _ = ambient.restore(save.ambient);
         }
     }
 }

@@ -45,6 +45,9 @@
 //! - **Bodies never end a step inside a collider**: each body is resolved out
 //!   of the level's solids after the step, and one that cannot be resolved is
 //!   removed in the same step.
+//! - **Saved state**: [`AmbientLife::restore`] adopts a snapshot only when its
+//!   simulation time is finite and non-negative; a corrupt one re-seeds
+//!   nothing and the street keeps its RNG state and clock.
 //!
 //! Everything is deterministic: the only randomness comes from
 //! [`AmbientRng`], seeded from [`AmbientConfig::seed`], and entity iteration
@@ -54,6 +57,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use ow_gameplay::save::AmbientSnapshot;
 use ow_math::{Vec3, Vec4};
 use ow_world::population::{
     AmbientEntity, AmbientPedestrian, AmbientPopulationObserver, AmbientSpawn, AmbientVehicle,
@@ -146,6 +150,11 @@ impl AmbientRng {
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
+    }
+
+    /// The current generator state: the seed the next output derives from.
+    pub fn state(&self) -> u64 {
+        self.state
     }
 
     /// Uniform in `[0, 1)`.
@@ -802,6 +811,28 @@ pub struct AmbientBody {
 // Ambient life
 // ---------------------------------------------------------------------------
 
+/// Why [`AmbientLife::restore`] rejected a snapshot.
+///
+/// A rejected snapshot is a typed no-op: the street keeps its RNG state and
+/// clock exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmbientRestoreError {
+    /// The saved simulation time is non-finite or negative.
+    SimTimeOutOfRange,
+}
+
+impl std::fmt::Display for AmbientRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SimTimeOutOfRange => {
+                f.write_str("the ambient simulation time is not finite and non-negative")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AmbientRestoreError {}
+
 /// The Prologue's ambient crowd and traffic.
 ///
 /// Construction bakes the district's road/sidewalk graphs and a
@@ -964,9 +995,37 @@ impl AmbientLife {
         self.sim_time
     }
 
+    /// The live deterministic seed (the generator state a restore adopts).
+    pub fn rng_seed(&self) -> u64 {
+        self.rng.state()
+    }
+
     /// The last finite player position the street was updated around.
     pub fn player_origin(&self) -> Vec3 {
         self.last_player
+    }
+
+    // -- restore ------------------------------------------------------------
+
+    /// Adopts a saved ambient state: re-seeds the deterministic RNG and the
+    /// simulation clock.
+    ///
+    /// The save payload keeps only what makes the street deterministic again,
+    /// not the individual bodies: the generator seed and the elapsed time.
+    /// Re-seeding restarts [`AmbientRng`] from the saved value, so two loads of
+    /// the same save replay identically. Live bodies are untouched; a fresh
+    /// world respawns them around the player.
+    ///
+    /// A snapshot whose simulation time is non-finite or negative is rejected
+    /// as a typed no-op ([`AmbientRestoreError::SimTimeOutOfRange`]): the RNG
+    /// and the clock keep their current state.
+    pub fn restore(&mut self, snapshot: AmbientSnapshot) -> Result<(), AmbientRestoreError> {
+        if !snapshot.sim_time.is_finite() || snapshot.sim_time < 0.0 {
+            return Err(AmbientRestoreError::SimTimeOutOfRange);
+        }
+        self.rng = AmbientRng::new(snapshot.seed);
+        self.sim_time = snapshot.sim_time;
+        Ok(())
     }
 
     // -- simulation ---------------------------------------------------------
@@ -1947,5 +2006,76 @@ mod tests {
         assert_eq!(life.road_network().nodes.len(), 1, "only the finite start");
         assert_eq!(life.road_network().lanes.len(), 0);
         assert_eq!(life.sidewalks().len(), 0);
+    }
+
+    // -- Save restore ------------------------------------------------------
+
+    #[test]
+    fn a_snapshot_restores_the_seed_and_clock_bit_exactly() {
+        let level = Level::procedural();
+        let mut life = street_life(&level, AmbientConfig::default());
+        run(&mut life, 600);
+        let seed = life.rng_seed();
+        let time = life.sim_time();
+        assert!(time > 0.0);
+        assert_ne!(seed, AmbientConfig::default().seed, "the stream advanced");
+
+        let mut restored = street_life(
+            &level,
+            AmbientConfig {
+                seed: 7,
+                ..AmbientConfig::default()
+            },
+        );
+        restored
+            .restore(AmbientSnapshot { seed, sim_time: time })
+            .expect("a live snapshot restores");
+
+        assert_eq!(restored.rng_seed(), seed);
+        assert_eq!(restored.sim_time().to_bits(), time.to_bits());
+    }
+
+    #[test]
+    fn restoring_the_same_snapshot_replays_the_same_street() {
+        let level = Level::procedural();
+        let mut source = street_life(&level, AmbientConfig::default());
+        run(&mut source, 300);
+        let snapshot = AmbientSnapshot {
+            seed: source.rng_seed(),
+            sim_time: source.sim_time(),
+        };
+
+        let mut a = street_life(&level, AmbientConfig::default());
+        let mut b = street_life(&level, AmbientConfig::default());
+        a.restore(snapshot).expect("a live snapshot restores");
+        b.restore(snapshot).expect("a live snapshot restores");
+        for step in 0..300 {
+            a.update(DT, player(), forward());
+            b.update(DT, player(), forward());
+            assert_eq!(a.bodies(), b.bodies(), "diverged at step {step}");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_snapshot_changes_nothing() {
+        let level = Level::procedural();
+        let mut life = street_life(&level, AmbientConfig::default());
+        run(&mut life, 120);
+        let seed = life.rng_seed();
+        let time = life.sim_time();
+
+        for sim_time in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(
+                life.restore(AmbientSnapshot { seed: 99, sim_time }),
+                Err(AmbientRestoreError::SimTimeOutOfRange),
+                "for sim_time {sim_time}"
+            );
+            assert_eq!(life.rng_seed(), seed, "a rejection keeps the RNG state");
+            assert_eq!(
+                life.sim_time().to_bits(),
+                time.to_bits(),
+                "a rejection keeps the clock"
+            );
+        }
     }
 }
