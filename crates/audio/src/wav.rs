@@ -1,14 +1,18 @@
 //! RIFF/WAVE decoder.
 //!
-//! Decodes the PCM and IEEE-float WAV files the engine can stream or load
-//! through `ow-asset` into the interleaved `f32` samples stored in
-//! [`Sound`]. Compressed WAV payloads (ADPCM, MP3, ...) are rejected with a
-//! clear error instead of being played as noise.
+//! Decodes the PCM and IEEE-float WAV files the engine can load through
+//! `ow-asset` into the interleaved `f32` samples stored in [`Sound`], and
+//! streams the same files through [`WavStream`] without holding them in
+//! memory. Both paths share one header parser and one sample decoder, so they
+//! accept and reject exactly the same files. Compressed WAV payloads (ADPCM,
+//! MP3, ...) are rejected with a clear error instead of being played as noise.
 
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::sound::{Sound, SoundFormat};
+use crate::stream::{StreamSource, StreamSpec};
 
 #[derive(Debug)]
 pub enum WavError {
@@ -149,31 +153,11 @@ pub fn decode_wav_named(name: impl Into<String>, bytes: &[u8]) -> Result<Sound, 
 
     let fmt = fmt.ok_or(WavError::MissingFmt)?;
     let data = data.ok_or(WavError::MissingData)?;
-    if fmt.channels == 0 {
-        return Err(WavError::InvalidChannels(fmt.channels));
-    }
-    if fmt.sample_rate == 0 {
-        return Err(WavError::InvalidSampleRate(fmt.sample_rate));
-    }
 
-    let bytes_per_sample = (fmt.bits as usize).div_ceil(8);
-    if bytes_per_sample == 0 {
-        return Err(WavError::UnsupportedBits(fmt.bits));
-    }
-    let frame_size = bytes_per_sample * fmt.channels as usize;
-    if frame_size == 0 || (fmt.block_align as usize) < frame_size {
-        // The depth is fine; the declared block cannot hold one frame. Report
-        // the alignment and the measured header values, not the bit depth.
-        return Err(WavError::BlockAlign {
-            block_align: fmt.block_align,
-            sample_rate: fmt.sample_rate,
-            channels: fmt.channels,
-            data_len: data.len(),
-        });
-    }
-    // Validate the codec/depth pair up front: an empty data chunk would
-    // otherwise skip `decode_sample` and let an unsupported depth through.
-    let format = sound_format(fmt.tag, fmt.bits)?;
+    // Validates the channel count, sample rate, block alignment and the
+    // codec/depth pair up front: an empty data chunk would otherwise skip
+    // `decode_sample` and let an unsupported depth through.
+    let (bytes_per_sample, format) = frame_layout(&fmt, data.len())?;
 
     // `block_align >= frame_size` bounds the frame count by the data length,
     // so this allocation is proportional to the input, never to the header.
@@ -189,6 +173,242 @@ pub fn decode_wav_named(name: impl Into<String>, bytes: &[u8]) -> Result<Sound, 
     }
 
     Ok(Sound::new(name, format, fmt.sample_rate, fmt.channels).with_samples(samples))
+}
+
+/// Most bytes ever read from a `fmt` chunk when streaming.
+///
+/// 40 bytes covers the 16-byte base plus the 24-byte WAVE_FORMAT_EXTENSIBLE
+/// extension; anything larger is skipped with a seek instead of allocated.
+const MAX_FMT_BYTES: usize = 40;
+
+/// Bytes per sample and the stored sample format, validated from a `fmt`
+/// chunk. `data_len` only feeds the [`WavError::BlockAlign`] report.
+fn frame_layout(fmt: &Fmt, data_len: usize) -> Result<(usize, SoundFormat), WavError> {
+    if fmt.channels == 0 {
+        return Err(WavError::InvalidChannels(fmt.channels));
+    }
+    if fmt.sample_rate == 0 {
+        return Err(WavError::InvalidSampleRate(fmt.sample_rate));
+    }
+    let bytes_per_sample = (fmt.bits as usize).div_ceil(8);
+    if bytes_per_sample == 0 {
+        return Err(WavError::UnsupportedBits(fmt.bits));
+    }
+    let frame_size = bytes_per_sample * fmt.channels as usize;
+    if frame_size == 0 || (fmt.block_align as usize) < frame_size {
+        // The depth is fine; the declared block cannot hold one frame. Report
+        // the alignment and the measured header values, not the bit depth.
+        return Err(WavError::BlockAlign {
+            block_align: fmt.block_align,
+            sample_rate: fmt.sample_rate,
+            channels: fmt.channels,
+            data_len,
+        });
+    }
+    let format = sound_format(fmt.tag, fmt.bits)?;
+    Ok((bytes_per_sample, format))
+}
+
+/// A WAV file streamed from a seekable reader.
+///
+/// Opening reads only the header; frames are decoded on demand into the
+/// caller's buffer, so resident memory does not grow with the file. Header
+/// validation and sample decoding are shared with [`decode_wav_named`]: both
+/// accept and reject exactly the same files.
+#[derive(Debug)]
+pub struct WavStream<R> {
+    reader: R,
+    /// Absolute byte offset of the (last) `data` chunk payload.
+    data_start: u64,
+    frame_count: u64,
+    /// Bytes per frame in `data` (`nBlockAlign`).
+    block_align: usize,
+    bytes_per_sample: usize,
+    channels: u16,
+    sample_rate: u32,
+    tag: u16,
+    bits: u16,
+    format: SoundFormat,
+    position: u64,
+    /// Reused read buffer, at most one block long.
+    raw: Vec<u8>,
+}
+
+impl<R: Read + Seek> WavStream<R> {
+    /// Opens a WAV stream, reading and validating only the header.
+    ///
+    /// Header errors match [`decode_wav_named`] exactly. The reader must be
+    /// seekable so chunks can be skipped without reading them.
+    pub fn new(mut reader: R) -> Result<Self, WavError> {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(0))?;
+
+        let mut riff = [0u8; 12];
+        read_exact_or_too_short(&mut reader, &mut riff)?;
+        if &riff[0..4] != b"RIFF" {
+            return Err(WavError::NotRiff);
+        }
+        if &riff[8..12] != b"WAVE" {
+            return Err(WavError::NotWave);
+        }
+
+        let mut fmt: Option<Fmt> = None;
+        let mut data: Option<(u64, u64)> = None;
+        let mut offset = 12u64;
+        while offset.checked_add(8).is_some_and(|end| end <= file_len) {
+            reader.seek(SeekFrom::Start(offset))?;
+            let mut header = [0u8; 8];
+            read_exact_or_too_short(&mut reader, &mut header)?;
+            let id = [header[0], header[1], header[2], header[3]];
+            let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+            let start = offset + 8;
+            // Absurd sizes overflow or run past the file: rejected, exactly
+            // like the in-memory decoder's slice bounds check.
+            let end = start.checked_add(size).ok_or(WavError::TooShort)?;
+            if end > file_len {
+                return Err(WavError::TooShort);
+            }
+            match &id {
+                b"fmt " => {
+                    // Read at most what `parse_fmt` can use; a hostile `fmt`
+                    // chunk size never drives the allocation.
+                    let want = size.min(MAX_FMT_BYTES as u64) as usize;
+                    let mut chunk = vec![0u8; want];
+                    read_exact_or_too_short(&mut reader, &mut chunk)?;
+                    fmt = Some(parse_fmt(&chunk)?);
+                }
+                b"data" => data = Some((start, size)),
+                _ => {}
+            }
+            // RIFF chunks are word-aligned.
+            offset = end.saturating_add(size & 1);
+        }
+
+        let fmt = fmt.ok_or(WavError::MissingFmt)?;
+        let (data_start, data_len) = data.ok_or(WavError::MissingData)?;
+        let data_len_usize = usize::try_from(data_len).unwrap_or(usize::MAX);
+        let (bytes_per_sample, format) = frame_layout(&fmt, data_len_usize)?;
+        let block_align = fmt.block_align as usize;
+        Ok(Self {
+            reader,
+            data_start,
+            frame_count: data_len / block_align as u64,
+            block_align,
+            bytes_per_sample,
+            channels: fmt.channels,
+            sample_rate: fmt.sample_rate,
+            tag: fmt.tag,
+            bits: fmt.bits,
+            format,
+            position: 0,
+            raw: Vec::new(),
+        })
+    }
+
+    /// Total whole frames in the `data` chunk.
+    pub fn frame_count(&self) -> u64 {
+        self.frame_count
+    }
+
+    /// Current frame cursor.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Interleaved channel count.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Stored sample format.
+    pub fn format(&self) -> SoundFormat {
+        self.format
+    }
+}
+
+impl<'a> WavStream<std::io::Cursor<&'a [u8]>> {
+    /// Opens a WAV stream over an in-memory slice.
+    pub fn from_slice(bytes: &'a [u8]) -> Result<Self, WavError> {
+        Self::new(std::io::Cursor::new(bytes))
+    }
+}
+
+impl<R: Read + Seek> StreamSource for WavStream<R> {
+    type Error = WavError;
+
+    fn spec(&self) -> StreamSpec {
+        StreamSpec {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            frame_count: Some(self.frame_count),
+        }
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> Result<usize, WavError> {
+        let channels = self.channels as usize;
+        if channels == 0 || out.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.frame_count.saturating_sub(self.position);
+        let mut frames = ((out.len() / channels) as u64).min(remaining) as usize;
+        if frames == 0 {
+            return Ok(0);
+        }
+        // Keep one read's byte count representable on 32-bit targets.
+        frames = frames.min(usize::MAX / self.block_align);
+        if frames == 0 {
+            return Ok(0);
+        }
+        let byte_len = frames * self.block_align;
+        let offset = self
+            .position
+            .checked_mul(self.block_align as u64)
+            .and_then(|relative| self.data_start.checked_add(relative))
+            .ok_or(WavError::TooShort)?;
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.raw.resize(byte_len, 0);
+        // The data chunk was validated against the file at open, so this only
+        // fails if the file shrank underneath us: reported, not guessed.
+        self.reader.read_exact(&mut self.raw)?;
+
+        let mut written = 0;
+        let frame_samples = channels * self.bytes_per_sample;
+        for frame in self.raw.chunks_exact(self.block_align) {
+            for sample in frame[..frame_samples].chunks_exact(self.bytes_per_sample) {
+                out[written] = decode_sample(sample, self.tag, self.bits)?;
+                written += 1;
+            }
+        }
+        self.position += frames as u64;
+        Ok(frames)
+    }
+
+    fn seek_frame(&mut self, frame: u64) -> Result<u64, WavError> {
+        // Clamped and lazy (the next read seeks): a seek past the end lands on
+        // the last frame instead of failing.
+        self.position = frame.min(self.frame_count);
+        Ok(self.position)
+    }
+}
+
+/// Reads exactly `buf.len()` bytes, reporting a short reader as
+/// [`WavError::TooShort`] like the in-memory decoder's slice bounds checks.
+fn read_exact_or_too_short(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), WavError> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Err(WavError::TooShort),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(WavError::Io(e)),
+        }
+    }
+    Ok(())
 }
 
 /// Maps a codec tag and bit depth to the stored sample format, rejecting
@@ -264,6 +484,60 @@ fn decode_sample(raw: &[u8], tag: u16, bits: u16) -> Result<f32, WavError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::{LoopError, LoopRegion, StreamSource, StreamingConfig, StreamingSource};
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    /// A reader that counts how many bytes were actually consumed.
+    struct CountingReader<R> {
+        inner: R,
+        read: Rc<Cell<u64>>,
+    }
+
+    impl<R> CountingReader<R> {
+        fn new(inner: R) -> (Self, Rc<Cell<u64>>) {
+            let read = Rc::new(Cell::new(0));
+            (
+                Self {
+                    inner,
+                    read: read.clone(),
+                },
+                read,
+            )
+        }
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Decodes a whole WAV through the streaming path.
+    fn stream_samples(wav: &[u8], frames_per_block: usize) -> Vec<f32> {
+        let source = WavStream::from_slice(wav).unwrap();
+        let mut stream = StreamingSource::new(
+            source,
+            StreamingConfig {
+                frames_per_block,
+                max_resident_blocks: 3,
+            },
+        );
+        let mut samples = Vec::new();
+        while let Some(block) = stream.next_block().unwrap() {
+            samples.extend_from_slice(&block.samples);
+        }
+        samples
+    }
 
     fn pcm16_wav(samples: &[i16], rate: u32, channels: u16) -> Vec<u8> {
         let data_len = (samples.len() * 2) as u32;
@@ -661,5 +935,287 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- pull-based streaming -------------------------------------------
+
+    #[test]
+    fn streaming_matches_the_in_memory_decoder_for_every_supported_format() {
+        let mut cases = Vec::new();
+        // PCM8, PCM16 mono and stereo (with one partial trailing frame),
+        // PCM24, PCM32, float32, float64 and WAVE_FORMAT_EXTENSIBLE.
+        cases.push(wav_file(&fmt_payload(1, 1, 8000, 1, 8), &[0, 128, 255, 7]));
+        let pcm16: Vec<u8> = [0i16, 1000, -1000, 32767, -32768, 42]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        cases.push(wav_file(&fmt_payload(1, 1, 44100, 2, 16), &pcm16));
+        let stereo: Vec<u8> = [1i16, -1, 2, -2, 3]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        cases.push(wav_file(&fmt_payload(1, 2, 48000, 4, 16), &stereo));
+        cases.push(wav_file(
+            &fmt_payload(1, 1, 48000, 3, 24),
+            &[0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x80, 1, 2, 3],
+        ));
+        cases.push(wav_file(
+            &fmt_payload(1, 1, 48000, 4, 32),
+            &i32::MIN.to_le_bytes(),
+        ));
+        let floats: Vec<u8> = [0.5f32, -0.25, 1.5]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        cases.push(wav_file(&fmt_payload(3, 1, 48000, 4, 32), &floats));
+        let doubles: Vec<u8> = [0.5f64, -0.125]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        cases.push(wav_file(&fmt_payload(3, 1, 48000, 8, 64), &doubles));
+        cases.push(wav_file(&extensible_fmt(1, 1, 48000, 2, 16), &[10, 0]));
+        // An empty data chunk is a valid zero-frame stream.
+        cases.push(wav_file(&fmt_payload(1, 1, 8000, 1, 8), &[]));
+        // Odd-sized chunks (word-aligned) and `data` before `fmt`.
+        let mut odd = Vec::new();
+        odd.extend_from_slice(b"RIFF");
+        odd.extend_from_slice(&0u32.to_le_bytes());
+        odd.extend_from_slice(b"WAVE");
+        odd.extend_from_slice(&chunk(b"JUNK", &[1, 2, 3]));
+        odd.extend_from_slice(&chunk(b"data", &[128, 255, 0]));
+        odd.extend_from_slice(&chunk(b"fmt ", &fmt_payload(1, 1, 8000, 1, 8)));
+        cases.push(odd);
+
+        for wav in cases {
+            let expected = decode_wav(&wav).unwrap().samples;
+            for frames_per_block in [1usize, 2, 3, 7, 4096] {
+                assert_eq!(
+                    stream_samples(&wav, frames_per_block),
+                    expected,
+                    "block size {frames_per_block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_wav_streams_with_bounded_resident_blocks() {
+        let frames = 200_000u64;
+        let channels = 2usize;
+        let samples: Vec<i16> = (0..frames as usize * channels)
+            .map(|i| ((i % 1601) as i16) - 800)
+            .collect();
+        let wav = pcm16_wav(&samples, 48_000, channels as u16);
+
+        let (reader, bytes_read) = CountingReader::new(Cursor::new(wav));
+        let source = WavStream::new(reader).unwrap();
+        let block_frames = 1024;
+        let max_blocks = 3;
+        let mut stream = StreamingSource::new(
+            source,
+            StreamingConfig {
+                frames_per_block: block_frames,
+                max_resident_blocks: max_blocks,
+            },
+        );
+        let capacity = stream.resident_capacity();
+        assert!(
+            capacity < (frames as usize * channels) / 4,
+            "the resident buffer must be a fraction of the stream"
+        );
+
+        let mut played = 0u64;
+        let mut blocks = 0u64;
+        let mut first = true;
+        while let Some(block) = stream.next_block().unwrap() {
+            if first {
+                first = false;
+                // Only the header and the resident blocks were read so far.
+                assert!(
+                    bytes_read.get() <= 44 + (max_blocks * block_frames * 4) as u64,
+                    "read {} bytes before the first block was consumed",
+                    bytes_read.get()
+                );
+            }
+            assert!(block.frame_count() <= block_frames);
+            played += block.frame_count() as u64;
+            blocks += 1;
+            assert!(stream.resident_blocks() <= max_blocks);
+            assert!(stream.resident_samples() <= capacity);
+        }
+        assert_eq!(played, frames);
+        assert_eq!(blocks, frames.div_ceil(block_frames as u64));
+        // Every data byte was read exactly once.
+        assert_eq!(bytes_read.get(), 44 + frames * channels as u64 * 2);
+        assert_eq!(stream.next_block().unwrap(), None);
+    }
+
+    #[test]
+    fn streaming_seek_repositions_and_clamps() {
+        let samples: Vec<i16> = (0..1000).map(|i| i as i16).collect();
+        let wav = pcm16_wav(&samples, 8000, 1);
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let source = WavStream::from_slice(&wav).unwrap();
+        let mut stream = StreamingSource::new(
+            source,
+            StreamingConfig {
+                frames_per_block: 64,
+                max_resident_blocks: 2,
+            },
+        );
+
+        assert_eq!(stream.seek(400).unwrap(), 400);
+        let block = stream.next_block().unwrap().unwrap();
+        assert_eq!(block.start_frame, 400);
+        assert_eq!(block.samples.as_slice(), &expected[400..464]);
+
+        // Seeking past the end is clamped, never an error.
+        assert_eq!(stream.seek(u64::MAX).unwrap(), 1000);
+        assert_eq!(stream.next_block().unwrap(), None);
+    }
+
+    #[test]
+    fn streaming_loops_within_the_region() {
+        let samples: Vec<i16> = (0..1000).map(|i| i as i16).collect();
+        let wav = pcm16_wav(&samples, 8000, 1);
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let source = WavStream::from_slice(&wav).unwrap();
+        let mut stream = StreamingSource::new(
+            source,
+            StreamingConfig {
+                frames_per_block: 64,
+                max_resident_blocks: 2,
+            },
+        );
+
+        stream.set_loop(Some(LoopRegion::new(100, 200))).unwrap();
+        stream.seek(100).unwrap();
+        let mut starts = Vec::new();
+        for _ in 0..6 {
+            let block = stream.next_block().unwrap().unwrap();
+            assert!(block.start_frame + block.frame_count() as u64 <= 200);
+            let start = block.start_frame as usize;
+            assert_eq!(
+                block.samples.as_slice(),
+                &expected[start..start + block.frame_count()]
+            );
+            starts.push(block.start_frame);
+        }
+        assert_eq!(starts, vec![100, 164, 100, 164, 100, 164]);
+
+        // A zero-length loop is refused and the region survives.
+        assert_eq!(
+            stream.set_loop(Some(LoopRegion::new(150, 150))),
+            Err(LoopError::EmptyLoop {
+                start: 150,
+                end: 150
+            })
+        );
+        assert_eq!(stream.loop_region(), Some(LoopRegion::new(100, 200)));
+    }
+
+    #[test]
+    fn streaming_reports_the_same_hostile_header_errors_as_the_in_memory_decoder() {
+        fn check(bytes: &[u8]) -> WavError {
+            let expected = decode_wav(bytes).unwrap_err();
+            let streamed = WavStream::from_slice(bytes).unwrap_err();
+            assert_eq!(streamed.to_string(), expected.to_string());
+            streamed
+        }
+
+        // Way too short to be RIFF.
+        assert!(matches!(check(&[]), WavError::TooShort));
+
+        // Truncated data chunk.
+        let mut wav = pcm16_wav(&[1, 2, 3, 4], 8000, 1);
+        wav.truncate(wav.len() - 3);
+        assert!(matches!(check(&wav), WavError::TooShort));
+
+        // Absurd declared chunk sizes.
+        let mut wav = pcm16_wav(&[1, 2], 8000, 1);
+        let at = wav.windows(4).position(|w| w == b"data").unwrap();
+        wav[at + 4..at + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(check(&wav), WavError::TooShort));
+        let mut wav = pcm16_wav(&[1, 2], 8000, 1);
+        let at = wav.windows(4).position(|w| w == b"fmt ").unwrap();
+        wav[at + 4..at + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(check(&wav), WavError::TooShort));
+
+        // Zero channels / sample rate.
+        assert!(matches!(
+            check(&wav_file(&fmt_payload(1, 0, 48000, 2, 16), &[0, 0])),
+            WavError::InvalidChannels(0)
+        ));
+        assert!(matches!(
+            check(&wav_file(&fmt_payload(1, 1, 0, 2, 16), &[0, 0])),
+            WavError::InvalidSampleRate(0)
+        ));
+
+        // A block that cannot hold one frame.
+        assert!(matches!(
+            check(&wav_file(&fmt_payload(1, 2, 48000, 3, 16), &[0, 0, 0])),
+            WavError::BlockAlign { .. }
+        ));
+
+        // Unsupported codec.
+        assert!(matches!(
+            check(&wav_file(&fmt_payload(6, 1, 8000, 1, 8), &[0])),
+            WavError::UnsupportedFormat(6)
+        ));
+    }
+
+    #[test]
+    fn a_huge_fmt_chunk_is_skipped_not_slurped() {
+        let mut fmt = fmt_payload(1, 1, 8000, 2, 16);
+        fmt.resize(64 * 1024, 0);
+        let data: Vec<u8> = [123i16, -123]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&chunk(b"fmt ", &fmt));
+        file.extend_from_slice(&chunk(b"data", &data));
+
+        let (reader, bytes_read) = CountingReader::new(Cursor::new(file));
+        let mut source = WavStream::new(reader).unwrap();
+        // Header only: 12 (RIFF) + 8 (fmt header) + 40 (fmt payload cap)
+        // + 8 (data header).
+        assert_eq!(bytes_read.get(), 68);
+        let mut out = [0.0f32; 2];
+        assert_eq!(source.read_frames(&mut out).unwrap(), 2);
+        assert_eq!(out, [123.0 / 32768.0, -123.0 / 32768.0]);
+    }
+
+    #[test]
+    fn a_file_truncated_after_open_reports_unexpected_eof() {
+        let wav = pcm16_wav(&[1, 2, 3, 4, 5, 6], 8000, 1);
+        assert_eq!(wav.len(), 44 + 12);
+        let mut source = WavStream::new(Cursor::new(wav)).unwrap();
+        // Drop everything after the first frame.
+        source.reader.get_mut().truncate(44 + 2);
+        let mut out = [0.0f32; 6];
+        match source.read_frames(&mut out) {
+            Err(WavError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            other => panic!("expected UnexpectedEof, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_last_data_chunk_wins_like_the_in_memory_decoder() {
+        let first: Vec<u8> = [1i16, 2].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let second: Vec<u8> = [3i16].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut file = Vec::new();
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(b"WAVE");
+        file.extend_from_slice(&chunk(b"fmt ", &fmt_payload(1, 1, 8000, 2, 16)));
+        file.extend_from_slice(&chunk(b"data", &first));
+        file.extend_from_slice(&chunk(b"data", &second));
+        let expected = decode_wav(&file).unwrap().samples;
+        assert_eq!(expected, vec![3.0 / 32768.0]);
+        assert_eq!(stream_samples(&file, 1), expected);
     }
 }
