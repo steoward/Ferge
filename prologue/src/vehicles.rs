@@ -5,7 +5,9 @@
 //! cars use pure-pursuit along the getaway path; the train is a kinematic prop
 //! that the mission script animates during the finale.
 
-use ow_gameplay::handling::{DrivetrainType, FourWheelVehicle, HandlingConfig, WheelState};
+use ow_gameplay::handling::{
+    ChassisGeometry, DrivetrainType, FourWheelVehicle, HandlingConfig, WheelState,
+};
 use ow_math::{Quat, Vec2, Vec3, Vec4};
 use ow_render::mesh::Vertex;
 
@@ -406,6 +408,17 @@ pub struct Car {
 impl Car {
     /// Baseline handling for the getaway SUV when no `handling.dat` is loaded.
     pub fn suv_handling() -> HandlingConfig {
+        Self::suv_handling_for(None)
+    }
+
+    /// Baseline handling for the getaway SUV, with the chassis estimated from
+    /// `model`'s parsed bounds when one is available.
+    ///
+    /// The classic `handling.dat` table has no track / wheelbase / wheel-radius
+    /// columns, so a row alone leaves the historical fixed chassis in place;
+    /// the parsed mesh is the only in-engine source of the real dimensions. A
+    /// procedural fallback model is not parsed geometry and keeps the default.
+    pub fn suv_handling_for(model: Option<&crate::assets::ModelAsset>) -> HandlingConfig {
         let mut handling = HandlingConfig {
             mass: 2100.0,
             drive_force: 8200.0,
@@ -416,15 +429,53 @@ impl Car {
             ..HandlingConfig::default()
         };
         handling.gear_ratios = [-3.0, 3.4, 2.2, 1.55, 1.15, 0.92, 0.78];
+        Self::with_model_chassis(handling, model)
+    }
+
+    /// Lays a parsed model's chassis geometry over `handling`, unless the
+    /// caller already supplied explicit geometry (a table variant that really
+    /// carries it wins over the bounds estimate).
+    ///
+    /// Without a model the config is returned untouched, so the default
+    /// handling path stays bit-identical.
+    fn with_model_chassis(
+        mut handling: HandlingConfig,
+        model: Option<&crate::assets::ModelAsset>,
+    ) -> HandlingConfig {
+        let Some(model) = model else {
+            return handling;
+        };
+        // The procedural fallback is engine-authored silhouette geometry, not
+        // a parsed body: deriving from it would change the default path.
+        if model.procedural {
+            return handling;
+        }
+        if handling.chassis == ChassisGeometry::default() {
+            handling.chassis =
+                ChassisGeometry::from_model_bounds(model.bounds_min, model.bounds_max);
+        }
         handling
     }
 
     pub fn suv(pos: Vec3, yaw: f32) -> Self {
-        Self::suv_with_handling(pos, yaw, Self::suv_handling())
+        Self::suv_with_model(pos, yaw, Self::suv_handling(), None)
     }
 
     /// Builds the SUV with explicit handling, e.g. a parsed `rancherxl` row.
     pub fn suv_with_handling(pos: Vec3, yaw: f32, handling: HandlingConfig) -> Self {
+        Self::suv_with_model(pos, yaw, handling, None)
+    }
+
+    /// Builds the SUV with explicit handling and, when the parsed model is
+    /// available, chassis geometry estimated from its bounds so the simulated
+    /// wheel mounts match the drawn mesh.
+    pub fn suv_with_model(
+        pos: Vec3,
+        yaw: f32,
+        handling: HandlingConfig,
+        model: Option<&crate::assets::ModelAsset>,
+    ) -> Self {
+        let handling = Self::with_model_chassis(handling, model);
         let mut v = FourWheelVehicle::new(handling);
         v.position = Vec3::new(pos.x, pos.y, pos.z);
         v.rotation = Quat::from_axis_angle(Vec3::UP, yaw);
@@ -954,38 +1005,58 @@ impl Car {
         self.skids.append_to(out);
     }
 
-    /// The two silhouettes have fixed wheel sizes. Share immutable geometry
-    /// across cars, initializing each size only on its first visible draw.
+    /// Draws the wheels of the silhouette.
     ///
     /// Returns (half track, half wheelbase, axle height, wheel radius, mesh).
     ///
-    /// The cache key is the silhouette bucket, so the bucket owns the radius:
-    /// a model that returns `SMALL` must return the small radius (and likewise
-    /// for `LARGE`), otherwise the shared mesh no longer matches the radius its
-    /// transforms assume. `the_shared_wheel_cache_matches_its_own_bucket` pins
-    /// that pairing, which is the invalidation condition for this cache.
+    /// The mesh cache key is the silhouette bucket, so the bucket owns the
+    /// drawn radius: a model that returns `SMALL` must return the small radius
+    /// (and likewise for `LARGE`), otherwise the shared mesh no longer matches
+    /// the radius its transforms assume. `the_shared_wheel_cache_matches_its_own_bucket`
+    /// pins that pairing, which is the invalidation condition for this cache.
     ///
-    /// # Under the SUV mesh
+    /// # Mounts follow the chassis
     ///
-    /// These are *visual* numbers: the SUV draws a 2.00 m track, 2.90 m
-    /// wheelbase and 0.42 m wheels over a body whose parsed bounds are
-    /// 2.3047 m wide. The simulation's chassis is fixed in
-    /// `ow_gameplay::handling` at a 1.70 m track, 2.70 m wheelbase and 0.34 m
-    /// wheel radius. The mismatch is accepted at this layer: moving only the
-    /// prologue's mounts or radius would desync the weight-transfer
-    /// denominator (still the sim's 2.70 m) and the spawn equilibrium
-    /// (computed for the sim's 0.34 m wheel), so real geometry has to come
-    /// through `HandlingConfig` in the gameplay crate. Measured consequences of
-    /// the current numbers: lateral load transfer is 2.00/1.70 = 1.176x what
-    /// the drawn track implies, pitch transfer 2.90/2.70 = 1.074x, and the
-    /// contact patch sits 0.08 m (19%) inside the drawn tire.
+    /// When the car's [`ChassisGeometry`] is model-derived (anything but the
+    /// historical default), the drawn track and wheelbase are the simulation's
+    /// own half-track and half-wheelbase, so the overlay wheels sit over the
+    /// raycast contact patches instead of inside them. For the parsed SUV that
+    /// is a 2.005 m track / 2.902 m wheelbase against the simulation, versus
+    /// the 2.00 m / 2.90 m silhouette it was drawn at before.
+    ///
+    /// The drawn radius stays the silhouette bucket's (the shared mesh cannot
+    /// own a per-car radius), so the one remaining gap is the bounds estimate:
+    /// 0.42 m drawn against the parsed SUV's 0.4145 m simulated wheel, i.e.
+    /// 0.0055 m (1.3%), down from the 0.08 m (19%) of the historical fixed
+    /// chassis. The drawn tire's bottom still touches the contact-patch plane.
+    ///
+    /// With no model geometry the historical silhouette numbers are kept
+    /// exactly: they are deliberately wider than the default 1.70 m / 2.70 m
+    /// chassis so the overlay covers the wheels baked into the procedural body.
     fn wheel_setup(&self) -> (f32, f32, f32, f32, &'static std::sync::OnceLock<MeshBuf>) {
         static SMALL: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
         static LARGE: std::sync::OnceLock<MeshBuf> = std::sync::OnceLock::new();
-        match self.model {
+        let (silhouette_track, silhouette_wheelbase, axle_height, radius, mesh) = match self.model {
             "policeold1" | "policeold2" => (0.92, 1.45, 0.36, 0.36, &SMALL),
             _ => (1.0, 1.45, 0.42, 0.42, &LARGE),
+        };
+        let chassis = self.vehicle.handling.chassis;
+        if chassis == ChassisGeometry::default() {
+            return (
+                silhouette_track,
+                silhouette_wheelbase,
+                axle_height,
+                radius,
+                mesh,
+            );
         }
+        (
+            chassis.half_track(),
+            chassis.half_wheelbase(),
+            axle_height,
+            radius,
+            mesh,
+        )
     }
 
     /// Rolling angle of the wheels, wrapped to one turn so a long odometer
@@ -2224,6 +2295,117 @@ mod tests {
                 "{model}: cached wheel radius {max_r} does not match its bucket radius {draw_radius}"
             );
         }
+    }
+
+    /// Parsed body bounds of the prologue SUV, matching the gameplay chassis
+    /// fixture (2.3047 m wide, 1.8022 m tall, 5.2773 m long).
+    fn parsed_suv_model() -> crate::assets::ModelAsset {
+        crate::assets::ModelAsset {
+            name: "rancherxl".into(),
+            mesh: MeshBuf::new(),
+            bounds_min: Vec3::new(-1.15235, 0.0, -2.63865),
+            bounds_max: Vec3::new(1.15235, 1.8022, 2.63865),
+            source: Some("rancherxl.yft".into()),
+            procedural: false,
+        }
+    }
+
+    #[test]
+    fn parsed_suv_wheels_are_drawn_over_the_simulated_contact_patches() {
+        let model = parsed_suv_model();
+        let handling = Car::suv_handling_for(Some(&model));
+        let geometry = ChassisGeometry::from_model_bounds(model.bounds_min, model.bounds_max);
+        assert_eq!(handling.chassis, geometry);
+        assert_ne!(geometry, ChassisGeometry::default());
+
+        let mut car = Car::suv_with_model(Vec3::ZERO, 0.0, handling, Some(&model));
+        assert_eq!(car.vehicle.handling.chassis, geometry);
+        // One settled frame so the simulated contact patches are real.
+        car.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+
+        let (half_track, half_wheelbase, axle_height, radius, _) = car.wheel_setup();
+        assert!((half_track - geometry.half_track()).abs() < 1e-5);
+        assert!((half_wheelbase - geometry.half_wheelbase()).abs() < 1e-5);
+
+        for wheel in &car.vehicle.wheels {
+            let mount = wheel.relative_mount_point;
+            let drawn_centre = Vec3::new(
+                mount.x.signum() * half_track,
+                axle_height,
+                mount.z.signum() * half_wheelbase,
+            );
+            // The drawn tire's contact point...
+            let drawn_patch = drawn_centre - Vec3::new(0.0, radius, 0.0);
+            // ...against the simulated one, in the car's ground-anchored frame.
+            let simulated_patch = wheel.contact_point - Vec3::new(car.pos().x, 0.0, car.pos().z);
+            assert!(
+                (drawn_patch - simulated_patch).length() < 1e-3,
+                "drawn {drawn_patch:?} vs simulated {simulated_patch:?}"
+            );
+            // The drawn centre sits one silhouette radius above the patch;
+            // the simulation's wheel centre differs only by the bounds
+            // estimate (0.42 drawn vs 0.4145 simulated, 1.3%).
+            assert!(
+                (drawn_centre.y - wheel.wheel_radius).abs() < 0.01,
+                "radius gap {}",
+                drawn_centre.y - wheel.wheel_radius
+            );
+        }
+    }
+
+    #[test]
+    fn default_car_keeps_the_silhouette_wheels_over_the_historical_chassis() {
+        let mut car = Car::suv(Vec3::ZERO, 0.0);
+        assert_eq!(car.vehicle.handling.chassis, ChassisGeometry::default());
+        car.drive(1.0 / 60.0, 0.0, 0.0, false, 0.0, 0.0);
+
+        let (half_track, half_wheelbase, axle_height, radius, _) = car.wheel_setup();
+        // The historical drawn silhouette is unchanged: the default path
+        // keeps its exact numbers (and therefore its feel).
+        assert_eq!(
+            (half_track, half_wheelbase, axle_height, radius),
+            (1.0, 1.45, 0.42, 0.42)
+        );
+
+        for wheel in &car.vehicle.wheels {
+            let mount = wheel.relative_mount_point;
+            // The drawn tire still sits exactly on the contact-patch plane...
+            assert!((axle_height - radius).abs() < 1e-6);
+            assert!((wheel.contact_point.y - (axle_height - radius)).abs() < 1e-6);
+            // ...and the drawn silhouette encloses the simulated mount. The
+            // lateral/longitudinal offset is the deliberate historical
+            // mismatch: the baked body wheels are wider than the chassis.
+            assert!(mount.x.abs() < half_track);
+            assert!(mount.z.abs() < half_wheelbase);
+        }
+    }
+
+    #[test]
+    fn model_bounds_only_fill_a_default_chassis() {
+        let model = parsed_suv_model();
+        let derived = ChassisGeometry::from_model_bounds(model.bounds_min, model.bounds_max);
+
+        let car = Car::suv_with_model(Vec3::ZERO, 0.0, Car::suv_handling(), Some(&model));
+        assert_eq!(car.vehicle.handling.chassis, derived);
+
+        // Explicit geometry (a table variant that really carries it) wins
+        // over the bounds estimate.
+        let explicit = ChassisGeometry {
+            track: 1.5,
+            wheelbase: 2.4,
+            wheel_radius: 0.3,
+            mount_height: 0.3,
+        };
+        let car = Car::suv_with_model(
+            Vec3::ZERO,
+            0.0,
+            HandlingConfig {
+                chassis: explicit,
+                ..Car::suv_handling()
+            },
+            Some(&model),
+        );
+        assert_eq!(car.vehicle.handling.chassis, explicit);
     }
 
     #[test]

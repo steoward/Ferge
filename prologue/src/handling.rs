@@ -163,8 +163,25 @@ fn oversized(size: u64, limit: u64) -> std::io::Error {
 /// The prologue's cars share one chassis, so the SUV baseline is the baseline
 /// for every model looked up here, not only `rancherxl`.
 pub fn handling_for(data: Option<&HandlingData>, model: &str) -> Option<HandlingConfig> {
+    handling_for_model(data, model, None)
+}
+
+/// [`handling_for`] with the parsed vehicle model, when the caller has it: the
+/// baseline chassis is estimated from the real body instead of keeping the
+/// historical fixed geometry.
+///
+/// The classic `handling.dat` row carries no chassis columns, so the model
+/// (not the row) is the only geometry source; every column the row does map
+/// still overlays the baseline through [`overlay`], which never touches the
+/// chassis. A procedural fallback model keeps the default chassis, exactly
+/// like passing `None`.
+pub fn handling_for_model(
+    data: Option<&HandlingData>,
+    model: &str,
+    model_asset: Option<&crate::assets::ModelAsset>,
+) -> Option<HandlingConfig> {
     let entry = data?.get(model)?;
-    Some(overlay(Car::suv_handling(), entry))
+    Some(overlay(Car::suv_handling_for(model_asset), entry))
 }
 
 /// Applies one parsed entry's documented columns to `base`.
@@ -202,7 +219,7 @@ fn overlay(mut base: HandlingConfig, entry: &HandlingEntry) -> HandlingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ow_gameplay::handling::DrivetrainType;
+    use ow_gameplay::handling::{ChassisGeometry, DrivetrainType};
     use ow_math::Vec3;
 
     // Synthetic rows: mass, ..., drive bias (6), gears (7), ..., brake (11),
@@ -370,5 +387,81 @@ ADDER     1000.0 1.0 85 0.0 0.0 -0.1 0.0 5 0.5 1.0 150.0 1.0 0.35 1.0 35.0 1.8 1
         assert_eq!(suv.brake_force, HandlingConfig::default().brake_force);
         assert_ne!(suv.brake_force, Car::suv_handling().brake_force);
         assert_eq!(suv.mass, 2600.0);
+    }
+
+    /// Parsed body bounds of the prologue SUV (2.3047 m wide, 1.8022 m tall,
+    /// 5.2773 m long), the same fixture the gameplay chassis tests use.
+    fn suv_model_bounds() -> (Vec3, Vec3) {
+        (
+            Vec3::new(-1.15235, 0.0, -2.63865),
+            Vec3::new(1.15235, 1.8022, 2.63865),
+        )
+    }
+
+    fn suv_model() -> crate::assets::ModelAsset {
+        let (bounds_min, bounds_max) = suv_model_bounds();
+        crate::assets::ModelAsset {
+            name: "rancherxl".into(),
+            mesh: crate::geom::MeshBuf::new(),
+            bounds_min,
+            bounds_max,
+            source: Some("rancherxl.yft".into()),
+            procedural: false,
+        }
+    }
+
+    #[test]
+    fn a_classic_row_never_overwrites_a_model_derived_chassis() {
+        let (min, max) = suv_model_bounds();
+        let model_chassis = ChassisGeometry::from_model_bounds(min, max);
+        assert_ne!(model_chassis, ChassisGeometry::default());
+
+        let data = data();
+        let entry = data.get("rancherxl").expect("rancherxl row");
+        // The classic table has no geometry columns: the row's config keeps
+        // the default chassis, which is exactly why copying it wholesale
+        // would throw the model-derived geometry away.
+        assert_eq!(entry.config.chassis, ChassisGeometry::default());
+
+        let base = HandlingConfig {
+            chassis: model_chassis,
+            ..Car::suv_handling()
+        };
+        let overlaid = overlay(base, entry);
+        assert_eq!(
+            overlaid.chassis, model_chassis,
+            "the overlay must keep the model-derived chassis"
+        );
+        // The mapped columns still override.
+        assert_eq!(overlaid.mass, 2600.0);
+    }
+
+    #[test]
+    fn model_bounds_reach_the_suv_chassis_through_the_handling_overlay() {
+        let (min, max) = suv_model_bounds();
+        let expected = ChassisGeometry::from_model_bounds(min, max);
+        let data = data();
+        let model = suv_model();
+
+        let handling = handling_for_model(Some(&data), "rancherxl", Some(&model))
+            .expect("rancherxl row");
+        assert_eq!(handling.chassis, expected);
+        assert_eq!(handling.mass, 2600.0, "the row still overlays its columns");
+
+        // Without a model the historical default chassis is kept, and a
+        // procedural fallback is not parsed geometry either.
+        let no_model = handling_for(Some(&data), "rancherxl").expect("rancherxl row");
+        assert_eq!(no_model.chassis, ChassisGeometry::default());
+        let procedural = crate::assets::ModelAsset {
+            procedural: true,
+            ..suv_model()
+        };
+        let fallback = handling_for_model(Some(&data), "rancherxl", Some(&procedural))
+            .expect("rancherxl row");
+        assert_eq!(fallback.chassis, ChassisGeometry::default());
+
+        // And the car built from it runs the model-derived mounts.
+        let car = Car::suv_with_model(Vec3::ZERO, 0.0, handling, None);
+        assert_eq!(car.vehicle.handling.chassis, expected);
     }
 }
