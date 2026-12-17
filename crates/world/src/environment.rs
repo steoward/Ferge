@@ -189,6 +189,24 @@ struct WeatherProfile {
     wind_speed: f32,
 }
 
+impl WeatherProfile {
+    /// Linear blend between two profiles: `t = 0` is `self`, `t = 1` is `other`.
+    fn lerp(&self, other: &WeatherProfile, t: f32) -> WeatherProfile {
+        let t = t.clamp(0.0, 1.0);
+        WeatherProfile {
+            sun_intensity_mult: self.sun_intensity_mult * (1.0 - t) + other.sun_intensity_mult * t,
+            sun_color_tint: self.sun_color_tint * (1.0 - t) + other.sun_color_tint * t,
+            ambient_color_tint: self.ambient_color_tint * (1.0 - t)
+                + other.ambient_color_tint * t,
+            fog_density: self.fog_density * (1.0 - t) + other.fog_density * t,
+            fog_start: self.fog_start * (1.0 - t) + other.fog_start * t,
+            fog_end: self.fog_end * (1.0 - t) + other.fog_end * t,
+            rain_rate: self.rain_rate * (1.0 - t) + other.rain_rate * t,
+            wind_speed: self.wind_speed * (1.0 - t) + other.wind_speed * t,
+        }
+    }
+}
+
 impl WeatherPreset {
     fn profile(&self) -> WeatherProfile {
         match self {
@@ -285,6 +303,11 @@ pub struct EnvironmentSystem {
     pub transition_progress: f32,
     pub surface_wetness: f32,
     pub wind_direction: Vec3,
+    /// Effective profile at the start of the current transition. It equals
+    /// `current_weather.profile()` between transitions and the blended profile
+    /// when a transition is retargeted mid-way, so a weather change never
+    /// snaps the atmosphere.
+    blend_from: WeatherProfile,
 }
 
 impl Default for EnvironmentSystem {
@@ -303,15 +326,23 @@ impl EnvironmentSystem {
             transition_progress: 1.0,
             surface_wetness: 0.0,
             wind_direction: Vec3::new(1.0, 0.0, 0.2).normalize(),
+            blend_from: WeatherPreset::Clear.profile(),
         }
     }
 
     /// Triggers a smooth weather transition to a new preset over the given duration in seconds.
+    ///
+    /// Retargeting mid-transition continues from the currently blended profile
+    /// instead of snapping to a preset: the blend stays continuous, and only
+    /// the transition clock restarts so the new duration is measured from the
+    /// moment of the change.
     pub fn set_weather(&mut self, target: WeatherPreset, duration_secs: f32) {
         if self.target_weather == target {
             return;
         }
-        self.current_weather = self.sample_interpolated_preset();
+        // Capture what is actually on screen right now (a blend when a
+        // transition is in progress) as the new starting point.
+        self.blend_from = self.blended_profile();
         self.target_weather = target;
         // A non-finite duration can never elapse, which used to leave the
         // system transitioning forever. Fall back to the minimum instead.
@@ -323,12 +354,17 @@ impl EnvironmentSystem {
         self.transition_progress = 0.0;
     }
 
-    fn sample_interpolated_preset(&self) -> WeatherPreset {
-        if self.transition_progress >= 0.5 {
-            self.target_weather
+    /// The profile currently displayed: the captured start profile blended
+    /// toward `target_weather` by `transition_progress`.
+    fn blended_profile(&self) -> WeatherProfile {
+        // A hostile `transition_progress` assignment must not turn every
+        // colour in the atmosphere into NaN.
+        let t = if self.transition_progress.is_finite() {
+            self.transition_progress.clamp(0.0, 1.0)
         } else {
-            self.current_weather
-        }
+            1.0
+        };
+        self.blend_from.lerp(&self.target_weather.profile(), t)
     }
 
     /// Advances simulation time, weather interpolation, and surface puddle physics.
@@ -345,6 +381,7 @@ impl EnvironmentSystem {
         if !self.transition_progress.is_finite() {
             self.transition_progress = 1.0;
             self.current_weather = self.target_weather;
+            self.blend_from = self.target_weather.profile();
         }
         self.transition_progress = self.transition_progress.clamp(0.0, 1.0);
 
@@ -364,14 +401,12 @@ impl EnvironmentSystem {
             if self.transition_progress >= 1.0 {
                 self.transition_progress = 1.0;
                 self.current_weather = self.target_weather;
+                self.blend_from = self.target_weather.profile();
             }
         }
 
         // Wetness accumulates in rain and dries under direct sun
-        let profile_a = self.current_weather.profile();
-        let profile_b = self.target_weather.profile();
-        let t = self.transition_progress.clamp(0.0, 1.0);
-        let rain_rate = profile_a.rain_rate * (1.0 - t) + profile_b.rain_rate * t;
+        let rain_rate = self.blended_profile().rain_rate;
 
         if rain_rate > 0.05 {
             self.surface_wetness = (self.surface_wetness + rain_rate * 0.1 * dt).min(1.0);
@@ -387,26 +422,17 @@ impl EnvironmentSystem {
     pub fn evaluate_atmosphere(&self) -> AtmosphereState {
         let (sun_dir, moon_dir) = self.time.compute_celestial_vectors();
 
-        let profile_a = self.current_weather.profile();
-        let profile_b = self.target_weather.profile();
-        // A hostile `transition_progress` assignment must not turn every
-        // colour in the atmosphere into NaN.
-        let t = if self.transition_progress.is_finite() {
-            self.transition_progress.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        let profile = self.blended_profile();
 
         // Interpolate weather factors
-        let sun_mult = profile_a.sun_intensity_mult * (1.0 - t) + profile_b.sun_intensity_mult * t;
-        let sun_tint = profile_a.sun_color_tint * (1.0 - t) + profile_b.sun_color_tint * t;
-        let ambient_tint =
-            profile_a.ambient_color_tint * (1.0 - t) + profile_b.ambient_color_tint * t;
-        let fog_density = profile_a.fog_density * (1.0 - t) + profile_b.fog_density * t;
-        let fog_start = profile_a.fog_start * (1.0 - t) + profile_b.fog_start * t;
-        let fog_end = profile_a.fog_end * (1.0 - t) + profile_b.fog_end * t;
-        let rain_intensity = profile_a.rain_rate * (1.0 - t) + profile_b.rain_rate * t;
-        let wind_speed = profile_a.wind_speed * (1.0 - t) + profile_b.wind_speed * t;
+        let sun_mult = profile.sun_intensity_mult;
+        let sun_tint = profile.sun_color_tint;
+        let ambient_tint = profile.ambient_color_tint;
+        let fog_density = profile.fog_density;
+        let fog_start = profile.fog_start;
+        let fog_end = profile.fog_end;
+        let rain_intensity = profile.rain_rate;
+        let wind_speed = profile.wind_speed;
 
         // Base sun elevation factor: 0.0 below horizon, 1.0 at zenith
         let sun_elevation = sun_dir.y.max(0.0);
@@ -646,6 +672,98 @@ mod tests {
         env.update(0.1);
         assert_eq!(env.transition_progress, 1.0);
         assert_eq!(env.current_weather, WeatherPreset::Foggy);
+    }
+
+    fn assert_atmosphere_continuous(before: &AtmosphereState, after: &AtmosphereState) {
+        assert!(
+            (before.sun_intensity - after.sun_intensity).abs() < 1e-4,
+            "sun intensity jumped: {} -> {}",
+            before.sun_intensity,
+            after.sun_intensity
+        );
+        assert!(
+            (before.sun_color - after.sun_color).length() < 1e-5,
+            "sun color jumped: {:?} -> {:?}",
+            before.sun_color,
+            after.sun_color
+        );
+        assert!(
+            (before.ambient_color - after.ambient_color).length() < 1e-5,
+            "ambient color jumped: {:?} -> {:?}",
+            before.ambient_color,
+            after.ambient_color
+        );
+        assert!(
+            (before.fog_density - after.fog_density).abs() < 1e-6,
+            "fog density jumped: {} -> {}",
+            before.fog_density,
+            after.fog_density
+        );
+        assert!(
+            (before.fog_start - after.fog_start).abs() < 1e-3,
+            "fog start jumped: {} -> {}",
+            before.fog_start,
+            after.fog_start
+        );
+        assert!(
+            (before.fog_end - after.fog_end).abs() < 1e-1,
+            "fog end jumped: {} -> {}",
+            before.fog_end,
+            after.fog_end
+        );
+        assert!(
+            (before.rain_intensity - after.rain_intensity).abs() < 1e-6,
+            "rain intensity jumped: {} -> {}",
+            before.rain_intensity,
+            after.rain_intensity
+        );
+        assert!(
+            (before.wind_speed - after.wind_speed).abs() < 1e-4,
+            "wind speed jumped: {} -> {}",
+            before.wind_speed,
+            after.wind_speed
+        );
+    }
+
+    #[test]
+    fn mid_transition_weather_change_keeps_the_blend_continuous() {
+        let mut env = EnvironmentSystem::new();
+        env.time.hours = 12.0;
+        env.set_weather(WeatherPreset::Thunderstorm, 1.0);
+
+        // Retarget on the near side of the halfway point: the old code snapped
+        // back to the starting preset here.
+        for _ in 0..20 {
+            env.update(1.0 / 60.0);
+        }
+        assert!(env.transition_progress > 0.25 && env.transition_progress < 0.45);
+        let before = env.evaluate_atmosphere();
+        env.set_weather(WeatherPreset::ExtraSunny, 1.0);
+        assert_atmosphere_continuous(&before, &env.evaluate_atmosphere());
+
+        // ... and on the far side, where the old code snapped forward to the
+        // previous target.
+        for _ in 0..40 {
+            env.update(1.0 / 60.0);
+        }
+        assert!(env.transition_progress > 0.55 && env.transition_progress < 0.80);
+        let before = env.evaluate_atmosphere();
+        env.set_weather(WeatherPreset::Foggy, 1.0);
+        assert_atmosphere_continuous(&before, &env.evaluate_atmosphere());
+
+        // The retargeted transition still reaches the requested preset exactly.
+        for _ in 0..120 {
+            env.update(1.0 / 60.0);
+        }
+        assert_eq!(env.transition_progress, 1.0);
+        assert_eq!(env.current_weather, WeatherPreset::Foggy);
+        let done = env.evaluate_atmosphere();
+        let foggy = WeatherPreset::Foggy.profile();
+        assert!((done.fog_density - foggy.fog_density).abs() < 1e-6);
+        assert!((done.fog_start - foggy.fog_start).abs() < 1e-3);
+        assert!((done.fog_end - foggy.fog_end).abs() < 1e-1);
+        assert!((done.rain_intensity - foggy.rain_rate).abs() < 1e-6);
+        assert!((done.wind_speed - foggy.wind_speed).abs() < 1e-4);
     }
 
     #[test]
