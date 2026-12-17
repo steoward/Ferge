@@ -78,7 +78,8 @@ fn read_source(job: &ShaderJob) -> String {
 #[test]
 fn goldens_regenerate_byte_for_byte() {
     let set = GoldenSet::discover(shader_root()).expect("discover shader sources");
-    // Every port in the tree: six sources, six goldens.
+    // Every port in the tree: discovery yields one source per file under
+    // `shaders/hlsl/`, and each has a checked-in golden.
     let names: Vec<&str> = set.jobs().iter().map(|job| job.name.as_str()).collect();
     assert_eq!(
         names,
@@ -87,6 +88,7 @@ fn goldens_regenerate_byte_for_byte() {
             "GroundShadowFragment",
             "GroundShadowVertex",
             "LightingFragment",
+            "PbrVertex",
             "QuadVertex",
             "SkyDomeFragment",
             "SkyDomeVertex",
@@ -276,6 +278,7 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "= input.in_uv0 * 2.5 - 1.0;",
     ),
     ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
+    ("PbrVertex", "min(x, 127.0) : 0.0);", "min(x, 126.0) : 0.0);"),
     ("QuadVertex", "input.in_position * 0.5 + 0.5", "input.in_position * 0.6 + 0.5"),
     ("SkyDomeFragment", "float a = 2.51;", "float a = 2.61;"),
     (

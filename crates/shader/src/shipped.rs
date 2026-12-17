@@ -21,6 +21,8 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
 /// HLSL-derived GLSL for the lighting pass (ambient occlusion included).
 pub const LIGHTING_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/LightingFragment.glsl");
+/// HLSL-derived GLSL for the skinned PBR vertex stage (bone palette).
+pub const PBR_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/PbrVertex.glsl");
 /// HLSL-derived GLSL for the sky-dome vertex stage.
 pub const SKY_DOME_VERTEX_GLSL: &str =
     include_str!("../../../shaders/generated/SkyDomeVertex.glsl");
@@ -44,6 +46,9 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`LIGHTING_FRAGMENT_GLSL`].
 pub const LIGHTING_FRAGMENT_GLSL_SHA256: &str =
     "9a9195d12ce88562ba05ac09c673992db0b9526db34c2ce97905bde2ccc75cb5";
+/// SHA-256 of [`PBR_VERTEX_GLSL`].
+pub const PBR_VERTEX_GLSL_SHA256: &str =
+    "0d1d4efd2bb9a22aae200fb3825b4b1b15e027d801f5913accda89d5f91abcfd";
 /// SHA-256 of [`SKY_DOME_VERTEX_GLSL`].
 pub const SKY_DOME_VERTEX_GLSL_SHA256: &str =
     "6bd106a8c36e4c3991966be5dbc0b2872dbddc73bc5e698db7e8286e457e34a4";
@@ -100,6 +105,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         sha256: LIGHTING_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
+        name: "PbrVertex",
+        stage: Stage::Vertex,
+        glsl: PBR_VERTEX_GLSL,
+        sha256: PBR_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
         name: "QuadVertex",
         stage: Stage::Vertex,
         glsl: QUAD_VERTEX_GLSL,
@@ -140,6 +151,37 @@ mod tests {
                 golden.name
             );
         }
+    }
+
+    /// The list is hand-maintained, so a new port can land under
+    /// `shaders/generated/` without being pinned. The directory is the source
+    /// of truth: every checked-in golden must be embedded here, in tree order.
+    #[test]
+    fn every_checked_in_golden_is_registered() {
+        let generated =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/generated");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&generated)
+            .expect("read shaders/generated")
+            .map(|entry| entry.expect("read entry").path())
+            .filter(|path| {
+                path.extension().and_then(|extension| extension.to_str()) == Some("glsl")
+            })
+            .map(|path| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .expect("golden file name is UTF-8")
+                    .to_string()
+            })
+            .collect();
+        on_disk.sort();
+        let registered: Vec<String> = SHIPPED_GOLDENS
+            .iter()
+            .map(|golden| golden.name.to_string())
+            .collect();
+        assert_eq!(
+            registered, on_disk,
+            "SHIPPED_GOLDENS must embed every checked-in golden, in tree order"
+        );
     }
 
     #[test]

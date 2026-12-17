@@ -78,17 +78,21 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
 | `TaaFragment.glsl` | 6988 | `37DAFD676902E2C0` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
+| `PbrVertex.glsl` | 5522 | `0D1D4EFD2BB9A22A` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
-## Eight traps this pipeline actually produced
+## Nine traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
 texture (`DOWNSAMPLE_FRAGMENT`), trap 6 while auditing the cache, trap 7 while
-porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`), and trap 8
+porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`), trap 8
 while porting `LIGHTING_FRAGMENT` - the first shader with a cube sampler,
-uniform arrays indexed at runtime, and a component-wise vector ternary.
+uniform arrays indexed at runtime, and a component-wise vector ternary - and
+trap 9 while porting the first skinned vertex shader (`PbrVertex`: a bone
+matrix palette indexed by converted float attributes and two `mat4 -> mat3`
+casts).
 Each would have shipped a wrong, invisible or unreproducible shader, and each is
 written up with the observation that produced it rather than from first
 principles.
@@ -336,6 +340,15 @@ component, while the `bvec3` form picks whole components from either operand.
 Any rewrite that "simplifies" the selector to a float changes the shader. The
 `bvec3` overload is also 4.50-only, one more reason this golden cannot stand in
 for a `#version 130` constant on a driver at the version floor.
+
+### 9. A skinned vertex port lowers the matrix array, the weighted sum and the `mat4 -> mat3` cast separately
+
+`PbrVertex` is the first port with a bone palette: `column_major float4x4 u_bones[128]` in the cbuffer, indexed by a bone index computed from a `float4` attribute. Four rewrites of one expression are visible in `shaders/generated/PbrVertex.glsl`, and each one matters on its own:
+
+- the dynamic index selects a matrix *element* and the row-major workaround wraps that element, not the array: `spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_84)])` (the lighting port showed the same for six cube-face matrices; here the index comes from an attribute, not a helper).
+- the clamp-then-convert order survives the round trip. The source's `(x > 0.0) ? min(x, 127.0) : 0.0` becomes the NaN-aware min chain inside the ternary (`_84`), and only then `int(_84)`. Declaring the indices as `uint4`/`int4` attributes would move the conversion to the input load, where a negative or NaN index takes a different path - the golden is the evidence that the conversion stayed in the shader.
+- the weighted matrix sum is exploded per column, in source operand order: `mat4 _113 = spvWorkaroundRowMajor(...) * in_var_BLENDWEIGHT.x;` ... `vec4 _147 = ((_113[0] + _117[0]) + _133[0]) + _145[0];`. The 4th column is summed separately and the position transform rebuilds the matrix from all four: `_166 = _72 * mat4(_147, _149, _151, ((_113[3] + _117[3]) + _133[3]) + _145[3]);`.
+- `mat3(m)` casts keep only the upper-left 3x3. `mat3(skin_mat)` is `mat3(_147.xyz, _149.xyz, _151.xyz)` - the translation column is dropped for the normal basis but kept for the position above - and `mat3(u_model)` is `mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, ...)` with the workaround applied to the source matrix once per column before the cast. A rewrite that transposes the 3x3, reuses it for the position, or drops the workaround still compiles, validates and rotates every normal wrongly.
 
 ## What is *not* claimed here
 
