@@ -3,15 +3,34 @@
 //! The manifest is optional. When it is missing the caller falls back to
 //! [`crate::level::Level::procedural`], so the mission script never branches on
 //! which source produced the geometry.
+//!
+//! Two manifest revisions are read:
+//!   * revision 1 (or no `version` field) - one street, the historical format;
+//!   * revision 2 - a multi-sector district: per-sector static objects,
+//!     colliders and markers, spawn points, interior portals and road/sidewalk
+//!     graphs. [`load_from_json`] flattens it into a [`Level`];
+//!     [`load_district_from_json`] keeps the sector metadata as a
+//!     [`District`].
+//!
+//! Hostile manifests are rejected whole, never partially loaded: an
+//! unsupported `version`, overlapping sectors, duplicate sector/marker/spawn/
+//! portal/graph-node names, a portal or graph edge that references something
+//! absent, and a non-finite (or non-positive) static-object transform are all
+//! [`LevelDataError::Manifest`]; an unusable `bounds` envelope is
+//! [`LevelDataError::Bounds`]. Revision 1 keeps its historical leniency
+//! (unknown fields are ignored, duplicate marker names are kept) because v1
+//! manifests must keep loading exactly as before.
 
 use std::path::Path;
 
 use ow_asset::json::{parse_json, JsonValue};
-use ow_math::Vec3;
+use ow_math::{Vec3, Vec4};
+use ow_physics::Aabb;
 
-use crate::geom::MeshBuf;
+use crate::geom::{self, MeshBuf};
 use crate::level::{
-    BoxCollider, CameraKey, CameraPath, ColliderTag, Level, LevelSource, Marker, MarkerKind,
+    geometry_bounds, BoxCollider, CameraKey, CameraPath, ColliderTag, District, Level, LevelSource,
+    Marker, MarkerKind, NavEdge, NavGraph, NavNode, Portal, Sector, SpawnKind, SpawnPoint,
     StaticBatch, TextureSlot,
 };
 
@@ -97,18 +116,80 @@ impl std::error::Error for BoundsError {}
 
 /// Loads the Blender-authored manifest at `<assets_root>/generated/level.json`.
 ///
+/// Both manifest revisions are read; a revision-2 district is flattened into
+/// one [`Level`] (see [`load_district_from_json`] for the sector metadata).
+///
 /// Returns `Ok(None)` when no manifest exists. The level's envelope is the
 /// exact union of the manifest's colliders and static vertices unless the
 /// manifest declares an explicit `bounds` box, which must be finite, ordered
 /// and contain that union (see [`LevelDataError::Bounds`]).
 pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataError> {
+    let Some(root) = read_manifest(assets_root)? else {
+        return Ok(None);
+    };
+    match manifest_version(&root)? {
+        2 => Ok(Some(load_v2(&root, assets_root)?.level)),
+        _ => Ok(Some(load_v1(&root, assets_root)?)),
+    }
+}
+
+/// Loads the manifest as a [`District`]: the flattened [`Level`] plus its
+/// sectors, spawn points, portals and road/sidewalk graphs.
+///
+/// A revision-1 manifest is wrapped as one sector named `"street"`, since it
+/// predates sectors; its graphs and portal list are empty. A revision-2
+/// manifest keeps every sector it declares. Returns `Ok(None)` when no
+/// manifest exists.
+pub fn load_district_from_json(assets_root: &Path) -> Result<Option<District>, LevelDataError> {
+    let Some(root) = read_manifest(assets_root)? else {
+        return Ok(None);
+    };
+    match manifest_version(&root)? {
+        2 => Ok(Some(load_v2(&root, assets_root)?)),
+        _ => Ok(Some(District::single_sector(
+            load_v1(&root, assets_root)?,
+            "street",
+        ))),
+    }
+}
+
+/// Reads `<assets_root>/generated/level.json`, if it exists.
+fn read_manifest(assets_root: &Path) -> Result<Option<JsonValue>, LevelDataError> {
     let manifest = assets_root.join("generated").join("level.json");
     if !manifest.exists() {
         return Ok(None);
     }
     let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
     let root = parse_json(&text).map_err(|e| format!("{} (offset {})", e.message, e.offset))?;
+    Ok(Some(root))
+}
 
+/// Manifest revision: an absent `version` is the historical revision 1, and
+/// anything but 1 or 2 is rejected rather than guessed.
+fn manifest_version(root: &JsonValue) -> Result<u32, LevelDataError> {
+    let Some(version) = root.get("version") else {
+        return Ok(1);
+    };
+    let number = version
+        .as_f64()
+        .ok_or_else(|| "version: expected an integer".to_string())?;
+    match number {
+        1.0 => Ok(1),
+        2.0 => Ok(2),
+        other => Err(format!(
+            "version: unsupported manifest revision {other} (expected 1 or 2)"
+        )
+        .into()),
+    }
+}
+
+/// Loads a revision-1 manifest: one street.
+///
+/// Historically the loader starts from [`Level::procedural`] and lets the
+/// manifest replace only the parts it authors (colliders and markers replace
+/// when non-empty, batches fall back to the procedural build when nothing
+/// loaded). That behaviour is pinned by tests and deliberately unchanged.
+fn load_v1(root: &JsonValue, assets_root: &Path) -> Result<Level, LevelDataError> {
     let mut level = Level::procedural();
     level.source = LevelSource::Blender;
     level.batches.clear();
@@ -127,11 +208,7 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataErro
                 continue;
             }
             let mesh = read_glb_mesh(&path)?;
-            let slot = match obj.get_str("texture").unwrap_or("snow") {
-                "bank" | "vault" | "interior" => TextureSlot::Bank,
-                "realbank" => TextureSlot::RealBank,
-                _ => TextureSlot::Snow,
-            };
+            let slot = parse_texture_slot(obj.get_str("texture").unwrap_or("snow"));
             level.batches.push(StaticBatch {
                 name: format!("{}_{}", name, i),
                 texture: slot,
@@ -154,35 +231,7 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataErro
     if let Some(cols) = root.get_array("colliders") {
         let mut v = Vec::with_capacity(cols.len());
         for c in cols {
-            let center = vec3_of(c, "center")?;
-            // A negative extent is meaningless and inverts the box (min above
-            // max), which breaks every overlap and containment test; the
-            // magnitude is what the author meant.
-            let half = c
-                .get("half_extents")
-                .or_else(|| c.get("half"))
-                .map(parse_vec3)
-                .transpose()?
-                .unwrap_or(Vec3::new(0.5, 0.5, 0.5));
-            let half = Vec3::new(half.x.abs(), half.y.abs(), half.z.abs());
-            // Wire names live in one place — `ColliderTag::schema_name` — and the
-            // `level_tests` schema pin holds `level.schema.json` to the same list.
-            // An authored `open_door` keeps the door's walkable-but-not-cover
-            // behaviour; an unknown name still falls back to `Solid`.
-            let tag = ColliderTag::from_schema_name(c.get_str("tag").unwrap_or("solid"))
-                .unwrap_or(ColliderTag::Solid);
-            v.push(BoxCollider {
-                center,
-                half,
-                tag,
-                // The id is a `u8`; truncating would turn 257 into the vault
-                // door's 1 and let the mission open the wrong collider.
-                id: c
-                    .get("id")
-                    .and_then(|x| x.as_u32())
-                    .and_then(|id| u8::try_from(id).ok())
-                    .unwrap_or(0),
-            });
+            v.push(parse_collider(c)?);
         }
         if !v.is_empty() {
             level.colliders = v;
@@ -190,40 +239,7 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataErro
     }
 
     // ---- bounds ----
-    // The procedural envelope describes a level that is not this one: every
-    // terrain query is clamped to the bounds (`Level::terrain_height`), the
-    // collision fingerprint hashes them and the renderer fits its light volume
-    // to them, so keeping that rectangle while replacing the collider set left
-    // the world inconsistently bounded. `fit_bounds_to_geometry` only ever
-    // grows, so it must start from nothing: `Level::procedural()` is a source
-    // of defaults here, not of the world's extent.
-    level.bounds_min = Vec3::splat(f32::INFINITY);
-    level.bounds_max = Vec3::splat(f32::NEG_INFINITY);
-    level.fit_bounds_to_geometry();
-    // The union of the authored geometry, or `None` when there is nothing
-    // finite to fit. Read before a declaration may replace the envelope.
-    let geometry = if bounds_are_usable(level.bounds_min, level.bounds_max) {
-        Some((level.bounds_min, level.bounds_max))
-    } else {
-        None
-    };
-    if let Some((min, max)) = declared_bounds(&root)? {
-        // An authored `bounds` is an explicit statement about the world's
-        // extent: it is validated against the geometry and then *is* the
-        // envelope (not unioned with it), so an authored margin is honoured
-        // as written and can never silently shrink below geometry.
-        let (min, max) =
-            validate_declared_bounds(min, max, geometry).map_err(LevelDataError::Bounds)?;
-        level.bounds_min = min;
-        level.bounds_max = max;
-    } else if geometry.is_none() {
-        // No declaration and no finite collider or vertex at all (nothing to
-        // fit): a degenerate envelope at the origin disables terrain cleanly
-        // instead of leaving the infinite sentinels above for the renderer to
-        // fit a light volume to.
-        level.bounds_min = Vec3::ZERO;
-        level.bounds_max = Vec3::ZERO;
-    }
+    finalize_bounds(&mut level, root)?;
 
     // The ground heightfield follows the final collider set (procedural or
     // Blender-authored), so collision queries see the same floor everywhere.
@@ -233,23 +249,7 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataErro
     if let Some(ms) = root.get_array("markers") {
         let mut v = Vec::with_capacity(ms.len());
         for m in ms {
-            let name = m.get_str("name").unwrap_or("marker").to_string();
-            let kind = match m.get_str("kind").unwrap_or("interact") {
-                "pickup" => MarkerKind::Pickup,
-                "vehicle" => MarkerKind::Vehicle,
-                "trigger" => MarkerKind::Trigger,
-                "cop_spawn" => MarkerKind::CopSpawn,
-                "waypoint" => MarkerKind::Waypoint,
-                _ => MarkerKind::Interact,
-            };
-            v.push(Marker {
-                name,
-                kind,
-                pos: vec3_of(m, "pos")?,
-                radius: m.get("radius").and_then(|x| x.as_f32()).unwrap_or(2.0),
-                yaw: m.get("yaw").and_then(|x| x.as_f32()).unwrap_or(0.0),
-                value: m.get("value").and_then(|x| x.as_f32()).unwrap_or(0.0),
-            });
+            v.push(parse_marker(m)?);
         }
         if !v.is_empty() {
             level.markers = v;
@@ -301,7 +301,530 @@ pub fn load_from_json(assets_root: &Path) -> Result<Option<Level>, LevelDataErro
         }
     }
 
-    Ok(Some(level))
+    Ok(level)
+}
+
+// ---------------------------------------------------------------------------
+// Revision 2: multi-sector districts
+// ---------------------------------------------------------------------------
+
+/// Loads a revision-2 manifest into a [`District`].
+///
+/// Each sector's content is appended to one flattened [`Level`] in declaration
+/// order and the sector records the ranges it owns. Hostile input is rejected
+/// whole (see the module docs): duplicate names, portals to a missing sector,
+/// graph edges to a missing node, overlapping sector envelopes, non-finite
+/// transforms and an unusable declared envelope never load partially.
+fn load_v2(root: &JsonValue, assets_root: &Path) -> Result<District, LevelDataError> {
+    let mut level = Level::empty();
+    level.source = LevelSource::Blender;
+
+    let sector_items = root
+        .get_array("sectors")
+        .ok_or_else(|| "sectors: expected an array of sector objects".to_string())?;
+    if sector_items.is_empty() {
+        return Err("sectors: at least one sector is required".to_string().into());
+    }
+
+    let mut sectors: Vec<Sector> = Vec::with_capacity(sector_items.len());
+    for (si, sector) in sector_items.iter().enumerate() {
+        let name = sector
+            .get_str("name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("sectors[{si}]: missing 'name'"))?
+            .to_string();
+        if sectors.iter().any(|other| other.name == name) {
+            return Err(format!("sectors[{si}]: duplicate sector '{name}'").into());
+        }
+
+        // ---- per-sector static objects ----
+        let batch_start = level.batches.len();
+        if let Some(objects) = sector.get_array("static_objects") {
+            for (i, object) in objects.iter().enumerate() {
+                append_v2_static_object(&mut level, object, assets_root, &name, i)?;
+            }
+        }
+
+        // ---- per-sector colliders ----
+        let collider_start = level.colliders.len();
+        if let Some(colliders) = sector.get_array("colliders") {
+            for collider in colliders {
+                level.colliders.push(parse_collider(collider)?);
+            }
+        }
+
+        // ---- per-sector markers ----
+        let marker_start = level.markers.len();
+        if let Some(markers) = sector.get_array("markers") {
+            for marker in markers {
+                let marker = parse_marker(marker)?;
+                if marker.radius <= 0.0 {
+                    return Err(format!(
+                        "markers: '{}' has a non-positive radius {} (sector '{name}')",
+                        marker.name, marker.radius
+                    )
+                    .into());
+                }
+                if level
+                    .markers
+                    .iter()
+                    .any(|existing| existing.name == marker.name)
+                {
+                    return Err(format!(
+                        "markers: duplicate marker '{}' (sector '{name}')",
+                        marker.name
+                    )
+                    .into());
+                }
+                level.markers.push(marker);
+            }
+        }
+
+        // ---- spawn points and interior portals ----
+        let mut spawn_points = Vec::new();
+        if let Some(spawns) = sector.get_array("spawn_points") {
+            for (i, spawn) in spawns.iter().enumerate() {
+                spawn_points.push(parse_spawn_point(spawn, &name, i)?);
+            }
+        }
+        let mut portals = Vec::new();
+        if let Some(doorways) = sector.get_array("portals") {
+            for (i, portal) in doorways.iter().enumerate() {
+                portals.push(parse_portal(portal, &name, i)?);
+            }
+        }
+
+        let bounds = geometry_bounds(
+            &level.colliders[collider_start..],
+            &level.batches[batch_start..],
+        )
+        .map(|(min, max)| Aabb::new(min, max));
+
+        sectors.push(Sector {
+            name,
+            bounds,
+            batches: batch_start..level.batches.len(),
+            colliders: collider_start..level.colliders.len(),
+            markers: marker_start..level.markers.len(),
+            spawn_points,
+            portals,
+        });
+    }
+
+    // ---- name uniqueness and referential integrity ----
+    let mut spawn_names: Vec<&str> = Vec::new();
+    let mut portal_names: Vec<&str> = Vec::new();
+    for sector in &sectors {
+        for spawn in &sector.spawn_points {
+            if spawn_names.contains(&spawn.name.as_str()) {
+                return Err(format!("spawn_points: duplicate spawn point '{}'", spawn.name).into());
+            }
+            spawn_names.push(&spawn.name);
+        }
+        for portal in &sector.portals {
+            if portal_names.contains(&portal.name.as_str()) {
+                return Err(format!("portals: duplicate portal '{}'", portal.name).into());
+            }
+            portal_names.push(&portal.name);
+            if !sectors.iter().any(|other| other.name == portal.target) {
+                return Err(format!(
+                    "portals: '{}' in sector '{}' targets unknown sector '{}'",
+                    portal.name, sector.name, portal.target
+                )
+                .into());
+            }
+        }
+    }
+
+    // ---- sectors are disjoint spatial partitions ----
+    for i in 0..sectors.len() {
+        for j in i + 1..sectors.len() {
+            if let (Some(a), Some(b)) = (&sectors[i].bounds, &sectors[j].bounds) {
+                if strictly_overlaps(a, b) {
+                    return Err(format!(
+                        "sectors: '{}' and '{}' overlap (sectors must be disjoint; \
+                         touching faces are allowed)",
+                        sectors[i].name, sectors[j].name
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    // ---- road and sidewalk graphs ----
+    let road_graph = parse_nav_graph(root, "road_graph")?;
+    let sidewalk_graph = parse_nav_graph(root, "sidewalk_graph")?;
+
+    // ---- envelope: geometry-tight unless declared, same contract as v1 ----
+    finalize_bounds(&mut level, root)?;
+    level.rebuild_terrain();
+
+    Ok(District {
+        level,
+        sectors,
+        road_graph,
+        sidewalk_graph,
+    })
+}
+
+/// Appends one revision-2 static object, baking its optional `transform`.
+///
+/// Unlike revision 1, a missing mesh file or name is an error: a district must
+/// not silently lose a block. Batch names are `{name}_{index}` with the index
+/// inside the sector, so they are unique within a sector (see
+/// [`crate::level::Sector`]).
+fn append_v2_static_object(
+    level: &mut Level,
+    object: &JsonValue,
+    assets_root: &Path,
+    sector: &str,
+    index: usize,
+) -> Result<(), String> {
+    let label = format!("sectors[{sector}].static_objects[{index}]");
+    let name = object
+        .get_str("name")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("{label}: missing 'name'"))?;
+    let glb = object
+        .get_str("glb")
+        .filter(|glb| !glb.is_empty())
+        .ok_or_else(|| format!("{label}: missing 'glb'"))?;
+    let path = assets_root.join("generated").join(glb);
+    if !path.exists() {
+        return Err(format!("{label}: missing static mesh {}", path.display()));
+    }
+    let mesh = read_glb_mesh(&path).map_err(|e| format!("{label}: {e}"))?;
+    let transform = parse_transform(object).map_err(|e| format!("{label}: {e}"))?;
+    let mesh = transform.apply(&mesh);
+    if let Some(vertex) = mesh
+        .verts
+        .iter()
+        .find(|vertex| !finite_vec3(vertex.position))
+    {
+        return Err(format!(
+            "{label}: transform produced a non-finite vertex at {:?}",
+            vertex.position
+        ));
+    }
+
+    level.batches.push(StaticBatch {
+        name: format!("{}_{}", name, index),
+        texture: parse_texture_slot(object.get_str("texture").unwrap_or("snow")),
+        mesh,
+        metallic: object.get("metallic").and_then(|v| v.as_f32()).unwrap_or(0.05),
+        roughness: object.get("roughness").and_then(|v| v.as_f32()).unwrap_or(0.85),
+        env_mode: object.get("env_mode").and_then(|v| v.as_i32_local()).unwrap_or(1),
+    });
+    Ok(())
+}
+
+/// Optional placement of a static object inside its sector.
+///
+/// Parsed from the manifest's `transform` object and baked into the mesh, so
+/// the flattened level and its envelope see the placed geometry.
+#[derive(Clone, Copy, Debug)]
+struct MeshTransform {
+    translation: Vec3,
+    yaw: f32,
+    scale: Vec3,
+}
+
+impl Default for MeshTransform {
+    fn default() -> Self {
+        Self {
+            translation: Vec3::ZERO,
+            yaw: 0.0,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+impl MeshTransform {
+    /// Returns `mesh` placed by this transform (a clone for the identity).
+    fn apply(&self, mesh: &MeshBuf) -> MeshBuf {
+        if self.translation == Vec3::ZERO && self.yaw == 0.0 && self.scale == Vec3::ONE {
+            return mesh.clone();
+        }
+        let matrix = geom::trs(self.translation, self.yaw, self.scale);
+        let mut placed = MeshBuf::with_capacity(mesh.verts.len(), mesh.indices.len());
+        placed.append_transformed(mesh, &matrix, Vec4::ONE);
+        placed
+    }
+}
+
+/// Parses an optional `transform` object: `translation` (vec3), `rotation_y`
+/// (radians) and `scale` (a positive number or vec3).
+///
+/// Unknown fields are rejected so a typo cannot silently leave geometry at the
+/// origin; a non-finite component is rejected by [`parse_vec3`]/`as_f32`, and a
+/// zero or negative scale is rejected because it collapses or mirrors the mesh.
+fn parse_transform(object: &JsonValue) -> Result<MeshTransform, String> {
+    let Some(value) = object.get("transform") else {
+        return Ok(MeshTransform::default());
+    };
+    let JsonValue::Object(pairs) = value else {
+        return Err("transform: expected an object".into());
+    };
+    for (key, _) in pairs {
+        if !matches!(key.as_str(), "translation" | "rotation_y" | "scale") {
+            return Err(format!("transform: unknown field '{key}'"));
+        }
+    }
+    let translation = match value.get("translation") {
+        Some(v) => parse_vec3(v).map_err(|e| format!("transform.translation: {e}"))?,
+        None => Vec3::ZERO,
+    };
+    let yaw = match value.get("rotation_y") {
+        Some(v) => v
+            .as_f32()
+            .ok_or("transform.rotation_y: expected a finite number")?,
+        None => 0.0,
+    };
+    let scale = match value.get("scale") {
+        Some(v) => match v.as_array() {
+            Some(_) => parse_vec3(v).map_err(|e| format!("transform.scale: {e}"))?,
+            None => Vec3::splat(
+                v.as_f32()
+                    .ok_or("transform.scale: expected a finite number")?,
+            ),
+        },
+        None => Vec3::ONE,
+    };
+    if !(scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0) {
+        return Err("transform.scale: components must be positive".into());
+    }
+    Ok(MeshTransform {
+        translation,
+        yaw,
+        scale,
+    })
+}
+
+fn parse_spawn_point(value: &JsonValue, sector: &str, index: usize) -> Result<SpawnPoint, String> {
+    let label = format!("sectors[{sector}].spawn_points[{index}]");
+    let name = value
+        .get_str("name")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("{label}: missing 'name'"))?;
+    let kind_name = value.get_str("kind").unwrap_or("player");
+    let kind = SpawnKind::from_schema_name(kind_name)
+        .ok_or_else(|| format!("{label}: unknown spawn kind '{kind_name}'"))?;
+    let pos = vec3_of(value, "pos").map_err(|e| format!("{label}: {e}"))?;
+    let yaw = match value.get("yaw") {
+        Some(v) => v
+            .as_f32()
+            .ok_or_else(|| format!("{label}: yaw is not a finite number"))?,
+        None => 0.0,
+    };
+    Ok(SpawnPoint {
+        name: name.to_string(),
+        kind,
+        pos,
+        yaw,
+    })
+}
+
+fn parse_portal(value: &JsonValue, sector: &str, index: usize) -> Result<Portal, String> {
+    let label = format!("sectors[{sector}].portals[{index}]");
+    let name = value
+        .get_str("name")
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("{label}: missing 'name'"))?;
+    let from = vec3_of(value, "from").map_err(|e| format!("{label}: {e}"))?;
+    let to = vec3_of(value, "to").map_err(|e| format!("{label}: {e}"))?;
+    let target = value
+        .get_str("target")
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| format!("{label}: missing 'target'"))?;
+    let radius = match value.get("radius") {
+        Some(v) => v
+            .as_f32()
+            .filter(|radius| *radius > 0.0)
+            .ok_or_else(|| format!("{label}: radius must be a positive number"))?,
+        None => 1.5,
+    };
+    Ok(Portal {
+        name: name.to_string(),
+        from,
+        to,
+        target: target.to_string(),
+        radius,
+    })
+}
+
+/// Parses a road or sidewalk graph, resolving every edge endpoint by name.
+///
+/// An edge that names a node the graph does not declare is rejected: a road
+/// with a dangling end is an authoring error, not a shorter road.
+fn parse_nav_graph(root: &JsonValue, key: &str) -> Result<NavGraph, String> {
+    let Some(graph) = root.get(key) else {
+        return Ok(NavGraph::default());
+    };
+    let nodes = graph
+        .get_array("nodes")
+        .ok_or_else(|| format!("{key}.nodes: expected an array"))?;
+    let mut out = NavGraph::default();
+    for (i, node) in nodes.iter().enumerate() {
+        let name = node
+            .get_str("name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| format!("{key}.nodes[{i}]: missing 'name'"))?;
+        if out.nodes.iter().any(|existing| existing.name == name) {
+            return Err(format!("{key}.nodes[{i}]: duplicate node '{name}'"));
+        }
+        let pos = vec3_of(node, "pos").map_err(|e| format!("{key}.nodes[{i}]: {e}"))?;
+        out.nodes.push(NavNode {
+            name: name.to_string(),
+            pos,
+        });
+    }
+    if let Some(edges) = graph.get_array("edges") {
+        for (i, edge) in edges.iter().enumerate() {
+            let endpoint = |field: &str| -> Result<usize, String> {
+                let name = edge
+                    .get_str(field)
+                    .ok_or_else(|| format!("{key}.edges[{i}]: missing '{field}'"))?;
+                out.nodes
+                    .iter()
+                    .position(|node| node.name == name)
+                    .ok_or_else(|| format!("{key}.edges[{i}]: unknown node '{name}'"))
+            };
+            let from = endpoint("from")?;
+            let to = endpoint("to")?;
+            if from == to {
+                return Err(format!(
+                    "{key}.edges[{i}]: self loop on '{}'",
+                    out.nodes[from].name
+                ));
+            }
+            let width = match edge.get("width") {
+                Some(value) => value
+                    .as_f32()
+                    .filter(|width| *width > 0.0)
+                    .ok_or_else(|| format!("{key}.edges[{i}]: width must be a positive number"))?,
+                None => 4.0,
+            };
+            out.edges.push(NavEdge { from, to, width });
+        }
+    }
+    Ok(out)
+}
+
+/// Strict AABB overlap: boxes that only share a face are disjoint.
+fn strictly_overlaps(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x < b.max.x
+        && a.max.x > b.min.x
+        && a.min.y < b.max.y
+        && a.max.y > b.min.y
+        && a.min.z < b.max.z
+        && a.max.z > b.min.z
+}
+
+fn parse_texture_slot(name: &str) -> TextureSlot {
+    match name {
+        "bank" | "vault" | "interior" => TextureSlot::Bank,
+        "realbank" => TextureSlot::RealBank,
+        _ => TextureSlot::Snow,
+    }
+}
+
+/// Parses one collider box.
+///
+/// A negative extent is meaningless and inverts the box (min above max), which
+/// breaks every overlap and containment test; the magnitude is what the author
+/// meant. Wire tag names live in one place - `ColliderTag::schema_name` - and
+/// the `level_tests` schema pin holds `level.schema.json` to the same list. An
+/// authored `open_door` keeps the door's walkable-but-not-cover behaviour; an
+/// unknown name still falls back to `Solid`.
+fn parse_collider(c: &JsonValue) -> Result<BoxCollider, String> {
+    let center = vec3_of(c, "center")?;
+    let half = c
+        .get("half_extents")
+        .or_else(|| c.get("half"))
+        .map(parse_vec3)
+        .transpose()?
+        .unwrap_or(Vec3::new(0.5, 0.5, 0.5));
+    let half = Vec3::new(half.x.abs(), half.y.abs(), half.z.abs());
+    let tag = ColliderTag::from_schema_name(c.get_str("tag").unwrap_or("solid"))
+        .unwrap_or(ColliderTag::Solid);
+    Ok(BoxCollider {
+        center,
+        half,
+        tag,
+        // The id is a `u8`; truncating would turn 257 into the vault door's 1
+        // and let the mission open the wrong collider.
+        id: c
+            .get("id")
+            .and_then(|x| x.as_u32())
+            .and_then(|id| u8::try_from(id).ok())
+            .unwrap_or(0),
+    })
+}
+
+fn parse_marker(m: &JsonValue) -> Result<Marker, String> {
+    Ok(Marker {
+        name: m.get_str("name").unwrap_or("marker").to_string(),
+        kind: parse_marker_kind(m.get_str("kind").unwrap_or("interact")),
+        pos: vec3_of(m, "pos")?,
+        radius: m.get("radius").and_then(|x| x.as_f32()).unwrap_or(2.0),
+        yaw: m.get("yaw").and_then(|x| x.as_f32()).unwrap_or(0.0),
+        value: m.get("value").and_then(|x| x.as_f32()).unwrap_or(0.0),
+    })
+}
+
+fn parse_marker_kind(name: &str) -> MarkerKind {
+    match name {
+        "pickup" => MarkerKind::Pickup,
+        "vehicle" => MarkerKind::Vehicle,
+        "trigger" => MarkerKind::Trigger,
+        "cop_spawn" => MarkerKind::CopSpawn,
+        "waypoint" => MarkerKind::Waypoint,
+        _ => MarkerKind::Interact,
+    }
+}
+
+/// Resolves the level envelope: the exact geometry union by default, or the
+/// validated declaration when the manifest has one.
+///
+/// The procedural envelope describes a level that is not this one: every
+/// terrain query is clamped to the bounds (`Level::terrain_height`), the
+/// collision fingerprint hashes them and the renderer fits its light volume to
+/// them, so keeping that rectangle while replacing the collider set would leave
+/// the world inconsistently bounded. `fit_bounds_to_geometry` only ever grows,
+/// so it must start from nothing. A declared `bounds` is then an explicit
+/// statement about the world's extent: it is validated against the geometry and
+/// *is* the envelope (not unioned with it), so an authored margin is honoured
+/// as written and can never silently shrink below geometry.
+fn finalize_bounds(level: &mut Level, root: &JsonValue) -> Result<(), LevelDataError> {
+    level.bounds_min = Vec3::splat(f32::INFINITY);
+    level.bounds_max = Vec3::splat(f32::NEG_INFINITY);
+    level.fit_bounds_to_geometry();
+    // The union of the authored geometry, or `None` when there is nothing
+    // finite to fit. Read before a declaration may replace the envelope.
+    let geometry = if bounds_are_usable(level.bounds_min, level.bounds_max) {
+        Some((level.bounds_min, level.bounds_max))
+    } else {
+        None
+    };
+    if let Some((min, max)) = declared_bounds(root)? {
+        // An authored `bounds` is an explicit statement about the world's
+        // extent: validated against the geometry and then *is* the envelope.
+        let (min, max) =
+            validate_declared_bounds(min, max, geometry).map_err(LevelDataError::Bounds)?;
+        level.bounds_min = min;
+        level.bounds_max = max;
+    } else if geometry.is_none() {
+        // No declaration and no finite collider or vertex at all (nothing to
+        // fit): a degenerate envelope at the origin disables terrain cleanly
+        // instead of leaving the infinite sentinels above for the renderer to
+        // fit a light volume to.
+        level.bounds_min = Vec3::ZERO;
+        level.bounds_max = Vec3::ZERO;
+    }
+    Ok(())
 }
 
 fn vec3_of(obj: &JsonValue, key: &str) -> Result<Vec3, String> {
@@ -981,5 +1504,444 @@ mod tests {
         let hit = raycast_level(&level, Vec3::new(1.5, 5.0, 0.0), Vec3::DOWN, 20.0)
             .expect("the floor is hittable inside the geometry");
         assert!((hit.point.y - 1.0).abs() < 1e-4, "hit at {:?}", hit.point);
+    }
+
+    // -----------------------------------------------------------------------
+    // Revision 2: districts
+    // -----------------------------------------------------------------------
+
+    /// Writes the two sector GLBs used by the district fixture.
+    fn write_district_meshes(dir: &TempDir) {
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        let binary = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        for name in ["west.glb", "east.glb"] {
+            std::fs::write(dir.path().join("generated").join(name), glb(json, &binary)).unwrap();
+        }
+    }
+
+    /// A two-sector district manifest: west around x = -10, east around
+    /// x = +10, with one mesh, collider, marker, spawn point and portal each.
+    ///
+    /// `extra` is spliced in after the sidewalk graph as additional top-level
+    /// members; it is empty or starts with a comma.
+    fn two_sector_manifest(extra: &str) -> String {
+        let base = r#"{
+  "version": 2,
+  "generator": "test",
+  "units": "metres",
+  "sectors": [
+    {
+      "name": "west",
+      "static_objects": [
+        {"name": "west_mesh", "glb": "west.glb", "texture": "bank", "transform": {"translation": [-20, 0, 0]}}
+      ],
+      "colliders": [{"center": [-10, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"}],
+      "markers": [{"name": "west_marker", "kind": "interact", "pos": [-10, 0, 0]}],
+      "spawn_points": [{"name": "player_spawn", "kind": "player", "pos": [-10, 0, 0], "yaw": 1.5}],
+      "portals": [{"name": "west_door", "from": [-8, 0, 0], "to": [8, 0, 0], "target": "east", "radius": 1.5}]
+    },
+    {
+      "name": "east",
+      "static_objects": [
+        {"name": "east_mesh", "glb": "east.glb", "texture": "snow", "transform": {"translation": [20, 0, 0]}}
+      ],
+      "colliders": [{"center": [10, 0.5, 0], "half_extents": [2, 0.5, 2], "tag": "floor"}],
+      "markers": [{"name": "east_marker", "kind": "pickup", "pos": [10, 0, 0], "value": 100}],
+      "spawn_points": [{"name": "cop_spawn", "kind": "police", "pos": [10, 0, 0]}],
+      "portals": [{"name": "east_door", "from": [8, 0, 0], "to": [-8, 0, 0], "target": "west"}]
+    }
+  ],
+  "road_graph": {
+    "nodes": [{"name": "jct_w", "pos": [-6, 0, 0]}, {"name": "jct_e", "pos": [6, 0, 0]}],
+    "edges": [{"from": "jct_w", "to": "jct_e", "width": 8}]
+  },
+  "sidewalk_graph": {
+    "nodes": [{"name": "walk_w", "pos": [-4, 0, 4]}, {"name": "walk_e", "pos": [4, 0, 4]}],
+    "edges": [{"from": "walk_w", "to": "walk_e"}]
+  }__EXTRA__
+}"#;
+        base.replace("__EXTRA__", extra)
+    }
+
+    fn load_district_manifest(
+        dir: &TempDir,
+        manifest: &str,
+    ) -> Result<Option<District>, LevelDataError> {
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+        load_district_from_json(dir.path())
+    }
+
+    /// DoD: a two-sector fixture loads, the bounds fit the geometry, and
+    /// per-sector batch lookup works.
+    #[test]
+    fn a_two_sector_district_fixture_loads() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let district = load_district_manifest(&dir, &two_sector_manifest(""))
+            .unwrap()
+            .expect("district parsed");
+
+        assert_eq!(district.sectors.len(), 2);
+        assert_eq!(district.sectors[0].name, "west");
+        assert_eq!(district.sectors[1].name, "east");
+
+        // Per-sector batch lookup: one batch each, named by the sector-local
+        // object name and index, and findable through the district.
+        let west = district.sector("west").expect("west sector");
+        let west_batches = west.batches(&district.level);
+        assert_eq!(west_batches.len(), 1);
+        assert_eq!(west_batches[0].name, "west_mesh_0");
+        assert_eq!(west_batches[0].texture, TextureSlot::Bank);
+        assert_eq!(
+            district.batch("west", "west_mesh_0").map(|b| b.texture),
+            Some(TextureSlot::Bank)
+        );
+        assert_eq!(
+            district.batch("east", "east_mesh_0").map(|b| b.texture),
+            Some(TextureSlot::Snow)
+        );
+        // A batch is not visible through the other sector.
+        assert!(district.batch("east", "west_mesh_0").is_none());
+        assert_eq!(district.level.batches.len(), 2);
+
+        // The transform is baked: west geometry sits at x = -20, not at 0.
+        let west_min = west_batches[0]
+            .mesh
+            .verts
+            .iter()
+            .map(|v| v.position.x)
+            .fold(f32::INFINITY, f32::min);
+        assert!((west_min + 20.0).abs() < 1e-5, "west mesh at x = {west_min}");
+
+        // Bounds fit the geometry: west reaches x = -20..-8, east 8..21, so
+        // the district is exactly [-20, 21] x [0, 1] x [-2, 2].
+        assert_eq!(district.level.bounds_min, Vec3::new(-20.0, 0.0, -2.0));
+        assert_eq!(district.level.bounds_max, Vec3::new(21.0, 1.0, 2.0));
+        let west_bounds = west.bounds.expect("west has geometry");
+        assert_eq!(west_bounds.min, Vec3::new(-20.0, 0.0, -2.0));
+        assert_eq!(west_bounds.max, Vec3::new(-8.0, 1.0, 2.0));
+
+        // Sector queries resolve by geometry envelope; the gap between the
+        // sectors belongs to neither.
+        assert_eq!(
+            district
+                .sector_at(Vec3::new(-10.0, 0.0, 0.0))
+                .map(|s| s.name.as_str()),
+            Some("west")
+        );
+        assert_eq!(
+            district
+                .sector_at(Vec3::new(10.0, 0.0, 0.0))
+                .map(|s| s.name.as_str()),
+            Some("east")
+        );
+        assert!(district.sector_at(Vec3::new(0.0, 0.0, 0.0)).is_none());
+
+        // Markers keep their sector range and their data.
+        assert_eq!(
+            district
+                .sector("east")
+                .unwrap()
+                .markers(&district.level)
+                .len(),
+            1
+        );
+        assert_eq!(
+            district.level.marker("east_marker").map(|m| m.kind),
+            Some(MarkerKind::Pickup)
+        );
+
+        // Spawn points and portals survive the round trip.
+        assert_eq!(district.spawn_points().count(), 2);
+        assert_eq!(
+            west.spawn_point("player_spawn").map(|s| s.kind),
+            Some(SpawnKind::Player)
+        );
+        assert_eq!(west.portal("west_door").expect("west portal").target, "east");
+        assert_eq!(district.portals().count(), 2);
+
+        // Road graph edges resolve to node indices.
+        let (junction, _) = district.road_graph.node("jct_w").expect("jct_w");
+        assert_eq!(
+            district.road_graph.neighbors(junction).collect::<Vec<_>>(),
+            vec![(1, 8.0)]
+        );
+        assert!(district.sidewalk_graph.node("walk_e").is_some());
+
+        // The flattened Level is what `load_from_json` returns; the floor
+        // colliders baked terrain inside both sectors but not between them.
+        let level = load_from_json(dir.path()).unwrap().expect("level parsed");
+        assert_eq!(level.batches.len(), 2);
+        assert_eq!(level.terrain_height(-10.0, 0.0), Some(1.0));
+        assert_eq!(level.terrain_height(10.0, 0.0), Some(1.0));
+        assert_eq!(level.terrain_height(0.0, 0.0), None);
+    }
+
+    /// The declared-bounds contract is shared with revision 1: a declaration is
+    /// honoured exactly, and one smaller than the geometry is a typed error.
+    #[test]
+    fn a_district_declared_envelope_is_honoured_and_validated() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+
+        let declared = two_sector_manifest(
+            r#",
+  "bounds": {"min": [-30, -5, -10], "max": [30, 10, 10]}"#,
+        );
+        let district = load_district_manifest(&dir, &declared)
+            .unwrap()
+            .expect("declared envelope parsed");
+        assert_eq!(district.level.bounds_min, Vec3::new(-30.0, -5.0, -10.0));
+        assert_eq!(district.level.bounds_max, Vec3::new(30.0, 10.0, 10.0));
+
+        let too_small = two_sector_manifest(
+            r#",
+  "bounds": {"min": [-1, -1, -1], "max": [1, 1, 1]}"#,
+        );
+        let error = match load_district_manifest(&dir, &too_small) {
+            Ok(_) => panic!("an envelope smaller than the district must be rejected"),
+            Err(error) => error,
+        };
+        let LevelDataError::Bounds(bounds) = error else {
+            panic!("expected a bounds error, got {error}");
+        };
+        assert_eq!(bounds.reason, BoundsErrorReason::TooSmall);
+        assert_eq!(
+            bounds.geometry,
+            Some((Vec3::new(-20.0, 0.0, -2.0), Vec3::new(21.0, 1.0, 2.0)))
+        );
+    }
+
+    /// Policy: sectors are disjoint spatial partitions; overlapping geometry
+    /// envelopes are a manifest error (touching faces are allowed).
+    #[test]
+    fn overlapping_sectors_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        // East's collider moved onto west's block: the envelopes now overlap.
+        let manifest =
+            two_sector_manifest("").replace("\"center\": [10, 0.5, 0]", "\"center\": [-10, 0.5, 0]");
+        let error = match load_district_manifest(&dir, &manifest) {
+            Ok(_) => panic!("overlapping sectors must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("overlap"), "{error}");
+    }
+
+    /// Policy: only *strict* overlap is an error. Sectors that share a face
+    /// are a normal partition boundary.
+    #[test]
+    fn touching_sectors_are_allowed() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        // West ends at x = -8; east's collider now starts exactly there.
+        let manifest = two_sector_manifest("").replace(
+            "\"center\": [10, 0.5, 0], \"half_extents\": [2, 0.5, 2]",
+            "\"center\": [-7, 0.5, 0], \"half_extents\": [1, 0.5, 2]",
+        );
+        let district = load_district_manifest(&dir, &manifest)
+            .unwrap()
+            .expect("touching sectors are a valid partition");
+        assert_eq!(district.sectors.len(), 2);
+        assert_eq!(district.sector("west").unwrap().bounds.unwrap().max.x, -8.0);
+        assert_eq!(district.sector("east").unwrap().bounds.unwrap().min.x, -8.0);
+    }
+
+    /// Policy: a portal must lead to a sector that exists.
+    #[test]
+    fn a_portal_to_a_missing_sector_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest =
+            two_sector_manifest("").replace("\"target\": \"east\"", "\"target\": \"north\"");
+        let error = match load_district_manifest(&dir, &manifest) {
+            Ok(_) => panic!("a dangling portal must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unknown sector"), "{error}");
+    }
+
+    /// Policy: graph edges name existing nodes.
+    #[test]
+    fn a_graph_edge_to_a_missing_node_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest =
+            two_sector_manifest("").replace("\"to\": \"jct_e\"", "\"to\": \"jct_north\"");
+        let error = match load_district_manifest(&dir, &manifest) {
+            Ok(_) => panic!("a dangling road edge must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("unknown node"), "{error}");
+    }
+
+    /// Policy: marker names are unique across a district (the mission looks
+    /// them up by name), unlike revision 1 which keeps duplicates.
+    #[test]
+    fn duplicate_markers_are_rejected_in_a_district() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        let manifest =
+            two_sector_manifest("").replace("\"name\": \"east_marker\"", "\"name\": \"west_marker\"");
+        let error = match load_district_manifest(&dir, &manifest) {
+            Ok(_) => panic!("duplicate markers must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("duplicate marker"), "{error}");
+    }
+
+    /// Policy: a transform must be finite and must not collapse or mirror the
+    /// mesh.
+    #[test]
+    fn non_finite_or_degenerate_transforms_are_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_district_meshes(&dir);
+        for replacement in [
+            "\"translation\": [1e300, 0, 0]",
+            "\"rotation_y\": 1e300",
+            "\"scale\": 0",
+            "\"scale\": [1, -1, 1]",
+        ] {
+            let manifest = two_sector_manifest("")
+                .replace("\"translation\": [20, 0, 0]", replacement);
+            let error = match load_district_manifest(&dir, &manifest) {
+                Ok(_) => panic!("transform {replacement} must be rejected"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("transform"),
+                "{replacement}: {error}"
+            );
+        }
+    }
+
+    /// Policy: a revision-2 manifest must declare sectors.
+    #[test]
+    fn a_v2_manifest_without_sectors_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let error = match load_district_manifest(&dir, r#"{"version": 2, "generator": "test"}"#) {
+            Ok(_) => panic!("v2 without sectors must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("sectors"), "{error}");
+    }
+
+    /// An unknown revision is rejected rather than guessed as revision 1.
+    #[test]
+    fn an_unknown_manifest_version_is_rejected() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        let manifest = r#"{"version": 3, "static_objects": [], "colliders": [], "markers": []}"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+        let error = match load_from_json(dir.path()) {
+            Ok(_) => panic!("an unknown version must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("version"), "{error}");
+    }
+
+    /// Revision 1 is frozen: no version field is still revision 1, duplicate
+    /// marker names are kept (the v2 rules must not leak into v1), and the
+    /// district reader wraps the same level as one sector.
+    #[test]
+    fn revision_one_manifests_keep_their_historical_behaviour() {
+        let Some(dir) = TempDir::new() else {
+            return;
+        };
+        write_tiny_mesh(&dir);
+        let manifest = r#"{
+            "static_objects": [{"name": "tiny", "glb": "tiny.glb", "texture": "bank"}],
+            "colliders": [{"center": [0, 0.5, 0], "half_extents": [2, 0.5, 1]}],
+            "markers": [
+                {"name": "same", "kind": "interact", "pos": [0, 0, 0]},
+                {"name": "same", "kind": "pickup", "pos": [1, 0, 0], "value": 5}
+            ]
+        }"#;
+        std::fs::write(dir.path().join("generated").join("level.json"), manifest).unwrap();
+
+        let level = load_from_json(dir.path())
+            .unwrap()
+            .expect("v1 manifest without a version loads");
+        assert_eq!(level.markers.len(), 2, "v1 keeps duplicate marker names");
+        assert_eq!(level.colliders.len(), 1);
+        assert_eq!(level.bounds_min, Vec3::new(-2.0, 0.0, -1.0));
+        assert_eq!(level.bounds_max, Vec3::new(2.0, 1.0, 1.0));
+
+        let district = load_district_from_json(dir.path())
+            .unwrap()
+            .expect("v1 manifest loads as a district");
+        assert_eq!(district.sectors.len(), 1);
+        assert_eq!(district.sectors[0].name, "street");
+        assert_eq!(
+            district.sectors[0].batches,
+            0..district.level.batches.len()
+        );
+        assert_eq!(district.sectors[0].markers, 0..2);
+        assert!(district.road_graph.is_empty());
+        assert_eq!(district.spawn_points().count(), 0);
+    }
+
+    /// The schema is a separate artifact with no compile-time link to the
+    /// loader: this pin keeps the v2 vocabulary documented and holds the
+    /// spawn-kind enum to `SpawnKind::ALL`.
+    #[test]
+    fn the_schema_documents_the_v2_district() {
+        let schema = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/schema/level.schema.json"
+        ))
+        .expect("level schema is missing");
+        for needle in [
+            "\"manifest_v1\"",
+            "\"manifest_v2\"",
+            "\"const\": 2",
+            "\"sectors\"",
+            "\"spawn_points\"",
+            "\"portals\"",
+            "\"road_graph\"",
+            "\"sidewalk_graph\"",
+            "\"transform\"",
+        ] {
+            assert!(schema.contains(needle), "schema lost {needle}");
+        }
+
+        // Spawn kind enum == SpawnKind::ALL, the same technique as the tag pin.
+        let start = schema
+            .find("\"enum\": [\"player\"")
+            .expect("the spawn kind enum vanished from the schema");
+        let rest = &schema[start..];
+        let end = rest.find(']').expect("an unterminated enum in the schema");
+        let listed: Vec<&str> = rest["\"enum\": [".len()..end]
+            .split(',')
+            .map(|name| name.trim().trim_matches('"'))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let expected: Vec<&str> = SpawnKind::ALL.iter().map(|kind| kind.schema_name()).collect();
+        assert_eq!(listed, expected, "schema and SpawnKind drifted apart");
+        for name in &listed {
+            assert!(
+                SpawnKind::from_schema_name(name).is_some(),
+                "the schema offers `{name}` but the loader cannot parse it"
+            );
+        }
     }
 }

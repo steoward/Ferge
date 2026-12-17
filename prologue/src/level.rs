@@ -24,8 +24,10 @@
 //! shared with the Blender pipeline, so it exposes the full schema even where the
 //! mission script only touches part of it.
 
+use std::ops::Range;
+
 use ow_math::{Vec2, Vec3, Vec4};
-use ow_physics::Heightfield;
+use ow_physics::{Aabb, Heightfield};
 
 use crate::geom::{self, MeshBuf};
 
@@ -847,6 +849,31 @@ impl Level {
     // Procedural Ludendorff
     // -----------------------------------------------------------------------
 
+    /// A level with no content at all: no batches, colliders, markers, camera
+    /// paths or navigation polylines, a degenerate envelope at the origin and
+    /// no terrain.
+    ///
+    /// This is the base the revision-2 district loader builds from, where the
+    /// manifest defines the whole world. Revision-1 loading deliberately keeps
+    /// [`Level::procedural`] as its base instead, because its historical
+    /// behaviour is that a manifest only *replaces* the parts it authors.
+    pub fn empty() -> Self {
+        Self {
+            source: LevelSource::Procedural,
+            batches: Vec::new(),
+            colliders: Vec::new(),
+            markers: Vec::new(),
+            camera_paths: Vec::new(),
+            getaway_path: Vec::new(),
+            enemy_path: Vec::new(),
+            companion_route: Vec::new(),
+            bounds_min: Vec3::ZERO,
+            bounds_max: Vec3::ZERO,
+            terrain: None,
+            terrain_revision: 0,
+        }
+    }
+
     pub fn procedural() -> Self {
         let mut level = Level {
             source: LevelSource::Procedural,
@@ -999,9 +1026,280 @@ impl Level {
     }
 }
 
+// ---------------------------------------------------------------------------
+// District sectors
+// ---------------------------------------------------------------------------
+//
+// A revision-2 manifest describes a district as a set of disjoint sectors.
+// The flattened `Level` stays exactly the type it always was (so every existing
+// consumer keeps compiling); a `District` pairs it with the sector metadata and
+// the road/sidewalk graphs. Sectors index into the level's own vectors instead
+// of copying them.
+
+/// Kind of a [`SpawnPoint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnKind {
+    /// Where the player starts.
+    Player,
+    /// A companion or follower.
+    Companion,
+    /// A drivable vehicle.
+    Vehicle,
+    /// A police responder.
+    Police,
+}
+
+impl SpawnKind {
+    /// Every variant, in documentation order.
+    pub const ALL: [SpawnKind; 4] = [
+        SpawnKind::Player,
+        SpawnKind::Companion,
+        SpawnKind::Vehicle,
+        SpawnKind::Police,
+    ];
+
+    /// The name this kind is written as in a manifest and in
+    /// `prologue/assets/schema/level.schema.json`.
+    pub fn schema_name(self) -> &'static str {
+        match self {
+            SpawnKind::Player => "player",
+            SpawnKind::Companion => "companion",
+            SpawnKind::Vehicle => "vehicle",
+            SpawnKind::Police => "police",
+        }
+    }
+
+    /// Inverse of [`Self::schema_name`]; `None` for a name no variant owns.
+    pub fn from_schema_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.schema_name() == name)
+    }
+}
+
+/// A named place an actor or vehicle can enter the district at.
+#[derive(Clone, Debug)]
+pub struct SpawnPoint {
+    pub name: String,
+    pub kind: SpawnKind,
+    pub pos: Vec3,
+    pub yaw: f32,
+}
+
+/// A doorway that links one sector to another.
+#[derive(Clone, Debug)]
+pub struct Portal {
+    /// Unique name across the district.
+    pub name: String,
+    /// Doorway plane centre on this sector's side.
+    pub from: Vec3,
+    /// Arrival point on the target sector's side.
+    pub to: Vec3,
+    /// Name of the sector this portal leads to. The loader rejects a portal
+    /// whose target is not a sector of the same manifest.
+    pub target: String,
+    /// Trigger radius around [`Portal::from`], in metres.
+    pub radius: f32,
+}
+
+/// A node of a road or sidewalk graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavNode {
+    pub name: String,
+    pub pos: Vec3,
+}
+
+/// A directed link between two [`NavNode`]s, stored as node indices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavEdge {
+    pub from: usize,
+    pub to: usize,
+    /// Corridor width in metres.
+    pub width: f32,
+}
+
+/// A named road or sidewalk graph.
+///
+/// The manifest writes nodes by name; the loader resolves every edge endpoint
+/// to an index and rejects an edge that names a node the graph does not have.
+#[derive(Clone, Debug, Default)]
+pub struct NavGraph {
+    pub nodes: Vec<NavNode>,
+    pub edges: Vec<NavEdge>,
+}
+
+impl NavGraph {
+    /// Node index and node for a name, if present.
+    pub fn node(&self, name: &str) -> Option<(usize, &NavNode)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| node.name == name)
+    }
+
+    pub fn node_at(&self, index: usize) -> Option<&NavNode> {
+        self.nodes.get(index)
+    }
+
+    /// Outgoing edges of a node.
+    pub fn edges_from(&self, index: usize) -> impl Iterator<Item = &NavEdge> + '_ {
+        self.edges.iter().filter(move |edge| edge.from == index)
+    }
+
+    /// `(target node, corridor width)` for every outgoing edge.
+    pub fn neighbors(&self, index: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.edges_from(index).map(|edge| (edge.to, edge.width))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+/// One spatial block of a multi-sector district.
+///
+/// A `Sector` is a view into the flattened [`Level`] a district manifest
+/// produces: the ranges index the level's own vectors, so the geometry exists
+/// exactly once. Load one with
+/// [`crate::level_data::load_district_from_json`]; a historical revision-1
+/// manifest comes back as a single sector named `"street"`.
+///
+/// Sectors are spatial partitions. The loader rejects a district whose sector
+/// envelopes strictly overlap (touching faces are allowed), so
+/// [`Sector::contains`] answers for at most one sector per point.
+#[derive(Clone, Debug)]
+pub struct Sector {
+    /// Unique sector name, as written in the manifest.
+    pub name: String,
+    /// Envelope of this sector's own colliders and static vertices, or `None`
+    /// when it carries no finite geometry. Derived from the geometry, never
+    /// declared.
+    pub bounds: Option<Aabb>,
+    /// Range of [`Level::batches`] owned by this sector.
+    pub batches: Range<usize>,
+    /// Range of [`Level::colliders`] owned by this sector.
+    pub colliders: Range<usize>,
+    /// Range of [`Level::markers`] owned by this sector.
+    pub markers: Range<usize>,
+    /// Named actor/vehicle spawn points.
+    pub spawn_points: Vec<SpawnPoint>,
+    /// Doorways into other sectors.
+    pub portals: Vec<Portal>,
+}
+
+impl Sector {
+    /// Whether `p` lies inside this sector's geometry envelope.
+    pub fn contains(&self, p: Vec3) -> bool {
+        self.bounds.as_ref().is_some_and(|bounds| bounds.contains(p))
+    }
+
+    /// This sector's draw batches inside `level`.
+    ///
+    /// Returns an empty slice when the ranges no longer fit `level` (the level
+    /// was mutated after loading), never a panic.
+    pub fn batches<'a>(&self, level: &'a Level) -> &'a [StaticBatch] {
+        level.batches.get(self.batches.clone()).unwrap_or(&[])
+    }
+
+    /// This sector's colliders inside `level`; empty when the range is stale.
+    pub fn colliders<'a>(&self, level: &'a Level) -> &'a [BoxCollider] {
+        level.colliders.get(self.colliders.clone()).unwrap_or(&[])
+    }
+
+    /// This sector's markers inside `level`; empty when the range is stale.
+    pub fn markers<'a>(&self, level: &'a Level) -> &'a [Marker] {
+        level.markers.get(self.markers.clone()).unwrap_or(&[])
+    }
+
+    pub fn spawn_point(&self, name: &str) -> Option<&SpawnPoint> {
+        self.spawn_points.iter().find(|spawn| spawn.name == name)
+    }
+
+    pub fn portal(&self, name: &str) -> Option<&Portal> {
+        self.portals.iter().find(|portal| portal.name == name)
+    }
+}
+
+/// A multi-sector level: the flattened [`Level`] plus the sector metadata and
+/// the road/sidewalk graphs a revision-2 district manifest declares.
+#[derive(Clone)]
+pub struct District {
+    /// The flattened world. Every sector's batches, colliders and markers are
+    /// in here, in sector declaration order.
+    pub level: Level,
+    pub sectors: Vec<Sector>,
+    pub road_graph: NavGraph,
+    pub sidewalk_graph: NavGraph,
+}
+
+impl District {
+    /// Wraps one historical (revision-1) level as a single sector.
+    ///
+    /// Revision-1 manifests know nothing about sectors, so the whole street is
+    /// one sector named `name`; its bounds are the level's geometry union (not
+    /// a declared envelope, which is a property of the level, not of the
+    /// geometry inside it).
+    pub fn single_sector(level: Level, name: &str) -> Self {
+        let bounds = geometry_bounds(&level.colliders, &level.batches)
+            .map(|(min, max)| Aabb::new(min, max));
+        let sector = Sector {
+            name: name.to_string(),
+            bounds,
+            batches: 0..level.batches.len(),
+            colliders: 0..level.colliders.len(),
+            markers: 0..level.markers.len(),
+            spawn_points: Vec::new(),
+            portals: Vec::new(),
+        };
+        Self {
+            level,
+            sectors: vec![sector],
+            road_graph: NavGraph::default(),
+            sidewalk_graph: NavGraph::default(),
+        }
+    }
+
+    pub fn sector(&self, name: &str) -> Option<&Sector> {
+        self.sectors.iter().find(|sector| sector.name == name)
+    }
+
+    /// The sector whose geometry envelope contains `p`.
+    ///
+    /// Loaded districts are disjoint, so there is at most one; a hand-built
+    /// `District` with overlapping sectors resolves to the first declared.
+    pub fn sector_at(&self, p: Vec3) -> Option<&Sector> {
+        self.sectors.iter().find(|sector| sector.contains(p))
+    }
+
+    /// A batch by sector and batch name.
+    pub fn batch(&self, sector: &str, name: &str) -> Option<&StaticBatch> {
+        self.sector(sector)?
+            .batches(&self.level)
+            .iter()
+            .find(|batch| batch.name == name)
+    }
+
+    /// Every spawn point of the district, with the sector that declares it.
+    pub fn spawn_points(&self) -> impl Iterator<Item = (&Sector, &SpawnPoint)> {
+        self.sectors
+            .iter()
+            .flat_map(|sector| sector.spawn_points.iter().map(move |spawn| (sector, spawn)))
+    }
+
+    /// Every portal of the district, with the sector that declares it.
+    pub fn portals(&self) -> impl Iterator<Item = (&Sector, &Portal)> {
+        self.sectors
+            .iter()
+            .flat_map(|sector| sector.portals.iter().map(move |portal| (sector, portal)))
+    }
+
+    /// Drops the district metadata and keeps the flattened world.
+    pub fn into_level(self) -> Level {
+        self.level
+    }
+}
+
 /// Union of every collider box and static-batch vertex, or `None` when the
 /// level contributes no finite geometry at all.
-fn geometry_bounds(colliders: &[BoxCollider], batches: &[StaticBatch]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn geometry_bounds(colliders: &[BoxCollider], batches: &[StaticBatch]) -> Option<(Vec3, Vec3)> {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();

@@ -2,23 +2,23 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://ferge.local/schemas/prologue/level.schema.json",
   "title": "Ferge Prologue level manifest",
-  "description": "Written by prologue/tools/blender/build_level.py and read by prologue/src/level_data.rs. Coordinates are metres in the engine frame: +X right, +Y up, +Z into the bank.",
-  "type": "object",
-  "required": ["version", "static_objects", "colliders", "markers"],
-  "additionalProperties": true,
-  "properties": {
-    "version": {
-      "type": "integer",
-      "const": 1,
-      "description": "Manifest revision. The loader accepts 1."
+  "description": "Written by prologue/tools/blender/build_level.py and read by prologue/src/level_data.rs. Coordinates are metres in the engine frame: +X right, +Y up, +Z into the bank. Revision 1 describes one street; revision 2 describes a multi-sector district.",
+  "oneOf": [
+    { "$ref": "#/definitions/manifest_v1" },
+    { "$ref": "#/definitions/manifest_v2" }
+  ],
+  "definitions": {
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
     },
-    "generator": {
-      "type": "string",
-      "description": "Free-form provenance string."
-    },
-    "units": {
-      "type": "string",
-      "const": "metres"
+    "positive_vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number", "exclusiveMinimum": 0 }
     },
     "bounds": {
       "type": "object",
@@ -30,148 +30,323 @@
         "max": { "$ref": "#/definitions/vec3" }
       }
     },
-    "static_objects": {
-      "type": "array",
-      "description": "One GLB per draw batch. Each becomes a StaticBatch in the engine.",
-      "items": {
-        "type": "object",
-        "required": ["name", "glb", "texture"],
-        "additionalProperties": false,
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "Batch name. The engine prefixes it with its array index, so `vault_door` becomes `vault_door_4`."
-          },
-          "glb": {
-            "type": "string",
-            "description": "File name relative to the directory holding level.json."
-          },
-          "texture": {
-            "type": "string",
-            "enum": ["bank", "vault", "interior", "snow"],
-            "description": "Texture slot. bank/vault/interior bind the interior atlas; snow binds the exterior atlas."
-          },
-          "metallic": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
-          "roughness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.85 },
-          "env_mode": {
-            "type": "integer",
-            "enum": [0, 1, 2],
-            "default": 1,
-            "description": "0 sunset, 1 snowstorm, 2 bank interior."
-          }
+    "collider": {
+      "type": "object",
+      "description": "Axis-aligned box used for capsule collision, grounding and hitscan.",
+      "required": ["center", "half_extents"],
+      "additionalProperties": false,
+      "properties": {
+        "center": { "$ref": "#/definitions/vec3" },
+        "half_extents": { "$ref": "#/definitions/vec3" },
+        "half": {
+          "$ref": "#/definitions/vec3",
+          "description": "Alias for half_extents."
+        },
+        "tag": {
+          "type": "string",
+          "enum": ["solid", "floor", "door", "open_door"],
+          "default": "solid",
+          "description": "solid boxes block movement, sight and fire; floor boxes are walkable ground and not cover; door boxes block sight until the vault opens, which retags them to open_door."
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "default": 0,
+          "description": "Door identifier; 1 is the vault door."
         }
       }
     },
-    "colliders": {
-      "type": "array",
-      "description": "Axis-aligned boxes used for capsule collision, grounding and hitscan.",
-      "items": {
-        "type": "object",
-        "required": ["center", "half_extents"],
-        "additionalProperties": false,
-        "properties": {
-          "center": { "$ref": "#/definitions/vec3" },
-          "half_extents": { "$ref": "#/definitions/vec3" },
-          "half": {
-            "$ref": "#/definitions/vec3",
-            "description": "Alias for half_extents."
-          },
-          "tag": {
-            "type": "string",
-            "enum": ["solid", "floor", "door", "open_door"],
-            "default": "solid",
-            "description": "solid boxes block movement, sight and fire; floor boxes are walkable ground and not cover; door boxes block sight until the vault opens, which retags them to open_door."
-          },
-          "id": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 255,
-            "default": 0,
-            "description": "Door identifier; 1 is the vault door."
-          }
+    "marker": {
+      "type": "object",
+      "description": "Named point the mission script queries by name.",
+      "required": ["name", "kind", "pos"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "teller, vault, suv, train_trigger, exit, cash_N, police_car_N, cop_N, route_N."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["interact", "pickup", "vehicle", "trigger", "cop_spawn", "waypoint"]
+        },
+        "pos": { "$ref": "#/definitions/vec3" },
+        "radius": { "type": "number", "exclusiveMinimum": 0, "default": 2.0 },
+        "yaw": { "type": "number", "default": 0.0, "description": "Radians; 0 faces +Z." },
+        "value": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Pickup value in dollars for kind=pickup."
         }
       }
     },
-    "markers": {
-      "type": "array",
-      "description": "Named points the mission script queries by name.",
-      "items": {
-        "type": "object",
-        "required": ["name", "kind", "pos"],
-        "additionalProperties": false,
-        "properties": {
-          "name": {
-            "type": "string",
-            "description": "teller, vault, suv, train_trigger, exit, cash_N, police_car_N, cop_N, route_N."
-          },
-          "kind": {
-            "type": "string",
-            "enum": ["interact", "pickup", "vehicle", "trigger", "cop_spawn", "waypoint"]
-          },
-          "pos": { "$ref": "#/definitions/vec3" },
-          "radius": { "type": "number", "exclusiveMinimum": 0, "default": 2.0 },
-          "yaw": { "type": "number", "default": 0.0, "description": "Radians; 0 faces +Z." },
-          "value": {
-            "type": "number",
-            "default": 0.0,
-            "description": "Pickup value in dollars for kind=pickup."
-          }
-        }
-      }
-    },
-    "camera_paths": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["name", "keys"],
-        "additionalProperties": false,
-        "properties": {
-          "name": {
-            "type": "string",
-            "enum": ["cold_open", "police_arrival", "train_finale"]
-          },
-          "keys": {
-            "type": "array",
-            "minItems": 2,
-            "items": {
-              "type": "object",
-              "required": ["t", "pos", "look"],
-              "additionalProperties": false,
-              "properties": {
-                "t": { "type": "number", "minimum": 0, "description": "Seconds from the start of the shot." },
-                "pos": { "$ref": "#/definitions/vec3" },
-                "look": { "$ref": "#/definitions/vec3" },
-                "fov": { "type": "number", "exclusiveMinimum": 0, "maximum": 179, "default": 42.0 }
-              }
+    "camera_path": {
+      "type": "object",
+      "required": ["name", "keys"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": ["cold_open", "police_arrival", "train_finale"]
+        },
+        "keys": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["t", "pos", "look"],
+            "additionalProperties": false,
+            "properties": {
+              "t": { "type": "number", "minimum": 0, "description": "Seconds from the start of the shot." },
+              "pos": { "$ref": "#/definitions/vec3" },
+              "look": { "$ref": "#/definitions/vec3" },
+              "fov": { "type": "number", "exclusiveMinimum": 0, "maximum": 179, "default": 42.0 }
             }
           }
         }
       }
     },
-    "vehicle_paths": {
-      "type": "array",
-      "description": "Navigation polylines. Unknown names are ignored.",
-      "items": {
-        "type": "object",
-        "required": ["name", "points"],
-        "additionalProperties": false,
-        "properties": {
-          "name": { "type": "string", "enum": ["getaway", "enemy", "companion"] },
-          "points": {
-            "type": "array",
-            "minItems": 2,
-            "items": { "$ref": "#/definitions/vec3" }
+    "vehicle_path": {
+      "type": "object",
+      "required": ["name", "points"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "enum": ["getaway", "enemy", "companion"] },
+        "points": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/definitions/vec3" }
+        }
+      }
+    },
+    "static_object": {
+      "type": "object",
+      "description": "One GLB draw batch.",
+      "required": ["name", "glb", "texture"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Batch name. The engine suffixes it with its index, so `vault_door` becomes `vault_door_4`."
+        },
+        "glb": {
+          "type": "string",
+          "description": "File name relative to the directory holding level.json."
+        },
+        "texture": {
+          "type": "string",
+          "enum": ["bank", "vault", "interior", "realbank", "snow"],
+          "description": "Texture slot. bank/vault/interior bind the interior atlas; realbank binds the imported real-bank atlas; snow binds the exterior atlas."
+        },
+        "metallic": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
+        "roughness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.85 },
+        "env_mode": {
+          "type": "integer",
+          "enum": [0, 1, 2],
+          "default": 1,
+          "description": "0 sunset, 1 snowstorm, 2 bank interior."
+        }
+      }
+    },
+    "transform": {
+      "type": "object",
+      "description": "Optional placement of a static object inside its sector, baked into the mesh at load time. Unknown fields are rejected; components must be finite and the scale positive.",
+      "additionalProperties": false,
+      "properties": {
+        "translation": { "$ref": "#/definitions/vec3" },
+        "rotation_y": {
+          "type": "number",
+          "default": 0.0,
+          "description": "Radians around +Y."
+        },
+        "scale": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "$ref": "#/definitions/positive_vec3" }
+          ],
+          "default": 1
+        }
+      }
+    },
+    "static_object_v2": {
+      "type": "object",
+      "description": "One GLB draw batch of a sector, optionally placed by a transform.",
+      "required": ["name", "glb", "texture"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "glb": { "type": "string", "minLength": 1 },
+        "texture": {
+          "type": "string",
+          "enum": ["bank", "vault", "interior", "realbank", "snow"]
+        },
+        "metallic": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.05 },
+        "roughness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.85 },
+        "env_mode": { "type": "integer", "enum": [0, 1, 2], "default": 1 },
+        "transform": { "$ref": "#/definitions/transform" }
+      }
+    },
+    "spawn_point": {
+      "type": "object",
+      "description": "A named place an actor or vehicle enters the sector at.",
+      "required": ["name", "pos"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "type": "string",
+          "enum": ["player", "companion", "vehicle", "police"],
+          "default": "player"
+        },
+        "pos": { "$ref": "#/definitions/vec3" },
+        "yaw": { "type": "number", "default": 0.0, "description": "Radians; 0 faces +Z." }
+      }
+    },
+    "portal": {
+      "type": "object",
+      "description": "A doorway that links this sector to another one. The loader rejects a target that is not a sector of the same manifest.",
+      "required": ["name", "from", "to", "target"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "from": { "$ref": "#/definitions/vec3" },
+        "to": { "$ref": "#/definitions/vec3" },
+        "target": { "type": "string", "minLength": 1 },
+        "radius": { "type": "number", "exclusiveMinimum": 0, "default": 1.5 }
+      }
+    },
+    "nav_graph": {
+      "type": "object",
+      "description": "Road or sidewalk graph. Edges name their endpoints; the loader rejects an endpoint that is not a node of the same graph.",
+      "required": ["nodes"],
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "pos"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "pos": { "$ref": "#/definitions/vec3" }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["from", "to"],
+            "additionalProperties": false,
+            "properties": {
+              "from": { "type": "string", "minLength": 1 },
+              "to": { "type": "string", "minLength": 1 },
+              "width": { "type": "number", "exclusiveMinimum": 0, "default": 4.0 }
+            }
           }
         }
       }
-    }
-  },
-  "definitions": {
-    "vec3": {
-      "type": "array",
-      "minItems": 3,
-      "maxItems": 3,
-      "items": { "type": "number" }
+    },
+    "sector": {
+      "type": "object",
+      "description": "One spatial block of a district. Sectors must be disjoint: their geometry envelopes may touch but must not overlap.",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "static_objects": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/static_object_v2" }
+        },
+        "colliders": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/collider" }
+        },
+        "markers": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/marker" }
+        },
+        "spawn_points": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/spawn_point" }
+        },
+        "portals": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/portal" }
+        }
+      }
+    },
+    "manifest_v1": {
+      "type": "object",
+      "description": "Revision 1: one street. Kept exactly as it was so existing manifests keep validating.",
+      "required": ["version", "static_objects", "colliders", "markers"],
+      "additionalProperties": true,
+      "properties": {
+        "version": {
+          "type": "integer",
+          "const": 1,
+          "description": "Manifest revision. The loader accepts 1 and 2; an absent version is read as 1."
+        },
+        "generator": {
+          "type": "string",
+          "description": "Free-form provenance string."
+        },
+        "units": {
+          "type": "string",
+          "const": "metres"
+        },
+        "bounds": { "$ref": "#/definitions/bounds" },
+        "static_objects": {
+          "type": "array",
+          "description": "One GLB per draw batch. Each becomes a StaticBatch in the engine.",
+          "items": { "$ref": "#/definitions/static_object" }
+        },
+        "colliders": {
+          "type": "array",
+          "description": "Axis-aligned boxes used for capsule collision, grounding and hitscan.",
+          "items": { "$ref": "#/definitions/collider" }
+        },
+        "markers": {
+          "type": "array",
+          "description": "Named points the mission script queries by name.",
+          "items": { "$ref": "#/definitions/marker" }
+        },
+        "camera_paths": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/camera_path" }
+        },
+        "vehicle_paths": {
+          "type": "array",
+          "description": "Navigation polylines. Unknown names are ignored.",
+          "items": { "$ref": "#/definitions/vehicle_path" }
+        }
+      }
+    },
+    "manifest_v2": {
+      "type": "object",
+      "description": "Revision 2: a multi-sector district. Every sector appends to one flattened level; names that are looked up by name must be unique across the district.",
+      "required": ["version", "sectors"],
+      "additionalProperties": true,
+      "properties": {
+        "version": {
+          "type": "integer",
+          "const": 2,
+          "description": "Manifest revision."
+        },
+        "generator": { "type": "string" },
+        "units": { "type": "string", "const": "metres" },
+        "bounds": { "$ref": "#/definitions/bounds" },
+        "sectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/sector" }
+        },
+        "road_graph": { "$ref": "#/definitions/nav_graph" },
+        "sidewalk_graph": { "$ref": "#/definitions/nav_graph" }
+      }
     }
   }
 }
