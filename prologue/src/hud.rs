@@ -1341,6 +1341,22 @@ impl MinimapLayout {
         }
     }
 
+    /// Blip kind for a mission marker, by the marker's role.
+    ///
+    /// The gold objective ring is drawn for [`Self::BLIP_OBJECTIVE`], so an
+    /// objective marker keeps that kind; a checkpoint uses the ally marker and
+    /// a vehicle the objective wants the player to reach uses the police one.
+    /// The app maps a content run's marker through this; the heist's
+    /// hand-written stage mapping keeps its gold objective blip unchanged.
+    pub fn marker_blip(kind: crate::missions::MarkerKind) -> u8 {
+        use crate::missions::MarkerKind;
+        match kind {
+            MarkerKind::Objective => Self::BLIP_OBJECTIVE,
+            MarkerKind::Checkpoint => Self::BLIP_ALLY,
+            MarkerKind::Vehicle => Self::BLIP_POLICE,
+        }
+    }
+
     /// North (world -Z) marker on the rim, rotated with the player.
     pub fn north(&self, yaw: f32) -> Vec2 {
         // A viewport smaller than twice the rim inset has no rim: keep the
@@ -5091,6 +5107,24 @@ mod tests {
         assert_eq!(
             map.blip(world, player, 0.7, 1.0),
             map.blip_relative(world - player, 0.7, 1.0)
+        );
+    }
+
+    #[test]
+    fn mission_marker_kinds_map_to_their_minimap_blips() {
+        use crate::missions::MarkerKind;
+        assert_eq!(
+            MinimapLayout::marker_blip(MarkerKind::Objective),
+            MinimapLayout::BLIP_OBJECTIVE,
+            "the objective keeps the gold ring kind"
+        );
+        assert_eq!(
+            MinimapLayout::marker_blip(MarkerKind::Checkpoint),
+            MinimapLayout::BLIP_ALLY
+        );
+        assert_eq!(
+            MinimapLayout::marker_blip(MarkerKind::Vehicle),
+            MinimapLayout::BLIP_POLICE
         );
     }
 

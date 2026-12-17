@@ -36,6 +36,7 @@ use crate::{
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, Stage, WeaponSnapshot,
+        HEIST_MISSION_ID,
     },
     netplay::{
         NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
@@ -2193,7 +2194,10 @@ impl App {
         };
         let loaded_slot = save.slot;
         let loaded_mode = save.mode;
-        self.apply_save(&save);
+        if !self.apply_save(&save) {
+            self.flash("SAVE NAMES AN UNKNOWN MISSION".to_string());
+            return;
+        }
         self.settings.last_mode = mode_preference(loaded_mode);
         self.settings.last_slot = loaded_slot;
         self.persist_settings();
@@ -2204,11 +2208,19 @@ impl App {
         ));
     }
 
-    /// Rebuilds the mission from a loaded save through the checkpoint path,
-    /// which also re-enters the stage, restores the vault and respawns police.
-    fn apply_save(&mut self, save: &SaveGame) {
+    /// Applies a loaded save: restores the mission position it carries, then
+    /// rebuilds the mission from the checkpoint.
+    ///
+    /// Returns false with nothing changed when the payload names a mission or
+    /// objective this build does not know, so a damaged id cannot replace the
+    /// run in progress.
+    fn apply_save(&mut self, save: &SaveGame) -> bool {
+        if !restore_saved_mission(&mut self.mission, save) {
+            return false;
+        }
         self.mission.checkpoint = Some(checkpoint_from_save(save));
         self.restart_checkpoint();
+        true
     }
 
     /// Restarts the mission from its checkpoint and drops the temporal history
@@ -2279,12 +2291,49 @@ fn minimap_anchor(mission: &Mission) -> Vec3 {
     }
 }
 
-/// World position of the current stage objective, when it has one.
+/// Marker the HUD points at: world position plus minimap blip kind.
+///
+/// The heist keeps its hand-written stage mapping (the shootout target is the
+/// live truck position, not the parked staging marker). A content mission has
+/// no stage of its own, so its active run's marker is used instead: the
+/// current objective's, or the checkpoint objective a retry would re-enter
+/// once the run is finished, exactly like `Mission::content_mission_position`.
+/// The marker's kind picks the blip, so a vehicle target is not drawn as a
+/// plain objective dot.
+fn objective_marker(mission: &Mission, level: &Level) -> Option<(Vec3, u8)> {
+    if content_mission_active(mission) {
+        let run = mission.director().run()?;
+        let index = match run.current_id() {
+            Some(current) => run.def().index_of(current)?,
+            None => run.checkpoint_index(),
+        };
+        let marker = run.def().objectives.get(index)?.marker?;
+        let position = level.marker(marker.name)?.pos;
+        return Some((position, hud::MinimapLayout::marker_blip(marker.kind)));
+    }
+    heist_objective_position(mission, level)
+        .map(|position| (position, hud::MinimapLayout::BLIP_OBJECTIVE))
+}
+
+/// Whether an authored content mission (any run but the heist) is active.
+fn content_mission_active(mission: &Mission) -> bool {
+    mission
+        .director()
+        .active_id()
+        .is_some_and(|id| id != HEIST_MISSION_ID)
+}
+
+/// World position of the current objective marker (see [`objective_marker`]).
+fn objective_position(mission: &Mission, level: &Level) -> Option<Vec3> {
+    objective_marker(mission, level).map(|(position, _)| position)
+}
+
+/// The heist's stage-to-objective mapping.
 ///
 /// The positions come from the same level markers the mission logic reads
 /// (`teller`, `vault`, `train_trigger`), so the minimap cannot drift from the
 /// actual target; the shootout target is the getaway truck itself.
-fn objective_position(mission: &Mission, level: &Level) -> Option<Vec3> {
+fn heist_objective_position(mission: &Mission, level: &Level) -> Option<Vec3> {
     let marker = |name: &str| level.marker(name).map(|marker| marker.pos);
     match mission.stage {
         Stage::FollowTrevor | Stage::HostageControl => marker("teller"),
@@ -2314,10 +2363,10 @@ fn push_blip(blips: &mut Vec<(f32, f32, u8)>, player: Vec3, position: Vec3, kind
 
 /// Player-relative minimap blips for the current mission frame.
 ///
-/// Live cops are enemies, cruisers are police and the stage objective is the
-/// gold mission marker. Every blip is kept however far away: the minimap pins
-/// out-of-range ones to its rim, which is exactly how a distant target stays
-/// visible.
+/// Live cops are enemies, cruisers are police and the active run's objective
+/// marker is the gold mission marker (see [`objective_marker`]). Every blip is
+/// kept however far away: the minimap pins out-of-range ones to its rim, which
+/// is exactly how a distant target stays visible.
 fn mission_blips(mission: &Mission, level: &Level, player: Vec3) -> Vec<(f32, f32, u8)> {
     let mut blips = Vec::with_capacity(
         mission.cops.len() + mission.police_cars.len() + mission.pursuits.len() + 1,
@@ -2348,13 +2397,8 @@ fn mission_blips(mission: &Mission, level: &Level, player: Vec3) -> Vec<(f32, f3
             hud::MinimapLayout::BLIP_POLICE,
         );
     }
-    if let Some(target) = objective_position(mission, level) {
-        push_blip(
-            &mut blips,
-            player,
-            target,
-            hud::MinimapLayout::BLIP_OBJECTIVE,
-        );
+    if let Some((target, kind)) = objective_marker(mission, level) {
+        push_blip(&mut blips, player, target, kind);
     }
     blips
 }
@@ -3056,7 +3100,17 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
     let mut save = SaveGame::new(mode, slot);
     let position = mission.player.position();
     save.playtime_secs = mission.total_time.max(0.0) as f64;
-    save.mission_stage = stage_index(mission.stage);
+    // A content run has no heist stage of its own: `mission_id` names it and
+    // `mission_stage` carries its objective index instead (the format has one
+    // progress field, and the id says which meaning applies). A version 1 save
+    // has no mission id, and the heist keeps the plain stage index.
+    match mission.content_mission_position() {
+        Some((id, objective)) => {
+            save.mission_id = Some(id.to_string());
+            save.mission_stage = objective as u32;
+        }
+        None => save.mission_stage = stage_index(mission.stage),
+    }
     save.player_position = [position.x, position.y, position.z];
     save.player_yaw = mission.player.actor.yaw;
     save.player_health = mission.player.health;
@@ -3101,6 +3155,26 @@ fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
         engine_running: !mission.car.destroyed,
     });
     save
+}
+
+/// Restores the mission position a save carries, before its checkpoint.
+///
+/// A version 1 save has no mission id and the heist is identified by its own
+/// id: both keep the existing path, where the checkpoint's heist stage is the
+/// position. For any other registered mission, `mission_id` names it and
+/// `mission_stage` carries the objective index (see [`save_from_mission`]).
+///
+/// Returns false and leaves the active run untouched when the id is not
+/// registered or the index is out of range
+/// ([`Mission::restore_mission_position`]).
+fn restore_saved_mission(mission: &mut Mission, save: &SaveGame) -> bool {
+    let Some(id) = save.mission_id.as_deref() else {
+        return true;
+    };
+    if id == HEIST_MISSION_ID {
+        return true;
+    }
+    mission.restore_mission_position(id, save.mission_stage as usize)
 }
 
 /// Ammo of the weapon [`InventorySnapshot::restore`] equips: the saved
@@ -3218,6 +3292,7 @@ mod tests {
     use crate::actors::Cop;
     use crate::camera::Ease;
     use crate::level::{CameraKey, CameraPath, Level, StaticBatch, TextureSlot};
+    use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
     use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
     use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
@@ -4268,8 +4343,16 @@ mod tests {
         mission.in_vehicle = true;
 
         let save = save_from_mission(&mission, GameMode::Story, 2);
+        assert_eq!(save.mission_id, None, "the heist keeps the stage path");
+        assert_eq!(save.mission_stage, stage_index(Stage::Getaway));
 
         let mut fresh = Mission::new(&level);
+        assert!(restore_saved_mission(&mut fresh, &save));
+        assert_eq!(
+            fresh.director().active_id(),
+            Some(HEIST_MISSION_ID),
+            "a heist save never starts a content mission"
+        );
         fresh.checkpoint = Some(checkpoint_from_save(&save));
         let events = fresh.restart_from_checkpoint(&mut level);
 
@@ -4282,6 +4365,70 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, MissionEvent::LevelDirty)));
+    }
+
+    /// The content-mission half of the save: the payload carries the run's id
+    /// and objective index, and loading restores that position instead of a
+    /// heist stage.
+    #[test]
+    fn a_content_mission_position_round_trips_through_a_save() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission
+            .start_mission(STEALTH_MISSION_ID)
+            .expect("the stealth mission is registered");
+        assert!(mission.restore_mission_position(STEALTH_MISSION_ID, 2));
+        let position = mission.content_mission_position();
+        assert_eq!(position, Some((STEALTH_MISSION_ID, 2)));
+
+        let save = save_from_mission(&mission, GameMode::Story, 3);
+        assert_eq!(save.mission_id.as_deref(), Some(STEALTH_MISSION_ID));
+        assert_eq!(
+            save.mission_stage,
+            2,
+            "a content save carries the objective index in mission_stage"
+        );
+
+        // The load path: restore the run by id + index, then its checkpoint.
+        let mut fresh = Mission::new(&level);
+        assert!(restore_saved_mission(&mut fresh, &save));
+        fresh.checkpoint = Some(checkpoint_from_save(&save));
+        let _ = fresh.restart_from_checkpoint(&mut level);
+
+        assert_eq!(fresh.director().active_id(), Some(STEALTH_MISSION_ID));
+        assert_eq!(fresh.content_mission_position(), position);
+    }
+
+    /// A save naming a mission or objective this build does not know is
+    /// refused before the checkpoint is touched, so the run in progress
+    /// survives a damaged payload.
+    #[test]
+    fn an_unknown_mission_in_a_save_is_refused_without_touching_the_run() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission
+            .start_mission(STEALTH_MISSION_ID)
+            .expect("the stealth mission is registered");
+        assert!(mission.restore_mission_position(STEALTH_MISSION_ID, 3));
+        let before = mission.mission_position();
+        assert_eq!(before, Some((STEALTH_MISSION_ID, 3)));
+
+        let mut save = SaveGame::new(GameMode::Story, 1);
+        save.mission_id = Some("not-a-mission".to_string());
+        save.mission_stage = 0;
+        assert!(
+            !restore_saved_mission(&mut mission, &save),
+            "an unknown id is refused"
+        );
+        assert_eq!(mission.mission_position(), before);
+        assert_eq!(mission.director().active_id(), Some(STEALTH_MISSION_ID));
+
+        // An out-of-range objective index is refused the same way.
+        save.mission_id = Some(STEALTH_MISSION_ID.to_string());
+        save.mission_stage = 99;
+        assert!(!restore_saved_mission(&mut mission, &save));
+        assert_eq!(mission.mission_position(), before);
+        assert_eq!(mission.director().active_id(), Some(STEALTH_MISSION_ID));
     }
 
     #[test]
@@ -4776,6 +4923,47 @@ mod tests {
             mission.stage = stage;
             assert_eq!(objective_position(&mission, &level), None, "{stage:?}");
         }
+    }
+
+    #[test]
+    fn minimap_objective_marker_switches_between_heist_and_content() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let teller = level.marker("teller").expect("procedural teller").pos;
+        let crossing = level
+            .marker("train_trigger")
+            .expect("procedural train trigger")
+            .pos;
+        let suv = level.marker("suv").expect("procedural SUV").pos;
+
+        // The heist keeps its stage mapping and its gold objective blip.
+        mission.stage = Stage::FollowTrevor;
+        assert_eq!(
+            objective_marker(&mission, &level),
+            Some((teller, hud::MinimapLayout::BLIP_OBJECTIVE))
+        );
+
+        // A content run replaces it with the run's own marker; the chase's
+        // first objective is the SUV, a vehicle marker.
+        mission
+            .start_mission(CHASE_MISSION_ID)
+            .expect("the chase is registered");
+        assert_eq!(mission.director().active_id(), Some(CHASE_MISSION_ID));
+        assert_eq!(
+            objective_marker(&mission, &level),
+            Some((suv, hud::MinimapLayout::BLIP_POLICE))
+        );
+        assert_eq!(objective_position(&mission, &level), Some(suv));
+
+        // Switching back to the heist restores the stage mapping.
+        mission
+            .start_mission(HEIST_MISSION_ID)
+            .expect("the heist is registered");
+        mission.stage = Stage::Getaway;
+        assert_eq!(
+            objective_marker(&mission, &level),
+            Some((crossing, hud::MinimapLayout::BLIP_OBJECTIVE))
+        );
     }
 
     #[test]
