@@ -73,8 +73,10 @@ pub struct InputSettings {
     ///
     /// Only actions the player changed are stored; the default map lives in
     /// code. Names are opaque here (the input layer owns the action and key
-    /// vocabulary) and unknown entries are ignored when applied.
-    pub bindings: BTreeMap<String, String>,
+    /// vocabulary) and unknown entries are ignored when applied. A repeated
+    /// action keeps its earlier values in [`BindingOverrides::superseded`],
+    /// so a later value that names no key cannot destroy an earlier valid one.
+    pub bindings: BindingOverrides,
 }
 
 impl Default for InputSettings {
@@ -84,8 +86,106 @@ impl Default for InputSettings {
             invert_y: false,
             gamepad_dead_zone: 0.18,
             gamepad_vibration: true,
-            bindings: BTreeMap::new(),
+            bindings: BindingOverrides::default(),
         }
+    }
+}
+
+/// Key-binding overrides plus the values a later duplicate replaced.
+///
+/// The INI stores one `bind.<action>=<key>` line per assignment and a
+/// hand-edited file may repeat an action. The effective map keeps the
+/// documented last-wins value, but earlier values are not thrown away: the
+/// input layer owns the key vocabulary, so it must still be able to fall back
+/// to `bind.jump=j` when a later `bind.jump=garbage` turns out not to name a
+/// key. [`EngineSettings::to_ini`] writes only the effective map.
+///
+/// The map APIs are available through `Deref`/`DerefMut`, so existing readers
+/// of [`InputSettings::bindings`] keep working unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BindingOverrides {
+    effective: BTreeMap<String, String>,
+    superseded: BTreeMap<String, Vec<String>>,
+}
+
+impl BindingOverrides {
+    /// The effective override map, one value per action.
+    pub fn effective(&self) -> &BTreeMap<String, String> {
+        &self.effective
+    }
+
+    /// Values an earlier duplicate assigned to `action`, oldest first.
+    ///
+    /// The effective value is not included; see [`Self::candidates`] for the
+    /// full newest-first sequence.
+    pub fn superseded(&self, action: &str) -> &[String] {
+        self.superseded.get(action).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Every value assigned to `action`, effective first, then newest to
+    /// oldest. Empty when the action is absent.
+    pub fn candidates(&self, action: &str) -> impl Iterator<Item = &str> {
+        self.effective
+            .get(action)
+            .map(String::as_str)
+            .into_iter()
+            .chain(self.superseded(action).iter().rev().map(String::as_str))
+    }
+
+    /// Records one `bind.<action>=<key>` assignment, keeping the value it
+    /// replaces as a fallback candidate.
+    pub fn insert_candidate(&mut self, action: String, key: String) {
+        if let Some(previous) = self.effective.insert(action.clone(), key) {
+            self.superseded.entry(action).or_default().push(previous);
+        }
+    }
+
+    /// Forgets the superseded candidates of `action` once a consumer picked
+    /// its final value.
+    pub fn clear_superseded(&mut self, action: &str) {
+        self.superseded.remove(action);
+    }
+
+    /// Normalizes and drops unrepresentable entries, promoting the newest
+    /// representable earlier value when the effective one cannot be written.
+    fn sanitize(&mut self) {
+        let mut per_action = std::mem::take(&mut self.superseded);
+        for (action, key) in std::mem::take(&mut self.effective) {
+            per_action.entry(action).or_default().push(key);
+        }
+        for (action, values) in per_action {
+            let action = action.trim().to_ascii_lowercase();
+            if !valid_ini_token(&action, MAX_BINDING_NAME_LEN) {
+                continue;
+            }
+            let mut kept: Vec<String> = values
+                .into_iter()
+                .filter_map(|value| {
+                    let value = value.trim().to_ascii_lowercase();
+                    valid_ini_token(&value, MAX_BINDING_NAME_LEN).then_some(value)
+                })
+                .collect();
+            if let Some(effective) = kept.pop() {
+                self.effective.insert(action.clone(), effective);
+                if !kept.is_empty() {
+                    self.superseded.insert(action, kept);
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for BindingOverrides {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.effective
+    }
+}
+
+impl std::ops::DerefMut for BindingOverrides {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.effective
     }
 }
 
@@ -211,7 +311,7 @@ impl EngineSettings {
         self.input.mouse_sensitivity = clamp_finite(self.input.mouse_sensitivity, 0.05, 10.0, 1.0);
         self.input.gamepad_dead_zone =
             clamp_finite(self.input.gamepad_dead_zone, 0.0, 0.9, 0.18);
-        self.input.bindings = clean_bindings(std::mem::take(&mut self.input.bindings));
+        self.input.bindings.sanitize();
         self.net.known_hosts = clean_known_hosts(std::mem::take(&mut self.net.known_hosts));
         self.last_slot = self.last_slot.clamp(1, 9);
         self
@@ -281,7 +381,7 @@ impl EngineSettings {
         // `save` does through `sanitized()`, so a direct `to_ini` caller gets
         // the same guarantee as the disk path. The format stores one key per
         // action: a multi-key binding set collapses to its persisted entry.
-        for (action, key) in clean_bindings(self.input.bindings.clone()) {
+        for (action, key) in clean_bindings(self.input.bindings.effective().clone()) {
             let _ = writeln!(out, "bind.{action}={key}");
         }
 
@@ -306,7 +406,9 @@ impl EngineSettings {
     /// Missing entries keep their defaults. A value that fails to parse is
     /// ignored, so an earlier well-formed duplicate still applies; numeric
     /// values must be finite and are then clamped by [`Self::sanitized`]. A
-    /// UTF-8 BOM is stripped from the start of the file and from each line.
+    /// repeated `bind.*` action keeps its last value as the effective one and
+    /// every earlier value as a fallback candidate (see [`BindingOverrides`]).
+    /// A UTF-8 BOM is stripped from the start of the file and from each line.
     pub fn from_ini(text: &str) -> Self {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut settings = EngineSettings::default();
@@ -442,15 +544,15 @@ impl EngineSettings {
                 ("input", key) if key.starts_with("bind.") => {
                     let action = key["bind.".len()..].trim();
                     if !action.is_empty() && !value.is_empty() {
-                        // Duplicates keep the last non-empty value. Unlike the
-                        // typed settings above, binding names are only
-                        // validated by the input layer, so a later unknown key
-                        // name can shadow an earlier valid one (the input
-                        // layer then falls back to that action's default).
+                        // Every assignment is a candidate. The effective map
+                        // keeps the documented last-wins value while earlier
+                        // ones stay available to the input layer, which owns
+                        // the key vocabulary: a later value that names no key
+                        // must not silently discard an earlier valid one.
                         settings
                             .input
                             .bindings
-                            .insert(action.to_string(), value.to_string());
+                            .insert_candidate(action.to_string(), value.to_string());
                     }
                 }
                 _ => {}
@@ -726,6 +828,82 @@ bind.ignored=w
         assert_eq!(bindings.len(), 4);
         assert!(!bindings.contains_key(""));
         assert!(!bindings.contains_key("ignored"));
+    }
+
+    #[test]
+    fn repeated_binding_assignments_keep_every_candidate() {
+        let text = "\
+[input]
+bind.jump=j
+bind.jump=garbage
+bind.sprint=shift_left
+bind.sprint=shift_right
+";
+        let settings = EngineSettings::from_ini(text);
+        let bindings = &settings.input.bindings;
+        // The effective map keeps the documented last-wins value...
+        assert_eq!(bindings.get("jump"), Some(&"garbage".to_string()));
+        assert_eq!(bindings.get("sprint"), Some(&"shift_right".to_string()));
+        // ...and earlier values stay available for the layer that owns the
+        // key vocabulary.
+        assert_eq!(
+            bindings.superseded("jump"),
+            ["j".to_string()].as_slice()
+        );
+        assert_eq!(
+            bindings.candidates("jump").collect::<Vec<_>>(),
+            vec!["garbage", "j"]
+        );
+        assert_eq!(
+            bindings.superseded("sprint"),
+            ["shift_left".to_string()].as_slice()
+        );
+    }
+
+    #[test]
+    fn a_later_unrepresentable_binding_keeps_the_earlier_valid_one() {
+        let settings = EngineSettings::from_ini("[input]\nbind.jump=j\nbind.jump=bad=value\n");
+        assert_eq!(
+            settings.input.bindings.get("jump"),
+            Some(&"j".to_string()),
+            "an unrepresentable later value must not erase the earlier one"
+        );
+        assert!(settings.input.bindings.superseded("jump").is_empty());
+    }
+
+    #[test]
+    fn valid_binding_duplicates_still_take_the_last_value() {
+        let settings = EngineSettings::from_ini("[input]\nbind.jump=j\nbind.jump=k\n");
+        assert_eq!(settings.input.bindings.get("jump"), Some(&"k".to_string()));
+        assert_eq!(
+            settings.input.bindings.superseded("jump"),
+            ["j".to_string()].as_slice()
+        );
+
+        // An earlier invalid value does not block the valid later one.
+        let settings = EngineSettings::from_ini("[input]\nbind.jump=garbage\nbind.jump=j\n");
+        assert_eq!(settings.input.bindings.get("jump"), Some(&"j".to_string()));
+        assert_eq!(
+            settings.input.bindings.superseded("jump"),
+            ["garbage".to_string()].as_slice()
+        );
+    }
+
+    #[test]
+    fn to_ini_round_trips_the_binding_value_that_was_kept() {
+        for text in [
+            "[input]\nbind.jump=j\nbind.jump=garbage\n",
+            "[input]\nbind.jump=j\nbind.jump=bad=value\n",
+            "[input]\nbind.jump=garbage\nbind.jump=j\n",
+        ] {
+            let settings = EngineSettings::from_ini(text);
+            let reparsed = EngineSettings::from_ini(&settings.to_ini());
+            assert_eq!(
+                reparsed.input.bindings.effective(),
+                settings.input.bindings.effective(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

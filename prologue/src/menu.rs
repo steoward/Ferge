@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ow_audio::EqBand;
 use ow_input::action::{Action, ActionBinding, ActionMap, Key, RebindError};
+use ow_platform::settings::BindingOverrides;
 use ow_platform::NativeWindow;
 
 use crate::audio::{MasterChainSettings, DEFAULT_LIMITER_THRESHOLD};
@@ -236,6 +237,74 @@ impl BindingLoadReport {
             parts.push(format!("{action}={} refused: no prologue input", key.name()));
         }
         Some(parts.join("; "))
+    }
+}
+
+/// Source of persisted binding overrides for [`PauseMenu::load_bindings`].
+///
+/// [`EngineSettings`](ow_platform::settings::EngineSettings) keeps the values
+/// a repeated `bind.*` line replaced, so the menu - which owns the prologue's
+/// action/key vocabulary - can fall back to an earlier value when the last one
+/// names no key. A plain [`BTreeMap`] (tests, other callers) has no history and
+/// keeps the old last-wins behavior.
+pub trait BindingOverrideSource {
+    /// Effective overrides, one value per action, in action-name order.
+    fn active_overrides(&self) -> &BTreeMap<String, String>;
+    /// Values an earlier duplicate assigned to `action`, oldest first.
+    fn superseded(&self, action: &str) -> &[String];
+}
+
+impl BindingOverrideSource for BTreeMap<String, String> {
+    fn active_overrides(&self) -> &BTreeMap<String, String> {
+        self
+    }
+
+    fn superseded(&self, _action: &str) -> &[String] {
+        &[]
+    }
+}
+
+impl BindingOverrideSource for BindingOverrides {
+    fn active_overrides(&self) -> &BTreeMap<String, String> {
+        self.effective()
+    }
+
+    fn superseded(&self, action: &str) -> &[String] {
+        BindingOverrides::superseded(self, action)
+    }
+}
+
+/// Mutable side of [`BindingOverrideSource`].
+pub trait BindingOverrideStore: BindingOverrideSource {
+    fn set_override(&mut self, action: String, key: String);
+    fn remove_override(&mut self, action: &str);
+    /// Drops fallback values once the menu wrote its resolved choice.
+    fn clear_superseded(&mut self, action: &str);
+}
+
+impl BindingOverrideStore for BTreeMap<String, String> {
+    fn set_override(&mut self, action: String, key: String) {
+        self.insert(action, key);
+    }
+
+    fn remove_override(&mut self, action: &str) {
+        self.remove(action);
+    }
+
+    fn clear_superseded(&mut self, _action: &str) {}
+}
+
+impl BindingOverrideStore for BindingOverrides {
+    fn set_override(&mut self, action: String, key: String) {
+        self.insert(action, key);
+    }
+
+    fn remove_override(&mut self, action: &str) {
+        self.remove(action);
+    }
+
+    fn clear_superseded(&mut self, action: &str) {
+        BindingOverrides::clear_superseded(self, action);
     }
 }
 
@@ -1337,9 +1406,12 @@ impl PauseMenu {
     /// prologue actions on one key (the first action keeps the key, the later
     /// override is refused and reported); reserved keys and gamepad keys (no
     /// prologue input path) are refused so an entry can never silently unbind
-    /// an action. The report is available through
-    /// [`PauseMenu::binding_load_report`] and summarized on the BINDINGS row.
-    pub fn load_bindings(&mut self, overrides: &BTreeMap<String, String>) {
+    /// an action. When the effective value of a repeated action names no key,
+    /// earlier values from the settings file are tried newest-first, so an
+    /// invalid later line cannot destroy an earlier valid binding. The report
+    /// is available through [`PauseMenu::binding_load_report`] and summarized
+    /// on the BINDINGS row.
+    pub fn load_bindings<O: BindingOverrideSource + ?Sized>(&mut self, overrides: &O) {
         self.bindings = default_action_map();
         self.binding_touched.clear();
         self.bindings_reset = false;
@@ -1350,20 +1422,41 @@ impl PauseMenu {
         // are never resolved by the prologue input path, so letting them share
         // a key must not refuse a legitimate prologue override.
         let mut unmanaged: Vec<(&str, &str)> = Vec::new();
-        for (action_name, key_name) in overrides {
-            let action = Action::from_name(action_name);
-            let key = Key::from_name(key_name);
-            let (Some(action), Some(key)) = (action, key) else {
-                if action.is_none() {
-                    self.binding_load_report
-                        .unknown_actions
-                        .push(action_name.clone());
-                }
-                if key.is_none() {
+        for (action_name, key_name) in overrides.active_overrides() {
+            let Some(action) = Action::from_name(action_name) else {
+                self.binding_load_report
+                    .unknown_actions
+                    .push(action_name.clone());
+                if Key::from_name(key_name).is_none() {
                     self.binding_load_report
                         .unknown_keys
                         .push(key_name.clone());
                 }
+                continue;
+            };
+            // The effective value first, then the earlier duplicates
+            // newest-first: a later line that names no key must not hide an
+            // earlier valid one. Each rejected name is reported.
+            let mut accepted = None;
+            for candidate in std::iter::once(key_name.as_str()).chain(
+                overrides
+                    .superseded(action_name)
+                    .iter()
+                    .rev()
+                    .map(String::as_str),
+            ) {
+                match Key::from_name(candidate) {
+                    Some(key) => {
+                        accepted = Some((candidate, key));
+                        break;
+                    }
+                    None => self
+                        .binding_load_report
+                        .unknown_keys
+                        .push(candidate.to_string()),
+                }
+            }
+            let Some((key_name, key)) = accepted else {
                 continue;
             };
             if reserved_label(key).is_some() {
@@ -1379,7 +1472,7 @@ impl PauseMenu {
                 continue;
             }
             if !REBINDABLE_ACTIONS.contains(&action) {
-                unmanaged.push((action_name.as_str(), key_name.as_str()));
+                unmanaged.push((action_name.as_str(), key_name));
                 continue;
             }
             if let Some(other) = self.bindings.conflicting_action(key, action) {
@@ -1446,23 +1539,39 @@ impl PauseMenu {
     /// unknown key names, gamepad entries, other engine actions and other
     /// forward-compatible lines survive an unrelated save such as a volume
     /// change.
-    pub fn merge_binding_overrides(&mut self, persisted: &mut BTreeMap<String, String>) {
+    pub fn merge_binding_overrides<S: BindingOverrideStore + ?Sized>(
+        &mut self,
+        persisted: &mut S,
+    ) {
         if self.bindings_reset {
             // RESET DEFAULTS only owns the prologue's rebindable actions.
             // Entries for other engine actions (vehicle, camera, custom)
             // are not shown or edited here and must survive like unknown
             // future ones.
-            persisted.retain(|action, _| match Action::from_name(action) {
-                Some(action) => !REBINDABLE_ACTIONS.contains(&action),
-                None => true,
-            });
+            let managed: Vec<String> = persisted
+                .active_overrides()
+                .keys()
+                .filter(|action| match Action::from_name(action) {
+                    Some(action) => REBINDABLE_ACTIONS.contains(&action),
+                    None => false,
+                })
+                .cloned()
+                .collect();
+            for action in managed {
+                persisted.remove_override(&action);
+                persisted.clear_superseded(&action);
+            }
         } else {
             for action in &self.binding_touched {
-                persisted.remove(action);
+                persisted.remove_override(action);
+                persisted.clear_superseded(action);
             }
         }
         for (action, key) in self.binding_overrides() {
-            persisted.insert(action, key);
+            // The menu resolved this action against the real vocabulary, so
+            // every older candidate is dead once its choice is written back.
+            persisted.clear_superseded(&action);
+            persisted.set_override(action, key);
         }
         self.binding_touched.clear();
         self.bindings_reset = false;
@@ -2613,6 +2722,56 @@ limiter=yes
             ],
             "unknown actions are skipped and known ones are sorted"
         );
+    }
+
+    #[test]
+    fn a_later_unknown_binding_falls_back_to_the_earlier_valid_one() {
+        use ow_platform::settings::EngineSettings;
+
+        let settings = EngineSettings::from_ini("[input]\nbind.jump=j\nbind.jump=garbage\n");
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.load_bindings(&settings.input.bindings);
+
+        assert_eq!(
+            menu.bindings().keys_for_action(Action::Jump),
+            vec![Key::J],
+            "the later unknown key must not discard the earlier valid one"
+        );
+        assert!(
+            menu.binding_load_report()
+                .unknown_keys
+                .contains(&"garbage".to_string()),
+            "the rejected value is reported: {:?}",
+            menu.binding_load_report()
+        );
+        assert_eq!(menu.binding_message, Some(BindingMessage::LoadWarning));
+
+        // Saving keeps the value the menu resolved to and forgets the bad
+        // candidate instead of writing it back.
+        let mut persisted = settings;
+        menu.merge_binding_overrides(&mut persisted.input.bindings);
+        let reparsed = EngineSettings::from_ini(&persisted.to_ini());
+        assert_eq!(reparsed.input.bindings.get("jump"), Some(&"j".to_string()));
+        assert!(reparsed.input.bindings.superseded("jump").is_empty());
+    }
+
+    #[test]
+    fn valid_binding_duplicates_still_take_the_last_value_in_the_menu() {
+        use ow_platform::settings::EngineSettings;
+
+        for (text, expected) in [
+            ("[input]\nbind.jump=j\nbind.jump=k\n", Key::K),
+            ("[input]\nbind.jump=garbage\nbind.jump=j\n", Key::J),
+        ] {
+            let settings = EngineSettings::from_ini(text);
+            let mut menu = PauseMenu::new(0.8, false, 1.0);
+            menu.load_bindings(&settings.input.bindings);
+            assert_eq!(
+                menu.bindings().keys_for_action(Action::Jump),
+                vec![expected],
+                "{text}"
+            );
+        }
     }
 
     #[test]
