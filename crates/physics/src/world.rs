@@ -541,12 +541,8 @@ impl PhysicsWorld {
             return;
         }
         let impulse = normal * j;
-        if let Some(a) = self.bodies.get_mut(body_a) {
-            a.apply_impulse(impulse);
-        }
-        if let Some(b) = self.bodies.get_mut(body_b) {
-            b.apply_impulse(-impulse);
-        }
+        self.apply_solver_impulse(body_a, inv_a, impulse);
+        self.apply_solver_impulse(body_b, inv_b, -impulse);
 
         // Coulomb friction along the contact tangent, clamped by mu * j.
         let tangent_velocity = relative - normal * normal_velocity;
@@ -556,13 +552,25 @@ impl PhysicsWorld {
             let jt = (tangent_length / inv_sum).min(contact.friction.abs() * j);
             if jt > 0.0 {
                 let friction_impulse = -tangent * jt;
-                if let Some(a) = self.bodies.get_mut(body_a) {
-                    a.apply_impulse(friction_impulse);
-                }
-                if let Some(b) = self.bodies.get_mut(body_b) {
-                    b.apply_impulse(-friction_impulse);
-                }
+                self.apply_solver_impulse(body_a, inv_a, friction_impulse);
+                self.apply_solver_impulse(body_b, inv_b, -friction_impulse);
             }
+        }
+    }
+
+    /// Applies a solver impulse only to a body the solver may move.
+    ///
+    /// `RigidBody::apply_impulse` trusts the raw public `inv_mass` (it rejects
+    /// only non-finite values), so a negative one would receive a *reversed*
+    /// impulse even though [`effective_inv_mass`] excluded it from `inv_sum`.
+    /// Gating on the same effective mass keeps the applied impulse consistent
+    /// with the one that was solved.
+    fn apply_solver_impulse(&mut self, id: u32, inv_mass: f32, impulse: Vec3) {
+        if inv_mass <= 0.0 {
+            return;
+        }
+        if let Some(body) = self.bodies.get_mut(id) {
+            body.apply_impulse(impulse);
         }
     }
 
@@ -768,7 +776,12 @@ fn plane_contact(
 
     let signed = n.dot(&center) - plane_distance;
     let penetration = support_radius - signed;
-    if penetration <= 0.0 {
+    // `Plane` is a public shape and a capsule's support radius depends on a
+    // public `rotation`: a NaN normal, a NaN/∞ distance or a NaN transform makes
+    // the penetration NaN or ∞, which `<= 0` does not catch and which the
+    // position solver would then add to a body's position. A plane that cannot
+    // produce a finite depth is no contact at all.
+    if !penetration.is_finite() || penetration <= 0.0 {
         return None;
     }
 
@@ -1596,6 +1609,41 @@ mod tests {
         );
     }
 
+    /// V2-18, pinned at the root cause rather than through the downstream
+    /// impulse guards: a non-finite or negative public `inv_mass` must make the
+    /// body immovable (like a static one), so an ordinary body colliding with it
+    /// still resolves. Without `effective_inv_mass`'s guard, `inv_sum` is
+    /// NaN/∞/0 and the pair silently goes unsolvable instead.
+    #[test]
+    fn nan_inv_mass_body_is_immovable_not_unsolvable() {
+        for inv_mass in [f32::NAN, f32::INFINITY, -1.0] {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let mover = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(mover).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(1.0));
+                body.velocity = Vec3::new(1.0, 0.0, 0.0);
+                body.gravity_scale = 0.0;
+                body.linear_damping = 0.0;
+            }
+            let immovable = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(immovable).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(1.0));
+                body.position = Vec3::new(1.5, 0.0, 0.0);
+                body.inv_mass = inv_mass;
+                body.gravity_scale = 0.0;
+            }
+
+            world.step(1.0 / 60.0);
+            let vx = world.get_body(mover).unwrap().velocity.x;
+            assert!(
+                vx.abs() < 0.5,
+                "inv_mass {inv_mass} left the pair unsolvable: vx = {vx}"
+            );
+        }
+    }
+
     /// Same public-field bypass as V2-18, but through `restitution` /
     /// `friction`: a non-finite material value used to reach `Contact` and
     /// produce a non-finite impulse (`1 + inf`, or `NaN` from two NaN bodies).
@@ -1620,6 +1668,19 @@ mod tests {
                 body.friction = value;
             }
 
+            // The sanitised value is what a callback receives, not just what the
+            // solver's impulse guard tolerates.
+            let contact = collide_bodies(
+                world.get_body(plane).unwrap(),
+                world.get_body(sphere).unwrap(),
+            )
+            .expect("overlapping bodies produce a contact");
+            assert_eq!(
+                contact.restitution, 0.0,
+                "restitution {value} reached Contact"
+            );
+            assert_eq!(contact.friction, 0.0, "friction {value} reached Contact");
+
             world.step(1.0 / 60.0);
             let body = world.get_body(sphere).unwrap();
             let velocity = body.velocity;
@@ -1633,6 +1694,50 @@ mod tests {
                     && body.position.z.is_finite(),
                 "restitution {value} poisoned position: {:?}",
                 body.position
+            );
+        }
+    }
+
+    /// V2-18 class: `Plane` is a public shape, so a non-finite normal or
+    /// distance must be rejected like any other unusable collider instead of
+    /// reaching the solver through a NaN/∞ penetration. Infinity is included
+    /// because `penetration = support_radius - signed` overflows to it.
+    #[test]
+    fn non_finite_plane_does_not_poison_body_state() {
+        for (normal, distance) in [
+            (Vec3::new(f32::NAN, 0.0, 0.0), 0.0),
+            (Vec3::new(f32::INFINITY, 0.0, 0.0), 0.0),
+            (Vec3::UP, f32::NAN),
+            (Vec3::UP, f32::INFINITY),
+            (Vec3::UP, f32::NEG_INFINITY),
+        ] {
+            let mut world = PhysicsWorld::new(PhysicsConfig::default());
+            let plane = world.create_body(BodyType::Static);
+            world.get_body_mut(plane).unwrap().collider_shape =
+                Some(ColliderShape::Plane(normal, distance));
+            let sphere = world.create_body(BodyType::Dynamic);
+            {
+                let body = world.get_body_mut(sphere).unwrap();
+                body.collider_shape = Some(ColliderShape::Sphere(1.0));
+                body.position = Vec3::new(0.0, 0.5, 0.0);
+                body.velocity = Vec3::new(0.0, -1.0, 0.0);
+            }
+
+            world.step(1.0 / 60.0);
+            let body = world.get_body(sphere).unwrap();
+            assert!(
+                body.position.x.is_finite()
+                    && body.position.y.is_finite()
+                    && body.position.z.is_finite(),
+                "plane {normal:?}/{distance} poisoned position: {:?}",
+                body.position
+            );
+            assert!(
+                body.velocity.x.is_finite()
+                    && body.velocity.y.is_finite()
+                    && body.velocity.z.is_finite(),
+                "plane {normal:?}/{distance} poisoned velocity: {:?}",
+                body.velocity
             );
         }
     }
