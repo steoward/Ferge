@@ -82,57 +82,6 @@ impl PlayerInput {
     }
 }
 
-/// How one sampled frame treats the mouse delta.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MouseLook {
-    /// Do not query the cursor at all (unfocused or minimized window).
-    Skip,
-    /// Query the delta and drop it, re-priming the cursor anchor.
-    Prime,
-    /// Query the delta and apply it to the look.
-    Live,
-}
-
-/// Focus/minimize gate for mouse look.
-///
-/// A minimized window sits off-screen, so its client centre is not a place the
-/// cursor should be re-centred to; querying the delta then would teleport the
-/// cursor and the restore would deliver the whole distance as one look delta.
-/// An unfocused window must not rotate the camera either. The first live frame
-/// after either state consumes its delta as a priming frame instead of
-/// applying it, so the jump accumulated while the window was away never
-/// reaches the camera.
-#[derive(Clone, Copy, Debug, Default)]
-struct MouseLookGate {
-    primed: bool,
-}
-
-impl MouseLookGate {
-    fn sample(&mut self, focused: bool, minimized: bool) -> MouseLook {
-        if !focused || minimized {
-            self.primed = false;
-            MouseLook::Skip
-        } else if self.primed {
-            MouseLook::Live
-        } else {
-            self.primed = true;
-            MouseLook::Prime
-        }
-    }
-}
-
-/// Applies the gate's decision to one sampled delta.
-///
-/// Only a live frame contributes to the look: a priming frame has already
-/// consumed the stale delta from the cursor, and a skipped frame never queried
-/// it.
-fn gated_mouse_delta(look: MouseLook, delta: (f32, f32)) -> (f32, f32) {
-    match look {
-        MouseLook::Live => delta,
-        MouseLook::Prime | MouseLook::Skip => (0.0, 0.0),
-    }
-}
-
 /// Finite mouse-look deltas.
 ///
 /// `sensitivity` is a public knob with no upper bound, and `mdx`/`mdy` come
@@ -274,9 +223,6 @@ pub struct InputState {
     prev_shoot: bool,
     mouse_sensitivity: f32,
     invert_y: bool,
-    /// Focus/minimize gate for the mouse look, so a background or minimized
-    /// window cannot rotate the camera or drag the cursor.
-    mouse: MouseLookGate,
 }
 
 impl Default for InputState {
@@ -289,7 +235,6 @@ impl Default for InputState {
             prev_shoot: false,
             mouse_sensitivity: 0.0022,
             invert_y: false,
-            mouse: MouseLookGate::default(),
         }
     }
 }
@@ -328,17 +273,11 @@ impl InputState {
             forward -= 1.0;
         }
 
-        let (mdx, mdy) = {
-            let look = self.mouse.sample(window.is_focused(), window.is_minimized());
-            // A skipped frame must not query the cursor at all; a priming one
-            // queries it to move the anchor, then drops the stale delta.
-            let delta = if look == MouseLook::Skip {
-                (0.0, 0.0)
-            } else {
-                window.mouse_delta()
-            };
-            gated_mouse_delta(look, delta)
-        };
+        // `NativeWindow::mouse_delta` owns the focus/minimize gate and the
+        // first-live-frame priming: it returns zero without touching the
+        // cursor while the window is away, and drops the accumulated jump
+        // before look resumes.
+        let (mdx, mdy) = window.mouse_delta();
         let sens = self.mouse_sensitivity;
         let (yaw, pitch) = mouse_look(mdx, mdy, sens, self.invert_y);
 
@@ -576,61 +515,6 @@ mod tests {
                 "{mdx} {mdy} {sensitivity}: {yaw} {pitch}"
             );
         }
-    }
-
-    #[test]
-    fn mouse_look_is_gated_by_focus_and_minimize() {
-        let mut gate = MouseLookGate::default();
-        assert_eq!(
-            gate.sample(true, false),
-            MouseLook::Prime,
-            "the first live frame re-primes instead of applying a stale delta"
-        );
-        assert_eq!(gate.sample(true, false), MouseLook::Live);
-
-        assert_eq!(
-            gate.sample(false, false),
-            MouseLook::Skip,
-            "an unfocused window must not touch the cursor or the camera"
-        );
-        assert_eq!(
-            gate.sample(true, false),
-            MouseLook::Prime,
-            "refocus drops the jump accumulated while unfocused"
-        );
-        assert_eq!(gate.sample(true, false), MouseLook::Live);
-
-        assert_eq!(
-            gate.sample(true, true),
-            MouseLook::Skip,
-            "a minimized window's off-screen client centre is never queried"
-        );
-        assert_eq!(gate.sample(false, true), MouseLook::Skip);
-        assert_eq!(
-            gate.sample(true, false),
-            MouseLook::Prime,
-            "restore re-primes before look resumes"
-        );
-        assert_eq!(gate.sample(true, false), MouseLook::Live);
-    }
-
-    #[test]
-    fn only_a_live_mouse_frame_contributes_to_the_look() {
-        assert_eq!(
-            gated_mouse_delta(MouseLook::Live, (3.0, -2.0)),
-            (3.0, -2.0),
-            "a live frame applies its delta"
-        );
-        assert_eq!(
-            gated_mouse_delta(MouseLook::Prime, (3.0, -2.0)),
-            (0.0, 0.0),
-            "the priming delta is consumed, not applied"
-        );
-        assert_eq!(
-            gated_mouse_delta(MouseLook::Skip, (3.0, -2.0)),
-            (0.0, 0.0),
-            "a skipped frame has no delta to apply"
-        );
     }
 
     #[test]

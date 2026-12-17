@@ -141,6 +141,35 @@ fn key_down_state(tracked_down: bool, focused: bool, async_down: bool) -> bool {
     tracked_down || (focused && async_down)
 }
 
+/// What one [`NativeWindow::mouse_delta`] call does this frame.
+///
+/// Kept as a pure decision so the focus/minimize rule can be tested without a
+/// desktop: the cursor query and the re-centre happen only in the `Prime` and
+/// `Live` arms, never in `Skip`.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseDeltaMode {
+    /// The window is unfocused or minimized: report nothing and leave the
+    /// cursor alone (it may belong to another application or be off-screen).
+    Skip,
+    /// The first live frame after a skip (or the first use): adopt the cursor
+    /// as the anchor and report nothing, so the accumulated jump is dropped.
+    Prime,
+    /// A normal frame: report the movement since the anchor.
+    Live,
+}
+
+#[cfg(windows)]
+fn mouse_delta_mode(focused: bool, minimized: bool, has_anchor: bool) -> MouseDeltaMode {
+    if !focused || minimized {
+        MouseDeltaMode::Skip
+    } else if has_anchor {
+        MouseDeltaMode::Live
+    } else {
+        MouseDeltaMode::Prime
+    }
+}
+
 #[cfg(windows)]
 fn encode_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1362,7 +1391,37 @@ impl NativeWindow {
         }
     }
 
+    /// Re-primes the mouse anchor without reporting a delta.
+    ///
+    /// Returns `None` when the cursor could not be read, so the next frame
+    /// tries to prime again instead of measuring against a guess. While
+    /// captured the live frames measure from the client centre, so priming
+    /// also re-centres there.
+    #[cfg(windows)]
+    fn prime_mouse_anchor(&self) -> Option<(i32, i32)> {
+        unsafe {
+            if self.cursor_captured.load(Ordering::SeqCst) {
+                if let Some((cx, cy)) = self.client_center_screen() {
+                    winapi::um::winuser::SetCursorPos(cx, cy);
+                    return Some((cx, cy));
+                }
+            }
+            let mut p = winapi::shared::windef::POINT { x: 0, y: 0 };
+            if winapi::um::winuser::GetCursorPos(&mut p) == 0 {
+                return None;
+            }
+            Some((p.x, p.y))
+        }
+    }
+
     /// Returns the mouse movement in pixels since the previous call.
+    ///
+    /// While the window is unfocused or minimized the cursor belongs to
+    /// another application (or the client area is off-screen): the cursor is
+    /// neither queried nor re-centred, the anchor is dropped and `(0, 0)` is
+    /// returned. The first frame after the window is live again re-primes the
+    /// anchor and also reports `(0, 0)`, so the distance accumulated while
+    /// away is never delivered as one delta.
     ///
     /// While captured, the OS cursor is re-centred so deltas are continuous and
     /// the virtual cursor never leaves the window. While not captured, the delta
@@ -1370,28 +1429,40 @@ impl NativeWindow {
     pub fn mouse_delta(&self) -> (f32, f32) {
         #[cfg(windows)]
         unsafe {
-            let mut p = winapi::shared::windef::POINT { x: 0, y: 0 };
-            if winapi::um::winuser::GetCursorPos(&mut p) == 0 {
-                return (0.0, 0.0);
-            }
             let mut anchor = self.mouse_anchor.lock();
-            let (dx, dy) = match *anchor {
-                Some((ax, ay)) => ((p.x - ax) as f32, (p.y - ay) as f32),
-                None => (0.0, 0.0),
-            };
+            match mouse_delta_mode(self.is_focused(), self.is_minimized(), anchor.is_some()) {
+                MouseDeltaMode::Skip => {
+                    // Forget the anchor: the cursor may have moved while the
+                    // window was away, so the first live frame must re-prime
+                    // instead of reporting that distance.
+                    *anchor = None;
+                    (0.0, 0.0)
+                }
+                MouseDeltaMode::Prime => {
+                    *anchor = self.prime_mouse_anchor();
+                    (0.0, 0.0)
+                }
+                MouseDeltaMode::Live => {
+                    let mut p = winapi::shared::windef::POINT { x: 0, y: 0 };
+                    if winapi::um::winuser::GetCursorPos(&mut p) == 0 {
+                        return (0.0, 0.0);
+                    }
 
-            if self.cursor_captured.load(Ordering::SeqCst) {
-                // Compare against the client centre; re-centre afterwards.
-                if let Some((cx, cy)) = self.client_center_screen() {
-                    let ddx = (p.x - cx) as f32;
-                    let ddy = (p.y - cy) as f32;
-                    winapi::um::winuser::SetCursorPos(cx, cy);
-                    *anchor = Some((cx, cy));
-                    return (ddx, ddy);
+                    if self.cursor_captured.load(Ordering::SeqCst) {
+                        // Compare against the client centre; re-centre afterwards.
+                        if let Some((cx, cy)) = self.client_center_screen() {
+                            let ddx = (p.x - cx) as f32;
+                            let ddy = (p.y - cy) as f32;
+                            winapi::um::winuser::SetCursorPos(cx, cy);
+                            *anchor = Some((cx, cy));
+                            return (ddx, ddy);
+                        }
+                    }
+                    let (ax, ay) = anchor.unwrap_or((p.x, p.y));
+                    *anchor = Some((p.x, p.y));
+                    ((p.x - ax) as f32, (p.y - ay) as f32)
                 }
             }
-            *anchor = Some((p.x, p.y));
-            (dx, dy)
         }
         #[cfg(not(windows))]
         {
@@ -4629,6 +4700,139 @@ void main() {
         }
         let _ = window.poll_events();
         assert!(!window.is_minimized(), "restoring clears the minimized state");
+    }
+
+    /// One frame of `mouse_delta` is decided purely from window liveness and
+    /// whether an anchor exists; the cursor query and the re-centre only run
+    /// in the `Prime`/`Live` arms, never in `Skip`.
+    #[cfg(windows)]
+    #[test]
+    fn test_mouse_delta_mode_decision() {
+        assert_eq!(mouse_delta_mode(false, false, true), MouseDeltaMode::Skip);
+        assert_eq!(mouse_delta_mode(false, true, true), MouseDeltaMode::Skip);
+        assert_eq!(mouse_delta_mode(true, true, true), MouseDeltaMode::Skip);
+        assert_eq!(mouse_delta_mode(true, false, false), MouseDeltaMode::Prime);
+        assert_eq!(mouse_delta_mode(true, false, true), MouseDeltaMode::Live);
+    }
+
+    /// An unfocused window must not query or move the cursor: `mouse_delta`
+    /// reports zero and drops the stale anchor, and the first frame after
+    /// focus returns primes instead of delivering the accumulated jump.
+    ///
+    /// The real `NativeWindow` is constructible headlessly as a hidden window
+    /// (`hidden_window`), so the Win32 path is exercised for real here.
+    #[cfg(windows)]
+    #[test]
+    fn test_mouse_delta_skips_while_unfocused_and_reprimes_on_focus() {
+        let window = hidden_window("Mouse delta focus");
+        let _ = window.poll_events();
+        assert!(!window.is_focused(), "a hidden window starts unfocused");
+
+        // A stale anchor far from the real cursor would arrive as one huge
+        // delta if the skipped frame still measured against it.
+        let stale = (i32::MAX / 2, i32::MAX / 2);
+        *window.mouse_anchor.lock() = Some(stale);
+        assert_eq!(window.mouse_delta(), (0.0, 0.0));
+        assert_eq!(
+            *window.mouse_anchor.lock(),
+            None,
+            "a skipped frame forgets the anchor so the next live frame re-primes"
+        );
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SETFOCUS,
+                0,
+                0,
+            );
+        }
+        assert!(window.is_focused());
+        assert_eq!(
+            window.mouse_delta(),
+            (0.0, 0.0),
+            "the first live frame primes and reports nothing"
+        );
+        assert_ne!(
+            *window.mouse_anchor.lock(),
+            Some(stale),
+            "priming replaces the stale anchor with the live cursor position"
+        );
+        assert!(
+            window.mouse_anchor.lock().is_some(),
+            "a readable cursor primes the anchor"
+        );
+    }
+
+    /// Minimization is part of the same gate even while the window keeps
+    /// focus, and restoring re-primes before look resumes.
+    #[cfg(windows)]
+    #[test]
+    fn test_mouse_delta_skips_while_minimized_and_reprimes_on_restore() {
+        let window = hidden_window("Mouse delta minimize");
+        let _ = window.poll_events();
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SETFOCUS,
+                0,
+                0,
+            );
+        }
+        assert!(window.is_focused());
+
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_MINIMIZED,
+                0,
+            );
+        }
+        assert!(window.is_minimized());
+
+        let stale = (i32::MAX / 2, i32::MAX / 2);
+        *window.mouse_anchor.lock() = Some(stale);
+        assert_eq!(window.mouse_delta(), (0.0, 0.0));
+        assert_eq!(*window.mouse_anchor.lock(), None);
+
+        let packed = ((240u32) << 16) | 320u32;
+        unsafe {
+            winapi::um::winuser::SendMessageW(
+                window.hwnd(),
+                winapi::um::winuser::WM_SIZE,
+                winapi::um::winuser::SIZE_RESTORED,
+                packed as isize,
+            );
+        }
+        assert!(!window.is_minimized());
+        assert_eq!(window.mouse_delta(), (0.0, 0.0), "restore primes");
+        assert_ne!(*window.mouse_anchor.lock(), Some(stale));
+    }
+
+    /// Captured or not, an unfocused window never re-centres: the anchor is
+    /// dropped instead of being moved onto the client centre.
+    #[cfg(windows)]
+    #[test]
+    fn test_captured_mouse_delta_skips_while_unfocused() {
+        let _guard = capture_test_guard();
+        let window = hidden_window("Mouse delta captured");
+        let _ = window.poll_events();
+        window.set_mouse_capture(true);
+        assert!(window.is_mouse_captured());
+        assert!(!window.is_focused());
+
+        // `set_mouse_capture` primed the anchor on the centre; a skipped
+        // frame must drop it, not keep re-centring.
+        assert!(window.mouse_anchor.lock().is_some());
+        assert_eq!(window.mouse_delta(), (0.0, 0.0));
+        assert_eq!(
+            *window.mouse_anchor.lock(),
+            None,
+            "capture must not bypass the focus gate"
+        );
+
+        window.set_mouse_capture(false);
     }
 
     /// `GetAsyncKeyState` is desktop-global, so it may only answer for a
