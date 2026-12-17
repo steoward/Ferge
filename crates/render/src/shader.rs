@@ -753,7 +753,7 @@ pub fn parse_gl_version(version: &str) -> Option<(u32, u32)> {
 
 /// Whether the driver-gated HLSL-derived arm may be selected at runtime.
 ///
-/// `true` since wave 22. Both prerequisites that kept it `false` now exist and
+/// `true` since wave 23. Both prerequisites that kept it `false` now exist and
 /// are measured on a desktop GL context:
 ///
 /// 1. **No uniform-block binding collision.** The ground-shadow stages are
@@ -1416,7 +1416,14 @@ impl GlslInterface {
         let mut names: Vec<String> = self.uniforms.clone();
         for block in &self.uniform_blocks {
             for member in &block.members {
-                names.push(format!("{}.{}", block.instance, member));
+                // An instance-less block (`uniform Block { … };`) declares its
+                // members in the global namespace: the bare name is what
+                // `glGetUniformLocation` resolves, and `.member` never would.
+                if block.instance.is_empty() {
+                    names.push(member.clone());
+                } else {
+                    names.push(format!("{}.{}", block.instance, member));
+                }
             }
         }
         names.sort();
@@ -1485,10 +1492,14 @@ fn scan_uniform_blocks(code: &str) -> Vec<UniformBlock> {
                     }
                     cursor += 1;
                 }
-                let qualifier: String = characters[open..cursor.min(characters.len() - 1)]
+                let qualifier: String = characters[open + 1..cursor.min(characters.len())]
                     .iter()
                     .collect();
-                pending_binding = layout_binding(&qualifier);
+                // Layout qualifiers apply cumulatively: a second one without a
+                // binding (`layout(std140)`) must not erase the first one's.
+                if let Some(binding) = layout_binding(&qualifier) {
+                    pending_binding = Some(binding);
+                }
                 index = cursor + 1;
                 continue;
             }
@@ -1549,18 +1560,27 @@ fn scan_uniform_blocks(code: &str) -> Vec<UniformBlock> {
 }
 
 /// The `N` of a `binding = N` layout qualifier, if present.
+///
+/// Parsed exactly like [`parse_location`]: the key must be the whole qualifier
+/// name and the value must parse completely, so `binding = 1x`, `binding = 1.5`
+/// or `bindingx = 3` read as "no binding" instead of as a wrong number.
 fn layout_binding(qualifier: &str) -> Option<u32> {
-    let (_, after_binding) = qualifier.split_once("binding")?;
-    let (_, after_equals) = after_binding.split_once('=')?;
-    let digits: String = after_equals
-        .trim_start()
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+    for part in qualifier.split(',') {
+        if let Some((key, value)) = part.split_once('=') {
+            if key.trim() == "binding" {
+                return value.trim().parse().ok();
+            }
+        }
+    }
+    None
 }
 
 /// Member names of a uniform block body, in declaration order.
+///
+/// One statement may declare several members (`float u_gain, u_bias[4];`) and
+/// the array suffix belongs to the type, not to the name. A statement with no
+/// declarator (`float;`) contributes nothing: reporting the type keyword as a
+/// member would make a nonexistent uniform look addressable.
 fn block_members(body: &str) -> Vec<String> {
     let mut members = Vec::new();
     for statement in body.split(';') {
@@ -1568,16 +1588,32 @@ fn block_members(body: &str) -> Vec<String> {
         while text.starts_with("layout") {
             match text.find(')') {
                 Some(close) => text = text[close + 1..].trim(),
-                None => break,
+                None => {
+                    text = "";
+                    break;
+                }
             }
         }
         if text.is_empty() {
             continue;
         }
-        if let Some(open) = text.find('[') {
-            text = text[..open].trim_end();
-        }
-        if let Some(name) = last_identifier(text) {
+        for (index, declarator) in split_top_level(text, ',').iter().enumerate() {
+            let declarator = strip_initializer(declarator);
+            let declarator = match declarator.find('[') {
+                Some(open) => &declarator[..open],
+                None => declarator,
+            };
+            let Some(name) = last_identifier(declarator) else {
+                continue;
+            };
+            if index == 0 {
+                // The first declarator must carry a type before the name.
+                let trimmed = declarator.trim_end();
+                let prefix = trimmed[..trimmed.len() - name.len()].trim();
+                if prefix.is_empty() {
+                    break;
+                }
+            }
             members.push(name);
         }
     }
@@ -2183,6 +2219,9 @@ pub const PBR_SET_UNIFORMS: &[&str] = &[
     "u_has_wrinkle",
     "u_detail_scale",
     "u_wrinkle_strength",
+    // Reset to 0 by `reset_program_material`; the point-light arrays below are
+    // the only PBR uniforms the prologue never uploads.
+    "u_num_point_lights",
 ];
 
 /// Uniforms uploaded for [`SKY_DOME_VERTEX_SHADER`] + [`SKY_DOME_FRAGMENT_SHADER`].
@@ -3023,13 +3062,13 @@ void main() { FragColor = vec4(v_uv, 0.0, 1.0); }\n";
             "PBR host sets uniforms missing from GLSL: {:?}",
             pbr.audit.set_not_declared
         );
-        // The prologue renderer never uploads the PBR point-light uniforms, so
-        // they stay at their GL defaults. Pinned here so adding a setter or
-        // removing the declarations forces this test to be updated.
+        // `u_num_point_lights` is reset to 0 by `reset_program_material`, but
+        // the four point-light arrays are never uploaded, so they stay at
+        // their GL defaults. Pinned here so adding a setter or removing the
+        // declarations forces this test to be updated.
         assert_eq!(
             pbr.audit.declared_not_set,
             vec![
-                "u_num_point_lights",
                 "u_point_light_color",
                 "u_point_light_intensity",
                 "u_point_light_pos",
@@ -3427,6 +3466,90 @@ void main() {}
             validate_glsl(source, ShaderStage::Fragment),
             Err(ShaderValidationError::AttributeOutsideVertexStage)
         ));
+    }
+
+    /// A malformed `layout(binding = …)` must read as "no binding", never as
+    /// the leading digits of a bad value.
+    ///
+    /// The old parser split on the `binding` substring and took every leading
+    /// digit, so `binding = 1x` and `binding = 1.5` both became 1 and
+    /// `bindingx = 3` matched the prefix. A golden with such a typo then
+    /// silently pinned the wrong binding instead of failing.
+    #[test]
+    fn layout_binding_parses_only_a_well_formed_binding() {
+        assert_eq!(layout_binding("binding = 1"), Some(1));
+        assert_eq!(layout_binding("binding=0"), Some(0));
+        assert_eq!(layout_binding("std140, binding = 3"), Some(3));
+        assert_eq!(layout_binding("binding = 1x"), None);
+        assert_eq!(layout_binding("binding = 1.5"), None);
+        assert_eq!(layout_binding("bindingx = 3"), None);
+        assert_eq!(layout_binding("binding"), None);
+        assert_eq!(layout_binding("location = 0"), None);
+    }
+
+    /// Multiple layout qualifiers on one block are legal GLSL and apply
+    /// cumulatively, so a later qualifier without a binding must not erase the
+    /// earlier one.
+    #[test]
+    fn a_binding_survives_a_second_layout_qualifier() {
+        let source = "\
+#version 450
+layout(binding = 2) layout(std140) uniform Params
+{
+    float u_gain;
+} Block;
+void main() {}
+";
+        let interface = validate_glsl(source, ShaderStage::Fragment).unwrap();
+        assert_eq!(interface.uniform_blocks.len(), 1);
+        assert_eq!(
+            interface.uniform_blocks[0].binding,
+            Some(2),
+            "the binding from the first layout qualifier must survive the second"
+        );
+    }
+
+    /// A block member statement may declare several names, and a statement
+    /// with no declarator is not a member.
+    #[test]
+    fn block_members_parse_every_declarator() {
+        assert_eq!(
+            block_members("float u_gain, u_bias[4];\nmat4 u_model;"),
+            vec!["u_gain", "u_bias", "u_model"]
+        );
+        assert_eq!(
+            block_members("layout(row_major) mat4 u_model;"),
+            vec!["u_model"]
+        );
+        // `float;` has no declarator: reporting the type keyword as a member
+        // would make `glGetUniformLocation("Block.float")` look addressable.
+        assert_eq!(block_members("float;"), Vec::<String>::new());
+    }
+
+    /// `uniform Block { … };` (no instance) puts its members in the global
+    /// namespace: they are addressable bare, so the audit must not report
+    /// them as `.member`, which no `glGetUniformLocation` call can resolve.
+    #[test]
+    fn instance_less_block_members_are_addressable_bare() {
+        let source = "\
+#version 450
+uniform Params
+{
+    float u_gain;
+};
+void main() {}
+";
+        let interface = validate_glsl(source, ShaderStage::Fragment).unwrap();
+        assert_eq!(interface.uniform_blocks.len(), 1);
+        assert_eq!(interface.uniform_blocks[0].instance, "");
+        assert_eq!(
+            interface.uniform_location_names(),
+            vec!["u_gain".to_string()],
+            "an instance-less block's members live in the global namespace"
+        );
+        assert!(interface.block_member_addresses().is_empty());
+        let audit = audit_program_uniforms(&[interface], &["u_gain"]);
+        assert!(audit.is_clean(), "{audit:?}");
     }
 
     #[test]
@@ -4148,6 +4271,20 @@ void main() {
             assert_eq!(
                 *selected.3, *row.3,
                 "{:?} row selected the wrong uniform names",
+                row.0
+            );
+            // The other two accessors duplicate the table's match arms; a
+            // swap there would otherwise pass every pin in this file.
+            assert_eq!(
+                ground_shadow_sources_for(row.0),
+                (row.1, row.2),
+                "{:?} source accessor disagrees with the table",
+                row.0
+            );
+            assert_eq!(
+                ground_shadow_uniforms_for(row.0),
+                row.3,
+                "{:?} uniform accessor disagrees with the table",
                 row.0
             );
         }

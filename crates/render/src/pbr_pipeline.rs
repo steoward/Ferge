@@ -70,6 +70,13 @@ int bone_index(float x) {
     return int((x > 0.0) ? min(x, 127.0) : 0.0);
 }
 
+// Bone weight clamped to [0, 1] in float space, for the same reason: NaN fails
+// the comparison and becomes 0, +inf saturates at 1, and a negative weight
+// cannot subtract from the skin matrix. Finite weights in range are unchanged.
+float bone_weight(float x) {
+    return (x > 0.0) ? min(x, 1.0) : 0.0;
+}
+
 void main() {
     vec4 local_pos = vec4(in_position, 1.0);
     vec3 local_normal = in_normal;
@@ -83,10 +90,10 @@ void main() {
         int i2 = bone_index(in_bone_indices.z);
         int i3 = bone_index(in_bone_indices.w);
 
-        mat4 skin_mat = in_bone_weights.x * u_bones[i0]
-                      + in_bone_weights.y * u_bones[i1]
-                      + in_bone_weights.z * u_bones[i2]
-                      + in_bone_weights.w * u_bones[i3];
+        mat4 skin_mat = bone_weight(in_bone_weights.x) * u_bones[i0]
+                      + bone_weight(in_bone_weights.y) * u_bones[i1]
+                      + bone_weight(in_bone_weights.z) * u_bones[i2]
+                      + bone_weight(in_bone_weights.w) * u_bones[i3];
 
         local_pos = skin_mat * local_pos;
         mat3 skin_rot = mat3(skin_mat);
@@ -539,6 +546,33 @@ mod tests {
             Vec::<String>::new(),
             "every name in PBR_UNIFORM_CONTRACT must be declared by the shader"
         );
+        // Per-stage ownership: the flat contract cannot see a declaration
+        // moved between stages, which still audits clean but stops compiling
+        // (a uniform is only visible in the stage that declares it).
+        let vertex_names: Vec<&str> = report.interfaces[0]
+            .uniforms
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            vertex_names,
+            vec![
+                "u_bones",
+                "u_cam_pos",
+                "u_is_skinned",
+                "u_light_space_matrix",
+                "u_model",
+                "u_proj",
+                "u_view",
+            ],
+            "the vertex stage declares exactly these uniforms"
+        );
+        assert_eq!(
+            report.interfaces[1].uniforms.len(),
+            PBR_UNIFORM_CONTRACT.len() - vertex_names.len() + 1,
+            "u_cam_pos is the one uniform both stages legitimately share, so the \
+             fragment stage declares every other contract name"
+        );
         assert_eq!(report.interfaces[1].fragment_outputs, vec!["FragColor"]);
     }
 
@@ -591,6 +625,27 @@ mod tests {
             !vertex.contains("int(in_bone_indices"),
             "the int conversion must happen after the clamp"
         );
+    }
+
+    /// Weights are the other half of the skinning input: a NaN or infinite
+    /// weight poisons `skin_mat` and every skinned vertex position just as a
+    /// raw bone index would. They are clamped in float space too, and no use
+    /// may bypass the helper.
+    #[test]
+    fn bone_weights_are_sanitised_before_they_reach_the_skin_matrix() {
+        let vertex = MODERN_PBR_VERTEX_SHADER;
+        assert!(vertex.contains("float bone_weight(float x)"));
+        assert!(vertex.contains("return (x > 0.0) ? min(x, 1.0) : 0.0;"));
+        for axis in ["x", "y", "z", "w"] {
+            assert!(
+                vertex.contains(&format!("bone_weight(in_bone_weights.{axis})")),
+                "bone weight {axis} is not sanitised"
+            );
+            assert!(
+                !vertex.contains(&format!("in_bone_weights.{axis} *")),
+                "raw bone weight {axis} reaches skin_mat"
+            );
+        }
     }
 
     /// `safe_normalize` must accept every finite non-zero length.
