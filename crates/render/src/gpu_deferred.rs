@@ -272,6 +272,43 @@ vec3 safe_normalize(vec3 v) {
     float len = length(v);
     return len > 1.0e-5 ? v / len : vec3(0.0);
 }
+// Wrinkle normal, the GLSL twin of crate::deferred::perturb_normal:
+//   * the raw normalized tangent/bitangent frame is used when both exist
+//     (mirrored/skewed UV frames keep their authored orientation),
+//   * a degenerate frame synthesizes an orthonormal basis around the normal
+//     with the software path's axis choice,
+//   * a fully cancelling blend keeps the pre-wrinkle normal.
+// safe_normalize is the twin of the software usable_normalize (same 1e-10
+// length-squared threshold); it returns zero instead of an Option, and a zero
+// sum stays finite instead of normalizing to NaN.
+vec3 perturb_wrinkle(vec3 base_normal, vec3 tangent_in, vec3 bitangent_in,
+                     vec3 wrinkle, float strength) {
+    vec3 normal = safe_normalize(base_normal);
+    if (dot(normal, normal) < 1.0e-8) {
+        normal = vec3(0.0, 1.0, 0.0);
+    }
+    wrinkle = clamp(wrinkle, -1.0, 1.0);
+    strength = clamp(strength, 0.0, 1.0);
+    if (strength <= 0.0 || dot(wrinkle, wrinkle) < 1.0e-8) {
+        return normal;
+    }
+    vec3 tangent = safe_normalize(tangent_in);
+    vec3 bitangent = safe_normalize(bitangent_in);
+    if (dot(tangent, tangent) < 1.0e-8 || dot(bitangent, bitangent) < 1.0e-8) {
+        // Degenerate frame: orthogonalize a world axis against the normal
+        // rather than trusting a skewed tangent.
+        vec3 axis = abs(normal.x) < 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        tangent = safe_normalize(axis - normal * dot(axis, normal));
+        bitangent = safe_normalize(cross(normal, tangent));
+    }
+    vec3 perturbed =
+        safe_normalize(tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z);
+    vec3 blended = normal * (1.0 - strength) + perturbed * strength;
+    if (dot(blended, blended) < 1.0e-8) {
+        return normal;
+    }
+    return safe_normalize(blended);
+}
 void main() {
     vec4 albedo = v_color;
     if (u_has_albedo == 1) {
@@ -293,24 +330,21 @@ void main() {
         normal = safe_normalize(tbn * sampled);
     }
     if (u_has_wrinkle == 1) {
-        // Decoded like a normal map, then applied through the raw TBN: the
-        // tangent and bitangent are only normalized, never orthogonalized,
-        // exactly like the software deferred path (mirrored/skewed UV frames
-        // keep their authored orientation).
-        vec3 wrinkle = clamp(texture(u_wrinkle_map, v_uv).rgb * 2.0 - 1.0, -1.0, 1.0);
-        vec3 tangent = safe_normalize(v_tangent);
-        vec3 bitangent = safe_normalize(v_bitangent);
-        vec3 perturbed = safe_normalize(
-            tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z);
-        float strength = clamp(u_wrinkle_strength, 0.0, 1.0);
-        if (strength > 0.0 && dot(perturbed, perturbed) > 1.0e-8) {
-            vec3 blended = normal * (1.0 - strength) + perturbed * strength;
-            normal = safe_normalize(blended);
-            // A fully cancelling blend keeps the unperturbed normal.
-            if (dot(normal, normal) < 1.0e-8) {
-                normal = safe_normalize(v_normal);
-            }
-        }
+        // Same scaled UV as the detail fetch above: the software
+        // DetailBinding::sample resolves one coordinate for both maps, and the
+        // forward PBR path was brought onto that coordinate too.
+        //
+        // Byte-texture decode: the wrinkle map is a tangent-space normal map,
+        // so its texels are encoded 0..1 and decode with *2-1 exactly like
+        // u_normal_map above. The software path clamps the raw texel instead
+        // (TexelSource::sample has no decode); that is the divergent decode,
+        // tracked as a cross-scope fix in deferred.rs - a byte texture read raw
+        // can never produce a negative wrinkle component, so it cannot
+        // represent the -1..1 range the property documents. Do not drop the
+        // decode here to match it.
+        vec3 wrinkle = texture(u_wrinkle_map, v_uv * u_detail_scale).rgb * 2.0 - 1.0;
+        normal = perturb_wrinkle(
+            normal, v_tangent, v_bitangent, wrinkle, u_wrinkle_strength);
     }
     float roughness = u_roughness;
     float metallic = u_metallic;
@@ -332,6 +366,16 @@ void main() {
 /// another module) keeps auditing the unchanged base interface;
 /// `geometry_uniforms_are_declared_and_audited` audits the assembled program
 /// against that same list extended with the six new names.
+///
+/// Wrinkle semantics are canonical to the software reference
+/// ([`crate::deferred::DetailBinding::sample`] and its `perturb_normal`): both
+/// maps resolve `uv * detail_scale`, a degenerate tangent frame synthesizes an
+/// orthonormal basis around the normal, and a cancelling blend restores the
+/// pre-wrinkle normal. The one deliberate exception is the byte-texture
+/// decode: the wrinkle map is a normal map, so texels decode `* 2 - 1` like
+/// `u_normal_map`; the software path clamps the raw texel and cannot represent
+/// negative components of a byte texture, so it is the divergent side
+/// (cross-scope fix in `deferred.rs`, see the comment in the shader).
 fn geometry_fragment() -> String {
     GEOMETRY_FRAGMENT.replace(
         "uniform sampler2D u_surface_map;",
@@ -6707,26 +6751,396 @@ mod tests {
     }
 
     /// The geometry shader mirrors the software detail path: the detail texel
-    /// modulates the albedo at the scaled UV and the wrinkle normal goes
-    /// through the raw (normalized, non-orthogonalized) TBN, while the
-    /// existing surface-map behaviour is untouched.
+    /// modulates the albedo at the scaled UV, the wrinkle normal goes through
+    /// [`perturb_wrinkle`] (raw TBN, orthonormal fallback, pre-wrinkle restore)
+    /// and the existing surface-map behaviour is untouched.
     #[test]
     fn geometry_shader_matches_the_software_detail_path() {
         let source = geometry_fragment();
         // Detail: scaled UV, clamped multiplier on the albedo colour only.
         assert!(source.contains("texture(u_detail_map, v_uv * u_detail_scale)"));
         assert!(source.contains("albedo.rgb *= clamp(detail.rgb, 0.0, 1.0);"));
-        // Wrinkle: raw TBN and the software perturbation formula.
-        assert!(source.contains("vec3 tangent = safe_normalize(v_tangent);"));
-        assert!(source.contains("vec3 bitangent = safe_normalize(v_bitangent);"));
-        assert!(source.contains(
-            "tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z"
-        ));
-        assert!(source.contains("normal * (1.0 - strength) + perturbed * strength"));
+        // Wrinkle: same scaled UV, normal-map decode, software perturbation twin.
+        assert!(source.contains("texture(u_wrinkle_map, v_uv * u_detail_scale)"));
+        assert!(source
+            .contains("texture(u_wrinkle_map, v_uv * u_detail_scale).rgb * 2.0 - 1.0"));
+        assert!(source.contains("normal = perturb_wrinkle("));
+        assert!(source.contains("wrinkle = clamp(wrinkle, -1.0, 1.0);"));
+        assert!(source
+            .contains("vec3 blended = normal * (1.0 - strength) + perturbed * strength;"));
         // The surface map keeps its packed roughness/metallic behaviour.
         assert!(source.contains("texture(u_surface_map, v_uv)"));
         assert!(source.contains("roughness = clamp(surface.r, 0.05, 1.0);"));
         assert!(source.contains("metallic = clamp(surface.g, 0.0, 1.0);"));
+    }
+
+    /// The wrinkle fetch resolves the same UV as the detail fetch, which is
+    /// the coordinate the software [`crate::deferred::DetailBinding::sample`]
+    /// uses for both maps.
+    #[test]
+    fn geometry_wrinkle_uv_is_scaled_like_the_detail_fetch() {
+        let source = geometry_fragment();
+        let uv = Vec2::new(0.25, 0.5);
+        let scale = Vec2::new(2.0, 3.0);
+        let wrinkle_uv = sampled_uv(&source, "u_wrinkle_map", uv, scale);
+        assert_eq!(
+            wrinkle_uv,
+            Vec2::new(0.5, 1.5),
+            "the wrinkle fetch must sample at uv * detail_scale"
+        );
+        assert_eq!(
+            wrinkle_uv,
+            sampled_uv(&source, "u_detail_map", uv, scale),
+            "detail and wrinkle must resolve one coordinate"
+        );
+        assert_ne!(
+            wrinkle_uv,
+            uv,
+            "an unscaled wrinkle fetch is the divergence this pins"
+        );
+    }
+
+    /// The UV one texture fetch resolves, evaluated for a concrete input.
+    ///
+    /// Only the forms the detail/wrinkle fetches use are supported; anything
+    /// else panics so a rewritten expression cannot slip past the pin.
+    fn sampled_uv(source: &str, sampler: &str, uv: Vec2, detail_scale: Vec2) -> Vec2 {
+        let opener = format!("texture({sampler}, ");
+        let start = source
+            .find(&opener)
+            .unwrap_or_else(|| panic!("missing `{opener}`"))
+            + opener.len();
+        let rest = &source[start..];
+        let end = rest.find(')').expect("closed texture call");
+        let expression: String = rest[..end].split_whitespace().collect();
+        match expression.as_str() {
+            "v_uv" => uv,
+            "v_uv*u_detail_scale" => {
+                Vec2::new(uv.x * detail_scale.x, uv.y * detail_scale.y)
+            }
+            other => panic!("unsupported UV expression `{other}`"),
+        }
+    }
+
+    /// The wrinkle helper is the GLSL twin of the software `perturb_normal`:
+    /// the raw frame when both axes exist, the software's orthonormal basis
+    /// otherwise, and a cancelling blend returns the saved pre-wrinkle normal
+    /// (never the raw vertex normal, which would drop the normal map).
+    #[test]
+    fn geometry_wrinkle_helper_matches_the_software_perturbation() {
+        let source = geometry_fragment();
+        // Raw frame: normalized, never orthogonalized, when both axes exist.
+        assert!(source.contains("vec3 tangent = safe_normalize(tangent_in);"));
+        assert!(source.contains("vec3 bitangent = safe_normalize(bitangent_in);"));
+        // Degenerate frame: same axis choice and basis as deferred.rs.
+        assert!(source.contains(
+            "vec3 axis = abs(normal.x) < 0.99 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 0.0, 1.0);"
+        ));
+        assert!(source.contains("axis - normal * dot(axis, normal)"));
+        assert!(source.contains("bitangent = safe_normalize(cross(normal, tangent));"));
+        // Cancelling blend restores the pre-wrinkle normal saved by the twin.
+        assert!(source.contains("if (dot(blended, blended) < 1.0e-8) {\n        return normal;\n    }"));
+        let wrinkle_block = wrinkle_call(&source);
+        assert!(
+            !wrinkle_block.contains("v_normal"),
+            "the wrinkle call must not re-derive from the vertex normal: {wrinkle_block}"
+        );
+        // A zero base normal falls back to UP like the software path.
+        assert!(source.contains("normal = vec3(0.0, 1.0, 0.0);"));
+    }
+
+    /// The `if (u_has_wrinkle == 1)` block of the geometry shader.
+    fn wrinkle_call(source: &str) -> &str {
+        let start = source.find("if (u_has_wrinkle == 1) {").expect("wrinkle block");
+        let end = start + source[start..].find("float roughness = u_roughness;").expect("end");
+        &source[start..end]
+    }
+
+    /// CPU twin of the GLSL `perturb_wrinkle`, line for line.
+    fn wrinkle_twin(
+        base_normal: Vec3,
+        tangent_in: Vec3,
+        bitangent_in: Vec3,
+        wrinkle: Vec3,
+        strength: f32,
+    ) -> Vec3 {
+        let safe_normalize = |v: Vec3| {
+            let len = v.length();
+            if len > 1.0e-5 {
+                v / len
+            } else {
+                Vec3::ZERO
+            }
+        };
+        let mut normal = safe_normalize(base_normal);
+        if normal.dot(&normal) < 1.0e-8 {
+            normal = Vec3::UP;
+        }
+        let wrinkle = Vec3::new(
+            wrinkle.x.clamp(-1.0, 1.0),
+            wrinkle.y.clamp(-1.0, 1.0),
+            wrinkle.z.clamp(-1.0, 1.0),
+        );
+        let strength = strength.clamp(0.0, 1.0);
+        if strength <= 0.0 || wrinkle.dot(&wrinkle) < 1.0e-8 {
+            return normal;
+        }
+        let mut tangent = safe_normalize(tangent_in);
+        let mut bitangent = safe_normalize(bitangent_in);
+        if tangent.dot(&tangent) < 1.0e-8 || bitangent.dot(&bitangent) < 1.0e-8 {
+            let axis = if normal.dot(&Vec3::RIGHT).abs() < 0.99 {
+                Vec3::RIGHT
+            } else {
+                Vec3::FORWARD
+            };
+            tangent = safe_normalize(axis - normal * axis.dot(&normal));
+            bitangent = safe_normalize(normal.cross(tangent));
+        }
+        let perturbed = safe_normalize(
+            tangent * wrinkle.x + bitangent * wrinkle.y + normal * wrinkle.z,
+        );
+        let blended = normal * (1.0 - strength) + perturbed * strength;
+        if blended.dot(&blended) < 1.0e-8 {
+            return normal;
+        }
+        safe_normalize(blended)
+    }
+
+    /// The GLSL wrinkle math, as transcribed by [`wrinkle_twin`], produces the
+    /// same G-buffer normal as the software reference for the same inputs.
+    ///
+    /// This is the no-GL parity assertion: the software deferred geometry pass
+    /// is pure CPU, so a quad with a constant tangent frame and a constant
+    /// wrinkle property exercises `perturb_normal` exactly, and the twin is
+    /// pinned to the shader text by
+    /// [`geometry_wrinkle_helper_matches_the_software_perturbation`]. The
+    /// decode case is not covered here because it is the documented
+    /// divergence (the GPU decodes byte texels, the software constant is
+    /// already in -1..1).
+    #[test]
+    fn cpu_twin_of_the_wrinkle_helper_matches_the_software_gbuffer() {
+        let cases: [(Vec3, Vec3, Vec3, Vec3, f32); 10] = [
+            // Regular frame, full strength.
+            (
+                Vec3::FORWARD,
+                Vec3::RIGHT,
+                Vec3::UP,
+                Vec3::new(0.3, -0.2, 0.9),
+                1.0,
+            ),
+            // Mirrored UV frame: the authored bitangent is used as-is.
+            (Vec3::FORWARD, Vec3::RIGHT, Vec3::DOWN, Vec3::new(0.0, 1.0, 0.0), 1.0),
+            // Skewed tangent: normalized only, never Gram-Schmidt.
+            (
+                Vec3::FORWARD,
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::UP,
+                Vec3::new(1.0, 0.0, 0.0),
+                1.0,
+            ),
+            // Partial blend.
+            (
+                Vec3::FORWARD,
+                Vec3::RIGHT,
+                Vec3::UP,
+                Vec3::new(-0.4, 0.1, 0.8),
+                0.35,
+            ),
+            // Exactly cancelling blend: the pre-wrinkle normal comes back.
+            (Vec3::FORWARD, Vec3::RIGHT, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), 0.5),
+            // Degenerate tangent: synthesize the basis around the normal.
+            (Vec3::FORWARD, Vec3::ZERO, Vec3::UP, Vec3::new(0.6, 0.2, 0.3), 1.0),
+            // Degenerate bitangent.
+            (Vec3::FORWARD, Vec3::RIGHT, Vec3::ZERO, Vec3::new(0.6, 0.2, 0.3), 1.0),
+            // Degenerate frame with a normal near the first axis: the axis
+            // switch mirrors deferred.rs (RIGHT -> FORWARD).
+            (Vec3::RIGHT, Vec3::ZERO, Vec3::ZERO, Vec3::new(0.2, 0.9, 0.1), 1.0),
+            // Zero base normal: UP fallback, then a synthesized frame.
+            (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::new(0.2, 0.4, 0.6), 1.0),
+            // Non-unit inputs are normalized, zero wrinkle is a no-op.
+            (
+                Vec3::new(2.0, 0.0, 2.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::ZERO,
+                1.0,
+            ),
+        ];
+        for (normal, tangent, bitangent, wrinkle, strength) in cases {
+            let sampled = software_wrinkle_normal(normal, tangent, bitangent, wrinkle, strength);
+            let twin = wrinkle_twin(normal, tangent, bitangent, wrinkle, strength);
+            assert!(
+                (sampled - twin).length() < 1.0e-5,
+                "normal {normal:?} tangent {tangent:?} bitangent {bitangent:?} \
+                 wrinkle {wrinkle:?} strength {strength}: software {sampled:?} twin {twin:?}"
+            );
+        }
+    }
+
+    /// Runs one geometry pass through the software deferred path for a quad
+    /// with the given constant tangent frame and wrinkle material, and returns
+    /// the G-buffer normal at the centre pixel.
+    fn software_wrinkle_normal(
+        normal: Vec3,
+        tangent: Vec3,
+        bitangent: Vec3,
+        wrinkle: Vec3,
+        strength: f32,
+    ) -> Vec3 {
+        use crate::camera::Camera;
+        use crate::material::Material;
+        use crate::mesh::{Mesh, Vertex};
+        use crate::pass::{GeometryPass, RenderPass};
+        use crate::renderer::{RenderConfig, RenderObject, Renderer};
+
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        let mut camera = Camera::new_perspective(
+            Vec3::new(0.0, 0.0, 5.0),
+            60f32.to_radians(),
+            0.1,
+            100.0,
+        );
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        renderer.add_camera(camera);
+        let vertex = |x: f32, y: f32| {
+            let mut vertex = Vertex::new(Vec3::new(x, y, 0.0)).with_normal(normal);
+            vertex.tangent = tangent;
+            vertex.bitangent = bitangent;
+            vertex
+        };
+        let mesh = renderer.register_mesh(
+            Mesh::new("wrinkle_quad")
+                .with_vertices(vec![
+                    vertex(-1.0, -1.0),
+                    vertex(1.0, -1.0),
+                    vertex(1.0, 1.0),
+                    vertex(-1.0, 1.0),
+                ])
+                .with_indices(vec![0, 1, 2, 0, 2, 3]),
+        );
+        let mut material = Material::new("wrinkle");
+        material.set_property(
+            crate::deferred::WRINKLE_NORMAL_PROPERTY,
+            MaterialProperty::Vec3(wrinkle),
+        );
+        material.set_property(
+            crate::deferred::WRINKLE_STRENGTH_PROPERTY,
+            MaterialProperty::Float(strength),
+        );
+        let material = renderer.register_material(material);
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()).with_material(material));
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(&renderer);
+        let sampled = frame.gbuffer.read().normal.get(32, 32).xyz();
+        sampled
+    }
+
+    /// One 1x1 RGBA8 texture holding `texel`, for the GPU wrinkle probe.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    unsafe fn probe_texture(texel: [u8; 4]) -> u32 {
+        let texture =
+            create_color_texture(1, 1, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
+        gl::glTexSubImage2D(
+            gl::GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            1,
+            1,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            texel.as_ptr() as *const _,
+        );
+        texture
+    }
+
+    /// The real GLSL wrinkle helper on the GPU agrees with its CPU twin for a
+    /// full and a degenerate tangent frame.
+    ///
+    /// The G-buffer normal is read back and compared with [`wrinkle_twin`];
+    /// the white texel decodes to (1,1,1), so the byte decode cannot mask the
+    /// frame/blend semantics under test. This is the GPU half of the no-GL
+    /// software parity pinned by
+    /// `cpu_twin_of_the_wrinkle_helper_matches_the_software_gbuffer`.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn wrinkle_gbuffer_matches_the_cpu_twin() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render wrinkle probe".to_string(),
+            width: 64,
+            height: 64,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(64, 64).expect("GPU deferred pipeline");
+
+        let quad = |tangent: Vec3, bitangent: Vec3| {
+            let mut vertices = Vec::new();
+            for (x, y, u, v) in [
+                (-1.0, -1.0, 0.0, 0.0),
+                (1.0, -1.0, 1.0, 0.0),
+                (1.0, 1.0, 1.0, 1.0),
+                (-1.0, 1.0, 0.0, 1.0),
+            ] {
+                let mut vertex = Vertex::new(Vec3::new(x, y, 0.0))
+                    .with_normal(Vec3::FORWARD)
+                    .with_uv(Vec2::new(u, v));
+                vertex.tangent = tangent;
+                vertex.bitangent = bitangent;
+                vertices.push(vertex);
+            }
+            (vertices, [0u32, 1, 2, 0, 2, 3])
+        };
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let lighting = GpuLighting::new(
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ONE,
+            Vec3::new(0.0, 0.0, 5.0),
+            Vec3::ZERO,
+        );
+
+        unsafe {
+            let white = probe_texture([255, 255, 255, 255]);
+            for (label, tangent, bitangent) in [
+                ("regular frame", Vec3::RIGHT, Vec3::UP),
+                ("degenerate frame", Vec3::ZERO, Vec3::ZERO),
+            ] {
+                let (vertices, indices) = quad(tangent, bitangent);
+                let material = GpuMaterial {
+                    wrinkle: white,
+                    wrinkle_strength: 1.0,
+                    ..GpuMaterial::flat(0.5, 0.0)
+                };
+                let objects = [GpuObject {
+                    vertices: &vertices,
+                    indices: &indices,
+                    model: Mat4::IDENTITY,
+                    material,
+                    bones: None,
+                    bone_count: 0,
+                }];
+                gpu.render(&objects, &view, &projection, &lighting);
+                gpu.finish();
+                let sampled = gpu.read_gbuffer_pixel(32, 32)[1].xyz();
+                let expected = wrinkle_twin(Vec3::FORWARD, tangent, bitangent, Vec3::ONE, 1.0);
+                assert!(
+                    (sampled - expected).length() < 1.0e-3,
+                    "{label}: gpu {sampled:?} twin {expected:?}"
+                );
+            }
+            gl::glDeleteTextures(1, &white);
+        }
     }
 
     /// New material slots default to neutral values so existing callers that
