@@ -2056,5 +2056,235 @@ mod tests {
             assert_eq!(persistent.state_time(), rebuilt.state_time());
         }
     }
+
+    #[test]
+    fn ping_pong_events_fire_on_the_mirrored_backward_path() {
+        let clips = vec![ramp_clip("ramp", 0, Vec3::new(1.0, 0.0, 0.0), 1.0)];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("back", 0)
+                .with_wrap_mode(WrapMode::PingPong)
+                .with_speed(-1.0)
+                .with_event("quarter", 0.25)],
+            vec![],
+        );
+
+        // Backwards from 0 the path reaches raw -0.25, which PingPong mirrors
+        // to phase 0.25: the event is crossed even though progress is negative.
+        let events = machine.update(0.25, &ParameterSet::new()).events;
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.event.as_str())
+                .collect::<Vec<_>>(),
+            vec!["quarter"]
+        );
+    }
+
+    #[test]
+    fn nan_mask_weight_is_full_weight_not_pose_poison() {
+        let clips = vec![
+            constant_clip("base", 0, Vec3::new(5.0, 0.0, 0.0)),
+            constant_clip("upper", 0, Vec3::new(9.0, 0.0, 0.0)),
+        ];
+        let base = machine_with(&clips, 1, vec![AnimState::new("base", 0)], vec![]);
+        let upper = machine_with(&clips, 1, vec![AnimState::new("upper", 1)], vec![]);
+        let mut layered = LayeredStateMachine::new(vec![
+            StateLayer::new("base", base),
+            StateLayer::new("upper", upper).with_mask(BlendMask::filled(1, f32::NAN)),
+        ]);
+
+        let out = layered.update(0.0, &ParameterSet::new());
+        assert_eq!(
+            out.pose.locals[0].position,
+            Vec3::new(9.0, 0.0, 0.0),
+            "NaN mask weight behaves as 1.0, never as a NaN pose"
+        );
+    }
+
+    #[test]
+    fn mask_size_mismatches_use_the_safe_accessor() {
+        let clips = vec![constant_clip("base", 0, Vec3::new(5.0, 0.0, 0.0))];
+        let base = machine_with(&clips, 1, vec![AnimState::new("base", 0)], vec![]);
+
+        // A mask longer than the pose: extra entries are simply never read.
+        let mut mask = BlendMask::all(4);
+        mask.set_weight(0, 1.0);
+        mask.set_weight(3, 0.0);
+        mask.set_morph_weight("GHOST", 0.0);
+        let mut layered =
+            LayeredStateMachine::new(vec![StateLayer::new("base", base).with_mask(mask)]);
+        let out = layered.update(0.0, &ParameterSet::new());
+        assert_eq!(out.pose.locals.len(), 1);
+        assert_eq!(out.pose.locals[0].position, Vec3::new(5.0, 0.0, 0.0));
+
+        // A mask shorter than the pose: missing bones use the mask default
+        // instead of panicking. `filled(0, 0.0)` is a full no-op on the base.
+        let base = machine_with(&clips, 1, vec![AnimState::new("base", 0)], vec![]);
+        let mut layered = LayeredStateMachine::new(vec![
+            StateLayer::new("base", base).with_mask(BlendMask::filled(0, 0.0)),
+        ]);
+        let out = layered.update(0.0, &ParameterSet::new());
+        assert_eq!(out.pose.locals[0], Transform::identity());
+    }
+
+    #[test]
+    fn equal_priority_resolves_by_declaration_not_specificity() {
+        let clips = vec![
+            constant_clip("idle", 0, Vec3::ZERO),
+            constant_clip("specific", 0, Vec3::new(1.0, 0.0, 0.0)),
+            constant_clip("wild", 0, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let states = || {
+            vec![
+                AnimState::new("idle", 0),
+                AnimState::new("specific", 1),
+                AnimState::new("wild", 2),
+            ]
+        };
+
+        // Wildcard declared first wins the tie.
+        let mut wild_first = machine_with(
+            &clips,
+            1,
+            states(),
+            vec![Transition::any(2), Transition::new(0, 1)],
+        );
+        wild_first.update(0.0, &ParameterSet::new());
+        assert_eq!(wild_first.current_state(), Some(2));
+
+        // Declaring the specific transition first flips the winner.
+        let mut specific_first = machine_with(
+            &clips,
+            1,
+            states(),
+            vec![Transition::new(0, 1), Transition::any(2)],
+        );
+        specific_first.update(0.0, &ParameterSet::new());
+        assert_eq!(specific_first.current_state(), Some(1));
+    }
+
+    #[test]
+    fn invalid_high_priority_targets_do_not_block_valid_transitions() {
+        let clips = vec![
+            constant_clip("a", 0, Vec3::ZERO),
+            constant_clip("b", 0, Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("a", 0), AnimState::new("b", 1)],
+            vec![
+                Transition::new(0, 99).with_priority(10),
+                Transition::new(0, 1).with_priority(1),
+            ],
+        );
+
+        machine.update(0.0, &ParameterSet::new());
+        assert_eq!(
+            machine.current_state(),
+            Some(1),
+            "the invalid target is skipped without blocking the valid one"
+        );
+    }
+
+    #[test]
+    fn first_crossing_matches_an_exhaustive_residue_search() {
+        // Independent reference: enumerate every residue the timeline visits
+        // near the interval and check existence, validity and nearest distance.
+        fn residues(event: f64, mode: WrapMode) -> Vec<f64> {
+            let mut out = Vec::new();
+            for k in -8..=8 {
+                let k = k as f64;
+                match mode {
+                    WrapMode::Once => out.push(event),
+                    WrapMode::Loop => out.push(event + k),
+                    WrapMode::PingPong => {
+                        out.push(event + 2.0 * k);
+                        out.push(2.0 - event + 2.0 * k);
+                    }
+                }
+            }
+            out
+        }
+        fn phase(p: f64, mode: WrapMode) -> f64 {
+            match mode {
+                WrapMode::Once => p.clamp(0.0, 1.0),
+                WrapMode::Loop => p.rem_euclid(1.0),
+                WrapMode::PingPong => {
+                    let m = p.rem_euclid(2.0);
+                    if m <= 1.0 {
+                        m
+                    } else {
+                        2.0 - m
+                    }
+                }
+            }
+        }
+
+        let times: [f64; 11] = [
+            -2.5, -1.0, -0.25, -0.0, 0.0, 0.25, 0.5, 0.9, 1.0, 1.5, 2.5,
+        ];
+        for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+            for previous in times {
+                for now in times {
+                    let lo = previous.min(now);
+                    let hi = previous.max(now);
+                    for event in [0.0, 0.1, 0.5, 0.9, 1.0] {
+                        let expected: Vec<f64> = residues(event, mode)
+                            .into_iter()
+                            .filter(|&c| c >= lo && c <= hi)
+                            .collect();
+                        let got = first_crossing(previous, now, event, mode);
+                        assert_eq!(
+                            got.is_some(),
+                            !expected.is_empty(),
+                            "{mode:?} {previous}->{now} event {event}: got {got:?}, residues {expected:?}"
+                        );
+                        if let Some(crossing) = got {
+                            assert!((lo..=hi).contains(&crossing));
+                            let event_phase = if mode == WrapMode::Loop {
+                                event.rem_euclid(1.0)
+                            } else {
+                                event
+                            };
+                            assert!(
+                                (phase(crossing, mode) - event_phase).abs() < 1e-9,
+                                "{mode:?} {previous}->{now} event {event}: crossing {crossing} is not a visit"
+                            );
+                            let nearest = expected
+                                .iter()
+                                .map(|c| (c - previous).abs())
+                                .fold(f64::INFINITY, f64::min);
+                            assert!(
+                                ((crossing - previous).abs() - nearest).abs() < 1e-9,
+                                "{mode:?} {previous}->{now} event {event}: crossing {crossing} is not the first"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn event_at_an_exact_crossing_fires_once() {
+        let clips = vec![ramp_clip("ramp", 0, Vec3::new(1.0, 0.0, 0.0), 1.0)];
+        let mut machine = machine_with(
+            &clips,
+            1,
+            vec![AnimState::new("s", 0).with_event("half", 0.5)],
+            vec![],
+        );
+        let params = ParameterSet::new();
+
+        // dt exactly 0.5 lands on the event time.
+        assert_eq!(machine.update(0.5, &params).events.len(), 1);
+        // Staying exactly on it must not fire it again.
+        assert!(machine.update(0.0, &params).events.is_empty());
+        // Passing it must not fire it again either.
+        assert!(machine.update(0.25, &params).events.is_empty());
+    }
 }
 

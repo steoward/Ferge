@@ -429,6 +429,111 @@ mod tests {
     }
 
     #[test]
+    fn map_time_handles_negative_times_in_every_wrap_mode() {
+        let mut clip = AnimationClip::new("negative");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 2.0));
+
+        // Loop wraps negatives into the same domain as their positive phase.
+        clip.wrap_mode = WrapMode::Loop;
+        for (time, expected) in [(-0.5, 1.5), (-2.0, 0.0), (-3.0, 1.0), (-5.0, 1.0)] {
+            let mapped = clip.map_time(time);
+            assert!(
+                (mapped - expected).abs() < 1e-5,
+                "Loop t={time}: got {mapped}, want {expected}"
+            );
+        }
+
+        // Reversed playback is the same path with a negative speed.
+        clip.speed = -1.0;
+        assert!((clip.map_time(1.0) - 1.0).abs() < 1e-5);
+        clip.speed = 1.0;
+
+        // Once clamps anything before the start to the first frame.
+        clip.wrap_mode = WrapMode::Once;
+        assert_eq!(clip.map_time(-0.5), 0.0);
+        assert_eq!(clip.map_time(-100.0), 0.0);
+    }
+
+    #[test]
+    fn ping_pong_hits_turnaround_boundaries_exactly() {
+        let mut clip = AnimationClip::new("pp-boundary");
+        clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 1.0));
+        clip.wrap_mode = WrapMode::PingPong;
+
+        for (time, expected) in [
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.5, 0.5),
+            (2.0, 0.0),
+            (3.0, 1.0),
+            (-1.0, 1.0),
+            (-2.0, 0.0),
+        ] {
+            let mapped = clip.map_time(time);
+            assert!(
+                (mapped - expected).abs() < 1e-5,
+                "t={time}: got {mapped}, want {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_time_with_zero_duration_is_always_the_first_frame() {
+        let clip = AnimationClip::new("empty");
+        assert_eq!(clip.duration, 0.0);
+        for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+            for time in [-1.0, -0.0, 0.0, 1.0, f32::MAX, -f32::MAX] {
+                assert_eq!(clip.map_time(time), 0.0, "{mode:?} at {time}");
+            }
+        }
+    }
+
+    #[test]
+    fn map_time_stays_finite_for_huge_durations_in_every_wrap_mode() {
+        let mut clip = AnimationClip::new("huge");
+        clip.duration = f32::MAX;
+
+        for mode in [WrapMode::Once, WrapMode::Loop, WrapMode::PingPong] {
+            clip.wrap_mode = mode;
+            for time in [0.0, 0.5, f32::MAX, f32::MAX / 2.0, -f32::MAX, -0.5] {
+                let mapped = clip.map_time(time);
+                assert!(mapped.is_finite(), "{mode:?} at {time} mapped to {mapped}");
+                assert!(
+                    (0.0..=clip.duration).contains(&mapped),
+                    "{mode:?} at {time} mapped to {mapped}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nan_key_times_do_not_poison_clip_duration() {
+        let mut clip = AnimationClip::new("nan-keys");
+        clip.add_channel(
+            0,
+            TransformTrack::new(Interpolation::Linear).with_translation_keys(vec![
+                Keyframe::new(0.0, Vec3::ZERO),
+                Keyframe::new(f32::NAN, Vec3::new(1.0, 0.0, 0.0)),
+            ]),
+        );
+
+        // f32::max discards the NaN duration: the clip keeps a usable domain.
+        assert!(clip.duration.is_finite(), "duration {}", clip.duration);
+        clip.refresh_duration();
+        assert!(clip.duration.is_finite(), "duration {}", clip.duration);
+        for time in [f32::NAN, -f32::NAN, 0.0, 1.0, f32::INFINITY] {
+            let sample = clip.sample(time, 1);
+            let position = sample.locals[0].position;
+            assert!(
+                position.x.is_finite() && position.y.is_finite() && position.z.is_finite(),
+                "at {time}: {position:?}"
+            );
+            assert!(sample.normalized_time.is_finite(), "at {time}");
+        }
+    }
+
+    #[test]
     fn map_time_loop_stays_finite_for_huge_durations() {
         let mut clip = AnimationClip::new("huge");
         clip.add_channel(0, bone_track(Vec3::new(1.0, 0.0, 0.0), 1.0));
