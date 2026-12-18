@@ -82,7 +82,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
-| `GeometryVertex.glsl` | 8144 | `882687F90F0FACDE` |
+| `GeometryVertex.glsl` | 10518 | `40882D8DA4277626` |
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 | `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
 | `CopyFragment.glsl` | 290 | `A211E84A72B73415` |

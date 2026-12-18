@@ -15,6 +15,9 @@
 //     association: `u_mvp * u_model * local` is `mul(mul(u_mvp, u_model), local)`,
 //     not `mul(u_mvp, mul(u_model, local))` - float matrix products do not
 //     associate and the instanced variant depends on the exact same result.
+//     The previous clip position is `u_prev_view_proj * prev_local` with no
+//     `u_model`: the host folds the object transform into `u_prev_view_proj`
+//     (previous model when the object supplied one, current model otherwise).
 //   * `mat4(c0, c1, c2, c3)` in GLSL takes the four texels as COLUMNS; the HLSL
 //     `float4x4(...)` constructor takes them as ROWS. `transpose(...)` is the
 //     same matrix, and dropping it would skin every vertex with the inverse
@@ -31,6 +34,11 @@
 //   * The bone weights keep the GLSL's `max(w, 0.0)`, NOT the forward PBR
 //     path's clamp to 1: this shader deliberately lets weights above one
 //     through, and changing it would change every skinned vertex.
+//   * `u_is_skinned` is 0/1/2 (none / current palette / current + previous).
+//     The previous palette always lives in the UPPER half of the bone texture
+//     at row `PREVIOUS_BONE_PALETTE_ROW + index` (256 here), whatever path the
+//     current palette uses, so one draw can read both poses. Keep the offset in
+//     sync with the host's PREVIOUS_BONE_PALETTE_ROW.
 //   * `mat3(m)` keeps the upper-left 3x3, HLSL `(float3x3)m`.
 //   * Every attribute slot is stated with [[vk::location(n)]] (trap 1); the
 //     slot numbers are the GL program's attribute bindings, not the
@@ -41,8 +49,9 @@ cbuffer GeometryVertexParams : register(b0)
     column_major float4x4 u_mvp;
     column_major float4x4 u_model;
     // Previous frame's view-projection, used only to emit the motion vector
-    // (the camera reprojection of this vertex). Unrelated to the TAA resolve's
-    // uniform of the same name: this is the geometry program's copy.
+    // (the camera reprojection of this vertex). The host folds the object's
+    // transform into it. Unrelated to the TAA resolve's uniform of the same
+    // name: this is the geometry program's copy.
     column_major float4x4 u_prev_view_proj;
     column_major float4x4 u_normal_matrix;
     int u_is_skinned;
@@ -68,8 +77,8 @@ struct VSInput
     [[vk::location(8)]] float4 in_bone_indices : BLENDINDICES;
 };
 
-// The GLSL 1.30 varyings, in declaration order. They are linked by name in the
-// Rust pair; after the lowering they carry TEXCOORD0..6, so any pairing with a
+// The GLSL 1.30 varyings, in declaration order. They are linked by name in
+// the Rust pair; after the lowering they carry TEXCOORD0..6, so any pairing with a
 // fragment port must match by location (shaders/README.md trap 7).
 struct VSOutput
 {
@@ -84,6 +93,10 @@ struct VSOutput
     float4 v_prev_clip : TEXCOORD6;
     float4 position    : SV_Position;
 };
+
+// The previous pose sits above the current one in the bone texture. Keep in
+// sync with the host's PREVIOUS_BONE_PALETTE_ROW.
+static const int PREVIOUS_BONE_PALETTE_ROW = 256;
 
 float4x4 bone_matrix(int index)
 {
@@ -100,6 +113,18 @@ float4x4 bone_matrix(int index)
     return u_bones[clamp(index, 0, 63)];
 }
 
+// Previous-frame bone matrix. The previous palette always lives in the upper
+// half of the bone texture, so this path never reads the uniform array.
+float4x4 previous_bone_matrix(int index)
+{
+    int row = index + PREVIOUS_BONE_PALETTE_ROW;
+    return transpose(float4x4(
+        u_bone_texture.Load(int3(0, row, 0)),
+        u_bone_texture.Load(int3(1, row, 0)),
+        u_bone_texture.Load(int3(2, row, 0)),
+        u_bone_texture.Load(int3(3, row, 0))));
+}
+
 // Bone index clamped in float space BEFORE the int conversion: GLSL int() of
 // NaN or an out-of-range float is undefined. NaN fails the comparison and
 // becomes 0, +inf saturates at the limit.
@@ -112,10 +137,16 @@ VSOutput VSMain(VSInput input)
 {
     VSOutput output;
     float4 local_pos = float4(input.in_position, 1.0);
+    // Previous-frame local position of this vertex: the current one unless a
+    // previous bone palette was supplied (u_is_skinned == 2).
+    float4 prev_local = local_pos;
     float3 local_normal = input.in_normal;
     float3 local_tangent = input.in_tangent.xyz;
     float3 local_bitangent = input.in_bitangent;
-    if (u_is_skinned == 1)
+    // u_is_skinned: 0 = no palette, 1 = current palette, 2 = current and
+    // previous palette (the previous one in the upper half of the bone
+    // texture).
+    if (u_is_skinned != 0)
     {
         // 63/255 are MAX_GPU_BONES/MAX_TEXTURE_BONES - 1; keep in sync.
         int limit = u_use_bone_texture == 1 ? 255 : 63;
@@ -137,6 +168,17 @@ VSOutput VSMain(VSInput input)
             local_normal = mul(rotation, input.in_normal);
             local_tangent = mul(rotation, input.in_tangent.xyz);
             local_bitangent = mul(rotation, input.in_bitangent);
+            if (u_is_skinned == 2)
+            {
+                // The same indices, weights and clamp as the current pose,
+                // only the palette is last frame's: this is the vertex in its
+                // previous pose, so the motion vector follows bone motion.
+                float4x4 previous_skin = w0 * previous_bone_matrix(i0)
+                                       + w1 * previous_bone_matrix(i1)
+                                       + w2 * previous_bone_matrix(i2)
+                                       + w3 * previous_bone_matrix(i3);
+                prev_local = mul(previous_skin, float4(input.in_position, 1.0));
+            }
         }
     }
     float4 world_pos = mul(u_model, local_pos);
@@ -152,9 +194,9 @@ VSOutput VSMain(VSInput input)
     // per-instance matrix into the same place) computes the identical
     // floating-point result.
     output.position = mul(mul(u_mvp, u_model), local_pos);
-    // Camera reprojection for the motion vector. The frame carries no previous
-    // object transform, so object motion is camera-only for now: this is exact
-    // for static geometry under any camera move.
-    output.v_prev_clip = mul(mul(u_prev_view_proj, u_model), local_pos);
+    // Previous-frame clip position for the motion vector. `u_prev_view_proj`
+    // already carries the object transform (host-side), and `prev_local` is
+    // the current pose unless the object supplied a previous bone palette.
+    output.v_prev_clip = mul(u_prev_view_proj, prev_local);
     return output;
 }
