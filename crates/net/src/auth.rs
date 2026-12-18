@@ -437,10 +437,28 @@ pub fn transcript_t2(
     digest(&[t1, e_server, n_server, server_identity_pk])
 }
 
-/// Session id derived from the final transcript. Never zero.
+/// Session id derived from the final transcript: a 32-bit routing label.
+///
+/// The id is **not a credential** and proves nothing by itself. It is public
+/// (clear in WELCOME and in every sealed frame header), and what authenticates
+/// a peer is the AEAD key bound to `T2` plus the client's [`TrustPolicy`]
+/// decision on the server identity. The id only tells the receiver which
+/// session a message belongs to; the frame is accepted only if it also opens
+/// under that session's key, and the id is part of the AEAD associated data,
+/// so a frame cannot be moved to a session with a different id.
+///
+/// The map is `0 -> 1` because 0 is the "no session" sentinel
+/// ([`crate::session::Session::session_id`]), so the derivation never yields
+/// 0; every other value is reachable. Two handshakes can still derive the
+/// same id; [`crate::session::SessionTable`] admission refuses the collision
+/// and never replaces the incumbent.
 pub fn derive_session_id(t2: &[u8; 32]) -> u32 {
     let bytes = digest(&[SESSION_ID_DOMAIN, t2]);
-    let id = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    map_session_id(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Reserves 0 as the "no session" sentinel: the only remapped value.
+fn map_session_id(id: u32) -> u32 {
     if id == 0 {
         1
     } else {
@@ -665,6 +683,38 @@ mod tests {
             confirm_body(&t2, id, ConfirmRole::Client),
             confirm_body(&t2, id.wrapping_add(1), ConfirmRole::Client)
         );
+    }
+
+    /// The session id is a routing label with a reserved zero, so the `0 -> 1`
+    /// map is pinned on its own (grinding a SHA-256 prefix that extracts to 0
+    /// is not practical) and the derivation is pinned never to yield the
+    /// "no session" sentinel over a table of transcripts, including all-zero
+    /// T2.
+    #[test]
+    fn session_id_derivation_never_yields_zero() {
+        // The map step: only 0 is remapped, to 1.
+        assert_eq!(map_session_id(0), 1);
+        assert_eq!(map_session_id(1), 1);
+        for id in [2u32, 0x0102_0304, u32::MAX] {
+            assert_eq!(map_session_id(id), id, "only 0 may be remapped");
+        }
+
+        let (_, _, golden) = staged();
+        let inputs = [
+            [0u8; 32],
+            [0xFF; 32],
+            golden,
+            std::array::from_fn(|i| i as u8),
+            std::array::from_fn(|i| (255 - i) as u8),
+        ];
+        for t2 in inputs {
+            let id = derive_session_id(&t2);
+            assert_ne!(id, 0, "T2 {t2:02x?} derived the reserved no-session id");
+            // The id is exactly the mapped 4-byte extraction, nothing else.
+            let bytes = digest(&[SESSION_ID_DOMAIN, &t2]);
+            let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(id, map_session_id(raw));
+        }
     }
 
     #[test]

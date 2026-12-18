@@ -476,6 +476,16 @@ impl<A: Aead, K: KeyExchange> Session<A, K> {
         !self.key.is_empty()
     }
 
+    /// The 32-bit session id, once the handshake derived it: a routing
+    /// label, not a credential.
+    ///
+    /// The id is public on the wire (in WELCOME and in every sealed frame
+    /// header) and only selects which session a message belongs to. It
+    /// authenticates nothing by itself: a sealed frame is accepted only if it
+    /// also opens under this session's AEAD key, and the server identity is
+    /// accepted only by the configured [`TrustPolicy`]. `None` before the
+    /// handshake derives it, and for the reserved value 0, which
+    /// [`crate::auth::derive_session_id`] never yields.
     pub fn session_id(&self) -> Option<u32> {
         (self.session_id != 0).then_some(self.session_id)
     }
@@ -1279,7 +1289,12 @@ impl<A: Aead, K: KeyExchange> Drop for Session<A, K> {
 /// Server-side collection of sessions, keyed by session id.
 ///
 /// HELLO messages create a session; sealed frames are routed by the session id
-/// in their header. Closed or timed-out sessions are dropped on `tick`.
+/// in their header. The id is a routing label, not a credential: routing finds
+/// the session, and the AEAD under that session's key is what accepts the
+/// frame. A HELLO whose id collides with an existing session is refused and
+/// never replaces the incumbent, established or half-open.
+///
+/// Closed or timed-out sessions are dropped on `tick`.
 ///
 /// HELLO admission is bounded by a per-source token bucket
 /// ([`Self::with_hello_rate_limit`], [`DEFAULT_HELLO_BURST`],
@@ -2775,6 +2790,45 @@ mod tests {
         );
         assert_eq!(table.len(), 1);
         assert!(table.is_established(id), "established session must survive");
+    }
+
+    /// Admission refuses a collision with a half-open incumbent too: the id
+    /// mapping is never replaced, so the original handshake still completes
+    /// and only it ever owns the id.
+    #[test]
+    fn admission_refuses_a_collision_with_a_half_open_incumbent() {
+        // Handshake-mechanics test: drive the pre-cookie mode.
+        let mut table =
+            SessionTable::with_identity(config(), TestAead, TestKeyExchange::new(7), identity(2))
+                .without_hello_cookie();
+        let now = 0.0;
+        let mut first = client_session(10);
+        let hello = first.start(now).pop().unwrap();
+        let (id, welcome) = first_send(table.handle(&hello, now)).expect("welcome");
+        assert!(
+            !table.is_established(id),
+            "the incumbent is still half-open"
+        );
+
+        // Same key material and nonce derive the same id while the incumbent
+        // has not established yet: the collision must still be refused.
+        let mut second = client_session(10);
+        let hello = second.start(now).pop().unwrap();
+        assert!(
+            table.handle(&hello, now).is_empty(),
+            "a colliding HELLO must be dropped"
+        );
+        assert_eq!(table.session_ids(), vec![id]);
+        assert_eq!(table.len(), 1);
+
+        // The original client's CONFIRM completes the handshake under the id
+        // it already owns; the refused session never got a WELCOME.
+        let confirm = sent(first.receive(&welcome, now)).expect("confirm");
+        let outputs = table.handle(&confirm, now);
+        assert!(outputs
+            .iter()
+            .any(|(tag, output)| *tag == id && *output == SessionOutput::Established));
+        assert!(table.is_established(id));
     }
 
     #[test]
