@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ow_math::{Mat4, Vec3};
 
 use crate::camera::{Camera, CameraType};
@@ -37,6 +39,13 @@ pub trait RenderPass: Send + Sync {
 /// [`ShadowPass::set_camera_range`] or the update call, which the deferred
 /// frame does not receive.
 ///
+/// The map size is single-sourced at execute time: the renderer's deferred
+/// frame is sized from `RenderConfig::shadow_map_size`, and `execute` renders
+/// at that size even when this pass was built with another one (it reports the
+/// disagreement once). The pass's own `shadow_map_size` only governs fits it
+/// performs itself, so it can never resize the shared frame's maps and make
+/// the next pass replace the target set mid-frame.
+///
 /// Cached cascades are cleared whenever a setting changes, so a matrix can
 /// never be paired with a stale split list.
 ///
@@ -46,6 +55,9 @@ pub trait RenderPass: Send + Sync {
 pub struct ShadowPass {
     enabled: bool,
     shadow_map_size: u32,
+    /// Set once when `execute` finds the renderer's frame at another size, so
+    /// the disagreement is reported without a message every frame.
+    size_mismatch_reported: AtomicBool,
     cascade_count: u32,
     cascade_splits: Vec<f32>,
     split_lambda: f32,
@@ -67,6 +79,7 @@ impl ShadowPass {
         let mut pass = Self {
             enabled: true,
             shadow_map_size,
+            size_mismatch_reported: AtomicBool::new(false),
             cascade_count: capped_cascade_count(cascade_count).max(1),
             cascade_splits: Vec::new(),
             split_lambda: DEFAULT_SPLIT_LAMBDA,
@@ -123,6 +136,12 @@ impl ShadowPass {
         self
     }
 
+    /// Map size used by this pass's own cascade fitting.
+    ///
+    /// [`RenderPass::execute`] renders at the size of the renderer's shared
+    /// frame instead (see the type documentation); this is the size
+    /// [`ShadowPass::update_from_camera`] and
+    /// [`ShadowPass::update_cascades`] fit with.
     pub fn shadow_map_size(&self) -> u32 {
         self.shadow_map_size
     }
@@ -172,8 +191,15 @@ impl ShadowPass {
         self.refresh_splits();
     }
 
+    /// Sets the map size used when this pass fits cascades itself.
+    ///
+    /// It does not resize the renderer's frame: `execute` always renders at
+    /// the frame's size (`RenderConfig::shadow_map_size`), which keeps one
+    /// target set for the whole frame.
     pub fn set_shadow_map_size(&mut self, shadow_map_size: u32) {
         self.shadow_map_size = shadow_map_size;
+        // A new size may disagree with the renderer's again; report it.
+        self.size_mismatch_reported.store(false, Ordering::Relaxed);
         // Fitted matrices and texel sizes belong to the old resolution.
         self.cascades.clear();
     }
@@ -294,11 +320,31 @@ impl RenderPass for ShadowPass {
             return;
         }
         let frame = renderer.deferred_frame();
+        // The frame is the single source of the map size: it was sized from
+        // the renderer's `RenderConfig`, and `render_shadows` resizes the maps
+        // when asked for another size. The next `deferred_frame()` call would
+        // then replace the whole target set mid-frame, dropping the skinned
+        // queue and the maps already rendered, so never ask for a size the
+        // frame does not already have.
+        let map_size = frame.shadow.read().size;
+        if self.shadow_map_size != map_size
+            && !self.size_mismatch_reported.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "ow-render: ShadowPass shadow map size {} differs from the renderer's \
+                 {map_size}; rendering at the frame's size",
+                self.shadow_map_size
+            );
+        }
         // The deferred frame owns the maps and fits them from camera 0's
-        // near/far, so forward every fitting knob it accepts.
-        frame.set_cascade_config(self.config());
+        // near/far, so forward every fitting knob it accepts, with the map
+        // size the frame actually renders at.
+        frame.set_cascade_config(CascadeConfig {
+            shadow_map_size: map_size,
+            ..self.config()
+        });
         frame.set_cascade_scene_bounds(self.scene_bounds);
-        frame.render_shadows(renderer, self.shadow_map_size);
+        frame.render_shadows(renderer, map_size);
     }
 
     fn is_enabled(&self) -> bool {
@@ -1267,6 +1313,87 @@ mod tests {
             assert!(
                 moving_covered > 0,
                 "the moving shadow must cover texels (cascades {cascade_count})"
+            );
+        }
+    }
+
+    /// A pass-local shadow map size that disagrees with the renderer's
+    /// `RenderConfig` must not resize the shared frame.
+    ///
+    /// `Renderer::deferred_frame` sizes the frame (and its maps) from the
+    /// config and replaces the whole target set when the size differs. The
+    /// shadow pass used to render at `ShadowPass::shadow_map_size`, so a
+    /// mismatch resized the maps and the next pass's `deferred_frame()` call
+    /// silently dropped the skinned queue and every shadow map already
+    /// rendered for that frame. The frame's size is now the single source, and
+    /// this pins target identity, the skinned queue and the rendered maps
+    /// across one full pass sequence for both a matching and a mismatched
+    /// pass.
+    #[test]
+    fn shadow_map_size_mismatch_cannot_recreate_the_frame_mid_render() {
+        for pass_size in [256u32, 1024] {
+            let renderer = Renderer::new(RenderConfig {
+                width: 64,
+                height: 64,
+                shadow_map_size: 256,
+                ..RenderConfig::default()
+            });
+            renderer.add_camera(shadow_camera());
+            renderer.add_light(
+                Light::new("sun", LightType::Directional)
+                    .with_shadows(true)
+                    .with_direction(Vec3::new(0.4, -1.0, 0.3)),
+            );
+            let anchor = renderer.register_mesh(bounds_anchor());
+            renderer.add_object(RenderObject::new(anchor, Mat4::identity()));
+            // The skinned path takes the mesh itself, not a registered id.
+            let mesh = influenced_quad();
+
+            let frame = renderer.deferred_frame();
+            frame.submit_skinned(SkinnedObject::new(mesh, Mat4::identity()));
+
+            let pass = ShadowPass::new(pass_size, 2);
+            assert_eq!(pass.shadow_map_size(), pass_size);
+            pass.execute(&renderer);
+
+            // The target set every later pass shares must still be the one
+            // sized from the renderer's config, not the pass's request.
+            assert_eq!(
+                frame.shadow.read().size,
+                256,
+                "pass size {pass_size}: execute resized the shared frame's maps"
+            );
+            let shadowed = shadow_snapshot(&renderer);
+            assert!(
+                shadowed.1 > 0,
+                "pass size {pass_size}: the shadow pass must render the skinned caster"
+            );
+            assert_eq!(
+                renderer.deferred_frame().shadow.read().size,
+                256,
+                "pass size {pass_size}: the frame keeps the renderer's map size"
+            );
+
+            // The rest of the production pipeline asks the renderer for the
+            // frame again.
+            GeometryPass::new().execute(&renderer);
+            LightingPass::new().execute(&renderer);
+            PostProcessPass::new().execute(&renderer);
+
+            let after = renderer.deferred_frame();
+            assert!(
+                std::sync::Arc::ptr_eq(&frame, &after),
+                "pass size {pass_size}: a pass recreated the frame mid-render"
+            );
+            assert_eq!(
+                after.skinned_count(),
+                1,
+                "pass size {pass_size}: the skinned queue must survive the frame"
+            );
+            assert_eq!(
+                shadow_snapshot(&renderer),
+                shadowed,
+                "pass size {pass_size}: the shadow maps rendered for this frame must survive"
             );
         }
     }
