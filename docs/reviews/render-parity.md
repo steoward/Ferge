@@ -13,7 +13,7 @@
 > | 1.4 Parity scene avoids divergent features | Fixed | `508cd69` (focused scenes: textured, non-uniform scale, concave SSAO, second casting light, fog). Skinned scene explicitly skipped/documented (no software skinning path) |
 > | 1.5 Positive (formula-identical lighting) | No action — was already true | — |
 > | 2.1 Point cubemap bound as `GL_TEXTURE_2D` | Fixed | `7716d20` (`bind_cube_unit` binds `GL_TEXTURE_CUBE_MAP`) |
-> | 2.2 `render()` does not restore caller GL state | Partial — still open in part | `72f1b65`, `dd211c2`, `32ecdb2` restore cull face + VAO attribute state. FBO/viewport/program/texture-unit leaks remain — still open |
+> | 2.2 `render()` does not restore caller GL state | Fixed (2026-12-18) | `72f1b65`, `dd211c2`, `32ecdb2` (cull face + VAO attribute state); `365bd3c` (`FrameState` + `RestoreGuard` capture and restore draw/read framebuffer, viewport, program, blend/depth enables and functions, clear colour/depth, colour mask, active texture unit and the 2D/2D-array/cube sampler bindings on units 0-8; the VAO and element buffer restore through `VertexArrayState`) |
 > | 2.3 Readback helpers mutate `glReadBuffer`/depth attachment | Fixed | `72f1b65` (readback helpers save/restore read FBO + read buffer) |
 > | 2.4 No `glGetError`; silent depth-blit failure; no VAO | Partial — still open in part | `72f1b65` (`glGetError` reporting, depth-blit guard); `dd211c2` (dropped incompatible VAO binding). Still no VAO by documented compatibility-profile design — still open in part |
 > | 3.1 Spot shadow applies model matrix twice | Fixed | `7716d20` (shader uses spot VP × world point once) |
@@ -25,7 +25,7 @@
 > | 4.2 Silent uniform failure, per-frame `format!`, unchecked `glGen*`, no `glValidateProgram`, Drop/context | Partial — still open in part | `7716d20` (locations resolved once, no per-frame `format!`); `a0b501b` + `88d23a7` (uniform audits); `cbae37d` (Prologue drops GL resources while context lives). Silent `-1`, most `glGen*`, `glValidateProgram` absence and unconditional `Drop` GL calls remain — still open |
 > | 5.1 Specular texture passed as deferred "surface" map | Partial — still open in part | `bacf659` (deferred ranges now leave the surface slot unset; pinned by test). Specular-vs-surface semantics still differ between forward and deferred paths by documented design — still open in part |
 > | 5.2 `resize()` does not recreate `GpuDeferred` | Fixed | `fd064f2` (window resize wired to renderer); `605ad3f` (transactional resize rebuilds `GpuDeferred`, keeps old pipeline on failure) |
-> | 5.3 Deferred/forward materials disagree; deferred sun-only; skinned casters bind pose | Partial — still open in part | `bacf659` + `a25cffd` (detail/wrinkle maps in both paths); point/spot lights in both deferred paths. Skinned shadow casters still use the bind pose — still open |
+> | 5.3 Deferred/forward materials disagree; deferred sun-only; skinned casters bind pose | Partial (2026-12-18) — skinned-caster part fixed; material parameters remain | `bacf659` + `a25cffd` (detail/wrinkle maps in both paths); point/spot lights in both deferred paths. Skinned shadow casters: `145e069` (software shadow paths rasterise the pose), `28505c2` (GPU shadow passes draw the posed vertices; single-map pin `4fcc1d7`, unit pins `shadow_posed_vertices_mirror_the_software_skinning` / `shadow_fit_bounds_follow_the_posed_copy`, posed light-volume fit `c70a330`) |
 
 # Render parity review: `gpu_deferred.rs` vs `deferred.rs`
 

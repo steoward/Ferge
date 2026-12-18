@@ -197,11 +197,18 @@ harness. That limitation itself is TAA-04.
   aliasing requires rendering water/emissive into the HDR chain *before*
   the TAA resolve — a bigger change, but the alignment fix is cheap.
 
-> **2026-12-18:** alignment half closed - `render_for_overlays` hands back the
-> jittered projection (pin `overlay_projection_carries_the_taa_jitter`,
-> `crates/render/src/gpu_deferred.rs:6141`, `547f6d4`; Prologue adoption
-> `66bb2da`). Still open: overlays are still drawn after the post stack and
-> get no temporal accumulation (the aliasing half of the finding).
+> **2026-12-18:** the unjittered-projection and stale-matrix halves are closed.
+> `render_for_overlays` hands back the frame's jittered projection (pin
+> `overlay_projection_carries_the_taa_jitter`,
+> `crates/render/src/gpu_deferred.rs:6208`, `547f6d4`), and the Prologue uploads
+> it to the shared overlay uniforms before any overlay draws
+> (`upload_scene_uniforms(&overlay_proj, &view, ...)`,
+> `prologue/src/render.rs:3104`, `66bb2da`), so water, emissive and particles
+> draw from the PBR program's overlay uniforms and ground shadows upload the
+> same projection through their own plan (`ground_shadow_uploads`,
+> `prologue/src/render.rs:4997`), instead of inheriting a previous frame's
+> matrices. Remaining: overlays are still drawn after the post
+> stack and get no temporal accumulation (the aliasing half of the finding).
 
 ### TAA-06 — LOW-MEDIUM — Resize/recreation and camera-cut history invalidation
 
