@@ -8,7 +8,8 @@ use ferge_prologue::collision::{
     resolve_spawn,
 };
 use ferge_prologue::level::{
-    BoxCollider, ColliderTag, GroundField, Level, LevelSource, MarkerKind, CASH_PILES, CASH_TOTAL,
+    BoxCollider, ColliderTag, GroundField, Level, LevelSource, MarkerKind, NavGraph, CASH_PILES,
+    CASH_TOTAL,
     CEILING_Y, INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN,
     ROAD_END_Z, ROAD_HALF_WIDTH, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z,
     TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
@@ -909,6 +910,102 @@ fn the_checked_in_revision_two_fixture_loads() {
     assert!(level.terrain.is_some(), "the fixture lost its terrain");
 }
 
+/// Asserts one walk sample is usable: ground within a 0.6 m step and no solid
+/// at body heights.
+fn check_walk_point(level: &Level, p: Vec3) {
+    let ground = level
+        .ground_height(p, 0.6)
+        .unwrap_or_else(|| panic!("no ground under {p:?}"));
+    assert!(
+        (p.y - ground).abs() <= 0.6,
+        "{p:?} floats {:.2} m above ground {ground}",
+        p.y - ground
+    );
+    for height in [0.3, 0.9, 1.6] {
+        assert!(
+            !ferge_prologue::collision::point_in_solid(level, p + Vec3::new(0.0, height, 0.0)),
+            "{p:?} is blocked at body height {height}"
+        );
+    }
+}
+
+/// Samples `a -> b` every 0.25 m (both endpoints included) with
+/// [`check_walk_point`] and returns how many samples were taken.
+fn walk_line(level: &Level, a: Vec3, b: Vec3) -> usize {
+    let steps = (((b - a).length() / 0.25).ceil() as usize).max(1);
+    for step in 0..=steps {
+        check_walk_point(level, a + (b - a) * (step as f32 / steps as f32));
+    }
+    steps + 1
+}
+
+/// The generated district root, or `None` when `build_district.py` has not
+/// produced it in this checkout (it is gitignored, like every generated GLB).
+fn generated_district() -> Option<std::path::PathBuf> {
+    let root = assets_root().join("generated").join("district");
+    root.join("generated")
+        .join("level.json")
+        .exists()
+        .then_some(root)
+}
+
+/// The manifest a generated district was built from.
+fn district_manifest(root: &std::path::Path) -> JsonValue {
+    let path = root.join("generated").join("level.json");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    parse_json(&text).expect("the district manifest is JSON")
+}
+
+/// One `[x, y, z]` field of a manifest object.
+fn manifest_vec3(value: &JsonValue, key: &str) -> Vec3 {
+    let components = value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("manifest field '{key}' is not a vec3"));
+    assert_eq!(components.len(), 3, "manifest field '{key}' is not a vec3");
+    Vec3::new(
+        components[0].as_f64().expect("x is a number") as f32,
+        components[1].as_f64().expect("y is a number") as f32,
+        components[2].as_f64().expect("z is a number") as f32,
+    )
+}
+
+/// Asserts a loaded graph is its manifest declaration: the same node names and
+/// positions, and the same edges resolved by name with the same widths (the
+/// loader's default when the manifest omits one).
+fn assert_nav_graph_matches(loaded: &NavGraph, declared: &JsonValue, key: &str) {
+    let nodes = declared.get_array("nodes").unwrap_or_default();
+    assert_eq!(loaded.nodes.len(), nodes.len(), "{key}: node count");
+    for (node, declared) in loaded.nodes.iter().zip(nodes) {
+        assert_eq!(
+            node.name,
+            declared.get_str("name").expect("a node has a name"),
+            "{key}: node name"
+        );
+        assert_eq!(
+            node.pos,
+            manifest_vec3(declared, "pos"),
+            "{key}: node '{}' position",
+            node.name
+        );
+    }
+
+    let edges = declared.get_array("edges").unwrap_or_default();
+    assert_eq!(loaded.edges.len(), edges.len(), "{key}: edge count");
+    for (edge, declared) in loaded.edges.iter().zip(edges) {
+        let from = declared.get_str("from").expect("an edge has a from");
+        let to = declared.get_str("to").expect("an edge has a to");
+        assert_eq!(loaded.nodes[edge.from].name, from, "{key}: edge from");
+        assert_eq!(loaded.nodes[edge.to].name, to, "{key}: edge to");
+        let width = declared
+            .get("width")
+            .and_then(|width| width.as_f32())
+            .unwrap_or(4.0);
+        assert_eq!(edge.width, width, "{key}: edge {from} -> {to} width");
+    }
+}
+
 /// Traversal pin for the generated district: the avenue spine (road-graph
 /// edges whose endpoints both sit on the centre line) and every portal
 /// endpoint are sampled every 0.25 m and must stand on ground with clear body
@@ -919,14 +1016,13 @@ fn the_checked_in_revision_two_fixture_loads() {
 /// opts into a printed skip.
 #[test]
 fn the_generated_district_is_walkable_along_its_graphs() {
-    let root = assets_root().join("generated").join("district");
-    if !root.join("generated").join("level.json").exists() {
+    let Some(root) = generated_district() else {
         missing_assets(
             "the_generated_district_is_walkable_along_its_graphs",
             "the generated district",
         );
         return;
-    }
+    };
     let district = ferge_prologue::level_data::load_district_from_json(&root)
         .expect("the generated district parses")
         .expect("the generated district exists");
@@ -935,24 +1031,6 @@ fn the_generated_district_is_walkable_along_its_graphs() {
     assert!(!level.colliders.is_empty());
 
     let mut samples = 0usize;
-    let mut check = |p: Vec3| {
-        let ground = level
-            .ground_height(p, 0.6)
-            .unwrap_or_else(|| panic!("no ground under {p:?}"));
-        assert!(
-            (p.y - ground).abs() <= 0.6,
-            "{p:?} floats {:.2} m above ground {ground}",
-            p.y - ground
-        );
-        for height in [0.3, 0.9, 1.6] {
-            assert!(
-                !ferge_prologue::collision::point_in_solid(level, p + Vec3::new(0.0, height, 0.0)),
-                "{p:?} is blocked at body height {height}"
-            );
-        }
-        samples += 1;
-    };
-
     for edge in &district.road_graph.edges {
         let a = district.road_graph.nodes[edge.from].pos;
         let b = district.road_graph.nodes[edge.to].pos;
@@ -961,18 +1039,257 @@ fn the_generated_district_is_walkable_along_its_graphs() {
         if a.x != 0.0 || b.x != 0.0 {
             continue;
         }
-        let steps = (((b - a).length() / 0.25).ceil() as usize).max(1);
-        for step in 0..=steps {
-            check(a + (b - a) * (step as f32 / steps as f32));
-        }
+        samples += walk_line(level, a, b);
     }
     for sector in &district.sectors {
         for portal in &sector.portals {
-            check(portal.from);
-            check(portal.to);
+            check_walk_point(level, portal.from);
+            check_walk_point(level, portal.to);
+            samples += 2;
         }
     }
     assert!(samples > 500, "only {samples} walk samples");
+}
+
+/// The generated district (gitignored) must survive the public loader exactly
+/// as its manifest declares it: the same sector names in order, each sector's
+/// share of the flattened level, and the same portals, spawn points, markers
+/// and both navigation graphs.
+///
+/// `prologue/assets/generated/` is gitignored, so a checkout without the
+/// district fails here with a named reason unless `FERGE_ALLOW_MISSING_ASSETS`
+/// opts into a printed skip.
+#[test]
+fn district_fixture_loads_through_the_loader() {
+    let Some(root) = generated_district() else {
+        missing_assets(
+            "district_fixture_loads_through_the_loader",
+            "the generated district",
+        );
+        return;
+    };
+    let manifest = district_manifest(&root);
+    let district = ferge_prologue::level_data::load_district_from_json(&root)
+        .expect("the generated district parses")
+        .expect("the generated district exists");
+
+    let sectors = manifest
+        .get_array("sectors")
+        .expect("the district manifest declares sectors");
+    let loaded: Vec<&str> = district.sectors.iter().map(|s| s.name.as_str()).collect();
+    let declared: Vec<&str> = sectors
+        .iter()
+        .map(|sector| sector.get_str("name").expect("a sector has a name"))
+        .collect();
+    assert_eq!(loaded, declared, "sector names or order");
+
+    for (sector, declared) in district.sectors.iter().zip(sectors) {
+        let label = &sector.name;
+        let count = |key: &str| declared.get_array(key).map_or(0, |items| items.len());
+        assert_eq!(sector.colliders.len(), count("colliders"), "{label}: colliders");
+        assert_eq!(
+            sector.batches.len(),
+            count("static_objects"),
+            "{label}: static objects"
+        );
+        assert_eq!(sector.markers.len(), count("markers"), "{label}: markers");
+    }
+
+    // Portals: name and target in declaration order; every target is a sector.
+    let loaded: Vec<(&str, &str, &str)> = district
+        .portals()
+        .map(|(sector, portal)| {
+            (
+                sector.name.as_str(),
+                portal.name.as_str(),
+                portal.target.as_str(),
+            )
+        })
+        .collect();
+    let mut declared = Vec::new();
+    for sector in sectors {
+        let name = sector.get_str("name").expect("a sector has a name");
+        for portal in sector.get_array("portals").unwrap_or_default() {
+            declared.push((
+                name,
+                portal.get_str("name").expect("a portal has a name"),
+                portal.get_str("target").expect("a portal has a target"),
+            ));
+        }
+    }
+    assert_eq!(loaded, declared, "portals");
+    for (_, _, target) in &loaded {
+        assert!(
+            district.sector(target).is_some(),
+            "portal targets unknown sector '{target}'"
+        );
+    }
+
+    // Spawn points: name, kind and position.
+    let loaded: Vec<(&str, &str, &str, Vec3)> = district
+        .spawn_points()
+        .map(|(sector, spawn)| {
+            (
+                sector.name.as_str(),
+                spawn.name.as_str(),
+                spawn.kind.schema_name(),
+                spawn.pos,
+            )
+        })
+        .collect();
+    let mut declared = Vec::new();
+    for sector in sectors {
+        let name = sector.get_str("name").expect("a sector has a name");
+        for spawn in sector.get_array("spawn_points").unwrap_or_default() {
+            declared.push((
+                name,
+                spawn.get_str("name").expect("a spawn has a name"),
+                spawn.get_str("kind").unwrap_or("player"),
+                manifest_vec3(spawn, "pos"),
+            ));
+        }
+    }
+    assert_eq!(loaded, declared, "spawn points");
+
+    // Markers: per sector, name and position in declaration order.
+    let loaded: Vec<(&str, &str, Vec3)> = district
+        .sectors
+        .iter()
+        .flat_map(|sector| {
+            sector
+                .markers(&district.level)
+                .iter()
+                .map(move |marker| (sector.name.as_str(), marker.name.as_str(), marker.pos))
+        })
+        .collect();
+    let mut declared = Vec::new();
+    for sector in sectors {
+        let name = sector.get_str("name").expect("a sector has a name");
+        for marker in sector.get_array("markers").unwrap_or_default() {
+            declared.push((
+                name,
+                marker.get_str("name").expect("a marker has a name"),
+                manifest_vec3(marker, "pos"),
+            ));
+        }
+    }
+    assert_eq!(loaded, declared, "markers");
+
+    assert_nav_graph_matches(
+        &district.road_graph,
+        manifest.get("road_graph").expect("the district has a road graph"),
+        "road_graph",
+    );
+    assert_nav_graph_matches(
+        &district.sidewalk_graph,
+        manifest
+            .get("sidewalk_graph")
+            .expect("the district has a sidewalk graph"),
+        "sidewalk_graph",
+    );
+}
+
+/// The generated district's `interiors` block resolves against the flattened
+/// level: the three documented rooms, each with a `front` door whose stored
+/// collider index is a real `door`/`open_door` collider inside the door's own
+/// sector, and every room sector reachable through a portal.
+#[test]
+fn district_fixture_interiors_load() {
+    let Some(root) = generated_district() else {
+        missing_assets("district_fixture_interiors_load", "the generated district");
+        return;
+    };
+    let (district, interiors) =
+        ferge_prologue::level_data::load_district_with_interiors_from_json(&root)
+            .expect("the generated district and its interiors parse")
+            .expect("the generated district exists");
+
+    let ids: Vec<&str> = interiors.iter().map(|interior| interior.id.as_str()).collect();
+    assert_eq!(ids, ["shop", "police", "safehouse"], "interior ids");
+
+    let mut doors = 0;
+    for interior in interiors.iter() {
+        assert!(!interior.sectors.is_empty(), "{} owns no sector", interior.id);
+        for sector_name in &interior.sectors {
+            assert!(
+                district.sector(sector_name).is_some(),
+                "{} names unknown sector '{sector_name}'",
+                interior.id
+            );
+            assert!(
+                district
+                    .portals()
+                    .any(|(_, portal)| &portal.target == sector_name),
+                "no portal leads into {}'s sector '{sector_name}'",
+                interior.id
+            );
+        }
+
+        assert_eq!(interior.doors.len(), 1, "{}: one front door", interior.id);
+        let front = interior
+            .door("front")
+            .unwrap_or_else(|| panic!("{} has no 'front' door", interior.id));
+        let sector = district
+            .sector(&front.sector)
+            .expect("the door's sector exists");
+        assert!(
+            sector.colliders.contains(&front.collider),
+            "{}'s door collider {} is outside sector '{}'",
+            interior.id,
+            front.collider,
+            front.sector
+        );
+        let collider = district
+            .level
+            .colliders
+            .get(front.collider)
+            .expect("the door collider exists in the flattened level");
+        assert!(
+            matches!(collider.tag, ColliderTag::Door | ColliderTag::OpenDoor),
+            "{}'s front door is a {:?}, not a door",
+            interior.id,
+            collider.tag
+        );
+        doors += 1;
+    }
+    assert_eq!(doors, 3, "front doors");
+}
+
+/// The bank hall and the district are one continuous walk: out of the bank,
+/// down the street, through the connector road and along the district avenue to
+/// its south edge. Sampled every 0.25 m, every step must stand on ground with
+/// clear body space.
+#[test]
+fn bank_to_district_is_walkable() {
+    let Some(root) = generated_district() else {
+        missing_assets("bank_to_district_is_walkable", "the generated district");
+        return;
+    };
+    let district = ferge_prologue::level_data::load_district_from_json(&root)
+        .expect("the generated district parses")
+        .expect("the generated district exists");
+    let level = &district.level;
+
+    // Bank hall -> bank doorway -> street. The first street blocks are the
+    // shootout barriers on the centre line (x = 0 at z = -24, and x = 1.6..4.4
+    // at z = -30), so the street leg sidesteps to x = 6 between them.
+    let path = [
+        Vec3::new(0.0, 0.0, 10.0),
+        Vec3::new(0.0, 0.0, -6.0),
+        Vec3::new(0.0, 0.0, -20.0),
+        Vec3::new(6.0, 0.0, -20.0),
+        Vec3::new(6.0, 0.0, -34.0),
+        Vec3::new(0.0, 0.0, -34.0),
+        Vec3::new(0.0, 0.0, -390.0),
+        Vec3::new(0.0, 0.0, -450.0),
+        Vec3::new(0.0, 0.0, -685.0),
+    ];
+    let mut samples = 0;
+    for pair in path.windows(2) {
+        samples += walk_line(level, pair[0], pair[1]);
+    }
+    println!("bank -> district: {samples} walk samples");
+    assert!(samples > 2_000, "only {samples} walk samples");
 }
 
 /// Every top-level revision-1 field must be classified for revision 2: it is
