@@ -61,6 +61,12 @@
 //!   ordinary deltas; the joining peer interpolates between received snapshots
 //!   ([`RemoteInterpolator`]) and derives a locomotion pose for animation
 //!   ([`RemoteAnimation`]).
+//! * Combat runs on the host's copy of the joining player's [`Weapon`]: a
+//!   `fire` bit is applied exactly once per sequence, the shot is resolved
+//!   against the host's world, and the outcome ([`ShotResult`]: fired, hit,
+//!   magazine) is replicated back in a [`CombatState`]. The join predicts the
+//!   same weapon locally ([`PredictedWeapon`]) and rebases on the authority
+//!   like its movement.
 //!
 //! # Hostile input policy
 //!
@@ -81,6 +87,11 @@
 //!   `last + 1` exactly once. A join ignores authority that acknowledges an
 //!   input it never authored, is not newer than the last one applied, or
 //!   carries a non-finite pose.
+//! * A join never authors combat: the host owns the weapon, the hit test and
+//!   the ammo, and a [`CombatState`] arriving at the host is ignored (and
+//!   counted). The join's `fire` bit only asks the host to pull the trigger;
+//!   it cannot manufacture a hit, and its local prediction is corrected by the
+//!   authority, never trusted.
 //! * The join's unacknowledged window is bounded ([`MAX_PENDING_INPUTS`]).
 //!   When it is full the *new* input is refused, never the history, so a
 //!   latency spike cannot make the peers disagree about which inputs happened;
@@ -93,8 +104,10 @@
 //!   compression beyond the field-mask delta. A peer renders the last state it
 //!   received, so remote entities lag by one round trip; the co-op layer
 //!   interpolates between the last snapshots rather than extrapolating.
-//! * The co-op slice has no combat simulation: `fire` is carried to the host
-//!   and reported as an event, and the mission owns what a shot does.
+//! * The co-op combat slice is the smallest real loop: one weapon for the
+//!   joining player, hitscan resolved against the host's replicated entities
+//!   (and the host's level, when one is installed), and no damage, death or
+//!   pickup simulation. The host owns the outcome; the join only predicts it.
 //! * `local_input` still buffers opaque bytes for callers that want their own
 //!   channel; the co-op protocol above uses its own tagged messages instead.
 //! * The authenticated mode protects the transport header after the handshake,
@@ -102,11 +115,11 @@
 //!   yet and are protected end to end by the transcript only (see
 //!   `docs/design/net-transport-auth.md` §2.4). Before establishment an
 //!   attacker can make the handshake fail; it cannot forge a session.
-//! * Authenticated UDP is reachable through
-//!   [`NetplaySession::new_authenticated`], but the app driver in `app.rs`
-//!   still calls [`NetplaySession::new`]/[`NetplaySession::pair`] and carries
-//!   no identity or pin, so `--netplay` remains on the sessionless path until
-//!   the app passes one in.
+//! * Authenticated UDP is the production path: `app.rs` builds it through
+//!   [`NetplaySession::new_authenticated`] with a fresh per-process identity
+//!   and, for a join, trust-on-first-use ([`AuthenticatedTrust::Tofu`])
+//!   because there is no pinning UI yet. The plain constructors remain for the
+//!   deterministic in-process loopback ([`NetplaySession::pair`]).
 //! * No NAT traversal. The authenticated mode authenticates the peer only as
 //!   far as its trust policy (`Pinned` or `Tofu`) says; the sessionless path
 //!   has no guarantee a peer is who it claims to be.
@@ -138,6 +151,10 @@ use ow_net::{
     Ed25519Identity, Identity, SecureSession, SecureSessionTransport, SessionConfig,
     SessionOutput, SessionTransportError,
 };
+
+use crate::actors::{PLAYER_HEIGHT, PLAYER_RADIUS};
+use crate::level::Level;
+use crate::weapons::{hitscan, spread_dir, Rng, Weapon, WeaponClass};
 
 /// Default snapshot rate. The engine's fixed step is 60 Hz, so the wire carries
 /// every other tick by default.
@@ -186,6 +203,12 @@ pub const MAX_PENDING_INPUTS: usize = 32;
 /// Most co-op protocol messages a session buffers between drains.
 pub const MAX_COOP_INBOX: usize = 64;
 
+/// Most shot results one [`CombatState`] may carry.
+pub const MAX_COMBAT_SHOTS: usize = MAX_INPUTS_PER_PACKET;
+
+/// Most shot results the host keeps for repetition.
+const MAX_COMBAT_LOG: usize = MAX_INPUTS_PER_PACKET * 2;
+
 /// Most replicated snapshots an interpolator keeps.
 pub const MAX_INTERPOLATION_SAMPLES: usize = 32;
 
@@ -200,6 +223,9 @@ const COOP_TAG_INPUT: u8 = 0x40;
 
 /// Message tag of an [`AuthorityState`] on the session's channel.
 const COOP_TAG_AUTHORITY: u8 = 0x41;
+
+/// Message tag of a [`CombatState`] on the session's channel.
+const COOP_TAG_COMBAT: u8 = 0x42;
 
 /// Which end of a two-peer session this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1818,6 +1844,122 @@ impl AuthorityState {
     }
 }
 
+/// Capsule shape a hitscan resolves against: feet, radius, height, alive.
+type ShotTarget = (Vec3, f32, f32, bool);
+
+/// Authoritative outcome of one applied fire sequence.
+///
+/// Produced only by the host's weapon and replicated to the join; the join's
+/// own copy is a prediction and is never sent back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShotResult {
+    /// Input sequence that carried the trigger sample.
+    pub seq: u32,
+    /// Whether the weapon actually fired (false: cooldown, empty or reloading).
+    pub fired: bool,
+    /// Entity id the shot hit, when it hit one. Resolved on the host only.
+    pub hit: Option<u32>,
+}
+
+impl ShotResult {
+    fn write(self, w: &mut Writer) {
+        w.write_varint(self.seq);
+        w.write_u8(u8::from(self.fired));
+        match self.hit {
+            Some(id) => {
+                w.write_u8(1);
+                w.write_varint(id);
+            }
+            None => w.write_u8(0),
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, NetError> {
+        let seq = r.read_varint()?;
+        let fired = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(NetError::InvalidField("shot fired flag")),
+        };
+        let hit = match r.read_u8()? {
+            0 => None,
+            1 => Some(r.read_varint()?),
+            _ => return Err(NetError::InvalidField("shot hit flag")),
+        };
+        Ok(Self { seq, fired, hit })
+    }
+}
+
+/// The host's authoritative combat state for the joining player.
+///
+/// `ack_seq` is the newest input sequence the host applied; every shot in
+/// `shots` is at or before it. `magazine` and `reserve` are the weapon's ammo
+/// after those shots, which is what the join rebases on. The host repeats the
+/// state until the join acknowledges it, so a lost message costs one round
+/// trip, not the outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombatState {
+    pub ack_seq: u32,
+    pub tick: u32,
+    /// Shot outcomes since the join's last acknowledged state, oldest first.
+    pub shots: Vec<ShotResult>,
+    pub magazine: u32,
+    pub reserve: u32,
+}
+
+impl CombatState {
+    /// Encodes the state with its co-op tag.
+    pub fn encode(&self) -> Result<Vec<u8>, NetError> {
+        if self.shots.len() > MAX_COMBAT_SHOTS {
+            return Err(NetError::InvalidField("too many shot results"));
+        }
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_COMBAT);
+        w.write_varint(self.ack_seq);
+        w.write_varint(self.tick);
+        w.write_varint(self.shots.len() as u32);
+        for shot in &self.shots {
+            shot.write(&mut w);
+        }
+        w.write_varint(self.magazine);
+        w.write_varint(self.reserve);
+        Ok(w.into_inner())
+    }
+
+    /// Decodes a tagged combat message.
+    ///
+    /// Refuses a shot count over [`MAX_COMBAT_SHOTS`], a non-boolean fired or
+    /// hit flag, truncation and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        let mut r = Reader::new(bytes);
+        if r.read_u8()? != COOP_TAG_COMBAT {
+            return Err(NetError::InvalidField("combat tag"));
+        }
+        let ack_seq = r.read_varint()?;
+        let tick = r.read_varint()?;
+        let count = r.read_varint()? as usize;
+        if count > MAX_COMBAT_SHOTS {
+            return Err(NetError::InvalidField("too many shot results"));
+        }
+        let mut shots = Vec::with_capacity(count);
+        for _ in 0..count {
+            shots.push(ShotResult::read(&mut r)?);
+        }
+        let magazine = r.read_varint()?;
+        let reserve = r.read_varint()?;
+        if !r.is_empty() {
+            return Err(NetError::InvalidField("trailing bytes"));
+        }
+        Ok(Self {
+            ack_seq,
+            tick,
+            shots,
+            magazine,
+            reserve,
+        })
+    }
+}
+
 /// Application messages the co-op slice multiplexes on a session's channel.
 ///
 /// The session decodes these next to [`NetMessage`]'s deltas and pings; a
@@ -1828,6 +1970,8 @@ pub enum CoopMessage {
     Input(InputPacket),
     /// Host -> joining peer: acknowledgement and authoritative pose.
     Authority(AuthorityState),
+    /// Host -> joining peer: authoritative shot outcomes and ammo.
+    Combat(CombatState),
 }
 
 impl CoopMessage {
@@ -1836,6 +1980,7 @@ impl CoopMessage {
         match self {
             CoopMessage::Input(packet) => packet.encode(),
             CoopMessage::Authority(state) => state.encode(),
+            CoopMessage::Combat(state) => state.encode(),
         }
     }
 
@@ -1844,6 +1989,7 @@ impl CoopMessage {
         match bytes.first().copied() {
             Some(COOP_TAG_INPUT) => Ok(CoopMessage::Input(InputPacket::decode(bytes)?)),
             Some(COOP_TAG_AUTHORITY) => Ok(CoopMessage::Authority(AuthorityState::decode(bytes)?)),
+            Some(COOP_TAG_COMBAT) => Ok(CoopMessage::Combat(CombatState::decode(bytes)?)),
             _ => Err(NetError::InvalidField("coop message tag")),
         }
     }
@@ -2031,6 +2177,148 @@ impl PredictedPlayer {
     }
 }
 
+/// The joining peer's predicted copy of its own weapon.
+///
+/// It runs the same [`Weapon`] as the host, one tick and one trigger sample per
+/// accepted input frame, and keeps the weapon state after every frame so an
+/// authority message can rebase exactly: restore the state after the
+/// acknowledged sequence, adopt the host's ammo, then replay the
+/// still-unacknowledged frames. Like [`PredictedPlayer`], the prediction is
+/// corrected on authority, never trusted.
+#[derive(Debug, Clone)]
+pub struct PredictedWeapon {
+    class: WeaponClass,
+    weapon: Weapon,
+    /// Weapon state after every recorded frame, oldest first. Bounded by
+    /// [`MAX_PENDING_INPUTS`]: a frame that falls out is too old to rebase.
+    history: Vec<(u32, Weapon)>,
+    /// Fire outcomes predicted for sequences the host has not acknowledged.
+    pending: Vec<ShotResult>,
+    last_recorded: Option<u32>,
+    last_acked: Option<u32>,
+    corrections: u64,
+}
+
+impl PredictedWeapon {
+    /// A predicted weapon of `class`, at its full starting ammo.
+    pub fn new(class: WeaponClass) -> Self {
+        Self {
+            class,
+            weapon: Weapon::of_class(class),
+            history: Vec::new(),
+            pending: Vec::new(),
+            last_recorded: None,
+            last_acked: None,
+            corrections: 0,
+        }
+    }
+
+    pub fn class(&self) -> WeaponClass {
+        self.class
+    }
+
+    /// The predicted weapon state.
+    pub fn weapon(&self) -> &Weapon {
+        &self.weapon
+    }
+
+    pub fn last_acked(&self) -> Option<u32> {
+        self.last_acked
+    }
+
+    /// Authority messages that disagreed with the prediction.
+    pub fn corrections(&self) -> u64 {
+        self.corrections
+    }
+
+    /// Predicts one accepted input frame: one weapon tick and one trigger
+    /// sample, exactly the pair the host runs for the same sequence.
+    pub fn record(&mut self, frame: &InputFrame, dt: f32) {
+        self.weapon.tick(dt);
+        let fired = self.weapon.try_fire(false, frame.fire).is_some();
+        if frame.fire {
+            self.pending.push(ShotResult {
+                seq: frame.seq,
+                fired,
+                hit: None,
+            });
+        }
+        self.last_recorded = Some(frame.seq);
+        self.history.push((frame.seq, self.weapon.clone()));
+        while self.history.len() > MAX_PENDING_INPUTS {
+            let (oldest, _) = self.history.remove(0);
+            self.pending.retain(|shot| shot.seq > oldest);
+        }
+    }
+
+    /// Rebases on the host's combat state and replays the unacknowledged
+    /// frames of `pending_frames`.
+    ///
+    /// Returns how many shot outcomes were compared and whether the predicted
+    /// fire disagreed with the host, or `None` when the state is stale, acks a
+    /// sequence this join never recorded, or falls outside the kept history.
+    pub fn reconcile(
+        &mut self,
+        state: &CombatState,
+        pending_frames: &[InputFrame],
+        dt: f32,
+    ) -> Option<(usize, bool)> {
+        if self
+            .last_recorded
+            .is_none_or(|last| state.ack_seq > last)
+        {
+            return None;
+        }
+        if self
+            .last_acked
+            .is_some_and(|last| state.ack_seq <= last)
+        {
+            return None;
+        }
+        let index = self
+            .history
+            .iter()
+            .position(|(seq, _)| *seq == state.ack_seq)?;
+        let mut compared = 0usize;
+        let mut corrected = false;
+        for shot in state.shots.iter().filter(|shot| shot.seq <= state.ack_seq) {
+            if let Some(predicted) = self.pending.iter().find(|predicted| predicted.seq == shot.seq)
+            {
+                compared += 1;
+                corrected |= predicted.fired != shot.fired;
+            }
+        }
+        if corrected {
+            self.corrections += 1;
+        }
+        // The state after the acknowledged frame, with the host's ammo; the
+        // rest of that state is the join's own prediction and replay base.
+        let mut weapon = self.history[index].1.clone();
+        weapon.in_magazine = state.magazine;
+        weapon.reserve = state.reserve;
+        self.history.clear();
+        self.pending.retain(|shot| shot.seq > state.ack_seq);
+        for frame in pending_frames
+            .iter()
+            .filter(|frame| frame.seq > state.ack_seq)
+        {
+            weapon.tick(dt);
+            let fired = weapon.try_fire(false, frame.fire).is_some();
+            if frame.fire {
+                self.pending.push(ShotResult {
+                    seq: frame.seq,
+                    fired,
+                    hit: None,
+                });
+            }
+            self.history.push((frame.seq, weapon.clone()));
+        }
+        self.weapon = weapon;
+        self.last_acked = Some(state.ack_seq);
+        Some((compared, corrected))
+    }
+}
+
 /// The host's authoritative copy of the joining player.
 #[derive(Debug, Clone)]
 struct RemotePlayer {
@@ -2092,6 +2380,8 @@ pub struct CoopConfig {
     pub interpolation_delay_ticks: u32,
     /// Unacknowledged inputs the join keeps for replay.
     pub max_pending_inputs: usize,
+    /// Weapon the joining player carries; both peers build the same class.
+    pub weapon: WeaponClass,
     /// Spawn of the joining player, shared by both peers.
     pub spawn: Vec3,
     /// In-process link used by [`CoopHost::pair`].
@@ -2113,6 +2403,7 @@ impl Default for CoopConfig {
             player_speed: PLAYER_SPEED,
             interpolation_delay_ticks: 2,
             max_pending_inputs: MAX_PENDING_INPUTS,
+            weapon: WeaponClass::Pistol,
             spawn: Vec3::ZERO,
             link: LinkConfig::default(),
             seed: 0x5eed_1234,
@@ -2184,9 +2475,24 @@ pub enum CoopEvent {
     RemoteInput { seq: u32, fire: bool },
     /// Host: an input frame was ignored (replayed, gapped or duplicate).
     RemoteInputRejected { seq: u32 },
+    /// Host: an applied fire sequence was resolved by the authoritative weapon.
+    RemoteShot {
+        seq: u32,
+        fired: bool,
+        hit: Option<u32>,
+        magazine: u32,
+    },
     /// Join: the prediction was rebased on authority; `correction` is the
     /// distance, in metres, the predicted position moved.
     Reconciled { ack_seq: u32, correction: f32 },
+    /// Join: a combat authority message was applied. `shots` is how many shot
+    /// outcomes were compared and `corrected` whether any predicted fire
+    /// disagreed with the host.
+    CombatReconciled {
+        ack_seq: u32,
+        shots: usize,
+        corrected: bool,
+    },
 }
 
 /// The authoritative end of a co-op slice.
@@ -2198,6 +2504,17 @@ pub enum CoopEvent {
 pub struct CoopHost {
     session: NetplaySession,
     remote: RemotePlayer,
+    /// Authoritative weapon of the joining player.
+    weapon: Weapon,
+    /// Level the joining player's shots resolve against; empty until the
+    /// caller installs the real one with [`CoopHost::set_level`].
+    level: Level,
+    /// Deterministic spread source, seeded from [`CoopConfig::seed`].
+    rng: Rng,
+    /// Recent shot outcomes, repeated until the join has acknowledged them.
+    combat_log: VecDeque<ShotResult>,
+    last_combat_sent: Option<u32>,
+    rejected_combat: u64,
     speed: f32,
     input_dt: f32,
     now: f64,
@@ -2219,6 +2536,12 @@ impl CoopHost {
         Ok(Self {
             session,
             remote: RemotePlayer::new(JOIN_PLAYER_ID, config.spawn),
+            weapon: Weapon::of_class(config.weapon),
+            level: Level::empty(),
+            rng: Rng::new(config.seed as u64),
+            combat_log: VecDeque::new(),
+            last_combat_sent: None,
+            rejected_combat: 0,
             speed: config.player_speed,
             input_dt: config.input_dt,
             now: 0.0,
@@ -2298,23 +2621,106 @@ impl CoopHost {
     /// This is the transport-independent entry point [`Self::step`] uses for
     /// every decoded packet, exposed so an integration can feed input from a
     /// different channel, or test the loss policy by simply not delivering a
-    /// packet.
+    /// packet. Without host entities a shot can only hit level geometry (see
+    /// [`Self::set_level`]); [`Self::step`] resolves against its world.
     pub fn apply_input_packet(&mut self, packet: &InputPacket) -> Option<u32> {
+        self.apply_input_packet_against(packet, &[])
+    }
+
+    /// [`Self::apply_input_packet`] with the host entities a shot can hit.
+    fn apply_input_packet_against(
+        &mut self,
+        packet: &InputPacket,
+        targets: &[NetplayEntity],
+    ) -> Option<u32> {
         let mut newest = None;
         for frame in &packet.frames {
-            if self.remote.apply(frame, self.speed, self.input_dt) {
-                self.applied += 1;
-                newest = Some(frame.seq);
-                self.events.push(CoopEvent::RemoteInput {
-                    seq: frame.seq,
-                    fire: frame.fire,
-                });
-            } else {
+            if !self.remote.apply(frame, self.speed, self.input_dt) {
                 self.ignored += 1;
                 self.events.push(CoopEvent::RemoteInputRejected { seq: frame.seq });
+                continue;
+            }
+            self.applied += 1;
+            newest = Some(frame.seq);
+            self.events.push(CoopEvent::RemoteInput {
+                seq: frame.seq,
+                fire: frame.fire,
+            });
+            if let Some(shot) = self.resolve_shot(frame, targets) {
+                self.events.push(CoopEvent::RemoteShot {
+                    seq: shot.seq,
+                    fired: shot.fired,
+                    hit: shot.hit,
+                    magazine: self.weapon.in_magazine,
+                });
+                self.combat_log.push_back(shot);
+                while self.combat_log.len() > MAX_COMBAT_LOG {
+                    self.combat_log.pop_front();
+                }
             }
         }
         newest
+    }
+
+    /// Runs one applied frame through the authoritative weapon.
+    ///
+    /// The trigger is sampled for every frame so the weapon's latch follows
+    /// the same sequence as the join's, but a result is only produced for a
+    /// frame that carried the fire bit. A fired shot is resolved by the real
+    /// [`hitscan`] against the host's level and the entities in `targets`; the
+    /// caller's slice order is preserved so the actor index maps back to the
+    /// entity id. The join never runs this: its hit report does not exist.
+    fn resolve_shot(
+        &mut self,
+        frame: &InputFrame,
+        targets: &[NetplayEntity],
+    ) -> Option<ShotResult> {
+        self.weapon.tick(self.input_dt);
+        let spread = self.weapon.try_fire(false, frame.fire);
+        if !frame.fire {
+            return None;
+        }
+        let mut hit = None;
+        if let Some(spread) = spread {
+            let origin = self.remote.pose.position + Vec3::new(0.0, PLAYER_HEIGHT - 0.14, 0.0);
+            let aim = frame.aim_yaw();
+            let forward = Vec3::new(aim.sin(), 0.0, aim.cos());
+            let dir = spread_dir(forward, spread, &mut self.rng);
+            let capsules: Vec<ShotTarget> = targets
+                .iter()
+                .map(|target| (target.position, PLAYER_RADIUS, PLAYER_HEIGHT, true))
+                .collect();
+            let spec = self.weapon.spec();
+            if let Some(shot) = hitscan(&self.level, origin, dir, &spec, &capsules) {
+                if let Some(actor) = shot.actor {
+                    hit = targets.get(actor).map(|target| target.id);
+                }
+                self.weapon.record_hit(Some(shot));
+            }
+        }
+        Some(ShotResult {
+            seq: frame.seq,
+            fired: spread.is_some(),
+            hit,
+        })
+    }
+
+    /// The authoritative weapon of the joining player.
+    pub fn remote_weapon(&self) -> &Weapon {
+        &self.weapon
+    }
+
+    /// Installs the level the joining player's shots resolve against.
+    ///
+    /// Without one the host resolves against an empty level: entity capsules
+    /// still hit, world geometry never does.
+    pub fn set_level(&mut self, level: Level) {
+        self.level = level;
+    }
+
+    /// Combat messages from the joining peer that were discarded.
+    pub fn rejected_combat_reports(&self) -> u64 {
+        self.rejected_combat
     }
 
     /// One fixed step: advance the clock, pump the transport, apply input,
@@ -2339,11 +2745,17 @@ impl CoopHost {
 
         let mut authority_due = false;
         for message in self.session.take_coop_messages() {
-            // Authority is only ever host -> join; a join cannot send it.
-            let CoopMessage::Input(packet) = message else {
-                continue;
-            };
-            authority_due |= self.apply_input_packet(&packet).is_some();
+            match message {
+                CoopMessage::Input(packet) => {
+                    authority_due |=
+                        self.apply_input_packet_against(&packet, world).is_some();
+                }
+                // Combat is only ever host -> join: a join cannot report a
+                // hit or author the host's ammo. Count and discard it.
+                CoopMessage::Combat(_) => self.rejected_combat += 1,
+                // Authority is only ever host -> join too.
+                CoopMessage::Authority(_) => {}
+            }
         }
 
         if world.iter().any(|entity| entity.id == self.remote.id) {
@@ -2362,8 +2774,42 @@ impl CoopHost {
                     self.last_heartbeat = tick;
                 }
             }
+            self.send_combat_state(tick)?;
         }
         Ok(&self.events)
+    }
+
+    /// Publishes the authoritative combat state: the newest applied sequence,
+    /// the shot results not sent yet, and the weapon's ammo.
+    ///
+    /// It is repeated with the authority heartbeat so a join that missed a
+    /// message still converges on the ammo; only the entries the join has not
+    /// acknowledged are carried, and a bounded slice of those at that.
+    fn send_combat_state(&mut self, tick: u32) -> Result<(), NetplayError> {
+        let Some(ack_seq) = self.remote.last_seq else {
+            return Ok(());
+        };
+        let shots: Vec<ShotResult> = self
+            .combat_log
+            .iter()
+            .copied()
+            .filter(|shot| self.last_combat_sent.is_none_or(|sent| shot.seq > sent))
+            .take(MAX_COMBAT_SHOTS)
+            .collect();
+        let newest = shots.last().map(|shot| shot.seq);
+        let state = CombatState {
+            ack_seq,
+            tick,
+            shots,
+            magazine: self.weapon.in_magazine,
+            reserve: self.weapon.reserve,
+        };
+        if self.session.send_coop(&CoopMessage::Combat(state))? {
+            if let Some(newest) = newest {
+                self.last_combat_sent = Some(newest);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2373,6 +2819,8 @@ impl CoopHost {
 pub struct CoopJoin {
     session: NetplaySession,
     predicted: PredictedPlayer,
+    /// Predicted copy of the joining player's weapon.
+    weapon: PredictedWeapon,
     interpolator: RemoteInterpolator,
     remote_world: Vec<NetplayEntity>,
     last_sample: Option<u32>,
@@ -2399,6 +2847,7 @@ impl CoopJoin {
                 config.spawn,
                 config.max_pending_inputs,
             ),
+            weapon: PredictedWeapon::new(config.weapon),
             interpolator: RemoteInterpolator::new(
                 config.interpolation_delay_ticks,
                 config.tick_rate,
@@ -2419,6 +2868,11 @@ impl CoopJoin {
 
     pub fn predicted_player(&self) -> &PredictedPlayer {
         &self.predicted
+    }
+
+    /// The predicted weapon of the joining player.
+    pub fn predicted_weapon(&self) -> &PredictedWeapon {
+        &self.weapon
     }
 
     /// The predicted local player as a replicated entity.
@@ -2459,8 +2913,12 @@ impl CoopJoin {
         self.events.clear();
 
         if let Some(input) = input {
-            self.predicted
-                .record(input, self.session.tick(), self.speed, self.input_dt);
+            if let Some(frame) =
+                self.predicted
+                    .record(input, self.session.tick(), self.speed, self.input_dt)
+            {
+                self.weapon.record(&frame, self.input_dt);
+            }
         }
         if let Some(packet) = self.predicted.input_packet() {
             // The window is repeated until acknowledged. Backpressure leaves it
@@ -2490,18 +2948,34 @@ impl CoopJoin {
         }
 
         for message in self.session.take_coop_messages() {
-            // Input is only ever join -> host; the host cannot send it.
-            let CoopMessage::Authority(authority) = message else {
-                continue;
-            };
-            if let Some(correction) =
-                self.predicted.reconcile(&authority, self.speed, self.input_dt)
-            {
-                self.reconciliations += 1;
-                self.events.push(CoopEvent::Reconciled {
-                    ack_seq: authority.ack_seq,
-                    correction,
-                });
+            match message {
+                // Input is only ever join -> host; the host cannot send it.
+                CoopMessage::Input(_) => {}
+                CoopMessage::Authority(authority) => {
+                    if let Some(correction) =
+                        self.predicted
+                            .reconcile(&authority, self.speed, self.input_dt)
+                    {
+                        self.reconciliations += 1;
+                        self.events.push(CoopEvent::Reconciled {
+                            ack_seq: authority.ack_seq,
+                            correction,
+                        });
+                    }
+                }
+                CoopMessage::Combat(state) => {
+                    if let Some((shots, corrected)) = self.weapon.reconcile(
+                        &state,
+                        self.predicted.pending(),
+                        self.input_dt,
+                    ) {
+                        self.events.push(CoopEvent::CombatReconciled {
+                            ack_seq: state.ack_seq,
+                            shots,
+                            corrected,
+                        });
+                    }
+                }
             }
         }
         Ok(&self.events)
@@ -3499,6 +3973,22 @@ mod tests {
             authority
         );
 
+        let combat = CoopMessage::Combat(CombatState {
+            ack_seq: 4,
+            tick: 10,
+            shots: vec![ShotResult {
+                seq: 4,
+                fired: true,
+                hit: Some(7),
+            }],
+            magazine: 5,
+            reserve: 60,
+        });
+        assert_eq!(
+            CoopMessage::decode(&combat.encode().unwrap()).unwrap(),
+            combat
+        );
+
         assert!(CoopMessage::decode(&[0x99]).is_err());
         assert!(CoopMessage::decode(&[]).is_err());
     }
@@ -3591,6 +4081,304 @@ mod tests {
         }
         assert_eq!(remote.pose, predicted.pose());
         assert!(remote.authority(0).is_some());
+    }
+
+    /// A fire from the join runs the host's weapon exactly once and the
+    /// outcome (shot, hit, ammo) comes back to the join's prediction.
+    #[test]
+    fn a_join_fire_is_applied_on_the_host_and_replicated_back() {
+        let config = coop_config(0.0);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let dt = coop_dt();
+        let target =
+            NetplayEntity::new(10, Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Ped);
+        let world = [target];
+
+        join.step(dt, Some(CoopInput::new(Vec3::ZERO, 0.0, true)))
+            .unwrap();
+
+        let mut host_events = Vec::new();
+        let mut join_events = Vec::new();
+        for _ in 0..240 {
+            host.step(dt, &world).unwrap();
+            host_events.extend_from_slice(host.events());
+            join.step(dt, None).unwrap();
+            join_events.extend_from_slice(join.events());
+            if host.remote_weapon().shots_fired == 1
+                && join.predicted_weapon().last_acked().is_some()
+                && join_events
+                    .iter()
+                    .any(|event| matches!(event, CoopEvent::CombatReconciled { .. }))
+            {
+                break;
+            }
+        }
+
+        assert_eq!(host.remote_weapon().shots_fired, 1, "one host-side shot");
+        assert!(
+            host_events.iter().any(|event| matches!(
+                event,
+                CoopEvent::RemoteShot {
+                    fired: true,
+                    hit: Some(10),
+                    ..
+                }
+            )),
+            "the host must resolve the hit: {host_events:?}"
+        );
+        assert!(
+            join_events.iter().any(|event| matches!(
+                event,
+                CoopEvent::CombatReconciled {
+                    corrected: false,
+                    ..
+                }
+            )),
+            "the outcome must replicate back: {join_events:?}"
+        );
+        assert_eq!(
+            join.predicted_weapon().weapon().in_magazine,
+            host.remote_weapon().in_magazine
+        );
+        assert_eq!(
+            join.predicted_weapon().weapon().reserve,
+            host.remote_weapon().reserve
+        );
+    }
+
+    #[test]
+    fn a_duplicated_input_packet_fires_once() {
+        let config = coop_config(0.0);
+        let (mut host, _join) = CoopHost::pair(&config).unwrap();
+        let packet = InputPacket::new(vec![
+            InputFrame::new(1, 0, Vec3::ZERO, 0.0, true),
+            InputFrame::new(2, 0, Vec3::ZERO, 0.0, false),
+        ])
+        .unwrap();
+        assert_eq!(host.apply_input_packet(&packet), Some(2));
+        assert_eq!(host.remote_weapon().shots_fired, 1);
+        let magazine = host.remote_weapon().in_magazine;
+
+        // The same packet again applies nothing and fires nothing.
+        assert_eq!(host.apply_input_packet(&packet), None);
+        assert_eq!(host.remote_weapon().shots_fired, 1);
+        assert_eq!(host.remote_weapon().in_magazine, magazine);
+        assert_eq!(host.ignored_inputs(), 2);
+    }
+
+    /// A packet the application never delivers is covered by the next one:
+    /// the repeated window leaves the host's weapon exactly where the join's
+    /// prediction is.
+    #[test]
+    fn a_dropped_input_packet_does_not_desync_the_weapon() {
+        let dt = 1.0 / 60.0;
+        let config = coop_config(0.0);
+        let (mut host, _join) = CoopHost::pair(&config).unwrap();
+        let mut predicted = PredictedPlayer::new(JOIN_PLAYER_ID, Vec3::ZERO, MAX_PENDING_INPUTS);
+        let mut weapon = PredictedWeapon::new(WeaponClass::Pistol);
+
+        let inputs = [
+            CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.0, true),
+            CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.1, false),
+            CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.2, true),
+            CoopInput::new(Vec3::new(1.0, 0.0, 0.0), 0.3, true),
+        ];
+        for (index, input) in inputs.into_iter().enumerate() {
+            let frame = predicted
+                .record(input, index as u32, PLAYER_SPEED, dt)
+                .unwrap();
+            weapon.record(&frame, dt);
+        }
+        // This packet is dropped at the application boundary.
+        let dropped = predicted.input_packet().unwrap();
+        assert_eq!(dropped.frames.len(), 4);
+
+        // More input arrives before the next send: the window repeats it all.
+        let frame = predicted
+            .record(CoopInput::new(Vec3::ZERO, 0.5, false), 4, PLAYER_SPEED, dt)
+            .unwrap();
+        weapon.record(&frame, dt);
+        let next = predicted.input_packet().unwrap();
+        assert_eq!(next.frames.len(), 5);
+        for frame in &next.frames {
+            let single = InputPacket::new(vec![*frame]).unwrap();
+            assert!(host.apply_input_packet(&single).is_some(), "{frame:?}");
+        }
+
+        assert_eq!(
+            host.remote_weapon().shots_fired,
+            weapon.weapon().shots_fired
+        );
+        assert_eq!(
+            host.remote_weapon().in_magazine,
+            weapon.weapon().in_magazine
+        );
+        assert_eq!(host.remote_weapon().reserve, weapon.weapon().reserve);
+    }
+
+    /// A join can only ask the host to pull the trigger: a combat message it
+    /// forges is counted and changes nothing.
+    #[test]
+    fn a_forged_hit_report_from_the_join_is_ignored() {
+        let config = coop_config(0.0);
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let dt = coop_dt();
+        let forged = CoopMessage::Combat(CombatState {
+            ack_seq: u32::MAX - 1,
+            tick: 1,
+            shots: vec![ShotResult {
+                seq: 1,
+                fired: true,
+                hit: Some(HOST_PLAYER_ID),
+            }],
+            magazine: 0,
+            reserve: 0,
+        });
+        inject_datagram(&mut join.session, forged.encode().unwrap());
+
+        let world = host_world();
+        for _ in 0..64 {
+            host.step(dt, &world).unwrap();
+            if host.rejected_combat_reports() > 0 {
+                break;
+            }
+        }
+        assert_eq!(host.rejected_combat_reports(), 1);
+        assert_eq!(
+            host.remote_weapon().in_magazine,
+            WeaponClass::Pistol.spec().magazine,
+            "a forged report must not touch the ammo"
+        );
+        assert_eq!(host.remote_weapon().shots_fired, 0);
+        assert_eq!(host.remote_pose(), PlayerPose::at(Vec3::ZERO, 0.0));
+        assert!(!host
+            .events()
+            .iter()
+            .any(|event| matches!(event, CoopEvent::RemoteShot { .. })));
+    }
+
+    #[test]
+    fn combat_states_are_bounded_and_reject_garbage() {
+        let state = CombatState {
+            ack_seq: 3,
+            tick: 9,
+            shots: vec![ShotResult {
+                seq: 2,
+                fired: true,
+                hit: Some(7),
+            }],
+            magazine: 5,
+            reserve: 60,
+        };
+        let bytes = state.encode().unwrap();
+        assert_eq!(CombatState::decode(&bytes).unwrap(), state);
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(CombatState::decode(&trailing).is_err());
+
+        // A shot count over the cap is refused by both sides.
+        let many = CombatState {
+            shots: vec![
+                ShotResult {
+                    seq: 0,
+                    fired: false,
+                    hit: None,
+                };
+                MAX_COMBAT_SHOTS + 1
+            ],
+            ..state
+        };
+        assert!(many.encode().is_err());
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_COMBAT);
+        w.write_varint(0);
+        w.write_varint(0);
+        w.write_varint(MAX_COMBAT_SHOTS as u32 + 1);
+        assert!(CombatState::decode(w.as_slice()).is_err());
+
+        // The fired flag is a strict boolean on the wire.
+        let mut w = Writer::new();
+        w.write_u8(COOP_TAG_COMBAT);
+        w.write_varint(0);
+        w.write_varint(0);
+        w.write_varint(1);
+        w.write_varint(1);
+        w.write_u8(2);
+        assert_eq!(
+            CombatState::decode(w.as_slice()),
+            Err(NetError::InvalidField("shot fired flag"))
+        );
+    }
+
+    #[test]
+    fn combat_authority_cannot_ack_input_the_join_never_recorded() {
+        let dt = 1.0 / 60.0;
+        let mut weapon = PredictedWeapon::new(WeaponClass::Pistol);
+        let frame = InputFrame::new(1, 0, Vec3::ZERO, 0.0, true);
+        weapon.record(&frame, dt);
+        let state = CombatState {
+            ack_seq: 1,
+            tick: 0,
+            shots: Vec::new(),
+            magazine: 0,
+            reserve: 0,
+        };
+        // Sequence 2 was never recorded.
+        let unauthored = CombatState {
+            ack_seq: 2,
+            ..state.clone()
+        };
+        assert_eq!(weapon.reconcile(&unauthored, &[], dt), None);
+        assert_eq!(weapon.reconcile(&state, &[], dt), Some((0, false)));
+        // A repeated acknowledgement is stale.
+        assert_eq!(weapon.reconcile(&state, &[], dt), None);
+    }
+
+    /// The combat loop converges over the same seeded lossy link as movement.
+    #[test]
+    fn combat_converges_under_a_lossy_link() {
+        let config = CoopConfig {
+            link: LinkConfig {
+                latency: 0.03,
+                jitter: 0.01,
+                loss: 0.2,
+                duplicate: 0.1,
+                reorder: 0.02,
+            },
+            seed: 0x0c0f_ffee,
+            ..CoopConfig::default()
+        };
+        let (mut host, mut join) = CoopHost::pair(&config).unwrap();
+        let world = host_world();
+        let dt = coop_dt();
+        for step in 0..180u32 {
+            host.step(dt, &world).unwrap();
+            join.step(
+                dt,
+                Some(CoopInput::new(
+                    Vec3::new(1.0, 0.0, 0.25),
+                    step as f32 * 0.1,
+                    step % 9 == 0,
+                )),
+            )
+            .unwrap();
+        }
+        for _ in 0..600 {
+            host.step(dt, &world).unwrap();
+            join.step(dt, None).unwrap();
+        }
+
+        assert_eq!(
+            join.predicted_weapon().weapon().in_magazine,
+            host.remote_weapon().in_magazine
+        );
+        assert_eq!(
+            join.predicted_weapon().weapon().reserve,
+            host.remote_weapon().reserve
+        );
+        assert_eq!(join.predicted_weapon().last_acked(), host.remote.last_seq);
     }
 
     #[test]
