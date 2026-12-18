@@ -62,6 +62,11 @@ harness. That limitation itself is TAA-04.
   Also clamp the `pow` bases at the source:
   `pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0)` (and `:442`).
 
+> **2026-12-18:** closed by `488be06` (2026-12-09) - the resolve sanitises
+> non-finite current, history and neighbour values with `finite3`
+> (`crates/render/src/gpu_deferred.rs:1371-1430`), pinned by
+> `non_finite_colors_never_survive_the_history` (`:6495`).
+
 ### TAA-02 — MEDIUM — No motion vectors / depth rejection: moving objects ghost at weight 0.9
 
 - **Where:** `crates/render/src/gpu_deferred.rs:545-580`, `:50`, `:1858-1865`
@@ -90,6 +95,21 @@ harness. That limitation itself is TAA-04.
   (see TAA-07), or scale the weight by neighbourhood variance / clamp
   distance so edge pixels fall back toward current.
 
+> **2026-12-18 (waves 24/25):** closed - the geometry pass writes a velocity
+> attachment validated against the previous position and depth (`04d7c1b`;
+> pin `motion_vectors_agree_with_position_reprojection`,
+> `crates/render/src/gpu_deferred.rs:6444`), object history follows the object
+> id (`090cef4`, `a8afb4e`), bone motion reprojects the previous palette
+> (`ebdaf14`; pin `previous_bone_palette_upload_is_padded_and_truncated`,
+> `:10343`) and instanced batches carry previous instance transforms
+> (`e7e535a`, `287a334`; pins `previous_instance_attribute_layout_stays_within_sixteen`,
+> `:10068`, `instanced_geometry_shader_consumes_previous_instance_columns`,
+> `:10102`). `object_history_is_additive_and_taa_accepts_tracked_motion`
+> (`:10278`) covers the accepting rule; the GPU checks
+> `check_object_motion_vectors` / `check_bone_motion_vectors` /
+> `check_instanced_motion_vectors` run in the ignored `gpu_deferred_parity`
+> (`src/bin/benchmark.rs:1973`, `:2352`, `:2764`).
+
 ### TAA-03 — MEDIUM — FXAA runs unconditionally after TAA (double AA)
 
 - **Where:** `crates/render/src/gpu_deferred.rs:1823-1838`; FXAA shader
@@ -107,6 +127,10 @@ harness. That limitation itself is TAA-04.
   sky-behind-background compositing at `:1825-1826`), or gate FXAA off
   entirely and blit. Make the two settings mutually exclusive in the UI
   layer if both are kept.
+
+> **2026-12-18:** closed by `488be06` - `use_fxaa` skips FXAA when TAA is
+> active (`crates/render/src/gpu_deferred.rs:5873`), pinned by
+> `taa_replaces_fxaa` (`:6786`).
 
 ### TAA-04 — MEDIUM — Parity harness never enables TAA; the one GPU TAA test cannot fail meaningfully
 
@@ -140,6 +164,15 @@ harness. That limitation itself is TAA-04.
   supersampled reference after the accumulation settles, instead of the
   single-frame software buffer.
 
+> **2026-12-18 (waves 24/25):** closed - `check_taa_parity`
+> (`src/bin/benchmark.rs:1580`) enables TAA, reads the resolved target
+> (`read_taa_resolved`, `crates/render/src/gpu_deferred.rs:4776`) and compares
+> it with the exact supersampled reference (`d71cdc8`, `359166e`): TAA MAE
+> 0.0050 vs 0.0087 for one jittered frame (1.73x better), pinned at
+> `src/bin/benchmark.rs:1864-1876` (0.7x ratio and the 0.014 bound); the
+> attribution is `185bf24` (`gpu_deferred.rs:1281-1325`). It runs in the
+> ignored GPU test `gpu_deferred_parity` (`benchmark.rs:3963`).
+
 ### TAA-05 — MEDIUM — Forward overlays bypass TAA and use the unjittered projection
 
 - **Where:** `prologue/src/render.rs:640-758` (deferred branch: sky `:645`,
@@ -163,6 +196,12 @@ harness. That limitation itself is TAA-04.
   set `u_proj/u_view` for emissive/particles explicitly. Properly fixing the
   aliasing requires rendering water/emissive into the HDR chain *before*
   the TAA resolve — a bigger change, but the alignment fix is cheap.
+
+> **2026-12-18:** alignment half closed - `render_for_overlays` hands back the
+> jittered projection (pin `overlay_projection_carries_the_taa_jitter`,
+> `crates/render/src/gpu_deferred.rs:6141`, `547f6d4`; Prologue adoption
+> `66bb2da`). Still open: overlays are still drawn after the post stack and
+> get no temporal accumulation (the aliasing half of the finding).
 
 ### TAA-06 — LOW-MEDIUM — Resize/recreation and camera-cut history invalidation
 
@@ -190,6 +229,14 @@ harness. That limitation itself is TAA-04.
   changes; wire `Renderer::resize` from the app's `client_size()` watch so
   the recreation path is actually reachable.
 
+> **2026-12-18:** closed - `reset_taa_history`
+> (`crates/render/src/gpu_deferred.rs:3349`) is called on camera cuts
+> (`camera_cut`, `:5831`; pins `:6729-6790`) and on checkpoint/save restarts
+> (`60866c2`; `prologue/src/app.rs:4767`), and `Renderer::resize` is wired from
+> the app (`fd064f2`; `prologue/src/app.rs:1766`) and rebuilds the deferred
+> targets (pin `resize_commits_the_new_size_only_after_the_deferred_rebuild`,
+> `prologue/src/render.rs:6371`; rebuild `605ad3f`).
+
 ### TAA-07 — LOW — 8-frame Halton cycle vs 0.9 EMA: biased, non-uniform accumulation
 
 - **Where:** `crates/render/src/gpu_deferred.rs:47` (`TAA_JITTER_FRAMES=8`),
@@ -210,6 +257,16 @@ harness. That limitation itself is TAA-04.
   weight if TAA-02's rejection lands, since rejection makes a higher weight
   safer.
 
+> **2026-12-18 (waves 24/25):** resolved for the static camera - the cycle is
+> now 16 Halton samples (`TAA_JITTER_FRAMES`, `crates/render/src/gpu_deferred.rs:87`),
+> the weight ramps `n/(n+1)` and caps at 0.9 (`:5630-5642`; pins
+> `taa_history_weight_ramps_to_the_cap` `:6526`, `taa_cycle_converges_to_the_uniform_phase_mean`
+> `:6557`), and `359166e` makes the static accumulation the exact uniform cycle
+> mean. `185bf24` (`gpu_deferred.rs:1290-1297`) measured the EMA phase weights
+> as NOT the limiter (raising the weight to 0.95/0.98 was worse); the
+> moving-camera EMA and its frame-rate-dependent weight remain, so that part
+> is still open.
+
 ### TAA-08 — LOW — RGBA16F history: EMA stall and saturation ceiling
 
 - **Where:** `crates/render/src/gpu_deferred.rs:2994` (history targets are
@@ -229,6 +286,13 @@ harness. That limitation itself is TAA-04.
   with `GL_NEAREST` + manual bilinear (FP32 filtering is not core in
   GL 3.x).
 
+> **2026-12-18 (waves 24/25):** measured, not fixed - the history is still
+> RGBA16F (`create_taa_target`, `crates/render/src/gpu_deferred.rs:11049`), but
+> the replay attribution (`185bf24`, `gpu_deferred.rs:1290-1292`) measured an
+> f32 replay at the same 0.0124 and a per-frame round-trip error of ~1e-5, so
+> half-float storage is NOT the limiter (the single-history EMA was). The
+> stall/saturation robustness note remains open.
+
 ### TAA-09 — LOW — Two full-resolution history targets allocated even when TAA is off
 
 - **Where:** `crates/render/src/gpu_deferred.rs:1266-1284`; settings default
@@ -238,6 +302,11 @@ harness. That limitation itself is TAA-04.
   TAA defaults off for parity, so the common case pays the memory for nothing.
 - **Fix:** Allocate lazily on the first `set_taa_enabled(true)` (fail soft:
   stay disabled on allocation failure), and optionally free on disable.
+
+> **2026-12-18:** closed by `488be06` - the history targets are allocated on
+> the first `set_taa_enabled(true)` (`allocate_taa`,
+> `crates/render/src/gpu_deferred.rs:3367`; `set_taa_enabled` `:3323`) and
+> `read_taa_resolved` returns `None` until then (`:4776`).
 
 ### TAA-10 — LOW — Toggle silently does nothing on the forward/fallback path
 
@@ -255,6 +324,11 @@ harness. That limitation itself is TAA-04.
   wiring bug.
 - **Fix:** Log (or surface in the menu) when TAA is enabled without an
   active deferred pipeline; consider disabling the menu item in that state.
+
+> **2026-12-18:** closed by `66bb2da` - `Renderer::set_taa_enabled` returns
+> whether it took effect and gates on `taa_available` (deferred pipeline only),
+> pinned by `taa_toggle_is_only_available_on_the_deferred_path`
+> (`prologue/src/render.rs:7938`).
 
 ## Verified clean (hunted, not found)
 

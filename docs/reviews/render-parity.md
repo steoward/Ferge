@@ -64,6 +64,12 @@ Evidence: `cargo test -p ow-render` -> 37 passed (the MAE parity check is not am
   agree on flat cubes, post stack differs materially (bloom/tonemap/FXAA).
 - Fix: add focused scenes (textured, non-uniform scale, concave SSAO corner, second
   casting light, fog>0) and scope claims to what is asserted.
+- **2026-12-18 (wave 24):** the skinned-scene limit is gone -
+  `parity_scene_skinned` (`src/bin/benchmark.rs:5505`) is one of
+  `focused_parity_scenes` (`:5875`) and pairs the skinned GPU path with the
+  software skinning reference
+  (`software_skinning_matches_the_animation_reference`, `:5582`), committed
+  `e275d8a`.
 
 ### 1.5 Positive
 - GGX `shade`/`shade_pbr`, environment and ambient constants, and directional
@@ -113,8 +119,25 @@ Evidence: `cargo test -p ow-render` -> 37 passed (the MAE parity check is not am
   path treats it as a specular multiplier - greyscale maps flip gloss into metal.
 - 5.2 MEDIUM: `resize()` does not recreate `GpuDeferred`; it keeps the old target
   size (latent, no caller today).
+  - **2026-12-18:** pin in the tree -
+    `resize_commits_the_new_size_only_after_the_deferred_rebuild`
+    (`prologue/src/render.rs:6371`); `Renderer::resize` is wired from the app
+    (`prologue/src/app.rs:1766`, `fd064f2`) and the rebuild is transactional
+    (`605ad3f`).
 - 5.3 MEDIUM: deferred vs forward material parameters disagree; deferred lighting
   is sun-only; skinned shadow casters use the bind pose.
+  - **2026-12-18 (waves 24/25):** the skinned-caster part is closed - software
+    shadow paths rasterise the pose
+    (`skinned_shadow_casters_rasterise_with_the_pose`,
+    `crates/render/src/deferred.rs:6172`, `145e069`) and the GPU shadow passes
+    draw the CPU-posed vertices
+    (`gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser`,
+    `crates/render/src/gpu_deferred.rs:8395`, `28505c2`; single-map pin
+    `4fcc1d7`, unit pins `shadow_posed_vertices_mirror_the_software_skinning`
+    `:9863` / `shadow_fit_bounds_follow_the_posed_copy` `:9944`; posed
+    light-volume fit `c70a330`). The ignored GPU pin prints the gpu/software
+    and bind-pose IoUs (recorded package run: IoU 1.0000 vs bind-pose 0.8594).
+    The material-parameter part above is unchanged.
 
 ## 6. Suggested fix order
 1. Cube binding (2.1) + lighting readback assert.
