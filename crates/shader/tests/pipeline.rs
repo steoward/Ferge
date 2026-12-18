@@ -84,6 +84,8 @@ fn goldens_regenerate_byte_for_byte() {
     assert_eq!(
         names,
         vec![
+            "BrightFragment",
+            "CopyFragment",
             "DownsampleFragment",
             "FxaaFragment",
             "GeometryFragment",
@@ -275,6 +277,10 @@ fn repeated_translation_is_byte_identical() {
 /// Per port: the file stem, a constant that exists in that source, and a
 /// replacement that must change the generated GLSL.
 const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
+    ("BrightFragment", "0.2126", "0.3126"),
+    // CopyFragment has no numeric literal: its one edit is the sample
+    // coordinate, which must still change the generated GLSL.
+    ("CopyFragment", "input.v_uv", "input.v_uv * 0.5"),
     ("DownsampleFragment", "= 0.25 * (", "= 0.35 * ("),
     ("FxaaFragment", "0.2126", "0.3126"),
     (
@@ -703,6 +709,16 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "PostFragment",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "POST_FRAGMENT",
+    },
+    PortPin {
+        name: "BrightFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "BRIGHT_FRAGMENT",
+    },
+    PortPin {
+        name: "CopyFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "COPY_FRAGMENT",
     },
 ];
 

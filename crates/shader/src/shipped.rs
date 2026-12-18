@@ -48,6 +48,11 @@ pub const GEOMETRY_FRAGMENT_GLSL: &str =
 pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
 /// HLSL-derived GLSL for the post composite (three samplers, Reinhard + gamma).
 pub const POST_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PostFragment.glsl");
+/// HLSL-derived GLSL for the bloom bright-pass (one combined sampler).
+pub const BRIGHT_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/BrightFragment.glsl");
+/// HLSL-derived GLSL for the copy/blit pass (one combined sampler).
+pub const COPY_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/CopyFragment.glsl");
 
 /// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
 pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
@@ -91,6 +96,12 @@ pub const TAA_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`POST_FRAGMENT_GLSL`].
 pub const POST_FRAGMENT_GLSL_SHA256: &str =
     "43ff2561d7aca280e90f3a0ac5e7bc31d44dd22d20127cc1405f71143b7d8301";
+/// SHA-256 of [`BRIGHT_FRAGMENT_GLSL`].
+pub const BRIGHT_FRAGMENT_GLSL_SHA256: &str =
+    "4da75df47f287aee98a02480ef985074010c0fa3368aba5669c415af54f04c5c";
+/// SHA-256 of [`COPY_FRAGMENT_GLSL`].
+pub const COPY_FRAGMENT_GLSL_SHA256: &str =
+    "a211e84a72b73415a1afd310eb637bb34db759b5c6d41f327c1db9134df7a57f";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +118,18 @@ pub struct ShippedGolden {
 
 /// Every golden checked into `shaders/generated/`, in tree order.
 pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
+    ShippedGolden {
+        name: "BrightFragment",
+        stage: Stage::Fragment,
+        glsl: BRIGHT_FRAGMENT_GLSL,
+        sha256: BRIGHT_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "CopyFragment",
+        stage: Stage::Fragment,
+        glsl: COPY_FRAGMENT_GLSL,
+        sha256: COPY_FRAGMENT_GLSL_SHA256,
+    },
     ShippedGolden {
         name: "DownsampleFragment",
         stage: Stage::Fragment,

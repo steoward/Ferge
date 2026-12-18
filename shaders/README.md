@@ -84,6 +84,8 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
 | `GeometryVertex.glsl` | 8144 | `882687F90F0FACDE` |
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
+| `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
+| `CopyFragment.glsl` | 290 | `A211E84A72B73415` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
