@@ -2000,6 +2000,19 @@ fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
     use_deferred && has_pipeline
 }
 
+/// Simulated seconds one presented frame represents: its fixed steps.
+///
+/// The TAA history weight is a per-second decay
+/// ([`ow_render::gpu_deferred::taa_history_weight_at`]), so the resolve needs
+/// the time the frame covers, not a per-present constant. In a fixed-step game
+/// that is exactly the steps simulated since the previous present: a
+/// high-refresh redraw that simulated nothing elapsed no time, and a caught-up
+/// frame ages the history by every step it ran. Over any whole simulated
+/// duration the summed decay is then the same at 20, 60 or 144 Hz.
+fn taa_frame_seconds(sim_steps: u32) -> f32 {
+    sim_steps as f32 * crate::FIXED_DT
+}
+
 /// Whether the textured skinned batch submits bind-pose vertices with its
 /// bone palette this frame instead of CPU-deformed ones.
 ///
@@ -2686,6 +2699,17 @@ impl Renderer {
         // it away.
         advance_water_clock_steps(&mut self.elapsed, sim_steps);
         self.water.animate(self.elapsed as f32);
+
+        // The TAA history weight is a per-second decay too: forward the time
+        // this present covers, exactly like the water clock. Without it the
+        // resolve keeps the 60 fps reference at every rate, so at 20 fps the
+        // ghost time constant is three times too long and at 144 fps it is
+        // 2.4 times too short.
+        if self.use_gpu_deferred {
+            if let Some(gpu) = self.gpu_deferred.as_ref() {
+                gpu.set_taa_frame_time(taa_frame_seconds(sim_steps));
+            }
+        }
     }
 
     /// Full frame submission.
@@ -5003,7 +5027,7 @@ mod tests {
     use super::*;
     use crate::level::BoxCollider;
     use crate::vehicles::Car;
-    use ow_render::gpu_deferred::select_cascade_layer;
+    use ow_render::gpu_deferred::{select_cascade_layer, taa_history_weight_at};
 
     fn vertex_index_at(surface: &WaterSurface, x: f32, z: f32) -> usize {
         let col = ((x - surface.min.x) / (surface.max.x - surface.min.x)
@@ -8046,6 +8070,90 @@ mod tests {
         assert!(!taa_available(false, true), "forward path has no TAA");
         assert!(!taa_available(true, false), "no pipeline, no TAA");
         assert!(!taa_available(false, false));
+    }
+
+    /// Presented frames before the settled TAA decay starts: the first jitter
+    /// cycle keeps the exact frame-counted running mean `n / (n + 1)`, which
+    /// is deliberately independent of frame time and so carries no rate
+    /// information to pin.
+    const TAA_RUNNING_MEAN_FRAMES: u32 = 16;
+
+    /// Per-second log decay of the TAA history when `seconds` of simulated
+    /// time are presented at `hz`, with `frame_time` mapping a present's fixed
+    /// steps to the seconds it forwards.
+    ///
+    /// Mirrors the app loop: the fixed-step accumulator hands each present its
+    /// share of 60 Hz simulation steps, `begin_frame` forwards exactly those
+    /// steps as the frame time, and the resolve weights the history by
+    /// [`taa_history_weight_at`]. Only presents past the running-mean window
+    /// are measured, and the result is normalised by their simulated time, so
+    /// the schedules are compared on the settled decay alone.
+    fn replay_taa_decay(hz: u32, seconds: u32, frame_time: impl Fn(u32) -> f32) -> f32 {
+        const SIM_HZ: u32 = 60;
+        let mut budget = 0;
+        let mut steps_total = 0u32;
+        let mut log_history = 0.0f64;
+        let mut simulated = 0.0f64;
+        for frame in 0..hz * seconds {
+            budget += SIM_HZ;
+            let steps = budget / hz;
+            budget %= hz;
+            steps_total += steps;
+            let dt = frame_time(steps);
+            let weight = taa_history_weight_at(frame, dt);
+            if frame >= TAA_RUNNING_MEAN_FRAMES {
+                log_history += (weight as f64).ln();
+                // Normalise by the time actually simulated, never by what a
+                // (possibly defective) forwarder claimed: the unwired replay
+                // must show its real per-second decay.
+                simulated += steps as f64 * crate::FIXED_DT as f64;
+            }
+        }
+        assert_eq!(budget, 0, "a whole number of seconds must spend the budget");
+        assert_eq!(
+            steps_total,
+            SIM_HZ * seconds,
+            "every schedule must simulate the same number of steps"
+        );
+        (log_history / simulated) as f32
+    }
+
+    #[test]
+    fn taa_decay_follows_simulated_time_not_presentation_rate() {
+        // The 60 fps reference: `ln(0.9) * 60` per second, the ghost time
+        // constant the fixed per-frame 0.9 weight had only at 60 Hz.
+        let reference = 60.0 * 0.9f32.ln();
+        let at_60 = replay_taa_decay(60, 30, taa_frame_seconds);
+        assert!(
+            (at_60 - reference).abs() <= reference.abs() * 1e-3,
+            "the 60 Hz replay {at_60} is not the reference decay {reference}"
+        );
+        for hz in [20u32, 144] {
+            let rate = replay_taa_decay(hz, 30, taa_frame_seconds);
+            assert!(
+                (rate - at_60).abs() <= at_60.abs() * 1e-4,
+                "{hz} Hz decays at {rate} per second, the 60 Hz reference at {at_60}"
+            );
+            // Premise of the regression: without the forwarding the resolve
+            // keeps the 60 fps reference frame time, and the same schedules
+            // decay at `ln(0.9) * hz` instead - a different time constant at
+            // both rates, so the assertions above are exactly what a revert
+            // to a constant frame time breaks.
+            let unwired = replay_taa_decay(hz, 30, |_| crate::FIXED_DT);
+            assert!(
+                (unwired - at_60).abs() > at_60.abs() * 0.5,
+                "{hz} Hz already matches without the forwarding ({unwired}), \
+                 the replay is not discriminating"
+            );
+        }
+
+        // One present forwards exactly the time it simulated: a redraw that
+        // simulated nothing is no elapsed time (the history is kept whole),
+        // and a caught-up present ages the history by all its steps.
+        assert_eq!(taa_frame_seconds(0), 0.0);
+        assert_eq!(taa_frame_seconds(1), crate::FIXED_DT);
+        assert_eq!(taa_frame_seconds(3), 3.0 * crate::FIXED_DT);
+        assert_eq!(taa_history_weight_at(100, taa_frame_seconds(0)), 1.0);
     }
 
     #[test]
