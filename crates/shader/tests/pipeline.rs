@@ -655,6 +655,12 @@ const INJECTED_UNIFORMS: &[(&str, &[&str])] = &[(
 /// `in_bone_weights`/`in_bone_indices` sixth and seventh but binds them at 7
 /// and 8 (locations 6 and 9-12 belong to other streams), so its real table is
 /// stated here instead of inferred.
+///
+/// This table is still a hand copy, but no longer an unchecked one:
+/// `attribute_binding_tables_match_the_renderer` reads every
+/// `from_source_with_attribs` call out of `gpu_deferred.rs`, fails when a
+/// program binds attributes in an order other than declaration order without
+/// an entry here, and compares each pinned entry with the renderer's table.
 const ATTRIBUTE_BINDINGS: &[(&str, &[(u32, &str)])] = &[
     (
         "GeometryVertex",
@@ -1639,14 +1645,19 @@ fn rust_constant(relative_path: &str, name: &str) -> String {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     // The checkout may be CRLF; the shader text is compared with LF goldens,
     // and a `\` line continuation in a Rust literal is `\` + CRLF here.
-    let text = text.replace("\r\n", "\n");
+    shader_constant(&text.replace("\r\n", "\n"), name)
+}
+
+/// Reads one shader source out of already-loaded Rust file text: either a
+/// `&str` constant or an assembled expression (see [`ASSEMBLED_SOURCES`]).
+fn shader_constant(text: &str, name: &str) -> String {
     if let Some(assembled) = ASSEMBLED_SOURCES.iter().find(|source| source.expression == name) {
-        return assemble_shader(&text, assembled);
+        return assemble_shader(text, assembled);
     }
     let marker = format!("const {name}: &str = r#\"");
     let start = text
         .find(&marker)
-        .unwrap_or_else(|| panic!("{name} is not a raw string literal in {}", path.display()))
+        .unwrap_or_else(|| panic!("{name} is not a raw string literal in the renderer source"))
         + marker.len();
     let end = text[start..]
         .find("\"#;")
@@ -1915,6 +1926,11 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
     let start = source
         .find(&marker)
         .unwrap_or_else(|| panic!("{name} is not defined in gpu_deferred.rs"));
+    braced_body(source, start)
+}
+
+/// The `{ ... }` body of the item that starts at `start`.
+fn braced_body(source: &str, start: usize) -> &str {
     let bytes = source.as_bytes();
     let open = start + source[start..].find('{').expect("a function body");
     let mut depth = 0i32;
@@ -1941,7 +1957,7 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
             index += 1;
         }
     }
-    panic!("unbalanced braces in {name}");
+    panic!("unbalanced braces in the item at byte {start}");
 }
 
 /// The text inside a call whose opening parenthesis was just consumed.
@@ -2955,6 +2971,604 @@ fn geometry_injection_matches_the_render_assembly() {
     assert_eq!(
         declared, pinned,
         "INJECTED_UNIFORMS must be exactly what geometry_fragment() inserts"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Renderer attribute-binding pin
+//
+// `GlProgram::from_source_with_attribs` binds attributes by name before
+// linking, so the real slot -> attribute table exists only in
+// `gpu_deferred.rs`; `parse_glsl` sees declaration order. ATTRIBUTE_BINDINGS is
+// the hand copy the interface pins use, and this pin ties it back to the
+// renderer source: every call's table is resolved, any port whose table differs
+// from declaration order must be pinned, and each pinned entry must match the
+// renderer's table exactly.
+// ---------------------------------------------------------------------------
+
+/// One `GlProgram::from_source_with_attribs` call: the port whose vertex source
+/// it compiles and the by-name attribute table it binds.
+#[derive(Debug)]
+struct RendererAttributeTable {
+    /// Port name (`GeometryVertex`), derived from the vertex source expression.
+    port: String,
+    /// The Rust expression that yields the vertex source (`GEOMETRY_VERTEX`, or
+    /// an assembled generator such as `geometry_vertex_instanced`).
+    expression: String,
+    /// The `(slot, attribute)` table, sorted by slot.
+    entries: Vec<(u32, String)>,
+}
+
+/// The body of `GpuDeferred::new`, where the pipeline's programs are built.
+fn gpu_deferred_new_body(source: &str) -> &str {
+    let marker = "fn new(width: u32, height: u32)";
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("gpu_deferred.rs no longer declares `{marker}`"));
+    braced_body(source, start)
+}
+
+/// Every `from_source_with_attribs` call in `source`, with its table resolved.
+///
+/// Calls inside `GpuDeferred::new` must name their vertex source. Calls
+/// elsewhere (the lazily compiled cascade program, the downsample pass) may
+/// compile a source this pin cannot name, but then they are only allowed the
+/// quad's single `(0, in_position)` binding - a richer table there needs a
+/// resolvable source and a pin.
+fn renderer_attribute_tables(source: &str) -> Vec<RendererAttributeTable> {
+    const MARKER: &str = "GlProgram::from_source_with_attribs(";
+    let new_body = gpu_deferred_new_body(source);
+    let new_start = source
+        .find(new_body)
+        .expect("the GpuDeferred::new body is a slice of its source");
+    let new_end = new_start + new_body.len();
+    let locals = nested_bindings(new_body);
+    let mut tables: Vec<RendererAttributeTable> = Vec::new();
+    for position in code_occurrences(source, MARKER) {
+        let arguments_text = call_arguments(&source[position + MARKER.len()..]);
+        let arguments = split_arguments(arguments_text);
+        assert!(
+            arguments.len() >= 3,
+            "from_source_with_attribs at byte {position} must pass a vertex source, \
+             a fragment source and an attribute table"
+        );
+        let mut entries = resolve_attribute_table(arguments[2], source, &locals);
+        entries.sort_by_key(|(slot, _)| *slot);
+        let inside_new = (new_start..new_end).contains(&position);
+        match attribute_source_expression(source, position, arguments[0], inside_new) {
+            Some((port, expression)) => match tables.iter_mut().find(|table| table.port == port) {
+                Some(existing) => assert_eq!(
+                    existing.entries, entries,
+                    "{port}: two from_source_with_attribs calls bind the same port differently"
+                ),
+                None => tables.push(RendererAttributeTable {
+                    port,
+                    expression,
+                    entries,
+                }),
+            },
+            None => assert_eq!(
+                entries,
+                vec![(0, "in_position".to_string())],
+                "the attribute table at byte {position} belongs to a vertex source the pin \
+                 cannot name; only the quad's single (0, in_position) binding may go unpinned"
+            ),
+        }
+    }
+    tables
+}
+
+/// The port a call compiles and the Rust expression naming its vertex source.
+///
+/// A shader constant (`GEOMETRY_VERTEX`) names itself; a closure's `&source` is
+/// named by the `..._instanced()` generator that feeds it.
+fn attribute_source_expression(
+    source: &str,
+    call_start: usize,
+    vertex: &str,
+    inside_new: bool,
+) -> Option<(String, String)> {
+    let vertex = vertex.trim();
+    let vertex = vertex.strip_prefix('&').map(str::trim).unwrap_or(vertex);
+    if vertex.is_empty()
+        || !vertex
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return None;
+    }
+    if source.contains(&format!("const {vertex}: &str = r#\"")) {
+        return Some((upper_camel(vertex), vertex.to_string()));
+    }
+    if !inside_new {
+        return None;
+    }
+    let prefix = &source[..call_start];
+    let marker = "().and_then(|source|";
+    let generator_end = prefix.rfind(marker)?;
+    let generator_start = prefix[..generator_end]
+        .rfind(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let generator = &prefix[generator_start..generator_end];
+    assert!(
+        !generator.is_empty(),
+        "a `&source` call must be fed by a named generator"
+    );
+    Some((upper_camel(generator), generator.to_string()))
+}
+
+/// `GEOMETRY_VERTEX` / `geometry_vertex_instanced` -> `GeometryVertex` /
+/// `GeometryVertexInstanced`.
+fn upper_camel(identifier: &str) -> String {
+    identifier
+        .split('_')
+        .map(|part| {
+            let mut characters = part.chars();
+            match characters.next() {
+                Some(first) => {
+                    first.to_ascii_uppercase().to_string()
+                        + &characters.as_str().to_ascii_lowercase()
+                }
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// Every occurrence of `needle` in code, not in a comment or a string literal.
+fn code_occurrences(source: &str, needle: &str) -> Vec<usize> {
+    let bytes = source.as_bytes();
+    let mut positions = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            index = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else if bytes[index..].starts_with(needle.as_bytes()) {
+            positions.push(index);
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    positions
+}
+
+/// Every `let`/`const` binding in `text`, including ones nested inside
+/// closures (unlike [`local_bindings`], which stops at the end of each
+/// initializer).
+fn nested_bindings(text: &str) -> BTreeMap<String, &str> {
+    let bytes = text.as_bytes();
+    let mut bindings = BTreeMap::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            index = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else if (bytes[index..].starts_with(b"const ")
+            || bytes[index..].starts_with(b"let "))
+            && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+        {
+            let keyword = if bytes[index..].starts_with(b"const ") {
+                "const "
+            } else {
+                "let "
+            };
+            match parse_binding(&text[index + keyword.len()..]) {
+                Some((name, expression, _)) => {
+                    bindings.insert(name, expression);
+                    // Keep scanning inside the initializer: a nested closure
+                    // declares its own bindings there.
+                    index += keyword.len();
+                }
+                None => index += 1,
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bindings
+}
+
+/// Resolves one attribute-table expression to its `(slot, attribute)` entries.
+///
+/// The renderer writes array literals of tuples, local array bindings, entries
+/// of constant arrays (`INSTANCE_ATTRIB_NAMES[0]`) and locations built from
+/// constants (`crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 1`); all of them are
+/// expanded here so the pin compares numbers and names, not source text.
+fn resolve_attribute_table(
+    expression: &str,
+    source: &str,
+    locals: &BTreeMap<String, &str>,
+) -> Vec<(u32, String)> {
+    resolve_table_items(expression, source, locals)
+        .iter()
+        .flat_map(|item| resolve_table_entry(item, source, locals))
+        .collect()
+}
+
+/// Expands a table expression to its top-level comma-separated items.
+fn resolve_table_items(
+    expression: &str,
+    source: &str,
+    locals: &BTreeMap<String, &str>,
+) -> Vec<String> {
+    let expression = expression.trim();
+    let expression = expression
+        .strip_prefix('&')
+        .map(str::trim)
+        .unwrap_or(expression);
+    if let Some(inner) = expression
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return split_arguments(inner)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some((name, index)) = array_index(expression) {
+        let items = resolve_table_items(name, source, locals);
+        return vec![items[index].clone()];
+    }
+    if let Some(value) = locals.get(expression) {
+        return resolve_table_items(value, source, locals);
+    }
+    if let Some(value) = constant_expression(source, expression) {
+        return resolve_table_items(&value, source, locals);
+    }
+    if let Some(value) = external_constant(expression) {
+        return resolve_table_items(&value, source, locals);
+    }
+    vec![expression.to_string()]
+}
+
+/// Resolves one item of a table: a `(slot, name)` tuple, or another table
+/// reference such as `INSTANCE_ATTRIB_NAMES[0]`.
+fn resolve_table_entry(
+    item: &str,
+    source: &str,
+    locals: &BTreeMap<String, &str>,
+) -> Vec<(u32, String)> {
+    let item = item.trim();
+    if let Some(inner) = item
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let fields = split_arguments(inner);
+        assert_eq!(
+            fields.len(),
+            2,
+            "an attribute binding is (slot, name): {item}"
+        );
+        let slot = resolve_table_location(fields[0], source, locals);
+        let name = resolve_shader_name(fields[1]);
+        return vec![(slot, name)];
+    }
+    let items = resolve_table_items(item, source, locals);
+    assert!(
+        items.len() != 1 || items[0].trim() != item,
+        "cannot resolve attribute table entry `{item}`"
+    );
+    items
+        .iter()
+        .flat_map(|item| resolve_table_entry(item, source, locals))
+        .collect()
+}
+
+/// The string value of an attribute name expression (`"in_position"`).
+fn resolve_shader_name(expression: &str) -> String {
+    let (value, rest) = parse_literal(expression.trim());
+    assert!(
+        rest.trim().is_empty(),
+        "an attribute name must be a string literal: {expression}"
+    );
+    value
+}
+
+/// Resolves a slot expression to its number.
+fn resolve_table_location(
+    expression: &str,
+    source: &str,
+    locals: &BTreeMap<String, &str>,
+) -> u32 {
+    let expression = strip_outer_parens(expression);
+    if let Some((left, right)) = split_top_level(expression, '+') {
+        return resolve_table_location(left, source, locals)
+            + resolve_table_location(right, source, locals);
+    }
+    if let Ok(value) = expression.parse::<u32>() {
+        return value;
+    }
+    if let Some((base, field)) = trailing_field(expression) {
+        let items = resolve_table_items(base, source, locals);
+        assert_eq!(
+            items.len(),
+            1,
+            "a field access needs one value: {expression}"
+        );
+        let fields =
+            tuple_fields(&items[0]).unwrap_or_else(|| panic!("`{}` is not a tuple", items[0]));
+        let index: usize = field
+            .parse()
+            .unwrap_or_else(|_| panic!("field `.{field}` is not a tuple index"));
+        return resolve_table_location(fields[index], source, locals);
+    }
+    let items = resolve_table_items(expression, source, locals);
+    assert_eq!(
+        items.len(),
+        1,
+        "a slot expression resolves to one value: {expression}"
+    );
+    assert!(
+        items[0].trim() != expression,
+        "cannot resolve the attribute slot expression `{expression}`"
+    );
+    resolve_table_location(&items[0], source, locals)
+}
+
+/// `NAME[index]` -> `(NAME, index)`.
+fn array_index(expression: &str) -> Option<(&str, usize)> {
+    let open = expression.find('[')?;
+    let close = expression[open..].find(']')? + open;
+    if !expression[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let index = expression[open + 1..close].trim().parse().ok()?;
+    Some((expression[..open].trim(), index))
+}
+
+/// `base.field` at the end of an expression, when the field is a number.
+fn trailing_field(expression: &str) -> Option<(&str, &str)> {
+    let dot = expression.rfind('.')?;
+    let field = &expression[dot + 1..];
+    if field.is_empty() || !field.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    Some((&expression[..dot], field))
+}
+
+/// The comma-separated fields of a tuple expression `(a, b, c)`.
+fn tuple_fields(expression: &str) -> Option<Vec<&str>> {
+    let inner = expression.trim().strip_prefix('(')?.strip_suffix(')')?;
+    Some(split_arguments(inner))
+}
+
+/// Splits at the first `separator` outside brackets and parentheses.
+fn split_top_level(expression: &str, separator: char) -> Option<(&str, &str)> {
+    let bytes = expression.as_bytes();
+    let mut depth = 0i32;
+    for (index, byte) in bytes.iter().enumerate() {
+        match *byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ if depth == 0 && *byte == separator as u8 => {
+                return Some((&expression[..index], &expression[index + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Drops one pair of parentheses wrapping the whole expression.
+fn strip_outer_parens(expression: &str) -> &str {
+    let expression = expression.trim();
+    let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return expression;
+    };
+    let mut depth = 0i32;
+    for byte in inner.bytes() {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return expression;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        inner.trim()
+    } else {
+        expression
+    }
+}
+
+/// A constant behind a module path (`crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE`).
+fn external_constant(expression: &str) -> Option<String> {
+    let (path, name) = expression.rsplit_once("::")?;
+    let relative = match path {
+        "crate::gpu_mesh" => "crates/render/src/gpu_mesh.rs",
+        _ => return None,
+    };
+    let text = std::fs::read_to_string(repo_root().join(relative)).ok()?;
+    constant_expression(&text.replace("\r\n", "\n"), name)
+}
+
+/// The attribute table `parse_glsl` infers from declaration order alone.
+fn declared_attributes(source: &str, table: &RendererAttributeTable) -> Vec<(u32, String)> {
+    let shader = shader_constant(source, &table.expression);
+    parse_glsl(&shader, Stage::Vertex)
+        .attributes
+        .into_iter()
+        .map(|(slot, name, _)| (slot, name))
+        .collect()
+}
+
+/// Fails when a program binds attributes out of declaration order and has no
+/// [`ATTRIBUTE_BINDINGS`] entry.
+fn assert_every_reordered_table_is_pinned(
+    source: &str,
+    tables: &[RendererAttributeTable],
+) {
+    for table in tables {
+        let declared = declared_attributes(source, table);
+        if declared == table.entries {
+            continue;
+        }
+        assert!(
+            ATTRIBUTE_BINDINGS
+                .iter()
+                .any(|(port, _)| *port == table.port),
+            "{}: gpu_deferred.rs binds {:?}, but the shader declares {:?}; \
+             add the table to ATTRIBUTE_BINDINGS",
+            table.port,
+            table.entries,
+            declared
+        );
+    }
+}
+
+/// Compares one hand-copied table with the renderer's, entry for entry.
+fn assert_pinned_table_matches(port: &str, pinned: &[(u32, &str)], actual: &[(u32, String)]) {
+    for &(slot, name) in pinned {
+        match actual.iter().find(|entry| entry.0 == slot) {
+            Some((_, bound)) => {
+                if bound.as_str() != name {
+                    panic!(
+                        "{port}: attribute slot {slot} is bound to {bound:?} in gpu_deferred.rs, \
+                         but ATTRIBUTE_BINDINGS pins {name:?}"
+                    );
+                }
+            }
+            None => panic!(
+                "{port}: ATTRIBUTE_BINDINGS pins slot {slot} -> {name:?}, \
+                 but gpu_deferred.rs binds nothing there"
+            ),
+        }
+    }
+    for (slot, name) in actual {
+        assert!(
+            pinned
+                .iter()
+                .any(|(pinned_slot, _)| *pinned_slot == *slot),
+            "{port}: gpu_deferred.rs binds slot {slot} -> {name:?}, \
+             but ATTRIBUTE_BINDINGS has no entry for it"
+        );
+    }
+}
+
+/// The renderer source as the pins read it: LF line endings.
+fn renderer_source() -> String {
+    std::fs::read_to_string(repo_root().join("crates/render/src/gpu_deferred.rs"))
+        .expect("read gpu_deferred.rs")
+        .replace("\r\n", "\n")
+}
+
+/// Runs `operation`, which must panic, and returns its message.
+fn panic_message(operation: impl FnOnce()) -> String {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+        Ok(()) => panic!("the check accepted drifted input"),
+        Err(payload) => match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => match payload.downcast::<&str>() {
+                Ok(message) => message.to_string(),
+                Err(_) => panic!("the check panicked with a non-text payload"),
+            },
+        },
+    }
+}
+
+#[test]
+fn attribute_binding_tables_match_the_renderer() {
+    let source = renderer_source();
+    let tables = renderer_attribute_tables(&source);
+    assert_every_reordered_table_is_pinned(&source, &tables);
+    for (port, pinned) in ATTRIBUTE_BINDINGS {
+        let table = tables
+            .iter()
+            .find(|table| table.port == *port)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{port}: ATTRIBUTE_BINDINGS pins a table, but GpuDeferred::new never \
+                     calls from_source_with_attribs with its vertex source"
+                )
+            });
+        assert_pinned_table_matches(port, pinned, &table.entries);
+    }
+}
+
+#[test]
+fn attribute_binding_pin_rejects_a_swapped_bone_slot() {
+    let source = renderer_source();
+    // A copy of the renderer with the geometry program's bone streams swapped,
+    // exactly as a careless edit would leave them.
+    let weights = "(7, \"in_bone_weights\")";
+    let indices = "(8, \"in_bone_indices\")";
+    assert!(
+        source.contains(weights) && source.contains(indices),
+        "the geometry table binds the bone streams at 7 and 8"
+    );
+    let swapped = source
+        .replacen(weights, "(7, \"in_bone_indices\")", 1)
+        .replacen(indices, "(8, \"in_bone_weights\")", 1);
+    let tables = renderer_attribute_tables(&swapped);
+    let geometry = tables
+        .iter()
+        .find(|table| table.port == "GeometryVertex")
+        .expect("the geometry program is bound");
+    assert_eq!(
+        geometry
+            .entries
+            .iter()
+            .find(|(slot, _)| *slot == 7)
+            .map(|(_, name)| name.as_str()),
+        Some("in_bone_indices"),
+        "the mutated copy really swapped slot 7"
+    );
+    let pinned = ATTRIBUTE_BINDINGS
+        .iter()
+        .find(|(port, _)| *port == "GeometryVertex")
+        .map(|(_, table)| *table)
+        .expect("GeometryVertex is pinned");
+    let message =
+        panic_message(|| assert_pinned_table_matches("GeometryVertex", pinned, &geometry.entries));
+    for expected in [
+        "GeometryVertex",
+        "slot 7",
+        "in_bone_weights",
+        "in_bone_indices",
+    ] {
+        assert!(
+            message.contains(expected),
+            "the pin failure must name {expected:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_unpinned_reordered_attribute_table_fails() {
+    let source = r##"fn new(width: u32, height: u32) {
+    let program = GlProgram::from_source_with_attribs(
+        MYSTERY_VERTEX,
+        MYSTERY_FRAGMENT,
+        &[(1, "in_position"), (0, "in_uv")],
+    );
+}
+const MYSTERY_VERTEX: &str = r#"#version 130
+in vec3 in_position;
+in vec2 in_uv;
+void main() { gl_Position = vec4(in_position, 1.0); }
+"#;
+"##;
+    let tables = renderer_attribute_tables(source);
+    let message = panic_message(|| assert_every_reordered_table_is_pinned(source, &tables));
+    assert!(
+        message.contains("MysteryVertex"),
+        "the failure must name the port: {message}"
     );
 }
 
