@@ -3591,6 +3591,143 @@ mod tests {
     }
 
     #[test]
+    fn half_channel_widths_and_truncation_are_pinned() {
+        let mut image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u16(&mut image, 0x100, 0x3C00); // 1.0
+        put_u16(&mut image, 0x102, 0x0001); // smallest subnormal
+        put_u16(&mut image, 0x104, 0x7C00); // +Inf
+        put_u16(&mut image, 0x106, 0x7E00); // NaN
+
+        // Half2 is two components wide, whatever the slots after it hold.
+        let (components, count) = read_vertex_channel(&image, 0x100, VertexFormat::Half2);
+        assert_eq!(count, 2);
+        assert_eq!(components, [1.0, f32::from_bits(0x3380_0000), 0.0, 0.0]);
+
+        // Half4 is four components wide: eight bytes, not the four a Half2
+        // would read.
+        let (components, count) = read_vertex_channel(&image, 0x100, VertexFormat::Half4);
+        assert_eq!(count, 4);
+        assert_eq!(components[0], 1.0);
+        assert_eq!(components[1].to_bits(), 0x3380_0000);
+        assert_eq!(components[2], f32::INFINITY);
+        assert_eq!(components[3].to_bits(), 0x7FC0_0000);
+
+        assert_eq!(VertexFormat::Half2.byte_size(), 4);
+        assert_eq!(VertexFormat::Half4.byte_size(), 8);
+
+        // Truncated tail: one half fits, the remaining three do not. The
+        // reader reports what it decoded and leaves the rest at zero.
+        put_u16(&mut image, RAGE_PAGE_SIZE - 2, 0x3C00);
+        let (components, count) =
+            read_vertex_channel(&image, RAGE_PAGE_SIZE - 2, VertexFormat::Half4);
+        assert_eq!(count, 1);
+        assert_eq!(components, [1.0, 0.0, 0.0, 0.0]);
+
+        // Nothing at all fits past the end.
+        let (components, count) = read_vertex_channel(&image, RAGE_PAGE_SIZE, VertexFormat::Half2);
+        assert_eq!(count, 0);
+        assert_eq!(components, [0.0; 4]);
+    }
+
+    #[test]
+    fn half_skin_channels_decode_like_float_channels() {
+        // Two vertices, weights at +0 and indices at +8: the Half4 width is
+        // exactly the stride, so an overrun would consume the next vertex.
+        let weights = [0x3800u16, 0x0001, 0x7E00, 0x7C00];
+        let indices = [0x3C00u16, 0x4000, 0x4200, 0x4400];
+        let next_weights = [0x7C00u16; 4];
+        let next_indices = [0x4500u16, 0x4600, 0x4700, 0x4800];
+
+        let mut half_image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut half_image, 0x80 + 0x10, system_pointer(0x400));
+        let half_declaration = VertexDeclaration {
+            flags: 0,
+            stride: 16,
+            channels: vec![
+                VertexChannel {
+                    semantic: VertexSemantic::BlendWeights,
+                    format: VertexFormat::Half4,
+                    offset: 0,
+                },
+                VertexChannel {
+                    semantic: VertexSemantic::BlendIndices,
+                    format: VertexFormat::Half4,
+                    offset: 8,
+                },
+            ],
+        };
+        for (index, half) in weights.iter().chain(indices.iter()).enumerate() {
+            put_u16(&mut half_image, 0x400 + index * 2, *half);
+        }
+        for (index, half) in next_weights.iter().chain(next_indices.iter()).enumerate() {
+            put_u16(&mut half_image, 0x400 + 16 + index * 2, *half);
+        }
+
+        // The same values as 32-bit floats.
+        let float_weights = [
+            0.5f32,
+            f32::from_bits(0x3380_0000),
+            f32::from_bits(0x7FC0_0000),
+            f32::INFINITY,
+        ];
+        let float_indices = [1.0f32, 2.0, 3.0, 4.0];
+        let mut float_image = synthetic_image(RAGE_PAGE_SIZE);
+        put_u64(&mut float_image, 0x80 + 0x10, system_pointer(0x400));
+        let float_declaration = VertexDeclaration {
+            flags: 0,
+            stride: 32,
+            channels: vec![
+                VertexChannel {
+                    semantic: VertexSemantic::BlendWeights,
+                    format: VertexFormat::Float4,
+                    offset: 0,
+                },
+                VertexChannel {
+                    semantic: VertexSemantic::BlendIndices,
+                    format: VertexFormat::Float4,
+                    offset: 16,
+                },
+            ],
+        };
+        for (index, value) in float_weights.iter().chain(float_indices.iter()).enumerate() {
+            put_f32(&mut float_image, 0x400 + index * 4, *value);
+        }
+        for index in 0..4 {
+            put_f32(&mut float_image, 0x400 + 32 + index * 4, f32::INFINITY);
+            put_f32(&mut float_image, 0x400 + 32 + 16 + index * 4, 5.0 + index as f32);
+        }
+
+        let half_vertices = read_vertices(&half_image, system_pointer(0x80), &half_declaration, 2);
+        let float_vertices = read_vertices(&float_image, system_pointer(0x80), &float_declaration, 2);
+        assert_eq!(half_vertices.len(), 2);
+        assert_eq!(float_vertices.len(), 2);
+
+        // Exact decoded values: normal, subnormal, NaN and Inf halves.
+        let skin = half_vertices[0];
+        assert_eq!(skin.blend_weights[0], 0.5);
+        assert_eq!(skin.blend_weights[1].to_bits(), 0x3380_0000);
+        assert_eq!(skin.blend_weights[2].to_bits(), 0x7FC0_0000);
+        assert_eq!(skin.blend_weights[3], f32::INFINITY);
+        assert_eq!(skin.blend_indices, [1, 2, 3, 4]);
+        // The second vertex decodes from its own bytes, not the first's tail.
+        assert_eq!(half_vertices[1].blend_weights, [f32::INFINITY; 4]);
+        assert_eq!(half_vertices[1].blend_indices, [5, 6, 7, 8]);
+
+        // Half4 and Float4 produce the same caller-visible values.
+        for (half, float) in half_vertices.iter().zip(float_vertices.iter()) {
+            for index in 0..4 {
+                let (decoded, reference) = (half.blend_weights[index], float.blend_weights[index]);
+                if reference.is_nan() {
+                    assert!(decoded.is_nan(), "weight {index} stays NaN");
+                } else {
+                    assert_eq!(decoded.to_bits(), reference.to_bits(), "weight {index}");
+                }
+            }
+            assert_eq!(half.blend_indices, float.blend_indices);
+        }
+    }
+
+    #[test]
     fn non_finite_vertex_channels_are_preserved_for_the_caller() {
         let mut image = synthetic_image(RAGE_PAGE_SIZE);
         put_u64(&mut image, 0x80 + 0x10, system_pointer(0x400));

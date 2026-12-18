@@ -1944,6 +1944,143 @@ mod tests {
         assert_eq!(half_to_f32(0x3C00), 1.0);
         assert_eq!(half_to_f32(0xBC00), -1.0);
         assert_eq!(half_to_f32(0x3800), 0.5);
+
+        // Subnormals: smallest and largest, both signs. The value is
+        // mantissa * 2^-24, so 0x0001 is exactly 2^-24.
+        assert_eq!(half_to_f32(0x0001), f32::from_bits(0x3380_0000));
+        assert_eq!(half_to_f32(0x8001), -f32::from_bits(0x3380_0000));
+        assert_eq!(half_to_f32(0x03FF), f32::from_bits(0x387F_C000));
+        // The smallest normal sits just above the largest subnormal.
+        assert_eq!(half_to_f32(0x0400), f32::from_bits(0x3880_0000));
+
+        // Signed zero keeps its sign.
+        assert_eq!(half_to_f32(0x8000).to_bits(), 0x8000_0000);
+
+        // Infinities and NaNs keep their class and sign; a NaN payload is
+        // shifted into the f32 mantissa instead of being dropped.
+        assert_eq!(half_to_f32(0x7C00), f32::INFINITY);
+        assert_eq!(half_to_f32(0xFC00), f32::NEG_INFINITY);
+        assert_eq!(half_to_f32(0x7E00).to_bits(), 0x7FC0_0000);
+        assert!(half_to_f32(0xFE00).is_nan());
+        assert!(half_to_f32(0xFE00).is_sign_negative());
+        assert!(half_to_f32(0x7C01).is_nan());
+
+        // Largest finite half.
+        assert_eq!(half_to_f32(0x7BFF), 65504.0);
+    }
+
+    /// Decodes a half with plain arithmetic, independently of
+    /// [`half_to_f32`]'s bit assembly: the reference for the exhaustive test.
+    fn from_half(half: u16) -> f32 {
+        let sign = if half & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+        let magnitude = if (half & 0x7C00) == 0 {
+            (half & 0x03FF) as f32 * 2.0f32.powi(-24)
+        } else if (half & 0x7C00) == 0x7C00 {
+            if half & 0x03FF == 0 { f32::INFINITY } else { f32::NAN }
+        } else {
+            (1.0 + (half & 0x03FF) as f32 / 1024.0)
+                * 2.0f32.powi(((half >> 10) & 0x1F) as i32 - 15)
+        };
+        sign * magnitude
+    }
+
+    /// Encodes an f32 as the nearest half, ties to even: the inverse that
+    /// proves every decoded half maps back to its own encoding.
+    fn to_half(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mantissa = bits & 0x7F_FFFF;
+        if exponent <= 0 {
+            if exponent < -10 {
+                return sign;
+            }
+            let mantissa = mantissa | 0x80_0000;
+            let shift = 14 - exponent;
+            let mut half = (mantissa >> shift) as u16;
+            let remainder = mantissa & ((1 << shift) - 1);
+            let halfway = 1 << (shift - 1);
+            if remainder > halfway || (remainder == halfway && half & 1 == 1) {
+                half += 1;
+            }
+            sign | half
+        } else if exponent >= 31 {
+            sign | 0x7C00 | if mantissa == 0 { 0 } else { 0x200 }
+        } else {
+            let mut half = ((exponent as u16) << 10) | (mantissa >> 13) as u16;
+            let remainder = mantissa & 0x1FFF;
+            if remainder > 0x1000 || (remainder == 0x1000 && half & 1 == 1) {
+                half += 1;
+            }
+            sign | half
+        }
+    }
+
+    #[test]
+    fn half_decoding_is_exact_for_all_65536_encodings() {
+        let mut nan_encodings = 0u32;
+        for bits in 0..=u16::MAX {
+            let decoded = half_to_f32(bits);
+            let expected = from_half(bits);
+            if expected.is_nan() {
+                // Every NaN payload stays a NaN with the input's sign; the
+                // exact payload is not part of the contract.
+                assert!(decoded.is_nan(), "half {bits:#06x} must decode to NaN");
+                assert_eq!(
+                    decoded.is_sign_negative(),
+                    bits & 0x8000 != 0,
+                    "half {bits:#06x} keeps its sign"
+                );
+                nan_encodings += 1;
+            } else {
+                assert_eq!(decoded.to_bits(), expected.to_bits(), "half {bits:#06x}");
+                assert_eq!(to_half(decoded), bits, "half {bits:#06x} round-trips");
+            }
+        }
+        // Exponent 31 with a non-zero mantissa, for both signs.
+        assert_eq!(nan_encodings, 2 * 1023);
+    }
+
+    #[test]
+    fn half_channels_are_bounded_by_the_bytes_they_read() {
+        // Nine bytes: an odd tail holding four halves plus one spare byte.
+        let mut vdata = vec![0u8; 9];
+        for (index, half) in [0x3C00u16, 0x0001, 0x7C00, 0x7E00].iter().enumerate() {
+            vdata[index * 2..index * 2 + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        vdata[8] = 0xFF;
+        let channel = |channel_type, offset| Rsc7VertexChannel {
+            semantic: Rsc7VertexChannelSemantic::TexCoord0,
+            channel_type,
+            offset,
+        };
+
+        // Half2 is four bytes wide: both halves decode, subnormal included.
+        let uv = read_vec2_channel(&vdata, &channel(Rsc7VertexChannelType::Half2, 0));
+        assert_eq!(uv.x, 1.0);
+        assert_eq!(uv.y.to_bits(), 0x3380_0000);
+
+        // Half2 at six would need bytes 6..10; the buffer ends at nine, so
+        // the truncated channel keeps its default instead of reading on.
+        assert_eq!(
+            read_vec2_channel(&vdata, &channel(Rsc7VertexChannelType::Half2, 6)),
+            Vec2::ZERO
+        );
+
+        // A Vec3 consumer of Half4 reads exactly three halves (six bytes).
+        let position = read_vec3_channel(&vdata, &channel(Rsc7VertexChannelType::Half4, 2));
+        assert_eq!(position.x.to_bits(), 0x3380_0000);
+        assert_eq!(position.y, f32::INFINITY);
+        assert!(position.z.is_nan());
+        // Offset four plus six bytes runs past the nine-byte buffer.
+        assert_eq!(
+            read_vec3_channel(&vdata, &channel(Rsc7VertexChannelType::Half4, 4)),
+            Vec3::ZERO
+        );
+
+        // The declared widths agree with the reader in `rage.rs`.
+        assert_eq!(Rsc7VertexChannelType::Half2.byte_size(), 4);
+        assert_eq!(Rsc7VertexChannelType::Half4.byte_size(), 8);
     }
 
     #[test]
