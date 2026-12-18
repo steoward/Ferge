@@ -886,6 +886,15 @@ impl Car {
         assets.is_none_or(|lib| lib.model(self.model).procedural)
     }
 
+    /// Appends this car's body, overlays and skids to the merged actor buffer.
+    ///
+    /// The car's world transform (position, ground anchor, yaw) is baked into
+    /// the vertices, not carried as a model matrix. The renderer's history
+    /// therefore cannot follow a car as an entity: the merged buffer is one
+    /// identity-transform draw (see the submission comment in
+    /// `crate::render`). A per-entity vehicle draw would need this method to
+    /// emit local-space geometry plus the model, and its call site (in the app)
+    /// to record one run per car.
     pub fn build(&self, out: &mut MeshBuf, assets: Option<&crate::assets::AssetLibrary>) {
         let p = self.pos();
         let damage = self.damage_state();

@@ -36,6 +36,7 @@ use crate::missions::{
     MissionRun, ObjectiveDef, ObjectiveHooks, Reward, Status, Step, HEIST_STAGES,
 };
 use crate::navigator::Navigator;
+use crate::render::next_entity_id;
 use crate::wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent};
 use crate::vehicles::{Car, PursuitCar, Train};
 use crate::weapons::{
@@ -932,6 +933,8 @@ pub struct Mission {
     /// [`Self::cops`] (foot cops), so a wave despawn removes exactly its own
     /// units and index shifts are repaired deterministically.
     response: Vec<ResponseUnit>,
+    /// Stable render ids of the actors that are not owned by a response unit.
+    actor_ids: ActorRenderIds,
     /// Scratch buffer for one frame's wanted events (reused, like the AI
     /// buffers below).
     wanted_events: Vec<WantedEvent>,
@@ -986,6 +989,50 @@ struct ResponseUnit {
     /// Index into [`Mission::police_cars`] (cruisers) or [`Mission::cops`]
     /// (foot cops).
     entity: usize,
+    /// Stable render id of the spawned entity, from [`next_entity_id`].
+    ///
+    /// It lives on the unit record because that record already follows the
+    /// entity through index repairs; the id is retired with the record on
+    /// despawn and never handed to another entity.
+    id: u64,
+}
+
+/// Stable render ids of the mission's free-standing actors.
+///
+/// The mission is the source of actor identity - it owns every actor list - so
+/// it allocates one id per actor at creation and stamps it on the textured
+/// batch before drawing ([`Mission::build_actors`]). Ids come from
+/// [`next_entity_id`], which is process-unique: a checkpoint restart or a new
+/// mission gets fresh ids and never inherits a previous actor's history.
+///
+/// Cops are not listed here: their id lives on the [`ResponseUnit`] that
+/// spawned them, which already tracks the entity index across removals.
+struct ActorRenderIds {
+    player: u64,
+    trevor: u64,
+    brad: u64,
+    /// Parallel to [`Mission::hostages`]; regenerated with the list.
+    hostages: Vec<u64>,
+}
+
+impl ActorRenderIds {
+    /// Allocates the fixed actors plus one id per spawned hostage.
+    fn new(hostage_count: usize) -> Self {
+        Self {
+            player: next_entity_id(),
+            trevor: next_entity_id(),
+            brad: next_entity_id(),
+            hostages: (0..hostage_count).map(|_| next_entity_id()).collect(),
+        }
+    }
+
+    /// Gives a freshly spawned hostage list new ids.
+    ///
+    /// The old ids are simply not submitted any more; the object history drops
+    /// them at the next frame start, so they are retired without reuse.
+    fn respawn_hostages(&mut self, hostage_count: usize) {
+        self.hostages = (0..hostage_count).map(|_| next_entity_id()).collect();
+    }
 }
 
 impl Mission {
@@ -1015,6 +1062,10 @@ impl Mission {
         brad.follow_target = crate::level::BRAD_SPAWN;
 
         let car = Self::build_suv(SUV_SPAWN, SUV_SPAWN_YAW, suv_handling.as_ref());
+        let hostages = actors::spawn_hostages();
+        // Render identity is allocated with the actors it names; see
+        // [`ActorRenderIds`].
+        let actor_ids = ActorRenderIds::new(hostages.len());
         // Baked once: every agent shares one navigation grid, and a later door
         // or collider change is applied by `Navigator::sync` instead.
         let navigator = Navigator::from_level(level);
@@ -1047,7 +1098,7 @@ impl Mission {
             player,
             trevor,
             brad,
-            hostages: actors::spawn_hostages(),
+            hostages,
             cops: Vec::new(),
             inventory: Self::starting_inventory(),
             pickups: Vec::new(),
@@ -1090,6 +1141,7 @@ impl Mission {
             script_beat: None,
             navigator,
             response: Vec::new(),
+            actor_ids,
             wanted_events: Vec::new(),
             hit_feedback: Vec::new(),
             getaway_path: level.getaway_path.clone(),
@@ -1523,6 +1575,8 @@ impl Mission {
         self.response.clear();
         self.pickups.clear();
         self.hostages = actors::spawn_hostages();
+        let hostage_count = self.hostages.len();
+        self.actor_ids.respawn_hostages(hostage_count);
         self.trevor.fighting = false;
         self.brad.fighting = false;
         self.trevor.actor.health = self.trevor.actor.max_health;
@@ -2891,6 +2945,7 @@ impl Mission {
                     slot,
                     marker,
                     entity,
+                    id: next_entity_id(),
                 });
             }
             UnitKind::FootCop => {
@@ -2901,6 +2956,7 @@ impl Mission {
                         slot,
                         marker,
                         entity,
+                        id: next_entity_id(),
                     });
                 }
             }
@@ -3187,23 +3243,51 @@ impl Mission {
         max_skinned: usize,
     ) {
         let mut budget = max_skinned;
-        let mut draw = |actor: &crate::actors::Actor, out: &mut MeshBuf, budget: &mut usize| {
-            let near = (actor.feet - viewer).length_squared() <= 60.0 * 60.0;
-            if near && *budget > 0 && actor.try_build_animated(out, textured, &mut skinned, 1.8) {
-                *budget -= 1;
-                return;
-            }
-            actor.build_body(out, 1.8);
-        };
-        draw(&self.player.actor, out, &mut budget);
-        draw(&self.trevor.actor, out, &mut budget);
-        draw(&self.brad.actor, out, &mut budget);
-        for h in &self.hostages {
-            draw(&h.actor, out, &mut budget);
+        // Every actor draw carries the actor's stable render id: the skinned
+        // append paths copy it onto their ranges ([`RangeSkin::entity_id`]),
+        // so the render history follows the actor instead of its slot.
+        let mut draw =
+            |actor: &crate::actors::Actor, id: Option<u64>, out: &mut MeshBuf, budget: &mut usize| {
+                textured.entity_id = id;
+                let near = (actor.feet - viewer).length_squared() <= 60.0 * 60.0;
+                if near
+                    && *budget > 0
+                    && actor.try_build_animated(out, textured, &mut skinned, 1.8)
+                {
+                    *budget -= 1;
+                    return;
+                }
+                actor.build_body(out, 1.8);
+            };
+        draw(&self.player.actor, Some(self.actor_ids.player), out, &mut budget);
+        draw(&self.trevor.actor, Some(self.actor_ids.trevor), out, &mut budget);
+        draw(&self.brad.actor, Some(self.actor_ids.brad), out, &mut budget);
+        for (index, hostage) in self.hostages.iter().enumerate() {
+            draw(
+                &hostage.actor,
+                self.actor_ids.hostages.get(index).copied(),
+                out,
+                &mut budget,
+            );
         }
-        for c in &self.cops {
-            draw(&c.actor, out, &mut budget);
+        for (index, cop) in self.cops.iter().enumerate() {
+            draw(&cop.actor, self.cop_render_id(index), out, &mut budget);
         }
+        // Leave the shared batch unstamped for any later append.
+        textured.entity_id = None;
+    }
+
+    /// Stable render id of the foot cop at `index`, when the wanted response
+    /// spawned it.
+    ///
+    /// The id lives on the [`ResponseUnit`] that owns the cop, so it survives
+    /// the entity-index repairs of a wave despawn; a cop that no unit owns (a
+    /// hand-assembled list in a test) is anonymous and keeps layout history.
+    fn cop_render_id(&self, index: usize) -> Option<u64> {
+        self.response
+            .iter()
+            .find(|unit| unit.slot.kind == UnitKind::FootCop && unit.entity == index)
+            .map(|unit| unit.id)
     }
 }
 
@@ -3808,6 +3892,66 @@ mod tests {
         full.tick_wanted(DT, &level);
         assert!(full.police_cars.is_empty(), "cruisers survived the clear");
         assert!(full.cops.is_empty(), "foot cops survived the clear");
+    }
+
+    /// A wanted wave's render ids belong to its entities, not to their list
+    /// indices: despawning one wave leaves every surviving unit with the id it
+    /// already had, even though its index shifted, and retires the removed ids.
+    #[test]
+    fn a_wave_despawn_retires_only_its_own_render_ids() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.reconcile_police_response(&level);
+        mission.wanted.force_level(3);
+        mission.tick_wanted(DT, &level);
+        assert!(!mission.cops.is_empty());
+
+        // A second wave joins so a despawn has survivors to repair.
+        let interval = (9.0 / DT) as usize + 2;
+        for _ in 0..interval {
+            mission.tick_wanted(DT, &level);
+        }
+
+        let cop_ids = |m: &Mission| -> Vec<u64> {
+            (0..m.cops.len()).filter_map(|i| m.cop_render_id(i)).collect()
+        };
+        assert_eq!(
+            cop_ids(&mission).len(),
+            mission.cops.len(),
+            "every spawned cop has an id"
+        );
+        let all = cop_ids(&mission);
+        let first_wave = mission.response[0].slot.wave;
+        let retired: Vec<u64> = mission
+            .response
+            .iter()
+            .filter(|unit| unit.slot.kind == UnitKind::FootCop && unit.slot.wave == first_wave)
+            .map(|unit| unit.id)
+            .collect();
+        let survivors: Vec<u64> = mission
+            .response
+            .iter()
+            .filter(|unit| unit.slot.kind == UnitKind::FootCop && unit.slot.wave != first_wave)
+            .map(|unit| unit.id)
+            .collect();
+        assert!(!retired.is_empty() && !survivors.is_empty());
+
+        mission.despawn_wave(first_wave);
+        assert_eq!(
+            cop_ids(&mission),
+            survivors,
+            "survivors keep their ids across the index repair"
+        );
+        for id in &retired {
+            assert!(
+                !cop_ids(&mission).contains(id),
+                "a despawned id is not drawn again"
+            );
+        }
+
+        // Retirement is final: the allocator never hands an old id out again.
+        let fresh = next_entity_id();
+        assert!(!all.contains(&fresh) && !retired.contains(&fresh));
     }
     #[test]
     fn the_beat_does_not_cut_off_the_stage_opening_line() {

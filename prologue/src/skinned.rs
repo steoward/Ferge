@@ -1063,13 +1063,17 @@ impl SkinnedModel {
         out.verts.extend_from_slice(&mesh.verts);
         out.indices
             .extend(mesh.indices.iter().map(|index| vertex_base + index));
+        let entity_id = out.entity_id;
         for (material, start, count) in &self.material_ranges {
             let textures = material_textures
                 .get(*material as usize)
                 .copied()
                 .unwrap_or_default();
             out.ranges.push((textures, index_base + start, *count));
-            out.range_skins.push(RangeSkin::default());
+            out.range_skins.push(RangeSkin {
+                entity_id,
+                ..RangeSkin::default()
+            });
         }
 
         self.scratch_mesh = mesh;
@@ -1144,6 +1148,7 @@ impl SkinnedModel {
         }
         out.indices
             .extend(self.indices.iter().map(|index| vertex_base + index));
+        let entity_id = out.entity_id;
         for (material, start, count) in &self.material_ranges {
             let textures = material_textures
                 .get(*material as usize)
@@ -1154,6 +1159,7 @@ impl SkinnedModel {
                 bone_start,
                 bone_count,
                 model,
+                entity_id,
             });
         }
     }
@@ -4831,7 +4837,13 @@ mod tests {
             pairs: vec![(0, 0)],
         };
         let textures: Vec<MaterialTextures> = Vec::new();
-        let mut batch = TexturedBatch::default();
+        // The entity stamp set by the actor's owner reaches every appended
+        // range, so the render history can key on the actor, not the layout.
+        let entity = crate::render::next_entity_id();
+        let mut batch = TexturedBatch {
+            entity_id: Some(entity),
+            ..TexturedBatch::default()
+        };
         assert!(model.append_pose_retargeted_textured(
             &mut batch,
             Vec3::ZERO,
@@ -4845,10 +4857,12 @@ mod tests {
         assert_eq!(batch.verts.len(), 1);
         assert_eq!(batch.verts[0].position, Vec3::new(1.0, 2.0, 0.0));
         assert_eq!(batch.range_skins[0].bone_count, 0);
+        assert_eq!(batch.range_skins[0].entity_id, Some(entity));
 
         // GPU path: bind-pose vertices plus the recorded bone palette.
         let mut gpu = TexturedBatch {
             gpu_skinning: true,
+            entity_id: Some(entity),
             ..Default::default()
         };
         assert!(model.append_pose_retargeted_textured(
@@ -4865,6 +4879,7 @@ mod tests {
         assert_eq!(gpu.bone_palettes.len(), 1);
         assert_eq!(gpu.range_skins[0].bone_count, 1);
         assert_eq!(gpu.range_skins[0].bone_start, 0);
+        assert_eq!(gpu.range_skins[0].entity_id, Some(entity));
     }
 
     // -- Hostile-input sweep ------------------------------------------------
