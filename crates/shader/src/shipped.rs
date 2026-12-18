@@ -44,7 +44,8 @@ pub const GEOMETRY_VERTEX_GLSL: &str =
 /// HLSL-derived GLSL for the G-buffer geometry fragment stage (four targets).
 pub const GEOMETRY_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/GeometryFragment.glsl");
-/// HLSL-derived GLSL for the TAA resolve stage (two render targets, four samplers).
+/// HLSL-derived GLSL for the TAA resolve stage (three render targets, five
+/// samplers, one of them a `sampler2DArray`).
 pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
 /// HLSL-derived GLSL for the post composite (three samplers, Reinhard + gamma).
 pub const POST_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PostFragment.glsl");
@@ -95,7 +96,7 @@ pub const GEOMETRY_FRAGMENT_GLSL_SHA256: &str =
     "af47e39825ee8ac8a817297ac877a7fe08706a4c6d9d7aa1c482a1f7c87dfe36";
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
-    "37dafd676902e2c08a3c0e2b1165c36c23cd15ed8c48f511e3dbdde95fef58b9";
+    "4ba5fd297d14bfe32b663f86b97dc8a7f2f74a87c370e0a9f8a58bee9b2e42be";
 /// SHA-256 of [`POST_FRAGMENT_GLSL`].
 pub const POST_FRAGMENT_GLSL_SHA256: &str =
     "43ff2561d7aca280e90f3a0ac5e7bc31d44dd22d20127cc1405f71143b7d8301";

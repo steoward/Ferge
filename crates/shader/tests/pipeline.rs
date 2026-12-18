@@ -995,8 +995,12 @@ fn parse_hlsl(source: &str) -> Interface {
             continue;
         }
         if line.starts_with("Texture2D") || line.starts_with("TextureCube") {
+            // `Texture2DArray` starts with `Texture2D`: the array check must
+            // come first or an array sampler is pinned as a plain 2D one.
             let ty = if line.starts_with("TextureCube") {
                 "samplerCube"
+            } else if line.starts_with("Texture2DArray") {
+                "sampler2DArray"
             } else {
                 "sampler2D"
             };

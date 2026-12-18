@@ -1,30 +1,37 @@
 // TaaFragment.hlsl - HLSL port of TAA_FRAGMENT (crates/render/src/gpu_deferred.rs),
-// the temporal resolve: reprojects last frame's colour through the previous
-// view-projection, rejects history whose previous world position no longer
-// matches (moving objects, disocclusions), and clamps the rest to the current
-// 3x3 neighbourhood so it cannot ghost. Non-finite colours are sanitised so one
-// NaN can never enter the history.
+// the temporal resolve: reprojects last frame's colour with the per-pixel motion
+// vector, rejects history that no longer belongs to the same surface
+// (disocclusions, untracked motion) and clamps the rest to the current 3x3
+// neighbourhood so it cannot ghost. Non-finite colours are sanitised so one
+// NaN can never enter the history. When the camera is static the resolve
+// switches to an exact-cycle accumulation (running mean + count in layer 1 of
+// the history array) instead of the EMA.
 //
 // Port notes, and why this shader was chosen as the seventh port:
 //   * It is the first port with MORE THAN ONE fragment output: the original
-//     writes gl_FragData[0] (resolved HDR colour) and gl_FragData[1] (world
-//     position saved for next frame's rejection test). HLSL spells that as two
-//     SV_Target members of the return struct; spirv-cross lowers them to two
-//     `layout(location = N) out` variables, so attachment order becomes an
+//     writes gl_FragData[0] (resolved HDR colour), gl_FragData[1] (world
+//     position saved for next frame's rejection test) and gl_FragData[2] (the
+//     cycle state: running mean in RGB, count in alpha). HLSL spells that as
+//     three SV_Target members of the return struct; spirv-cross lowers them to
+//     three `layout(location = N) out` variables, so attachment order becomes an
 //     explicit location instead of an implicit gl_FragData index.
-//   * It is the first port that samples several textures (four: current,
-//     history, position, previous position), so the combined-sampler rename
-//     (shaders/README.md trap 5) is exercised four times in one golden and the
-//     register pairing tN/sN is what the interface pin reconstructs.
+//   * It is the first port that samples an ARRAY texture: `u_history` is a
+//     sampler2DArray (layer 0 = previous colour, layer 1 = cycle mean + count).
+//     HLSL declares it `Texture2DArray<float4>` and samples it with a float3
+//     (uv + layer); spirv-cross lowers the pair to a `sampler2DArray`.
+//   * It samples five textures in all (current, history, position, previous
+//     position, velocity), so the combined-sampler rename (shaders/README.md
+//     trap 5) is exercised five times in one golden and the register pairing
+//     tN/sN is what the interface pin reconstructs.
 //   * It is the first port with loops (the 3x3 neighbourhood) nested inside
 //     branches, and the first fragment port with a matrix uniform.
 //   * bool3 helpers are kept in their GLSL shape: `all(equal(c, c))` becomes
 //     `all(c == c)` and `all(lessThan(abs(c), vec3(1.0e30)))` becomes
 //     `all(abs(c) < float3(...))`; both are component-wise comparisons in HLSL
 //     and lower to the same SPIR-V.
-//   * The struct field order for SV_Target0/SV_Target1 is the attachment order.
-//     Do not reorder the members: location 0 is the resolved colour and
-//     location 1 is the position buffer the next frame reads.
+//   * The struct field order for SV_Target0/1/2 is the attachment order. Do not
+//     reorder the members: location 0 is the resolved colour, location 1 is the
+//     position buffer the next frame reads, location 2 is the cycle state.
 
 cbuffer TaaParams : register(b0)
 {
@@ -35,14 +42,16 @@ cbuffer TaaParams : register(b0)
     // the block up to 80, which is exactly what D3D packing does too.
 };
 
-Texture2D<float4> u_current          : register(t0);
-SamplerState      u_current_sampler  : register(s0);
-Texture2D<float4> u_history          : register(t1);
-SamplerState      u_history_sampler  : register(s1);
-Texture2D<float4> u_position         : register(t2);
-SamplerState      u_position_sampler : register(s2);
-Texture2D<float4> u_prev_position    : register(t3);
-SamplerState      u_prev_position_sampler : register(s3);
+Texture2D<float4>      u_current          : register(t0);
+SamplerState          u_current_sampler  : register(s0);
+Texture2DArray<float4> u_history          : register(t1);
+SamplerState          u_history_sampler  : register(s1);
+Texture2D<float4>      u_position         : register(t2);
+SamplerState          u_position_sampler : register(s2);
+Texture2D<float4>      u_prev_position    : register(t3);
+SamplerState          u_prev_position_sampler : register(s3);
+Texture2D<float4>      u_velocity         : register(t4);
+SamplerState          u_velocity_sampler : register(s4);
 
 struct PSInput
 {
@@ -53,6 +62,7 @@ struct PSOutput
 {
     float4 color         : SV_Target0;
     float4 next_position : SV_Target1;
+    float4 accumulation  : SV_Target2;
 };
 
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
@@ -87,6 +97,7 @@ PSOutput PSMain(PSInput input)
     PSOutput output;
 
     float4 position4 = u_position.Sample(u_position_sampler, input.v_uv);
+    float4 motion = u_velocity.Sample(u_velocity_sampler, input.v_uv);
     float4 current4 = u_current.Sample(u_current_sampler, input.v_uv);
     float3 current = sanitize3(current4.rgb, float3(0.0, 0.0, 0.0));
 
@@ -109,35 +120,109 @@ PSOutput PSMain(PSInput input)
     }
 
     float3 resolved = current;
-    if (position4.a >= 0.5 && u_history_weight > 0.0 && finite3(position4.xyz))
+    // Written every frame: the cycle state when the cycle path runs, zero
+    // otherwise, so a moving frame can never leave a stale mean behind.
+    float4 accumulation = float4(0.0, 0.0, 0.0, 0.0);
+    bool cycle = u_history_weight < 0.0;
+    float cycle_length = max(-u_history_weight, 1.0);
+
+    if (position4.a >= 0.5 && finite3(position4.xyz) && u_history_weight != 0.0)
     {
+        // Motion-vector reprojection: the attachment holds previous-minus-
+        // current UV in pixels, so scaling it back to UV gives the pixel this
+        // surface covered last frame. For static geometry this is the exact
+        // camera reprojection; a moving object that supplied its previous
+        // transform is reprojected to its own previous position instead (see
+        // the acceptance tests below).
+        float2 prev_uv = input.v_uv + motion.xy * u_inv_resolution;
+        bool motion_valid = motion.w >= 0.5
+            && all(motion.xy == motion.xy)
+            && all(abs(motion.xy) < float2(1.0e30, 1.0e30));
         float4 clip = mul(u_prev_view_proj, float4(position4.xyz, 1.0));
-        if (clip.w > 0.0)
+        if (motion_valid)
         {
-            float2 prev_uv = clip.xy / clip.w * 0.5 + 0.5;
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0)
             {
-                // Depth-relative rejection: the previous frame's surface at the
-                // reprojected pixel must be the same world point. The tolerance
-                // covers one or two texel footprints (nearest-neighbour history
-                // lookup plus sub-pixel jitter), while moving objects and
-                // disocclusions are metres away.
                 float4 previous = u_prev_position.Sample(u_prev_position_sampler, prev_uv);
-                float tolerance = max(0.05, 0.02 * clip.w);
-                if (previous.a >= 0.5
-                    && finite3(previous.xyz)
-                    && length(previous.xyz - position4.xyz) <= tolerance)
+                bool previous_valid = previous.a >= 0.5 && finite3(previous.xyz);
+                bool accept = false;
+                if (clip.w > 0.0)
+                {
+                    // Velocity agreement: the stored vector and the camera
+                    // reprojection of the same world point must name the same
+                    // previous pixel to within one pixel. They always agree
+                    // for a static object; a disagreement means the object
+                    // supplied its own previous transform, so the vector
+                    // follows the surface instead of the camera.
+                    float2 expected = clip.xy / clip.w * 0.5 + 0.5;
+                    float velocity_error_px = length((prev_uv - expected) / u_inv_resolution);
+                    if (velocity_error_px <= 1.0)
+                    {
+                        // Camera-only vector: the original strict tests.
+                        // Depth-relative tolerance shared by the depth and
+                        // position tests: one texel footprint of world
+                        // position at this depth, floored so very near
+                        // surfaces still clear interpolation. The previous
+                        // surface must be this same point, so object motion
+                        // and disocclusions are rejected.
+                        float tolerance = max(0.05, 0.02 * clip.w);
+                        accept = abs(motion.z - clip.w) <= tolerance
+                            && previous_valid
+                            && distance(previous.xyz, position4.xyz) <= tolerance;
+                    }
+                    else if (previous_valid)
+                    {
+                        // Object motion: the vector names a different pixel
+                        // than the camera reprojection, and that pixel must
+                        // hold the surface this fragment came from. Its own
+                        // clip w is the view depth the vector carried, so a
+                        // correct object vector agrees exactly, while a
+                        // pixel the object just uncovered reads the
+                        // background there and fails by its depth gap.
+                        float4 previous_clip = mul(u_prev_view_proj, float4(previous.xyz, 1.0));
+                        float tolerance = max(0.05, 0.02 * abs(previous_clip.w));
+                        accept = previous_clip.w > 0.0
+                            && abs(motion.z - previous_clip.w) <= tolerance;
+                    }
+                }
+                if (accept)
                 {
                     float3 history = sanitize3(
-                        u_history.Sample(u_history_sampler, prev_uv).rgb, current);
-                    resolved = lerp(current, clamp(history, lo, hi), u_history_weight);
+                        u_history.Sample(u_history_sampler, float3(prev_uv, 0.0)).rgb, current);
+                    if (cycle)
+                    {
+                        // Bounded window: a pixel's mean restarts at the cycle
+                        // length, so it never averages more than one cycle.
+                        float4 stored = u_history.Sample(u_history_sampler, float3(input.v_uv, 1.0));
+                        float count = stored.a;
+                        float3 running = stored.rgb;
+                        if (count >= cycle_length)
+                        {
+                            count = 0.0;
+                            running = float3(0.0, 0.0, 0.0);
+                        }
+                        running += (current - running) / (count + 1.0);
+                        count += 1.0;
+                        // t = 1 on the last phase: the completed cycle mean.
+                        float t = min(count / cycle_length, 1.0);
+                        resolved = lerp(history, running, t);
+                        accumulation = float4(running, count);
+                    }
+                    else
+                    {
+                        resolved = lerp(current, clamp(history, lo, hi), u_history_weight);
+                    }
                 }
             }
         }
     }
 
-    // gl_FragData[0] and [1], in attachment order.
+    // The anti-ghosting invariant: neither path may leave the current
+    // neighbourhood, whatever the history holds.
+    resolved = clamp(resolved, lo, hi);
+    // gl_FragData[0], [1] and [2], in attachment order.
     output.color = float4(sanitize3(resolved, current), current4.a);
     output.next_position = float4(sanitize_position3(position4.xyz), position4.a);
+    output.accumulation = accumulation;
     return output;
 }

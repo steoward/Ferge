@@ -76,7 +76,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `SkyDomeFragment.glsl` | 3933 | `BD2704C25B30AA61` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
-| `TaaFragment.glsl` | 6988 | `37DAFD676902E2C0` |
+| `TaaFragment.glsl` | 10837 | `4BA5FD297D14BFE3` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `PbrVertex.glsl` | 6506 | `6F1B8E4DD77AA8CB` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
@@ -92,7 +92,7 @@ The TAA port tracks the signed clamp: its position attachment goes through `sani
 
 The shadow vertex port pins the base `SHADOW_VERTEX` literal only: `shadow_vertex_instanced()` derives the instanced variant from it by string replacement, so the golden does not cover that assembled program.
 
-## Twelve traps this pipeline actually produced
+## Thirteen traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
@@ -103,13 +103,14 @@ uniform arrays indexed at runtime, and a component-wise vector ternary - trap 9
 while porting the first skinned vertex shader (`PbrVertex`: a bone matrix
 palette indexed by converted float attributes and two `mat4 -> mat3` casts),
 trap 10 while porting `PBR_FRAGMENT`, the first port that builds a matrix from
-three vectors and multiplies it by one, and traps 11-12 while porting the
+three vectors and multiplies it by one, traps 11-12 while porting the
 deferred G-buffer geometry pair (`GEOMETRY_VERTEX` + `GEOMETRY_FRAGMENT`): the
 first texture fetched by integer coordinate, and the first port whose Rust
-constant is assembled from a base literal plus injected declarations.
-Each would have shipped a wrong, invisible or unreproducible shader, and each is
-written up with the observation that produced it rather than from first
-principles.
+constant is assembled from a base literal plus injected declarations, and
+trap 13 while refreshing the TAA port against a newer Rust source: the first
+array texture, which the interface pin mis-typed by prefix. Each would have
+shipped a wrong, invisible or unreproducible shader, and each is written up
+with the observation that produced it rather than from first principles.
 
 ### 1. HLSL has no attribute slots — `[[vk::location(n)]]` is mandatory
 
@@ -157,7 +158,7 @@ scene. Leave it alone; this paragraph is the reason.
 
 The fragment-stage port of the TAA resolve shows the same lowering with an extra
 artifact: `layout(row_major) mat4 u_prev_view_proj;` plus
-`vec4(_58.xyz, 1.0) * spvWorkaroundRowMajor(TaaParams.u_prev_view_proj)` in
+`vec4(_69.xyz, 1.0) * spvWorkaroundRowMajor(TaaParams.u_prev_view_proj)` in
 `shaders/generated/TaaFragment.glsl`. `spvWorkaroundRowMajor` is a
 spirv-cross-generated identity helper, not something the HLSL wrote; the
 product is still the original column-major maths. Same rule: leave it alone.
@@ -290,11 +291,14 @@ silent:
 A ported sampling shader needs an explicit name mapping from the HLSL variables
 to the generated combined name, derived from the golden rather than guessed.
 
-With four samplers in one shader (`TaaFragment`) the same rename applies four
+With five samplers in one shader (`TaaFragment`) the same rename applies five
 times, and the golden's declaration order is not the register order
-(`u_position`, `u_current`, `u_prev_position`, `u_history` are registers t2, t0,
-t3, t1): the order is SPIR-V id order, so the mapping table must be keyed by
-variable name, never by position.
+(`u_position`, `u_velocity`, `u_current`, `u_prev_position`, `u_history` are
+registers t2, t4, t0, t3, t1): the order is SPIR-V id order, so the mapping
+table must be keyed by variable name, never by position. The history texture is
+a `Texture2DArray`, so its combined object is a `sampler2DArray` - the
+concatenated name is built exactly like the 2D ones, only the GLSL type
+differs.
 
 `LIGHTING_FRAGMENT` is the same trap in its second shape - a cube sampler - and
 with six of them:
@@ -325,19 +329,22 @@ then serve output for a source nobody has.
 
 ### 7. A multi-target fragment shader loses `gl_FragData`'s implicit index
 
-`TAA_FRAGMENT` writes two attachments the GLSL 1.30 way:
+`TAA_FRAGMENT` writes three attachments the GLSL 1.30 way:
 
 ```glsl
 gl_FragData[0] = ...;  // resolved HDR colour
 gl_FragData[1] = ...;  // world position for next frame's rejection test
+gl_FragData[2] = ...;  // cycle state: running mean in RGB, count in alpha
 ```
 
-The HLSL port returns a struct with `SV_Target0` and `SV_Target1`, and
-spirv-cross lowers those to *named* outputs with explicit locations:
+The HLSL port returns a struct with `SV_Target0`, `SV_Target1` and
+`SV_Target2`, and spirv-cross lowers those to *named* outputs with explicit
+locations:
 
 ```glsl
 layout(location = 0) out vec4 out_var_SV_Target0;
 layout(location = 1) out vec4 out_var_SV_Target1;
+layout(location = 2) out vec4 out_var_SV_Target2;
 ```
 
 `gl_FragData[i]` addressed attachment `i` implicitly; the generated GLSL has no
@@ -441,6 +448,31 @@ comparing it with the literal, and separately checks the list against the
 assembly function's body. Adding, dropping or renaming a declaration in
 `geometry_fragment()` without updating the port fails that check instead of
 leaving the pin comparing stale text.
+
+### 13. A texture type matched by prefix turns `Texture2DArray` into `Texture2D`
+
+The TAA refresh added the first array texture: `u_history` is a
+`Texture2DArray<float4>`, sampled with a `float3` (uv plus layer) and lowered to
+`uniform sampler2DArray SPIRV_Cross_Combinedu_historyu_history_sampler;` with
+`texture(..., vec3(uv, layer))` reads for layer 0 (previous colour) and layer 1
+(cycle mean + count). The interface pin's HLSL parser dispatched on
+`line.starts_with("Texture2D")`, and `Texture2DArray` starts with exactly those
+characters, so it pinned the history sampler as `sampler2D`. The pin failed
+with:
+
+```
+TaaFragment: every Rust sampler must be a declared HLSL texture of the same type
+  left:  [("u_current", "sampler2D"), ("u_history", "sampler2D"), ...]        (HLSL side)
+  right: [("u_current", "sampler2D"), ("u_history", "sampler2DArray"), ...]   (Rust constant side)
+```
+
+This is silent in the most dangerous way: the *combined name* is identical for
+both types (`SPIRV_Cross_Combinedu_historyu_history_sampler`), because it is
+only the concatenation of the source variable names. A pin that compared names
+alone would stay green, while a host that binds a `sampler2D` where the GLSL
+declares `sampler2DArray` gets `GL_INVALID_OPERATION` at draw time (the two
+types are not interchangeable in a program's uniform table). The fix checks
+`Texture2DArray` before `Texture2D`; the lesson is that a prefix is not a type.
 
 ## What is *not* claimed here
 
