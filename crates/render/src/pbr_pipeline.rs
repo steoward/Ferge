@@ -90,16 +90,29 @@ void main() {
         int i2 = bone_index(in_bone_indices.z);
         int i3 = bone_index(in_bone_indices.w);
 
-        mat4 skin_mat = bone_weight(in_bone_weights.x) * u_bones[i0]
-                      + bone_weight(in_bone_weights.y) * u_bones[i1]
-                      + bone_weight(in_bone_weights.z) * u_bones[i2]
-                      + bone_weight(in_bone_weights.w) * u_bones[i3];
+        float w0 = bone_weight(in_bone_weights.x);
+        float w1 = bone_weight(in_bone_weights.y);
+        float w2 = bone_weight(in_bone_weights.z);
+        float w3 = bone_weight(in_bone_weights.w);
+        float total = w0 + w1 + w2 + w3;
+        // One weight policy on every skinning path (this program, the deferred
+        // G-buffer and the software reference): sanitise each weight, then
+        // renormalise the four into a convex combination. A vertex with no
+        // usable weight keeps its bind pose instead of collapsing onto the
+        // origin. Weights that already sum to exactly one are unchanged
+        // (x / 1.0 is exact), so a well-formed asset skins as before.
+        if (total > 0.0) {
+            mat4 skin_mat = (w0 / total) * u_bones[i0]
+                          + (w1 / total) * u_bones[i1]
+                          + (w2 / total) * u_bones[i2]
+                          + (w3 / total) * u_bones[i3];
 
-        local_pos = skin_mat * local_pos;
-        mat3 skin_rot = mat3(skin_mat);
-        local_normal = skin_rot * local_normal;
-        local_tangent = skin_rot * local_tangent;
-        local_bitangent = skin_rot * local_bitangent;
+            local_pos = skin_mat * local_pos;
+            mat3 skin_rot = mat3(skin_mat);
+            local_normal = skin_rot * local_normal;
+            local_tangent = skin_rot * local_tangent;
+            local_bitangent = skin_rot * local_bitangent;
+        }
     }
 
     vec4 world_pos = u_model * local_pos;
@@ -493,8 +506,9 @@ mod tests {
         DETAIL_SCALE_PROPERTY, SURFACE_MAP_PROPERTY,
     };
     use crate::material::{Material, MaterialProperty, Texture, TextureFormat};
+    use crate::mesh::Vertex;
     use crate::shader::{validate_program, ProgramReport, ShaderStage};
-    use ow_math::{Vec2, Vec3, Vec4};
+    use ow_math::{Mat4, Vec2, Vec3, Vec4};
     use std::collections::HashMap;
 
     /// Every uniform base name either stage of the modern PBR program declares.
@@ -651,6 +665,137 @@ mod tests {
             assert!(
                 !vertex.contains(&format!("in_bone_weights.{axis} *")),
                 "raw bone weight {axis} reaches skin_mat"
+            );
+        }
+    }
+
+    // -- Skin weight policy -------------------------------------------------
+
+    /// CPU twin of the vertex shader's `bone_weight`: clamp to `[0, 1]`,
+    /// NaN and negatives to 0.
+    fn forward_bone_weight(x: f32) -> f32 {
+        if x > 0.0 {
+            x.min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// CPU twin of the shader's convex-combination step: sanitise the four
+    /// weights, then divide each by the surviving total. `None` is the
+    /// bind-pose fallback (`total == 0`).
+    fn forward_skin_weights(weights: Vec4) -> Option<[f32; 4]> {
+        let sanitised = [
+            forward_bone_weight(weights.x),
+            forward_bone_weight(weights.y),
+            forward_bone_weight(weights.z),
+            forward_bone_weight(weights.w),
+        ];
+        let total: f32 = sanitised.iter().sum();
+        if total > 0.0 {
+            Some(sanitised.map(|weight| weight / total))
+        } else {
+            None
+        }
+    }
+
+    /// The shader's weighted sum, in the shader's evaluation order
+    /// (`((n0 * M0 + n1 * M1) + n2 * M2) + n3 * M3`).
+    fn mirrored_gpu_skin(palette: &[Mat4; 4], weights: [f32; 4]) -> Mat4 {
+        Mat4 {
+            m: std::array::from_fn(|i| {
+                weights[0] * palette[0].m[i]
+                    + weights[1] * palette[1].m[i]
+                    + weights[2] * palette[2].m[i]
+                    + weights[3] * palette[3].m[i]
+            }),
+        }
+    }
+
+    fn exact_bits(vector: Vec3) -> [u32; 3] {
+        [vector.x.to_bits(), vector.y.to_bits(), vector.z.to_bits()]
+    }
+
+    /// W25-18: the forward PBR vertex stage, the deferred G-buffer and the
+    /// software reference share one documented skin-weight policy - sanitise
+    /// each weight into `[0, 1]` (NaN -> 0), renormalise the four into a convex
+    /// combination, keep the bind pose when none survives.
+    ///
+    /// The pinned hostile case is unnormalised weights summing to 1.5 with one
+    /// NaN and one negative entry. The software path renormalises in `f64`
+    /// and this mirror in `f32`, but `0.75 / 1.5` is exactly `0.5` in both, so
+    /// the weighted result must be bit-identical, not merely close.
+    #[test]
+    fn skin_weight_policy_agrees_with_the_software_path_on_hostile_input() {
+        // The mirror above is only a mirror while these lines exist.
+        for line in [
+            "float w0 = bone_weight(in_bone_weights.x);",
+            "float w1 = bone_weight(in_bone_weights.y);",
+            "float w2 = bone_weight(in_bone_weights.z);",
+            "float w3 = bone_weight(in_bone_weights.w);",
+            "float total = w0 + w1 + w2 + w3;",
+            "if (total > 0.0) {",
+            "mat4 skin_mat = (w0 / total) * u_bones[i0]",
+            "+ (w1 / total) * u_bones[i1]",
+            "+ (w2 / total) * u_bones[i2]",
+            "+ (w3 / total) * u_bones[i3];",
+        ] {
+            assert!(
+                MODERN_PBR_VERTEX_SHADER.contains(line),
+                "the forward PBR shader lost `{line}`"
+            );
+        }
+
+        // Hostile: the usable weights sum to 1.5, one weight is NaN, one is
+        // negative. NaN and the negative one drop out; 0.75 / 1.5 == 0.5.
+        let weights = Vec4::new(0.75, f32::NAN, 0.75, -0.25);
+        let normalised = forward_skin_weights(weights).expect("two usable weights");
+        assert_eq!(normalised, [0.5, 0.0, 0.5, 0.0]);
+
+        // Non-negative palette entries, so the shader's zero-weight terms
+        // cannot flip a -0.0 accumulator and the bit comparison is meaningful.
+        let palette = [
+            Mat4::translation(Vec3::new(1.0, 2.0, 3.0)),
+            Mat4::translation(Vec3::new(-4.0, 0.0, 0.0)),
+            Mat4::scaling(Vec3::new(2.0, 0.5, 1.0)),
+            Mat4::translation(Vec3::new(0.0, 1.0, 0.0)),
+        ];
+        let mut vertex = Vertex::new(Vec3::new(1.0, -2.0, 3.0)).with_normal(Vec3::UP);
+        vertex.bone_weights = weights;
+        vertex.bone_indices = [0, 1, 2, 3];
+
+        // The software reference: deferred.rs's f64 renormalisation.
+        let software = crate::deferred::skin_vertex(&vertex, &palette);
+        let mirrored = mirrored_gpu_skin(&palette, normalised)
+            .transform_point(vertex.position);
+        assert_eq!(
+            exact_bits(mirrored),
+            exact_bits(software.position),
+            "the forward PBR formula and the software path disagree: {mirrored:?} vs {:?}",
+            software.position
+        );
+
+        // No usable weight: the software path keeps the bind pose, and the
+        // shader's `total > 0.0` guard skips the skin matrix entirely.
+        vertex.bone_weights = Vec4::new(f32::NAN, -1.0, 0.0, f32::NEG_INFINITY);
+        assert_eq!(forward_skin_weights(vertex.bone_weights), None);
+        assert_eq!(
+            crate::deferred::skin_vertex(&vertex, &palette).position,
+            vertex.position
+        );
+
+        // Well-formed weights sum to exactly one, and x / 1.0 is exact: the
+        // policy leaves them untouched, so these paths cannot change pixels.
+        for well_formed in [
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.5, 0.5, 0.0, 0.0),
+            Vec4::new(0.25, 0.25, 0.25, 0.25),
+            Vec4::new(0.5, 0.25, 0.125, 0.125),
+        ] {
+            assert_eq!(
+                forward_skin_weights(well_formed),
+                Some([well_formed.x, well_formed.y, well_formed.z, well_formed.w]),
+                "a normalised weight set must pass through unchanged"
             );
         }
     }
