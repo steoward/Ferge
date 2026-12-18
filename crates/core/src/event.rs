@@ -461,6 +461,268 @@ mod tests {
     }
 
     #[test]
+    fn adversarial_subscription_churn_during_concurrent_dispatch() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicI64;
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        const DISPATCHERS: usize = 4;
+        const CHURNERS: usize = 2;
+        const ROUNDS: usize = 10;
+        const EVENTS_PER_ROUND: usize = 50;
+        const TOTAL_EVENTS: usize = ROUNDS * EVENTS_PER_ROUND;
+        const DISPATCH_CALLS_PER_ROUND: usize = 8;
+        const MAX_CHURN_OPS: usize = 2_000;
+
+        // Run the stress body on a detached thread so that a deadlock fails the
+        // test through the watchdog instead of hanging the whole suite.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let body = std::thread::spawn(move || {
+            let bus = Arc::new(EventBus::new());
+            let model_listeners = Arc::new(AtomicI64::new(0));
+            let mut base_ids = Vec::new();
+
+            // Listeners that stay subscribed for the whole run: each event must
+            // reach every one of them exactly once.
+            let mut stable_logs = Vec::new();
+            for _ in 0..4 {
+                let log: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+                stable_logs.push(Arc::clone(&log));
+                base_ids.push(bus.subscribe(move |event| {
+                    log.lock().unwrap().push(event_value(event) as usize);
+                }));
+                model_listeners.fetch_add(1, Ordering::Relaxed);
+            }
+
+            // Panics on a deterministic tenth of the events.
+            let panic_hits = Arc::new(AtomicUsize::new(0));
+            let panic_hits_for = Arc::clone(&panic_hits);
+            base_ids.push(bus.subscribe(move |event| {
+                let value = event_value(event) as usize;
+                panic_hits_for.fetch_add(1, Ordering::Relaxed);
+                if value.is_multiple_of(10) {
+                    panic!("stress: listener boom on event {value}");
+                }
+            }));
+            model_listeners.fetch_add(1, Ordering::Relaxed);
+
+            // Deliberately slow, without sleeping.
+            let slow_hits = Arc::new(AtomicUsize::new(0));
+            let slow_hits_for = Arc::clone(&slow_hits);
+            base_ids.push(bus.subscribe(move |_| {
+                slow_hits_for.fetch_add(1, Ordering::Relaxed);
+                let mut sink = 0u64;
+                for _ in 0..2_000 {
+                    sink = sink.wrapping_add(std::hint::black_box(1));
+                }
+                std::hint::black_box(sink);
+            }));
+            model_listeners.fetch_add(1, Ordering::Relaxed);
+
+            // Victim removed by the next listener from inside its callback.
+            let victim_hits = Arc::new(AtomicUsize::new(0));
+            let victim_hits_for = Arc::clone(&victim_hits);
+            let victim_id = bus.subscribe(move |_| {
+                victim_hits_for.fetch_add(1, Ordering::Relaxed);
+            });
+            base_ids.push(victim_id);
+            model_listeners.fetch_add(1, Ordering::Relaxed);
+
+            let self_id_slot: Arc<Mutex<Option<SubscriptionId>>> = Arc::new(Mutex::new(None));
+            let unsubscribe_results: Arc<Mutex<Vec<(bool, bool)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let unsubscriber_hits = Arc::new(AtomicUsize::new(0));
+            let unsubscribed_once = Arc::new(AtomicBool::new(false));
+            let unsubscriber_id = bus.subscribe({
+                let bus = Arc::clone(&bus);
+                let slot = Arc::clone(&self_id_slot);
+                let results = Arc::clone(&unsubscribe_results);
+                let hits = Arc::clone(&unsubscriber_hits);
+                let once = Arc::clone(&unsubscribed_once);
+                let model = Arc::clone(&model_listeners);
+                move |_| {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    if !once.swap(true, Ordering::SeqCst) {
+                        let self_id = slot
+                            .lock()
+                            .unwrap()
+                            .expect("self id installed before dispatch");
+                        let self_removed = bus.unsubscribe(self_id);
+                        let victim_removed = bus.unsubscribe(victim_id);
+                        if self_removed {
+                            model.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        if victim_removed {
+                            model.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        results.lock().unwrap().push((self_removed, victim_removed));
+                    }
+                }
+            });
+            base_ids.push(unsubscriber_id);
+            model_listeners.fetch_add(1, Ordering::Relaxed);
+            *self_id_slot.lock().unwrap() = Some(unsubscriber_id);
+
+            let ids_seen: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+            for id in &base_ids {
+                assert!(ids_seen.lock().unwrap().insert(id.0));
+            }
+
+            let stop_churn = Arc::new(AtomicBool::new(false));
+            let dispatch_start = Arc::new(Barrier::new(DISPATCHERS + 1));
+            let dispatch_end = Arc::new(Barrier::new(DISPATCHERS + 1));
+            let mut post_unsubscribe_deliveries = Vec::new();
+            let mut post_unsubscribe_rounds = Vec::new();
+            let mut baseline: Option<(usize, usize)> = None;
+
+            std::thread::scope(|scope| {
+                let mut dispatchers = Vec::new();
+                for _ in 0..DISPATCHERS {
+                    let bus = Arc::clone(&bus);
+                    let start = Arc::clone(&dispatch_start);
+                    let end = Arc::clone(&dispatch_end);
+                    dispatchers.push(scope.spawn(move || {
+                        for _ in 0..ROUNDS {
+                            start.wait();
+                            for _ in 0..DISPATCH_CALLS_PER_ROUND {
+                                bus.process_events();
+                            }
+                            end.wait();
+                        }
+                    }));
+                }
+
+                let mut churners = Vec::new();
+                for _ in 0..CHURNERS {
+                    let bus = Arc::clone(&bus);
+                    let ids_seen = Arc::clone(&ids_seen);
+                    let model = Arc::clone(&model_listeners);
+                    let stop = Arc::clone(&stop_churn);
+                    churners.push(scope.spawn(move || {
+                        for _ in 0..MAX_CHURN_OPS {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let id = bus.subscribe(|_| {});
+                            assert!(
+                                ids_seen.lock().unwrap().insert(id.0),
+                                "subscription id reused"
+                            );
+                            model.fetch_add(1, Ordering::Relaxed);
+                            assert!(bus.unsubscribe(id));
+                            model.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }));
+                }
+
+                for round in 0..ROUNDS {
+                    for i in 0..EVENTS_PER_ROUND {
+                        bus.emit(TestEvent {
+                            value: (round * EVENTS_PER_ROUND + i) as i32,
+                        });
+                    }
+                    dispatch_start.wait();
+                    dispatch_end.wait();
+
+                    // Every dispatch call of this round has finished. No later
+                    // dispatch (of this round's drain or of a next round) may
+                    // reach a listener that was unsubscribed earlier.
+                    let u_before = unsubscriber_hits.load(Ordering::Relaxed);
+                    let v_before = victim_hits.load(Ordering::Relaxed);
+                    let already_unsubscribed = unsubscribed_once.load(Ordering::SeqCst);
+                    if already_unsubscribed {
+                        match baseline {
+                            Some(base) => {
+                                post_unsubscribe_rounds.push((round, (u_before, v_before), base));
+                            }
+                            None => baseline = Some((u_before, v_before)),
+                        }
+                    }
+                    bus.process_events();
+                    if already_unsubscribed {
+                        post_unsubscribe_deliveries.push((
+                            round,
+                            unsubscriber_hits.load(Ordering::Relaxed) - u_before,
+                            victim_hits.load(Ordering::Relaxed) - v_before,
+                        ));
+                    }
+                }
+
+                stop_churn.store(true, Ordering::Relaxed);
+                for churner in churners {
+                    churner.join().unwrap();
+                }
+                for dispatcher in dispatchers {
+                    dispatcher.join().unwrap();
+                }
+            });
+
+            {
+                let ids = ids_seen.lock().unwrap();
+                let max = *ids.iter().max().unwrap();
+                assert_eq!(
+                    ids.len() as u64,
+                    max + 1,
+                    "subscription ids were reused or skipped"
+                );
+            }
+
+            // The panicking listener saw every event and its panics were
+            // caught without stopping the other listeners.
+            assert_eq!(panic_hits.load(Ordering::Relaxed), TOTAL_EVENTS);
+            assert_eq!(slow_hits.load(Ordering::Relaxed), TOTAL_EVENTS);
+            assert_eq!(bus.listener_panic_count(), TOTAL_EVENTS / 10);
+
+            // Exactly once per stable listener: no event lost or duplicated
+            // across the dispatcher threads.
+            let expected: Vec<usize> = (0..TOTAL_EVENTS).collect();
+            for log in &stable_logs {
+                let mut seen = log.lock().unwrap().clone();
+                seen.sort_unstable();
+                assert_eq!(seen, expected, "stable listener lost or duplicated");
+            }
+
+            assert!(unsubscribed_once.load(Ordering::SeqCst));
+            assert!(unsubscriber_hits.load(Ordering::Relaxed) >= 1);
+            assert!(victim_hits.load(Ordering::Relaxed) >= 1);
+            assert_eq!(*unsubscribe_results.lock().unwrap(), vec![(true, true)]);
+            for (round, seen, base) in post_unsubscribe_rounds {
+                assert_eq!(
+                    seen, base,
+                    "unsubscribed listener ran in a dispatch of round {round}"
+                );
+            }
+            for (round, u_extra, v_extra) in post_unsubscribe_deliveries {
+                assert_eq!(u_extra, 0, "unsubscribed listener ran in round {round} drain");
+                assert_eq!(v_extra, 0, "victim listener ran in round {round} drain");
+            }
+
+            // Final registration count matches the model: 8 base listeners,
+            // minus the 2 removed during dispatch, churn balanced.
+            assert_eq!(
+                bus.listener_count() as i64,
+                model_listeners.load(Ordering::Relaxed)
+            );
+            assert_eq!(bus.listener_count(), 6);
+            assert_eq!(bus.pending_events(), 0);
+
+            for id in base_ids {
+                bus.unsubscribe(id);
+            }
+            assert_eq!(bus.listener_count(), 0);
+
+            done_tx.send(()).unwrap();
+        });
+
+        match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => body.join().unwrap(),
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("event bus stress deadlocked"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => body.join().expect("stress body panicked"),
+        }
+    }
+
+    #[test]
     fn unsubscribe_stops_a_listener() {
         let bus = EventBus::new();
         let log: Log = Arc::new(Mutex::new(Vec::new()));
