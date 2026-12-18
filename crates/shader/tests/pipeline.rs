@@ -97,6 +97,7 @@ fn goldens_regenerate_byte_for_byte() {
             "PbrVertex",
             "PostFragment",
             "QuadVertex",
+            "ShadowVertex",
             "SkyDomeFragment",
             "SkyDomeVertex",
             "TaaFragment"
@@ -304,6 +305,11 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "color / (color + float3(1.1, 1.0, 1.0))",
     ),
     ("QuadVertex", "input.in_position * 0.5 + 0.5", "input.in_position * 0.6 + 0.5"),
+    (
+        "ShadowVertex",
+        "float4(input.in_position, 1.0)",
+        "float4(input.in_position, 1.5)",
+    ),
     ("SkyDomeFragment", "float a = 2.51;", "float a = 2.61;"),
     (
         "SkyDomeVertex",
@@ -719,6 +725,13 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "CopyFragment",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "COPY_FRAGMENT",
+    },
+    PortPin {
+        // The base literal; `shadow_vertex_instanced()` assembles the
+        // instanced variant on top by string replacement.
+        name: "ShadowVertex",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "SHADOW_VERTEX",
     },
 ];
 

@@ -86,8 +86,11 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 | `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
 | `CopyFragment.glsl` | 290 | `A211E84A72B73415` |
+| `ShadowVertex.glsl` | 423 | `62F5C5F544BD0192` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
+
+The shadow vertex port pins the base `SHADOW_VERTEX` literal only: `shadow_vertex_instanced()` derives the instanced variant from it by string replacement, so the golden does not cover that assembled program.
 
 ## Twelve traps this pipeline actually produced
 
