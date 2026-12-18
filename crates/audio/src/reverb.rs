@@ -153,7 +153,10 @@ impl Reverb {
     }
 
     fn reverberate(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let input = (left + right) * 0.5;
+        // Halve before adding: `(left + right) * 0.5` overflows to infinity for
+        // same-sign inputs above f32::MAX / 2 and the overflow was then
+        // sanitised to silence, dropping a finite signal entirely.
+        let input = left * 0.5 + right * 0.5;
         let mut wet = [0.0f32; 2];
         for (channel, output) in wet.iter_mut().enumerate() {
             let sum: f32 = self.combs[channel]
@@ -372,6 +375,228 @@ mod tests {
         // Once the decay window expires the delay lines are cleared, so no
         // residual energy at all can resurface.
         assert_eq!(peak, 0.0, "a stale tail resurfaced");
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    /// Rates around the buffer-sizing edges plus absurd ones.
+    const RATES: [u32; 9] = [0, 1, 2, 8, 11, 44_100, 48_000, 768_000, u32::MAX];
+
+    #[test]
+    fn hostile_buffers_stay_finite_for_absurd_rates_and_wet_levels() {
+        let mut cases = 0usize;
+        for rate in RATES {
+            for wet in [0.0f32, 0.25, 0.5, 1.0] {
+                let mut reverb = Reverb::new(rate);
+                reverb.set_wet(wet);
+                let mut rng = Rng::new(0xC0FF_EE00 ^ rate ^ wet.to_bits());
+                for _ in 0..2_000 {
+                    let left = rng.pick(&HOSTILE);
+                    let right = rng.pick(&HOSTILE);
+                    let send = rng.pick(&HOSTILE);
+                    let (l, r) = reverb.process_with_send(left, right, send);
+                    assert!(
+                        l.is_finite() && r.is_finite(),
+                        "rate {rate} wet {wet}: input ({left}, {right}, send {send}) -> ({l}, {r})"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, RATES.len() * 4 * 2_000);
+    }
+
+    #[test]
+    fn unit_scale_hostile_buffers_stay_within_the_documented_bound() {
+        // The module's bound (see `noise_stays_finite_for_ten_seconds`): the
+        // reverb tail must stay under 10x for a signal in -1..=1. The corpus
+        // adds non-finite and denormal values on top.
+        const UNIT: [f32; 10] = [
+            -1.0,
+            -0.5,
+            0.0,
+            0.5,
+            1.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for rate in [1u32, 48_000, 768_000] {
+            let mut reverb = Reverb::new(rate);
+            reverb.set_wet(1.0);
+            let mut rng = Rng::new(0x0B0D_D1ED ^ rate);
+            let mut maximum = 0.0f32;
+            for _ in 0..20_000 {
+                let (l, r) = reverb.process_with_send(
+                    rng.pick(&UNIT),
+                    rng.pick(&UNIT),
+                    rng.pick(&[0.0f32, 0.5, 1.0]),
+                );
+                assert!(l.is_finite() && r.is_finite(), "rate {rate}: ({l}, {r})");
+                maximum = maximum.max(l.abs()).max(r.abs());
+            }
+            assert!(maximum < 10.0, "rate {rate}: runaway peak {maximum}");
+        }
+    }
+
+    #[test]
+    fn wet_and_send_hostile_values_are_sanitised() {
+        let mut reverb = Reverb::new(RATE);
+        for wet in HOSTILE {
+            reverb.set_wet(wet);
+            let value = reverb.wet();
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "wet {wet} -> {value}"
+            );
+        }
+
+        // `send == 0` passes the dry signal untouched whatever the wet level.
+        reverb.set_wet(1.0);
+        let mut state = 0x5EED;
+        for _ in 0..1_000 {
+            let left = noise(&mut state);
+            let right = noise(&mut state);
+            assert_eq!(reverb.process_with_send(left, right, 0.0), (left, right));
+        }
+        // A non-finite or negative send is fully dry, not a poisoned wet mix.
+        for send in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0] {
+            assert_eq!(
+                reverb.process_with_send(0.25, -0.25, send),
+                (0.25, -0.25),
+                "send {send}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_input_is_exact_silence_at_every_rate() {
+        for rate in RATES {
+            for wet in [0.0f32, 1.0] {
+                let mut reverb = Reverb::new(rate);
+                reverb.set_wet(wet);
+                for frame in 0..1_000 {
+                    assert_eq!(
+                        reverb.process(0.0, 0.0),
+                        (0.0, 0.0),
+                        "rate {rate} wet {wet} frame {frame}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_reverbs_and_frames_stay_finite() {
+        // Resource exhaustion: a bank of reverbs at every rate edge, all fed
+        // hostile input for a long stretch.
+        let mut reverbs: Vec<Reverb> = RATES
+            .iter()
+            .map(|rate| {
+                let mut reverb = Reverb::new(*rate);
+                reverb.set_wet(1.0);
+                reverb
+            })
+            .collect();
+        let mut rng = Rng::new(0xFEED_FACE);
+        for _ in 0..10_000 {
+            let left = rng.pick(&HOSTILE);
+            let right = rng.pick(&HOSTILE);
+            for reverb in &mut reverbs {
+                let (l, r) = reverb.process(left, right);
+                assert!(l.is_finite() && r.is_finite(), "({l}, {r})");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_finite_inputs_reach_the_tail_instead_of_being_silenced() {
+        // Failing-first pin: the mono downmix used to be `(left + right) * 0.5`,
+        // which overflows to infinity above f32::MAX / 2 and was then sanitised
+        // to silence, so a finite (if extreme) signal vanished entirely.
+        let mut reverb = Reverb::new(RATE);
+        reverb.set_wet(1.0);
+        for _ in 0..32 {
+            let _ = reverb.process(f32::MAX, f32::MAX);
+        }
+        let mut tail_peak = 0.0f32;
+        for _ in 0..4_000 {
+            let (l, r) = reverb.process(0.0, 0.0);
+            assert!(
+                l.is_finite() && r.is_finite(),
+                "tail went non-finite: ({l}, {r})"
+            );
+            tail_peak = tail_peak.max(l.abs()).max(r.abs());
+        }
+        assert!(
+            tail_peak > 0.0,
+            "a huge finite input was silently dropped by the mono downmix"
+        );
+    }
+
+    #[test]
+    fn the_sweep_replays_deterministically() {
+        fn run(seed: u32) -> Vec<u32> {
+            let mut reverb = Reverb::new(RATE);
+            reverb.set_wet(0.75);
+            let mut rng = Rng::new(seed);
+            let mut bits = Vec::with_capacity(8_000);
+            for _ in 0..2_000 {
+                let left = rng.pick(&HOSTILE);
+                let right = rng.pick(&HOSTILE);
+                let send = rng.pick(&HOSTILE);
+                let (l, r) = reverb.process_with_send(left, right, send);
+                bits.push(l.to_bits());
+                bits.push(r.to_bits());
+            }
+            bits
+        }
+        assert_eq!(run(0xA11C_E5EE), run(0xA11C_E5EE), "same seed, same output");
+        assert_ne!(run(0xA11C_E5EE), run(0x0BAD_F00D), "the seed must matter");
     }
 
     #[test]

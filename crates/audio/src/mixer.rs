@@ -680,4 +680,349 @@ mod tests {
         assert_eq!(clamped.sanitized().max_attenuation, 1.0);
         assert_eq!(clamped.sanitized().min_cutoff_hz, 20_000.0);
     }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    fn hostile_vec3(rng: &mut Rng) -> Vec3 {
+        Vec3::new(
+            rng.pick(&HOSTILE),
+            rng.pick(&HOSTILE),
+            rng.pick(&HOSTILE),
+        )
+    }
+
+    #[test]
+    fn distance_sweep_stays_in_the_unit_scale() {
+        let mut rng = Rng::new(0xD157_A11C);
+        for _ in 0..20_000 {
+            let distance = rng.pick(&HOSTILE);
+            let min = rng.pick(&HOSTILE);
+            let max = rng.pick(&HOSTILE);
+            let value = distance_attenuation(distance, min, max);
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "distance {distance} min {min} max {max}: {value}"
+            );
+        }
+
+        // Degenerate inputs are documented: non-finite distance is silent and
+        // zero distance is fully audible.
+        assert_eq!(distance_attenuation(f32::NAN, 1.0, 100.0), 0.0);
+        assert_eq!(distance_attenuation(f32::INFINITY, 1.0, 100.0), 0.0);
+        assert_eq!(distance_attenuation(0.0, 0.0, f32::MAX), 1.0);
+        assert_eq!(distance_attenuation(f32::MAX, 0.0, f32::MAX), 0.0);
+    }
+
+    #[test]
+    fn pan_sweep_is_bounded_and_neutral_at_degenerate_distances() {
+        let mut rng = Rng::new(0x09A1_10FF);
+        for _ in 0..20_000 {
+            let relative = hostile_vec3(&mut rng);
+            let right = hostile_vec3(&mut rng);
+            let pan = spatial_pan(relative, right);
+            assert!(
+                pan.is_finite() && (-1.0..=1.0).contains(&pan),
+                "relative {relative:?} right {right:?}: {pan}"
+            );
+            let (left, right) = pan_gains(pan);
+            assert!(
+                (0.0..=1.0).contains(&left) && (0.0..=1.0).contains(&right),
+                "gains ({left}, {right}) for pan {pan}"
+            );
+            assert!(
+                (left * left + right * right - 1.0).abs() < 1.0e-4,
+                "constant power broken: ({left}, {right})"
+            );
+        }
+
+        // Degenerate distances/axes are centre, never a hard side.
+        for degenerate in [Vec3::ZERO, Vec3::splat(f32::NAN), Vec3::splat(1.0e-30)] {
+            assert_eq!(spatial_pan(degenerate, Vec3::RIGHT), 0.0);
+            assert_eq!(spatial_pan(Vec3::RIGHT, degenerate), 0.0);
+        }
+        // Huge axes keep their direction instead of collapsing.
+        assert!((spatial_pan(Vec3::new(1.0e30, 0.0, 0.0), Vec3::RIGHT) - 1.0).abs() < 1.0e-6);
+        // Non-finite pans are centre; huge finite ones saturate.
+        assert_eq!(pan_gains(f32::NAN), pan_gains(0.0));
+        assert_eq!(pan_gains(f32::INFINITY), pan_gains(0.0));
+        assert_eq!(pan_gains(1.0e30), pan_gains(1.0));
+        assert_eq!(pan_gains(-1.0e30), pan_gains(-1.0));
+    }
+
+    #[test]
+    fn doppler_sweep_is_bounded_and_neutral_at_degenerate_geometry() {
+        let mut rng = Rng::new(0x0D0F_F1E5);
+        for _ in 0..20_000 {
+            let source = hostile_vec3(&mut rng);
+            let velocity = hostile_vec3(&mut rng);
+            let listener = hostile_vec3(&mut rng);
+            let listener_velocity = hostile_vec3(&mut rng);
+            let speed = rng.pick(&HOSTILE);
+            let factor = rng.pick(&HOSTILE);
+            let pitch = doppler_pitch(
+                source,
+                velocity,
+                listener,
+                listener_velocity,
+                speed,
+                factor,
+            );
+            assert!(
+                pitch.is_finite() && (0.5..=2.0).contains(&pitch),
+                "source {source:?} velocity {velocity:?} listener {listener:?} \
+                 listener velocity {listener_velocity:?} speed {speed} factor {factor}: {pitch}"
+            );
+        }
+
+        // Zero and non-finite distances are neutral.
+        for position in [
+            Vec3::ZERO,
+            Vec3::splat(f32::MAX),
+            Vec3::splat(1.0e30),
+            Vec3::splat(f32::NAN),
+            Vec3::splat(f32::INFINITY),
+        ] {
+            assert_eq!(
+                doppler_pitch(position, Vec3::ZERO, position, Vec3::ZERO, 343.0, 1.0),
+                1.0,
+                "degenerate distance at {position:?}"
+            );
+        }
+        // No usable speed of sound means no meaningful shift.
+        for speed in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                doppler_pitch(
+                    Vec3::new(10.0, 0.0, 0.0),
+                    Vec3::new(-30.0, 0.0, 0.0),
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    speed,
+                    1.0
+                ),
+                1.0,
+                "speed {speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_pass_sweep_stays_finite_and_cannot_amplify() {
+        let rates = [
+            0.0f32,
+            1.0,
+            8.0,
+            11.0,
+            11.12,
+            44_100.0,
+            48_000.0,
+            768_000.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+            -48_000.0,
+        ];
+        let cutoffs = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            -f32::MAX,
+            0.0,
+            -1.0,
+            5.0,
+            20_000.0,
+            f32::MIN_POSITIVE,
+        ];
+        let mut rng = Rng::new(0x10FF_9A55);
+        for rate in rates {
+            for cutoff in cutoffs {
+                let mut filter = LowPass::default();
+                let mut input_peak = 0.0f32;
+                for _ in 0..256 {
+                    let left = rng.pick(&HOSTILE);
+                    let right = rng.pick(&HOSTILE);
+                    let (l, r) = filter.process(cutoff, rate, left, right);
+                    assert!(
+                        l.is_finite() && r.is_finite(),
+                        "rate {rate} cutoff {cutoff}: ({l}, {r})"
+                    );
+                    // A one-pole is a convex blend of its state and the input,
+                    // so it can never amplify (bypass returns the input).
+                    for sample in [left, right] {
+                        if sample.is_finite() {
+                            input_peak = input_peak.max(sample.abs());
+                        }
+                    }
+                    assert!(
+                        l.abs() <= input_peak && r.abs() <= input_peak,
+                        "rate {rate} cutoff {cutoff}: ({l}, {r}) left the input scale {input_peak}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occlusion_sweep_stays_in_the_documented_ranges() {
+        let mut rng = Rng::new(0x00CC_10DE);
+        for _ in 0..20_000 {
+            let factor = rng.pick(&HOSTILE);
+            let params = OcclusionParams {
+                max_attenuation: rng.pick(&HOSTILE),
+                min_cutoff_hz: rng.pick(&HOSTILE),
+            };
+            let (gain, cutoff) = occlusion_effect(factor, params);
+            assert!(
+                gain.is_finite() && (0.0..=1.0).contains(&gain),
+                "factor {factor} params {params:?}: gain {gain}"
+            );
+            assert!(
+                cutoff.is_finite() && (20.0..=20_000.0).contains(&cutoff),
+                "factor {factor} params {params:?}: cutoff {cutoff}"
+            );
+        }
+    }
+
+    fn hostile_voice(rng: &mut Rng) -> Voice {
+        Voice {
+            id: rng.next_u32(),
+            sound_id: rng.next_u32(),
+            state: SoundState::Playing,
+            cursor: rng.pick(&HOSTILE) as f64,
+            volume: rng.pick(&HOSTILE),
+            pitch: rng.pick(&HOSTILE),
+            looping: rng.next_u32() & 1 == 0,
+            position: Some(hostile_vec3(rng)),
+            velocity: hostile_vec3(rng),
+            group: ChannelGroup::Master,
+            low_pass_hz: rng.pick(&HOSTILE),
+            occlusion: rng.pick(&HOSTILE),
+            occlusion_params: OcclusionParams {
+                max_attenuation: rng.pick(&HOSTILE),
+                min_cutoff_hz: rng.pick(&HOSTILE),
+            },
+            priority: rng.pick(&HOSTILE),
+            filter: LowPass::default(),
+        }
+    }
+
+    #[test]
+    fn many_hostile_voices_stay_finite() {
+        // Resource exhaustion: a large voice table with every public field
+        // hostile, each voice running its filter.
+        let mut rng = Rng::new(0xB0B0_1E55);
+        let mut voices: Vec<Voice> = (0..4_096).map(|_| hostile_voice(&mut rng)).collect();
+        for voice in &mut voices {
+            let (gain, cutoff) = voice.occlusion_gain_and_cutoff();
+            assert!(gain.is_finite() && (0.0..=1.0).contains(&gain));
+            assert!(cutoff.is_finite() && (20.0..=20_000.0).contains(&cutoff));
+            let effective = voice.effective_low_pass_hz();
+            assert!(
+                effective.is_finite() && (0.0..=20_000.0).contains(&effective),
+                "effective cutoff {effective}"
+            );
+            for _ in 0..8 {
+                let (l, r) = voice.filter.process(
+                    effective,
+                    48_000.0,
+                    rng.pick(&HOSTILE),
+                    rng.pick(&HOSTILE),
+                );
+                assert!(l.is_finite() && r.is_finite(), "filter output ({l}, {r})");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_input_is_exact_silence_for_the_mixer() {
+        for rate in [0.0f32, 48_000.0, f32::MAX] {
+            for cutoff in [0.0f32, 300.0, 20_000.0, f32::NAN] {
+                let mut filter = LowPass::default();
+                for _ in 0..1_000 {
+                    assert_eq!(
+                        filter.process(cutoff, rate, 0.0, 0.0),
+                        (0.0, 0.0),
+                        "rate {rate} cutoff {cutoff}"
+                    );
+                }
+            }
+        }
+        // Zero vectors are neutral for the panner and the Doppler shift.
+        assert_eq!(spatial_pan(Vec3::ZERO, Vec3::RIGHT), 0.0);
+        assert_eq!(
+            doppler_pitch(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, 343.0, 1.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn the_sweep_replays_deterministically() {
+        fn run(seed: u32) -> Vec<u32> {
+            let mut rng = Rng::new(seed);
+            let mut bits = Vec::new();
+            for _ in 0..2_000 {
+                let distance = rng.pick(&HOSTILE);
+                let min = rng.pick(&HOSTILE);
+                let max = rng.pick(&HOSTILE);
+                bits.push(distance_attenuation(distance, min, max).to_bits());
+                let relative = hostile_vec3(&mut rng);
+                let right = hostile_vec3(&mut rng);
+                bits.push(spatial_pan(relative, right).to_bits());
+                let pitch = doppler_pitch(
+                    relative,
+                    right,
+                    hostile_vec3(&mut rng),
+                    hostile_vec3(&mut rng),
+                    rng.pick(&HOSTILE),
+                    rng.pick(&HOSTILE),
+                );
+                bits.push(pitch.to_bits());
+            }
+            bits
+        }
+        assert_eq!(run(0x5EED_1234), run(0x5EED_1234), "same seed, same output");
+        assert_ne!(run(0x5EED_1234), run(0x1234_5EED), "the seed must matter");
+    }
 }
