@@ -3,10 +3,11 @@
 This directory holds shaders authored in **HLSL** and the GLSL that the
 Shibboleth compiler toolchain generates from them. The engine's original
 hand-written GLSL still lives in `crates/render/src/*.rs` and is the fallback
-below the GL 4.5 floor; the ground-shadow pass runs its derived pair
-(`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23, see
-`docs/design/hlsl-shader-path.md` §"Wiring rule"), and every other pass still
-runs the Rust constant. This directory is nevertheless **not** optional at
+below the GL 4.5 floor; two passes run their derived pair - ground shadow
+(`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23) and the bloom downsample
+(`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), see
+`docs/design/hlsl-shader-path.md` §"Wiring rule" - and the remaining passes
+still run the Rust constant. This directory is nevertheless **not** optional at
 build time: `crates/shader/src/shipped.rs` `include_str!`s every golden it
 pins, so deleting one breaks `cargo build` rather than silently falling back.
 

@@ -1,6 +1,7 @@
 # HLSL alongside Rust — the shader authoring path
 
-Status: **wave 19, landed; wave 23, the ground-shadow arm enabled.** Written
+Status: **wave 19, landed; wave 23, the ground-shadow arm enabled; wave 25,
+the bloom-downsample arm enabled (2026-12-18).** Written
 before the code and kept afterwards as the contract; where this document and
 the tree disagree, the tree is what runs and the difference is a defect in this
 document. The two clauses that did not describe the shipped state in wave 19
@@ -23,7 +24,7 @@ HLSL is added **alongside**, never instead. Every Rust constant stays compiled
 in: on a driver at or above the version floor two passes select their derived
 pair - ground shadow (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23) and the bloom
 downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25) - below it the Rust
-constant is what runs, and every other pass still runs its Rust constant.
+constant is what runs, and the remaining passes still run their Rust constants.
 Nothing may break on a machine with no shader toolchain installed — unless
 `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which exists so CI can turn a silent skip
 into a failure.
@@ -192,7 +193,7 @@ mitigation is a test, not a promise:
 - the interface comparison above (attribute/uniform/sampler sets must be equal),
 - a golden that must be regenerable,
 - a digest pin per golden, so a silently regenerated file cannot pass, and
-- the wave record naming which pass is live — wave 19's record says ground shadow
+- the wave record naming which passes are live — wave 19's record says ground shadow
   is ported and *not* enabled, and names the two prerequisites that would change
   that.
 

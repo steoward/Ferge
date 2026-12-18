@@ -135,9 +135,9 @@ implemented, tested and merged.
   1946/1946 px, character 495/495 px; pass-level 10919/10919 px, MAE 0.000000 on
   a GL 4.6 Radeon RX 580), the negative control with the blocks unbound drew
   0 px at MAE 0.50793, and the prologue smoke render passes with the arm live.
-  Below the version floor the Rust constant still runs, and every other pass
-  still runs its Rust constant. At most one shipped pass per wave may switch,
-  only after the GPU oracle speaks.
+  Below the version floor the Rust constant still runs, and the remaining
+  passes still run their Rust constants. At most one shipped pass per wave may
+  switch, only after the GPU oracle speaks.
 
 - Wave 17 audit sweep — every item of the backlog below was traced against
   `888917f` and recorded as fixed-with-a-pin, already-fixed-at-HEAD (commit +
@@ -525,9 +525,12 @@ claim. At this sync:
   `docs/reviews/wave-24-triage.md` ranks the gaps and proposes 30 packages in
   five waves. All 30 have been dispatched as their dependencies freed; some are
   still running when this is read.
-- The HLSL path covers eleven shaders and the ground-shadow arm is **live**
-  (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`) after both GPU oracles measured
-  MAE 0 with identical coverage; see `docs/design/hlsl-shader-path.md`.
+- The HLSL path covers 22 ported shader stages
+  (`shaders/generated/*.glsl`) and both arms are **live**: ground shadow
+  (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23) and the bloom downsample
+  (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), after their GPU oracles
+  measured MAE 0 (ground shadow with identical coverage; downsample 0/1024
+  differing pixels); see `docs/design/hlsl-shader-path.md`.
 - Nothing here is a final gate result. The Lead re-runs
   `cargo test --workspace --no-fail-fast` and the workspace clippy after the
   last child reports; the count below is the latest mechanical anchor, not that
@@ -1331,3 +1334,32 @@ untouched.
       exist. #4 landed in wave 22 (`docs/design/net-transport-auth.md`) and #7
       in wave 21 (`e705470`). See `docs/design/net-authentication.md` §10,
       which states the trusted-network assumption the shipped code makes.
+
+## Blocked or out of scope
+
+External constraints rather than backlog items: each needs data or a key the
+tree cannot produce by itself.
+
+- Full `player_zero` component set and ped/multi-clip `.ycd` dictionaries: the
+  remaining components sit in AES-encrypted (NG) RPFs; only pre-extracted loose
+  files are readable. Evidence (`docs/re/format-gaps.md` §0.2): stock archives
+  (`x64a.rpf`…`x64w.rpf`, `common.rpf`, `update.rpf`, most DLC packs) carry the
+  NG encryption word `0x0FEFFFFF` — 16-byte RPF7 headers are plaintext but TOC
+  entries and name tables are not; the OPEN exceptions are the `mods\` copies
+  and root `x64e.rpf`, and inside `x64e.rpf` only `vehicles.rpf` is OPEN (the
+  other 21 checked inner archives, incl. ped clip-sets such as
+  `clip_anim@.rpf`, are NG even under an OPEN outer archive).
+- Real YSC / GTA5.exe code: both executable `.text` sections of `GTA5.exe`
+  (27.3 MB and 19.5 MB) are packed/encrypted on disk — entropy ≈ 8.0 in every
+  sampled window, no plaintext code or opcode dispatch table, and REA
+  decompilation timed out with no pseudocode (`docs/re/script_vm.md` §1). The
+  engine VM is therefore a synthetic subset; resolving real opcodes/native
+  dispatch needs an unpacked or runtime image. GTA5.exe audio/UI/network
+  internals are likewise string-level only (`docs/re/audio_ui_network.md`).
+- `.ycd` per-frame packed encoding (channel application, quantisation, bone
+  mapping) and hash-map buckets: undecoded; the header parser landed
+  (`69cdfa0`) and the 12 single-clip vehicle files in the OPEN
+  `vehicles.rpf` are the readable ceiling (`docs/re/format-gaps.md` §1.7).
+- Scaleform/Flash UI runtime: the engine implements a structured retained UI
+  layer instead.
+- RPF AES/NG decryption: needs an authorized key path (detection only today).
