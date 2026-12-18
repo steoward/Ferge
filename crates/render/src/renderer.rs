@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use parking_lot::RwLock;
 use ow_math::Mat4;
 use crate::camera::{Camera, CameraType};
 use crate::deferred::{DeferredFrame, SkinnedObject};
-use crate::gpu_deferred::GpuObject;
+use crate::gpu_deferred::{GpuObject, GpuObjectHistory};
 use crate::mesh::Mesh;
 use crate::material::Material;
 use crate::light::Light;
@@ -342,6 +342,106 @@ fn projected_sphere_radius(
     }
 }
 
+/// Previous-frame model transform of every tracked object, keyed by a stable
+/// object id.
+///
+/// The draw list is rebuilt every frame while object identity is not, so this
+/// is the state that survives the rebuild. An id names one object across
+/// frames (an entity id, or a slot the owner can prove still names the same
+/// thing) and [`Self::track`] hands back the transform that id had on the
+/// previous frame, which the geometry pass turns into the object's real
+/// motion vector instead of the camera-only reprojection.
+///
+/// # Policy
+///
+/// - An id seen for the first time - a new object, or one whose entry was
+///   dropped - has no previous transform: `None`.
+/// - An id missing from one frame is dropped at the next
+///   [`ObjectBatch::begin`], so whatever reuses it later cannot inherit it.
+///   A caller that recycles an id within a frame calls [`Self::forget`]
+///   first.
+/// - A non-finite transform is never stored: it returns `None` and drops the
+///   id's entry, so one poisoned frame cannot reproject the next finite one
+///   through it. The object itself is still submitted by its owner.
+/// - Tracking the same id twice in one frame keeps the first answer, so
+///   several material ranges of one actor all share their actor's previous
+///   transform instead of chaining into each other.
+#[derive(Debug, Default, Clone)]
+pub struct ObjectHistory {
+    /// Previous-frame transform per id. Immutable during a frame, so every
+    /// push of one id reads the same value.
+    previous: HashMap<u64, Mat4>,
+    /// Transforms tracked so far this frame; becomes `previous` at frame end.
+    current: HashMap<u64, Mat4>,
+    /// Ids tracked so far this frame.
+    seen: HashSet<u64>,
+}
+
+impl ObjectHistory {
+    /// Creates an empty history: every id starts without a previous frame.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `current` under `id` and returns the transform `id` had on the
+    /// previous frame.
+    ///
+    /// Returns `None` for a new (or forgotten, or poisoned) id. See the type
+    /// docs for the full policy.
+    pub fn track(&mut self, id: u64, current: Mat4) -> Option<Mat4> {
+        if !self.seen.insert(id) {
+            // Already tracked this frame: one answer per id per frame.
+            return self.previous.get(&id).copied();
+        }
+        if !current.m.iter().all(|value| value.is_finite()) {
+            // Poisoned frame: keep nothing for the next one to inherit.
+            self.current.remove(&id);
+            return None;
+        }
+        self.current.insert(id, current);
+        self.previous.get(&id).copied()
+    }
+
+    /// Retires `id` now: the next [`Self::track`] of it returns `None`.
+    ///
+    /// Returns the previous-frame transform, if any.
+    pub fn forget(&mut self, id: u64) -> Option<Mat4> {
+        self.seen.remove(&id);
+        self.current.remove(&id);
+        self.previous.remove(&id)
+    }
+
+    /// Ends the frame: this frame's transforms become the previous ones and
+    /// ids not tracked since the last call are dropped. Called by
+    /// [`ObjectBatch::begin`].
+    pub fn end_frame(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+        self.seen.clear();
+    }
+
+    /// Drops every tracked transform, seen or not.
+    pub fn clear(&mut self) {
+        self.previous.clear();
+        self.current.clear();
+        self.seen.clear();
+    }
+
+    /// Previous-frame transform stored for `id`, if any.
+    pub fn get(&self, id: u64) -> Option<Mat4> {
+        self.previous.get(&id).copied()
+    }
+
+    /// Number of ids carrying a previous transform.
+    pub fn len(&self) -> usize {
+        self.previous.len()
+    }
+
+    /// Whether no id carries a previous transform.
+    pub fn is_empty(&self) -> bool {
+        self.previous.is_empty()
+    }
+}
+
 /// Reusable storage for one frame's [`GpuObject`] draw list.
 ///
 /// A [`GpuObject`] borrows the vertex and index slices it draws, so a list
@@ -352,11 +452,21 @@ fn projected_sphere_radius(
 /// the frame, and reading is only possible through that same frame, so the
 /// stored lifetime is never observed after the data ends.
 ///
+/// Every pushed object is also kept as a [`GpuObjectHistory`] (with no
+/// previous transform for a plain push), so [`ObjectFrame::as_history`] can
+/// feed the history render path without a per-frame conversion allocation.
+/// The batch also owns the [`ObjectHistory`] that pairs a tracked object with
+/// its previous-frame transform.
+///
 /// The caller owns the batch for as long as its renderer lives; after the
 /// first full-size frame, rebuilding the list allocates nothing.
 #[derive(Default)]
 pub struct ObjectBatch {
     objects: Vec<GpuObject<'static>>,
+    /// The same objects, paired with their previous transforms.
+    history: Vec<GpuObjectHistory<'static>>,
+    /// Previous transform per stable object id, across frames.
+    previous: ObjectHistory,
 }
 
 impl ObjectBatch {
@@ -369,14 +479,24 @@ impl ObjectBatch {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             objects: Vec::with_capacity(capacity),
+            history: Vec::with_capacity(capacity),
+            previous: ObjectHistory::new(),
         }
     }
 
     /// Clears the previous frame and lends the allocation for this one.
+    ///
+    /// Ids that were not tracked in the frame that just ended are forgotten
+    /// before the new frame starts, so an id reused now never inherits an
+    /// older object's transform.
     pub fn begin(&mut self) -> ObjectFrame<'_> {
+        self.previous.end_frame();
         self.objects.clear();
+        self.history.clear();
         ObjectFrame {
             objects: &mut self.objects,
+            history: &mut self.history,
+            previous: &mut self.previous,
         }
     }
 
@@ -384,32 +504,98 @@ impl ObjectBatch {
     pub fn capacity(&self) -> usize {
         self.objects.capacity()
     }
+
+    /// The previous-transform state this batch tracks across frames.
+    pub fn history(&self) -> &ObjectHistory {
+        &self.previous
+    }
+
+    /// Drops every tracked previous transform; the next frame starts fresh.
+    pub fn clear_history(&mut self) {
+        self.previous.clear();
+    }
 }
 
 /// One frame's view of an [`ObjectBatch`], created by [`ObjectBatch::begin`].
 pub struct ObjectFrame<'b> {
     objects: &'b mut Vec<GpuObject<'static>>,
+    history: &'b mut Vec<GpuObjectHistory<'static>>,
+    previous: &'b mut ObjectHistory,
 }
 
 impl<'b> ObjectFrame<'b> {
-    /// Adds one object to this frame.
+    /// Adds one object to this frame without a previous transform.
+    ///
+    /// Static objects keep this plain path: the geometry pass reprojects them
+    /// camera-only, exactly as before history existed.
     ///
     /// The object's vertex/index data must outlive the frame; the compiler
     /// enforces exactly that through `'a: 'b`.
     pub fn push<'a: 'b>(&mut self, object: GpuObject<'a>) {
+        self.push_entry(object, None);
+    }
+
+    /// Adds one object and pairs it with the transform `id` had on the
+    /// previous frame.
+    ///
+    /// `id` must name the same object across frames. Its first frame (or one
+    /// after [`Self::forget`]) submits no previous transform, which is exactly
+    /// the plain camera-only path; later frames reproject the object's real
+    /// motion. See [`ObjectHistory`] for the id, removal and non-finite
+    /// policy.
+    pub fn push_tracked<'a: 'b>(&mut self, id: u64, object: GpuObject<'a>) {
+        let previous = self.previous.track(id, object.model);
+        self.push_entry(object, previous);
+    }
+
+    /// Retires `id`: the next [`Self::push_tracked`] of it starts with no
+    /// previous transform. Call this before reusing an id for another object.
+    pub fn forget(&mut self, id: u64) -> Option<Mat4> {
+        self.previous.forget(id)
+    }
+
+    /// Shared tail of both pushes: keeps the plain and history lists in step.
+    fn push_entry<'a: 'b>(&mut self, object: GpuObject<'a>, previous_model: Option<Mat4>) {
+        // The plain view is a shallow copy: every field is Copy (slices are
+        // copied as references), so both entries name the same GPU data.
+        let plain = GpuObject {
+            vertices: object.vertices,
+            indices: object.indices,
+            model: object.model,
+            material: object.material,
+            bones: object.bones,
+            bone_count: object.bone_count,
+        };
+        // Built through the constructor (not a struct literal) so this keeps
+        // compiling when the history type grows another optional input.
+        let mut history = GpuObjectHistory::new(object);
+        history.previous_model = previous_model;
         // SAFETY: `'a` outlives this frame (`'a: 'b`), and the batch is
         // cleared by `ObjectBatch::begin` before any later frame can read it,
         // so the object's data is never accessed after `'a` ends. Values are
         // only handed back out with a lifetime shortened to the current frame
-        // borrow (`as_slice`), and `GpuObject` has no drop glue that could
-        // touch the references.
-        let object: GpuObject<'static> = unsafe { std::mem::transmute(object) };
-        self.objects.push(object);
+        // borrow (`as_slice`, `as_history`), and neither type has drop glue
+        // that could touch the references.
+        let plain: GpuObject<'static> = unsafe { std::mem::transmute(plain) };
+        let history: GpuObjectHistory<'static> = unsafe { std::mem::transmute(history) };
+        self.objects.push(plain);
+        self.history.push(history);
     }
 
     /// This frame's objects, in submission order.
     pub fn as_slice(&self) -> &[GpuObject<'_>] {
         self.objects.as_slice()
+    }
+
+    /// This frame's objects paired with their previous transforms, in the
+    /// same order as [`Self::as_slice`].
+    ///
+    /// This is the input of the history render path
+    /// (`GpuDeferred::render_instanced_for_overlays_with_history` and its
+    /// variants); a plain push appears here with `previous_model == None` and
+    /// behaves exactly like the old object list.
+    pub fn as_history(&self) -> &[GpuObjectHistory<'_>] {
+        self.history.as_slice()
     }
 
     /// Number of objects pushed this frame.
@@ -1132,7 +1318,7 @@ mod tests {
     use crate::light::LightType;
     use crate::mesh::Vertex;
     use crate::pass::{RenderPass, RenderPassType};
-    use ow_math::{Vec3, Vec4};
+    use ow_math::{Vec2, Vec3, Vec4};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -1432,6 +1618,254 @@ mod tests {
                 assert_eq!(pointer, first_pointer, "frame {frame} moved the allocation");
             }
         }
+    }
+
+    /// A tracked object's history entry carries the model it had on the
+    /// previous frame; a plain push never carries one, and both views of the
+    /// frame stay in step.
+    #[test]
+    fn tracked_objects_carry_their_previous_model_and_plain_ones_do_not() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let object = |model| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let first = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let second = Mat4::translation(Vec3::new(2.0, 0.0, 0.0));
+        let mut batch = ObjectBatch::new();
+
+        {
+            let mut frame = batch.begin();
+            frame.push(object(Mat4::IDENTITY));
+            frame.push_tracked(7, object(first));
+            let history = frame.as_history();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].previous_model, None, "static objects stay plain");
+            assert_eq!(history[1].previous_model, None, "first frame of an id");
+            assert_eq!(frame.as_slice().len(), 2, "both views stay in step");
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push(object(Mat4::IDENTITY));
+            frame.push_tracked(7, object(second));
+            let history = frame.as_history();
+            assert_eq!(history[0].previous_model, None, "static objects stay plain");
+            assert_eq!(history[1].previous_model, Some(first));
+            assert_eq!(frame.as_slice()[1].model, second);
+        }
+        // The frame in progress is promoted to "previous" at the next begin.
+        {
+            batch.begin();
+        }
+        assert_eq!(batch.history().len(), 1, "only the tracked id is remembered");
+        assert_eq!(batch.history().get(7), Some(second));
+    }
+
+    /// An id reused for another object starts without history, whether it was
+    /// forgotten explicitly or simply absent for a frame; a later frame tracks
+    /// it normally again.
+    #[test]
+    fn a_recycled_id_never_inherits_a_stale_previous_transform() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let object = |model| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let first = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let second = Mat4::translation(Vec3::new(2.0, 0.0, 0.0));
+        let third = Mat4::translation(Vec3::new(3.0, 0.0, 0.0));
+        let mut batch = ObjectBatch::new();
+
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(7, object(first));
+        }
+        // Explicit reuse: the old object is retired in the same frame.
+        {
+            let mut frame = batch.begin();
+            assert_eq!(frame.forget(7), Some(first));
+            frame.push_tracked(7, object(second));
+            assert_eq!(frame.as_history()[0].previous_model, None);
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(7, object(third));
+            assert_eq!(frame.as_history()[0].previous_model, Some(second));
+        }
+        // Silent removal: the id is absent for one frame, pruned at the next
+        // begin, so its next appearance is a first frame.
+        {
+            batch.begin();
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(7, object(first));
+            assert_eq!(frame.as_history()[0].previous_model, None);
+        }
+    }
+
+    /// One documented policy for hostile transforms: a non-finite model is
+    /// never stored (nor reprojected), and it drops the id's history so the
+    /// next finite frame starts fresh.
+    #[test]
+    fn non_finite_transforms_are_never_stored_as_history() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let object = |model| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let good = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let later = Mat4::translation(Vec3::new(4.0, 0.0, 0.0));
+        let poisoned = Mat4 { m: [f32::NAN; 16] };
+        let mut batch = ObjectBatch::new();
+
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(good));
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(poisoned));
+            assert_eq!(frame.as_history()[0].previous_model, None);
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(later));
+            assert_eq!(
+                frame.as_history()[0].previous_model, None,
+                "a poisoned frame must not become the previous transform"
+            );
+        }
+
+        let mut frame = batch.begin();
+        frame.push_tracked(1, object(good));
+        assert_eq!(frame.as_history()[0].previous_model, Some(later));
+    }
+
+    /// Several pushes of one id in a frame all read the same previous
+    /// transform - the one from before the frame - instead of chaining into
+    /// each other.
+    #[test]
+    fn one_id_keeps_one_previous_transform_per_frame() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let object = |model| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let first = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let second = Mat4::translation(Vec3::new(2.0, 0.0, 0.0));
+        let third = Mat4::translation(Vec3::new(3.0, 0.0, 0.0));
+        let mut batch = ObjectBatch::new();
+
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(9, object(first));
+        }
+
+        let mut frame = batch.begin();
+        frame.push_tracked(9, object(second));
+        frame.push_tracked(9, object(third));
+        let history = frame.as_history();
+        assert_eq!(history[0].previous_model, Some(first));
+        assert_eq!(history[1].previous_model, Some(first));
+    }
+
+    /// The submitted history reprojects the object to its real previous
+    /// position, which the documented TAA acceptance rule keeps; the same
+    /// moving object without history gets the camera-only vector, which the
+    /// strict previous-surface test rejects instead of ghosting.
+    #[test]
+    fn moving_history_is_accepted_by_the_taa_rule_and_camera_only_is_rejected() {
+        use crate::gpu_deferred::motion_vector_between;
+
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let view_projection = projection * view;
+        let resolution = Vec2::new(64.0, 64.0);
+        let inv_resolution = Vec2::new(1.0 / resolution.x, 1.0 / resolution.y);
+        let previous_model = Mat4::translation(Vec3::new(-0.4, 0.0, 0.0));
+        let current_model = Mat4::translation(Vec3::new(0.4, 0.0, 0.0));
+        let local = Vec3::ZERO;
+        let previous_world = previous_model.transform_point(local);
+        let current_world = current_model.transform_point(local);
+        let project = |world: Vec3| {
+            let clip = view_projection * Vec4::new(world.x, world.y, world.z, 1.0);
+            Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5)
+        };
+
+        // The vector a tracked object stores: previous-minus-current UV in
+        // pixels, plus the previous clip w in z.
+        let (vector, previous_w) = motion_vector_between(
+            &view_projection,
+            &view_projection,
+            previous_world,
+            current_world,
+            resolution,
+        )
+        .expect("both positions are in front of the camera");
+        let current_uv = project(current_world);
+        let prev_uv = current_uv + Vec2::new(vector.x * inv_resolution.x, vector.y * inv_resolution.y);
+        let velocity_error_px = Vec2::new(
+            (prev_uv.x - current_uv.x) / inv_resolution.x,
+            (prev_uv.y - current_uv.y) / inv_resolution.y,
+        )
+        .length();
+        assert!(
+            velocity_error_px > 1.0,
+            "object motion must disagree with the camera reprojection: {velocity_error_px} px"
+        );
+
+        // Object-motion branch: the previous pixel holds the surface the
+        // fragment came from, so its clip w is exactly the depth the vector
+        // carried.
+        let previous_clip = view_projection * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+        let tolerance = (0.02 * previous_clip.w.abs()).max(0.05);
+        assert!(previous_clip.w > 0.0);
+        assert!(
+            (previous_w - previous_clip.w).abs() <= tolerance,
+            "stored depth {previous_w} vs previous surface {}",
+            previous_clip.w
+        );
+
+        // Camera-only branch for the same moving object: the zero vector
+        // lands on the strict test, and the surface at that pixel - even the
+        // object's own old position, the best case - is too far away.
+        let (camera_only, _) = motion_vector_between(
+            &view_projection,
+            &view_projection,
+            current_world,
+            current_world,
+            resolution,
+        )
+        .expect("in front of the camera");
+        assert_eq!(camera_only, Vec2::ZERO);
+        let clip = view_projection * Vec4::new(current_world.x, current_world.y, current_world.z, 1.0);
+        let strict_tolerance = (0.02 * clip.w).max(0.05);
+        assert!(
+            (previous_world - current_world).length() > strict_tolerance,
+            "the strict world-position test must reject the stale surface"
+        );
     }
 
     #[test]

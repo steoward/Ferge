@@ -1927,8 +1927,15 @@ pub struct Renderer {
     ///
     /// The objects borrow this renderer's mesh data, so they cannot outlive a
     /// frame; the batch keeps only their allocation and refills it every
-    /// frame, so steady-state submission does not allocate.
+    /// frame, so steady-state submission does not allocate. It also owns the
+    /// previous model transform of every tracked dynamic draw, keyed by the
+    /// stable id [`TexturedRunHistory`] assigns.
     object_batch: ObjectBatch,
+    /// Stable ids of the textured dynamic actor draws across frames.
+    textured_history: TexturedRunHistory,
+    /// Frames started by [`Self::begin_frame`]. A remembered textured layout
+    /// is only the previous one when frame numbers are consecutive.
+    frame_index: u64,
     pub use_gpu_deferred: bool,
     /// Submit skinned meshes as bind-pose vertices plus a bone palette
     /// instead of CPU-deformed vertices (only valid with the deferred path).
@@ -2306,6 +2313,8 @@ impl Renderer {
             // Five static groups plus one entry per textured range; the
             // capacity only grows on the widest frame and is reused after.
             object_batch: ObjectBatch::with_capacity(16),
+            textured_history: TexturedRunHistory::default(),
+            frame_index: 0,
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             taa: false,
@@ -2660,6 +2669,10 @@ impl Renderer {
     /// advance by it, never by the present itself, so they run at the same
     /// speed at any presentation rate.
     pub fn begin_frame(&mut self, sim_steps: u32) {
+        // The frame clock the dynamic-draw history is validated against: the
+        // history only reuses a layout remembered from the immediately
+        // preceding frame.
+        self.frame_index = self.frame_index.wrapping_add(1);
         self.dyn_actors.clear();
         self.dyn_textured.clear();
         // GPU skinning only makes sense when the deferred pipeline consumes
@@ -2807,6 +2820,12 @@ impl Renderer {
                             material,
                         );
                     }
+                    // The merged actor/vehicle buffer is one draw with an
+                    // identity object transform: its contents move but the
+                    // transform does not, so there is no per-object previous
+                    // model to reproject (per-entity transforms would need the
+                    // entity systems to submit separate draws). It keeps the
+                    // plain path.
                     objects.push(GpuObject {
                         vertices: &self.dyn_actors.verts,
                         indices: &self.dyn_actors.indices,
@@ -2815,6 +2834,12 @@ impl Renderer {
                         bone_count: 0,
                         material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC) },
                     });
+                    // Stable id per textured range (keyed by the actor run it
+                    // belongs to), so a moving actor is reprojected from its
+                    // own previous model while a recycled slot starts fresh.
+                    let range_ids = self
+                        .textured_history
+                        .track(&self.dyn_textured, self.frame_index);
                     for (range_index, (material, start, count)) in
                         self.dyn_textured.ranges.iter().enumerate()
                     {
@@ -2836,7 +2861,8 @@ impl Renderer {
                             } else {
                                 None
                             };
-                            objects.push(GpuObject {
+                            let id = range_ids.get(range_index).copied().unwrap_or_default();
+                            objects.push_tracked(id, GpuObject {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
                                 model: skin.model,
@@ -2917,8 +2943,10 @@ impl Renderer {
                     .with_cascades(&shadow_cascades);
                     // Forward overlays depth-test against this frame's G-buffer.
                     // Keep its exact projection even after a TAA reset or camera cut.
-                    let projection = gpu.render_instanced_for_overlays(
-                        objects.as_slice(),
+                    // The history list carries a previous model only for the
+                    // tracked dynamic draws; static objects stay camera-only.
+                    let projection = gpu.render_instanced_for_overlays_with_history(
+                        objects.as_history(),
                         &instanced,
                         &view,
                         &proj,
@@ -3973,6 +4001,114 @@ impl TexturedBatch {
 
     pub fn is_empty(&self) -> bool {
         self.verts.is_empty() || self.indices.is_empty()
+    }
+}
+
+/// One textured range's layout identity: everything a range keeps while its
+/// owner moves, but changes when a different actor occupies the same slot.
+#[derive(Clone, Copy, PartialEq)]
+struct RangeLayout {
+    material: MaterialTextures,
+    index_start: u32,
+    index_count: u32,
+    bone_start: u32,
+    bone_count: u32,
+}
+
+/// Stable ids for the per-range dynamic actor draws.
+///
+/// [`TexturedBatch`] is a flat list rebuilt every frame and carries no entity
+/// id, so this derives one from the only thing the batch can prove unchanged:
+/// its layout. A run is a maximal group of consecutive ranges belonging to one
+/// actor (they share the bone palette slice, or the model when they have no
+/// bones). A run keeps its id only while
+/// every range up to and including it matches the previous frame exactly in
+/// material, index extent and bone slice; the first change retires every id
+/// after it. Ids are never reused, so a slot recycled for another actor starts
+/// without a previous transform and the object history has nothing stale to
+/// reproject. A skipped frame retires everything too: a transform from two
+/// frames ago is not a previous one.
+///
+/// The residual case is a replacement that leaves the whole layout
+/// byte-identical (two identical actors swapping slots): the batch alone
+/// cannot tell them apart, so an entity id from the actor systems would be
+/// needed to close it.
+#[derive(Default)]
+struct TexturedRunHistory {
+    next_id: u64,
+    last_frame: Option<u64>,
+    layout: Vec<RangeLayout>,
+    run_ids: Vec<u64>,
+}
+
+impl TexturedRunHistory {
+    /// One id per range of `batch`, for the frame numbered `frame`.
+    fn track(&mut self, batch: &TexturedBatch, frame: u64) -> Vec<u64> {
+        let mut layout = Vec::with_capacity(batch.ranges.len());
+        for (index, (material, start, count)) in batch.ranges.iter().enumerate() {
+            let skin = batch.range_skins.get(index).copied().unwrap_or_default();
+            layout.push(RangeLayout {
+                material: *material,
+                index_start: *start,
+                index_count: *count,
+                bone_start: skin.bone_start,
+                bone_count: skin.bone_count,
+            });
+        }
+        // What makes two consecutive ranges belong to one actor: the same
+        // bone palette slice (unique per GPU-skinned actor in a frame) and,
+        // for ranges without bones, the same model. Grouping by the palette
+        // instead of the model alone cannot merge two distinct actors that
+        // happen to stand on the exact same transform.
+        let run_key = |index: usize| {
+            let skin = batch.range_skins.get(index).copied().unwrap_or_default();
+            (
+                skin.bone_start,
+                skin.bone_count,
+                (skin.bone_count == 0).then_some(skin.model),
+            )
+        };
+
+        // Ranges up to here are provably the same draws as last frame.
+        let stable = if self.last_frame.and_then(|last| last.checked_add(1)) == Some(frame) {
+            self.layout
+                .iter()
+                .zip(&layout)
+                .take_while(|(previous, current)| previous == current)
+                .count()
+        } else {
+            0
+        };
+
+        let mut ids = vec![0u64; layout.len()];
+        let mut runs = Vec::new();
+        let mut start = 0;
+        while start < layout.len() {
+            let mut end = start + 1;
+            while end < layout.len() && run_key(end) == run_key(start) {
+                end += 1;
+            }
+            let reused = if end <= stable {
+                self.run_ids.get(runs.len()).copied()
+            } else {
+                None
+            };
+            let id = match reused {
+                Some(id) => id,
+                None => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    id
+                }
+            };
+            runs.push(id);
+            ids[start..end].fill(id);
+            start = end;
+        }
+        self.layout = layout;
+        self.run_ids = runs;
+        self.last_frame = Some(frame);
+        ids
     }
 }
 
@@ -6140,6 +6276,210 @@ mod tests {
         let default = MaterialTextures::default();
         assert_eq!(default.detail_scale, Vec2::ONE);
         assert_eq!(default.wrinkle_strength, 1.0);
+    }
+
+    /// Builds a textured batch from `(material, first index, count, skin)`.
+    fn textured_batch(entries: &[(MaterialTextures, u32, u32, RangeSkin)]) -> TexturedBatch {
+        let mut batch = TexturedBatch::default();
+        for (material, start, count, skin) in entries {
+            batch.ranges.push((*material, *start, *count));
+            batch.range_skins.push(*skin);
+        }
+        batch
+    }
+
+    /// Runs one frame of the real id pipeline (layout tracker -> object
+    /// history) and returns the previous model each range was submitted with.
+    fn tracked_range_previous(
+        history: &mut TexturedRunHistory,
+        objects: &mut ObjectBatch,
+        batch: &TexturedBatch,
+        frame: u64,
+    ) -> Vec<Option<Mat4>> {
+        let ids = history.track(batch, frame);
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let mut submission = objects.begin();
+        for (index, id) in ids.iter().enumerate() {
+            let model = batch
+                .range_skins
+                .get(index)
+                .map(|skin| skin.model)
+                .unwrap_or(Mat4::IDENTITY);
+            submission.push_tracked(
+                *id,
+                GpuObject {
+                    vertices: &vertices,
+                    indices: &indices,
+                    model,
+                    material: GpuMaterial::flat(0.5, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            );
+        }
+        submission
+            .as_history()
+            .iter()
+            .map(|entry| entry.previous_model)
+            .collect()
+    }
+
+    /// A moving actor's material ranges are submitted with the actor's
+    /// previous model, and every range of one actor shares that answer.
+    #[test]
+    fn a_moving_textured_actor_keeps_its_previous_model() {
+        let material = MaterialTextures::default();
+        let model_a = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let model_b = Mat4::translation(Vec3::new(3.0, 0.0, 0.0));
+        let mut history = TexturedRunHistory::default();
+        let mut objects = ObjectBatch::new();
+
+        // One actor with two material ranges, then a second actor.
+        let skin_a = RangeSkin { bone_start: 0, bone_count: 2, model: model_a };
+        let skin_b = RangeSkin { bone_start: 2, bone_count: 2, model: model_b };
+        let first = textured_batch(&[
+            (material, 0, 6, skin_a),
+            (material, 6, 6, skin_a),
+            (material, 12, 6, skin_b),
+        ]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &first, 1),
+            [None, None, None],
+            "first frame of every actor"
+        );
+
+        // Same layout, both actors moved: the ranges of one actor all read
+        // that actor's previous model.
+        let moved_a = Mat4::translation(Vec3::new(1.5, 0.0, 0.0));
+        let moved_b = Mat4::translation(Vec3::new(2.5, 0.0, 0.0));
+        let second = textured_batch(&[
+            (material, 0, 6, RangeSkin { bone_start: 0, bone_count: 2, model: moved_a }),
+            (material, 6, 6, RangeSkin { bone_start: 0, bone_count: 2, model: moved_a }),
+            (material, 12, 6, RangeSkin { bone_start: 2, bone_count: 2, model: moved_b }),
+        ]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &second, 2),
+            [Some(model_a), Some(model_a), Some(model_b)]
+        );
+    }
+
+    /// Two actors standing on the exact same transform are still two runs:
+    /// identity comes from the palette slice, not from the model matrix.
+    #[test]
+    fn coincident_actors_keep_separate_history() {
+        let material = MaterialTextures::default();
+        let model = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let batch = textured_batch(&[
+            (material, 0, 6, RangeSkin { bone_start: 0, bone_count: 2, model }),
+            (material, 6, 6, RangeSkin { bone_start: 2, bone_count: 2, model }),
+        ]);
+        let mut history = TexturedRunHistory::default();
+        let ids = history.track(&batch, 1);
+        assert_ne!(ids[0], ids[1], "equal models must not merge two actors");
+        // Next frame the same two actors keep their own ids.
+        assert_eq!(history.track(&batch, 2), ids);
+    }
+
+    /// A slot whose layout changed - another actor or a removed one - never
+    /// inherits the previous occupant's transform.
+    #[test]
+    fn a_recycled_textured_slot_starts_without_history() {
+        let material = MaterialTextures::default();
+        let model = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let other = Mat4::translation(Vec3::new(9.0, 0.0, 0.0));
+        let mut history = TexturedRunHistory::default();
+        let mut objects = ObjectBatch::new();
+
+        let actor = textured_batch(&[(
+            material,
+            0,
+            6,
+            RangeSkin { bone_start: 0, bone_count: 2, model },
+        )]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &actor, 1),
+            [None]
+        );
+
+        // Same range index, different skeleton: a different actor.
+        let replacement = textured_batch(&[(
+            material,
+            0,
+            6,
+            RangeSkin { bone_start: 0, bone_count: 5, model: other },
+        )]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &replacement, 2),
+            [None],
+            "a recycled slot must not inherit its predecessor"
+        );
+
+        // Removal, then a fresh actor in the same slot.
+        let empty = TexturedBatch::default();
+        assert!(tracked_range_previous(&mut history, &mut objects, &empty, 3).is_empty());
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &actor, 4),
+            [None]
+        );
+    }
+
+    /// A frame that did not draw retires the remembered layout: a transform
+    /// from two frames ago is not a previous transform.
+    #[test]
+    fn a_skipped_frame_retires_textured_history() {
+        let material = MaterialTextures::default();
+        let model = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let actor = textured_batch(&[(
+            material,
+            0,
+            6,
+            RangeSkin { bone_start: 0, bone_count: 2, model },
+        )]);
+        let mut history = TexturedRunHistory::default();
+        let mut objects = ObjectBatch::new();
+
+        assert_eq!(tracked_range_previous(&mut history, &mut objects, &actor, 1), [None]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &actor, 3),
+            [None],
+            "frame 2 never drew, so frame 1 is not the previous frame"
+        );
+    }
+
+    /// The non-finite model policy reaches the prologue path: a poisoned actor
+    /// is never reprojected and drops its history for the next frame.
+    #[test]
+    fn a_non_finite_actor_model_is_never_reprojected() {
+        let material = MaterialTextures::default();
+        let model = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let poisoned = Mat4 { m: [f32::NAN; 16] };
+        let later = Mat4::translation(Vec3::new(4.0, 0.0, 0.0));
+        let mut history = TexturedRunHistory::default();
+        let mut objects = ObjectBatch::new();
+        let frame = |model| {
+            textured_batch(&[(
+                material,
+                0,
+                6,
+                RangeSkin { bone_start: 0, bone_count: 2, model },
+            )])
+        };
+
+        assert_eq!(tracked_range_previous(&mut history, &mut objects, &frame(model), 1), [None]);
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &frame(poisoned), 2),
+            [None]
+        );
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &frame(later), 3),
+            [None],
+            "the poisoned frame must not become the previous transform"
+        );
+        assert_eq!(
+            tracked_range_previous(&mut history, &mut objects, &frame(model), 4),
+            [Some(later)]
+        );
     }
 
     #[test]
