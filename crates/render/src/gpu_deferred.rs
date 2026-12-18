@@ -3159,6 +3159,7 @@ impl GpuDeferred {
                     self.shadow_instanced.as_ref().expect("instancing is supported").bind();
                     self.draw_shadow_casters(
                         objects,
+                        &shadow_posed,
                         instanced,
                         instancing,
                         self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
@@ -3168,6 +3169,7 @@ impl GpuDeferred {
                     self.shadow_program.bind();
                     self.draw_shadow_casters(
                         objects,
+                        &shadow_posed,
                         instanced,
                         instancing,
                         &self.shadow_uniforms,
@@ -3205,6 +3207,7 @@ impl GpuDeferred {
                     self.shadow_instanced.as_ref().expect("instancing is supported").bind();
                     self.draw_shadow_casters(
                         objects,
+                        &shadow_posed,
                         instanced,
                         instancing,
                         self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
@@ -3214,6 +3217,7 @@ impl GpuDeferred {
                     self.shadow_program.bind();
                     self.draw_shadow_casters(
                         objects,
+                        &shadow_posed,
                         instanced,
                         instancing,
                         &self.shadow_uniforms,
@@ -3251,6 +3255,7 @@ impl GpuDeferred {
                             .bind();
                         self.draw_shadow_casters(
                             objects,
+                            &shadow_posed,
                             instanced,
                             instancing,
                             self.point_shadow_instanced_uniforms
@@ -3262,6 +3267,7 @@ impl GpuDeferred {
                         self.point_shadow_program.bind();
                         self.draw_shadow_casters(
                             objects,
+                            &shadow_posed,
                             instanced,
                             instancing,
                             &self.point_shadow_uniforms,
@@ -3620,24 +3626,34 @@ impl GpuDeferred {
     /// Draws every caster of one shadow pass: the objects, then each ready
     /// instanced batch.
     ///
+    /// `posed` runs parallel to `objects` and holds the CPU-posed vertices of a
+    /// skinned object ([`shadow_posed_vertices`]); the shadow vertex program
+    /// has no bone inputs, so this copy is what makes a posed caster cast its
+    /// pose. Other objects draw their own vertices.
+    ///
     /// The caller binds the matching program (`shadow_instanced` when
     /// `instancing`, the per-object one otherwise) and passes its resolved
     /// uniforms. Depth writes are order-independent, so batches come last.
     unsafe fn draw_shadow_casters(
         &self,
         objects: &[GpuObject],
+        posed: &[Option<Vec<Vertex>>],
         instanced: &[GpuInstancedObject],
         instancing: bool,
         uniforms: &ShadowUniforms,
         light_mvp: &Mat4,
     ) {
         uniforms.light_mvp.set_mat4(light_mvp);
-        for object in objects {
-            if object.vertices.is_empty() || object.indices.is_empty() {
+        for (index, object) in objects.iter().enumerate() {
+            let vertices = posed
+                .get(index)
+                .and_then(|posed| posed.as_deref())
+                .unwrap_or(object.vertices);
+            if vertices.is_empty() || object.indices.is_empty() {
                 continue;
             }
             uniforms.model.set_mat4(&object.model);
-            self.draw_object_arrays(object.vertices, object.indices, instancing);
+            self.draw_object_arrays(vertices, object.indices, instancing);
         }
         if !instancing {
             return;
@@ -3800,6 +3816,7 @@ impl GpuDeferred {
     unsafe fn render_cascade_shadows(
         &self,
         objects: &[GpuObject],
+        posed: &[Option<Vec<Vertex>>],
         instanced: &[GpuInstancedObject],
         instancing: bool,
         cascades: &[GpuCascade],
@@ -3821,6 +3838,7 @@ impl GpuDeferred {
                 self.shadow_instanced.as_ref().expect("instancing is supported").bind();
                 self.draw_shadow_casters(
                     objects,
+                    posed,
                     instanced,
                     instancing,
                     self.shadow_instanced_uniforms.as_ref().expect("instancing is supported"),
@@ -3830,6 +3848,7 @@ impl GpuDeferred {
                 self.shadow_program.bind();
                 self.draw_shadow_casters(
                     objects,
+                    posed,
                     instanced,
                     instancing,
                     &self.shadow_uniforms,
@@ -3986,6 +4005,38 @@ impl GpuDeferred {
     /// first multi-cascade frame).
     pub fn cascade_layer_count(&self) -> u32 {
         self.cascade_targets.borrow().layers
+    }
+
+    /// Reads the legacy single-map directional shadow depth as top-down rows
+    /// (`1.0` = nothing rendered), the orientation the software
+    /// [`ShadowMap`](crate::deferred::ShadowMap) indexes its depth buffer with.
+    ///
+    /// A frame with two or more cascades renders into the cascade array
+    /// instead, so this returns the last single-map frame (all ones before
+    /// one); the cascade layers are read with [`Self::read_cascade_depth`].
+    pub fn read_shadow_depth(&self) -> Vec<f32> {
+        let size = self.shadow_size.max(1) as usize;
+        let mut raw = vec![0f32; size * size];
+        unsafe {
+            with_read_framebuffer(self.shadow_framebuffer, || {
+                gl::glReadPixels(
+                    0,
+                    0,
+                    self.shadow_size,
+                    self.shadow_size,
+                    GL_DEPTH_COMPONENT,
+                    GL_FLOAT,
+                    raw.as_mut_ptr() as *mut _,
+                );
+            });
+        }
+        // GL rows are bottom-up; the software maps index top-down.
+        let mut out = vec![0f32; size * size];
+        for y in 0..size {
+            out[y * size..(y + 1) * size]
+                .copy_from_slice(&raw[(size - 1 - y) * size..(size - y) * size]);
+        }
+        out
     }
 
     /// Reads one depth texel from a cascade layer (`1.0` = nothing rendered).
@@ -7554,6 +7605,145 @@ mod tests {
         assert_eq!(brightened, 0, "enabling shadows brightened covered pixels");
     }
 
+    /// End-to-end pin: a posed skinned caster's GPU shadow map is the software
+    /// shadow map. The shadow vertex program has no bone inputs, so the cast
+    /// can only come from the CPU-posed copy; a bind-pose-only draw writes a
+    /// different silhouette and fails the coverage comparison.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser() {
+        use crate::deferred::{rasterize_shadow_mesh, ShadowMap};
+        use crate::mesh::Mesh;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render skinned shadow probe".to_string(),
+            width: 128,
+            height: 128,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(128, 128).expect("GPU deferred pipeline");
+
+        // A quad whose lower edge follows bone 0 and upper edge bone 1: the
+        // pose bends the silhouette instead of just translating it.
+        let palette = [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(0.5, 0.25, 0.0)) * Mat4::rotation_z(0.6),
+        ];
+        let mut vertices = [
+            Vertex::new(Vec3::new(-8.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(8.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(8.0, 4.0, 0.0)),
+            Vertex::new(Vec3::new(-8.0, 4.0, 0.0)),
+        ];
+        vertices[2].bone_weights = Vec4::new(0.5, 0.5, 0.0, 0.0);
+        vertices[2].bone_indices = [0, 1, 0, 0];
+        vertices[3].bone_weights = Vec4::new(0.0, 1.0, 0.0, 0.0);
+        vertices[3].bone_indices = [1, 0, 0, 0];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+
+        // Fit the light volume to the posed bounds: a caller that knows the
+        // pose passes them in because the bind-pose box may not contain it.
+        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for vertex in &vertices {
+            let posed = crate::deferred::skin_vertex(vertex, &palette).position;
+            min = Vec3::new(min.x.min(posed.x), min.y.min(posed.y), min.z.min(posed.z));
+            max = Vec3::new(max.x.max(posed.x), max.y.max(posed.y), max.z.max(posed.z));
+        }
+        let bounds = (min, max);
+
+        let objects = [GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.9, 0.0),
+            bones: Some(&palette),
+            bone_count: palette.len() as u32,
+        }];
+        let eye = Vec3::new(0.0, 3.0, 14.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let light_direction = Vec3::new(-0.3, -1.0, -0.2);
+        let lighting = GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO);
+        gpu.render_with_bounds(&objects, &view, &projection, &lighting, bounds);
+        gpu.finish();
+        let gpu_depth = gpu.read_shadow_depth();
+
+        // The software reference: the rasteriser the software shadow pass uses,
+        // the same fitted light matrix, and the same palette.
+        let size = gpu.shadow_size as u32;
+        let (light_vp, _) = light_view_projection(bounds, light_direction, size);
+        let mesh = Mesh::new("skinned caster")
+            .with_vertices(vertices.to_vec())
+            .with_indices(indices.to_vec());
+        let rasterize = |bone_palette: Option<&[Mat4]>| {
+            let mut map = ShadowMap::new(size);
+            map.light_view_proj = light_vp;
+            rasterize_shadow_mesh(
+                &mut map.depth,
+                size as usize,
+                0,
+                &mesh,
+                &Mat4::IDENTITY,
+                bone_palette,
+                &light_vp,
+                false,
+            );
+            map
+        };
+        let software = rasterize(Some(&palette));
+        let bind = rasterize(None);
+
+        let covered = |depths: &[f32]| -> Vec<bool> {
+            depths.iter().map(|depth| *depth < 1.0).collect()
+        };
+        let covered_gpu = covered(&gpu_depth);
+        let covered_software = covered(&software.depth);
+        let covered_bind = covered(&bind.depth);
+        let intersection_union = |a: &[bool], b: &[bool]| -> (usize, usize) {
+            let intersection = a.iter().zip(b).filter(|(a, b)| **a && **b).count();
+            let union = a.iter().zip(b).filter(|(a, b)| **a || **b).count();
+            (intersection, union)
+        };
+        let (intersection, union) = intersection_union(&covered_gpu, &covered_software);
+        let iou = intersection as f64 / union.max(1) as f64;
+        let (mut max_diff, mut total_diff, mut compared) = (0f32, 0f64, 0usize);
+        for (index, (gpu, software)) in gpu_depth.iter().zip(&software.depth).enumerate() {
+            if covered_gpu[index] && covered_software[index] {
+                let diff = (gpu - software).abs();
+                max_diff = max_diff.max(diff);
+                total_diff += diff as f64;
+                compared += 1;
+            }
+        }
+        let mean_diff = total_diff / compared.max(1) as f64;
+        let (bind_intersection, bind_union) = intersection_union(&covered_bind, &covered_software);
+        let bind_iou = bind_intersection as f64 / bind_union.max(1) as f64;
+        println!(
+            "[skinned shadow] gpu/software IoU {iou:.4} ({intersection}/{union}), depth max \
+             {max_diff:.6} mean {mean_diff:.8} over {compared} texels; bind-pose IoU {bind_iou:.4}"
+        );
+
+        assert!(covered_software.iter().any(|covered| *covered), "software map empty");
+        assert!(covered_gpu.iter().any(|covered| *covered), "GPU map empty");
+        assert!(
+            iou >= 0.95,
+            "GPU shadow silhouette differs from the software pose: IoU {iou:.4}"
+        );
+        assert!(max_diff < 5.0e-3, "GPU shadow depth diverges: max {max_diff:.6}");
+        assert!(
+            mean_diff < 1.0e-4,
+            "GPU shadow depth diverges: mean {mean_diff:.8}"
+        );
+        assert!(
+            bind_iou < 0.95,
+            "the pin does not discriminate: bind pose would pass the coverage gate at IoU \
+             {bind_iou:.4}"
+        );
+    }
+
     #[test]
     fn split_to_layer_selection_follows_the_split_boundaries() {
         // Before the first boundary everything selects layer 0.
@@ -8782,6 +8972,88 @@ mod tests {
                 "bone index {axis} is not clamped to the bone palette"
             );
         }
+    }
+
+    /// The shadow vertex program has no bone inputs, so a skinned object is
+    /// posed on the CPU before it is drawn: the posed copy is exactly the
+    /// software path's linear blend skinning, a bind-pose object is left
+    /// alone, and the palette cap mirrors the G-buffer uploads (64 uniform
+    /// bones, 256 through the texture) instead of clamping every index to the
+    /// uniform array.
+    #[test]
+    fn shadow_posed_vertices_mirror_the_software_skinning() {
+        let palette = [Mat4::IDENTITY, Mat4::rotation_z(0.5)];
+        let mut weighted = Vertex::new(Vec3::new(-1.0, 2.0, 0.5));
+        weighted.bone_weights = Vec4::new(0.5, 0.5, 0.0, 0.0);
+        weighted.bone_indices = [0, 1, 0, 0];
+        let mut single = Vertex::new(Vec3::new(3.0, -1.0, 2.0));
+        single.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        single.bone_indices = [1, 0, 0, 0];
+        let vertices = [weighted, single];
+        fn object<'a>(
+            vertices: &'a [Vertex],
+            bones: Option<&'a [Mat4]>,
+            bone_count: u32,
+        ) -> GpuObject<'a> {
+            GpuObject {
+                vertices,
+                indices: &[],
+                model: Mat4::IDENTITY,
+                material: GpuMaterial::flat(0.5, 0.0),
+                bones,
+                bone_count,
+            }
+        }
+
+        let posed = shadow_posed_vertices(&object(&vertices, Some(&palette), palette.len() as u32))
+            .expect("a skinned object is posed");
+        assert_eq!(posed.len(), vertices.len());
+        for (vertex, posed) in vertices.iter().zip(&posed) {
+            let expected = crate::deferred::skin_vertex(vertex, &palette).position;
+            assert_eq!(posed.position, expected, "shadow pose != software pose");
+            // Only the position is rewritten; every other attribute feeds the
+            // same vertex layout untouched.
+            assert_eq!(posed.bone_indices, vertex.bone_indices);
+            assert_eq!(posed.normal, vertex.normal);
+        }
+
+        // An all-identity palette is a no-op, bit for bit.
+        let identity = [Mat4::IDENTITY, Mat4::IDENTITY];
+        assert_eq!(
+            shadow_posed_vertices(&object(&vertices, Some(&identity), 2)).expect("posed"),
+            vertices.to_vec(),
+            "an identity palette must not perturb a vertex"
+        );
+
+        // No palette (or none usable) keeps the object's own vertices.
+        assert!(shadow_posed_vertices(&object(&vertices, None, 2)).is_none());
+        assert!(shadow_posed_vertices(&object(&vertices, Some(&palette), 0)).is_none());
+        assert!(shadow_posed_vertices(&object(&vertices, Some(&[]), 2)).is_none());
+
+        // Past 64 bones the G-buffer switches to the palette texture, so the
+        // shadow pose must resolve the same indices instead of clamping them
+        // to the uniform array's last bone.
+        let many: Vec<Mat4> = (0..100)
+            .map(|bone| Mat4::translation(Vec3::new(bone as f32, 0.0, 0.0)))
+            .collect();
+        let mut far = Vertex::new(Vec3::new(0.0, 1.0, 0.0));
+        far.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        far.bone_indices = [80, 0, 0, 0];
+        let far_object = GpuObject {
+            vertices: std::slice::from_ref(&far),
+            indices: &[],
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: Some(&many),
+            bone_count: many.len() as u32,
+        };
+        let posed = shadow_posed_vertices(&far_object).expect("posed")[0].position;
+        assert_eq!(posed, many[80].transform_point(far.position));
+        assert_ne!(
+            posed,
+            many[63].transform_point(far.position),
+            "bone 80 was clamped to the uniform array's last bone"
+        );
     }
 
     // -- Instanced G-buffer variants ----------------------------------------
