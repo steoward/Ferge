@@ -509,20 +509,37 @@ mod tests {
 
     #[test]
     fn nan_key_times_do_not_poison_clip_duration() {
+        // The track insert paths now drop non-finite key times (see the
+        // `track` module key policy), so a NaN can only reach a clip through
+        // the documented bypass: pushing into a track's public `keys` field.
+        // Keep this pin on that route rather than retiring it: it is the last
+        // way hostile times can enter, and the clip must still stay finite.
         let mut clip = AnimationClip::new("nan-keys");
-        clip.add_channel(
-            0,
-            TransformTrack::new(Interpolation::Linear).with_translation_keys(vec![
-                Keyframe::new(0.0, Vec3::ZERO),
-                Keyframe::new(f32::NAN, Vec3::new(1.0, 0.0, 0.0)),
-            ]),
+        let mut track = TransformTrack::new(Interpolation::Linear);
+        track.translation.keys.push(Keyframe::new(0.0, Vec3::ZERO));
+        track
+            .translation
+            .keys
+            .push(Keyframe::new(1.0, Vec3::new(1.0, 0.0, 0.0)));
+        // NaN goes last so the sorted order the sampler debug-asserts still
+        // holds: `total_cmp` orders every finite time before NaN.
+        track
+            .translation
+            .keys
+            .push(Keyframe::new(f32::NAN, Vec3::new(2.0, 0.0, 0.0)));
+        assert!(
+            track.translation.keys[2].time.is_nan(),
+            "the bypass must actually place a NaN key"
         );
+        clip.add_channel(0, track);
 
-        // f32::max discards the NaN duration: the clip keeps a usable domain.
+        // The duration ignores the unaccepted time: the clip keeps its
+        // usable domain instead of being poisoned to NaN.
+        assert_eq!(clip.duration, 1.0, "duration {}", clip.duration);
         assert!(clip.duration.is_finite(), "duration {}", clip.duration);
         clip.refresh_duration();
-        assert!(clip.duration.is_finite(), "duration {}", clip.duration);
-        for time in [f32::NAN, -f32::NAN, 0.0, 1.0, f32::INFINITY] {
+        assert_eq!(clip.duration, 1.0, "duration {}", clip.duration);
+        for time in [f32::NAN, -f32::NAN, 0.0, 0.5, 1.0, f32::INFINITY] {
             let sample = clip.sample(time, 1);
             let position = sample.locals[0].position;
             assert!(
