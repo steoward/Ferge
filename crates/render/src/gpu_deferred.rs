@@ -2081,6 +2081,36 @@ impl<'a> InstancedFrame for [GpuInstancedObjectHistory<'a>] {
     }
 }
 
+/// Whether this frame carries a previous pose that *differs* from the current
+/// one, the condition that breaks exact-cycle TAA accumulation.
+///
+/// A previous model or instance transform counts as motion when it is
+/// supplied (their callers only pair an object with a previous transform they
+/// actually had). A previous bone palette is compared against the current
+/// palette first: an unchanged pose is a static image and must keep the cycle
+/// mean (see [`bone_palette_changed`] for the comparison policy).
+fn frame_has_tracked_motion(
+    objects: &(impl ObjectFrame + ?Sized),
+    instanced: &(impl InstancedFrame + ?Sized),
+) -> bool {
+    let objects_moved = (0..objects.object_count()).any(|index| {
+        if objects.previous_model(index).is_some() {
+            return true;
+        }
+        let Some(previous) = objects.previous_bones(index) else {
+            return false;
+        };
+        let object = objects.object(index);
+        bone_palette_changed(
+            object.bones.unwrap_or(&[]),
+            previous,
+            effective_bone_count(object),
+        )
+    });
+    objects_moved
+        || (0..instanced.batch_count()).any(|index| instanced.previous_instances(index).is_some())
+}
+
 /// Draw counts of the last deferred frame's instanced submissions.
 ///
 /// Filled by [`GpuDeferred::render_instanced_for_overlays`] and read back with
@@ -3888,21 +3918,11 @@ impl GpuDeferred {
                     .prev_view_proj
                     .set_mat4(&(previous_view_projection * previous_model));
                 let previous_bones = objects.previous_bones(index);
-                let bone_count = match object.bones {
-                    Some(bones) if object.bone_count > 0 => {
-                        (object.bone_count as usize).min(bones.len())
-                    }
-                    _ => 0,
-                };
+                let bone_count = effective_bone_count(object);
                 // Small palettes keep using the uniform array; anything past
                 // its 64 matrices (the GTA ped has 227 bones) goes through the
                 // palette texture.
                 let use_bone_texture = bone_count > MAX_GPU_BONES;
-                let bone_count = bone_count.min(if use_bone_texture {
-                    MAX_TEXTURE_BONES
-                } else {
-                    MAX_GPU_BONES
-                });
                 let has_previous_bones = bone_count > 0 && previous_bones.is_some();
                 // 0 = no palette, 1 = current, 2 = current and previous (the
                 // shader's contract, see GEOMETRY_VERTEX).
@@ -4079,13 +4099,11 @@ impl GpuDeferred {
                 // temporal average; any camera motion keeps the reprojected EMA.
                 // Tracked object, bone or instance motion breaks the same
                 // premise (the cycle mean would mix colours from different
-                // poses), so a frame with tracked motion also falls back to
-                // the EMA.
-                let tracked_motion = (0..objects.object_count()).any(|index| {
-                    objects.previous_model(index).is_some()
-                        || objects.previous_bones(index).is_some()
-                }) || (0..instanced.batch_count())
-                    .any(|index| instanced.previous_instances(index).is_some());
+                // poses), so a frame whose previous pose actually differs also
+                // falls back to the EMA. A previous pose that equals the
+                // current one is a static image and keeps the cycle: the mere
+                // presence of a previous palette is not motion.
+                let tracked_motion = frame_has_tracked_motion(objects, instanced);
                 let cycle = self.taa_has_history.get()
                     && !tracked_motion
                     && self.taa_prev_view.get() == *view
@@ -6347,6 +6365,161 @@ mod tests {
         pack_bone_palette_into(&bones[..5], &mut scratch);
         assert_eq!(scratch.len(), 5 * 16);
         assert_eq!(scratch, bone_palette_texels(&bones[..5]));
+    }
+
+    /// The palette comparison reports motion only when the pose the shader
+    /// reads actually changed, and a NaN never compares equal to anything -
+    /// not even to the identical NaN bits.
+    #[test]
+    fn bone_palette_comparison_is_exact_and_nan_is_never_equal() {
+        let pose = [
+            Mat4::IDENTITY,
+            Mat4::rotation_z(0.3),
+            Mat4::translation(Vec3::new(1.0, 2.0, 3.0)),
+        ];
+        // An identical palette is no motion at every covered count.
+        for count in 0..=pose.len() {
+            assert!(
+                !bone_palette_changed(&pose, &pose, count),
+                "identical pose reported motion at count {count}"
+            );
+        }
+        // One changed entry is motion at and past its index, not before it.
+        let mut moved = pose;
+        moved[1] = Mat4::rotation_z(0.3000001);
+        assert!(!bone_palette_changed(&pose, &moved, 1));
+        assert!(bone_palette_changed(&pose, &moved, 2));
+        assert!(bone_palette_changed(&pose, &moved, 3));
+        // The previous palette is read exactly like the upload pads it:
+        // missing entries are the identity, entries past bone_count are
+        // never seen.
+        assert!(!bone_palette_changed(&[Mat4::IDENTITY], &[], 1));
+        assert!(bone_palette_changed(&[Mat4::rotation_x(0.5)], &[], 1));
+        assert!(!bone_palette_changed(&pose[..1], &pose, 1));
+        let mut longer = pose.to_vec();
+        longer.push(Mat4::translation(Vec3::new(9.0, 9.0, 9.0)));
+        assert!(!bone_palette_changed(&pose, &longer, pose.len()));
+        // A NaN entry is always motion, even against its own bit pattern,
+        // and one poisoned entry is enough.
+        let nan = Mat4 { m: [f32::NAN; 16] };
+        assert!(
+            bone_palette_changed(&[nan], &[nan], 1),
+            "NaN must never count as an unchanged pose"
+        );
+        assert!(bone_palette_changed(&[nan], &[Mat4::IDENTITY], 1));
+        assert!(bone_palette_changed(&[Mat4::IDENTITY], &[nan], 1));
+        let mut poisoned = pose;
+        poisoned[2] = nan;
+        assert!(bone_palette_changed(&pose, &poisoned, 3));
+        // Signed zero is numerically equal but has different bits: the
+        // policy only keeps the cycle on an exact match.
+        let zero = Mat4 { m: [0.0; 16] };
+        let negative_zero = Mat4 { m: [-0.0; 16] };
+        assert_eq!(zero, negative_zero);
+        assert!(bone_palette_changed(&[zero], &[negative_zero], 1));
+    }
+
+    /// The effective bone count is what the draw uploads: the palette length,
+    /// the requested count and the uniform/texture limit, whichever is
+    /// smallest - and the pose comparison covers exactly that range.
+    #[test]
+    fn bone_pose_comparison_covers_only_the_uploaded_range() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let bones = synthetic_bones(MAX_TEXTURE_BONES + 8);
+        fn object<'a>(
+            vertices: &'a [Vertex],
+            indices: &'a [u32],
+            bones: &'a [Mat4],
+            bone_count: u32,
+        ) -> GpuObject<'a> {
+            GpuObject {
+                vertices,
+                indices,
+                model: Mat4::IDENTITY,
+                material: GpuMaterial::flat(0.5, 0.0),
+                bones: Some(bones),
+                bone_count,
+            }
+        }
+        assert_eq!(effective_bone_count(&object(&vertices, &indices, &bones, 2)), 2);
+        assert_eq!(
+            effective_bone_count(&object(&vertices, &indices, &bones, u32::MAX)),
+            MAX_TEXTURE_BONES
+        );
+        // Past the uniform limit the texture limit applies.
+        assert_eq!(
+            effective_bone_count(&object(&vertices, &indices, &bones[..100], 100)),
+            100
+        );
+        // A changed bone the shader cannot address is not motion...
+        let mut moved = bones.clone();
+        moved[MAX_TEXTURE_BONES] = Mat4::rotation_z(1.0);
+        let full = effective_bone_count(&object(&vertices, &indices, &bones, u32::MAX));
+        assert!(!bone_palette_changed(&bones, &moved, full));
+        // ...while one inside the uploaded range is.
+        moved[MAX_TEXTURE_BONES - 1] = Mat4::rotation_z(1.0);
+        assert!(bone_palette_changed(&bones, &moved, full));
+        // No current palette means the previous one is never read.
+        assert_eq!(effective_bone_count(&object(&vertices, &indices, &[], 0)), 0);
+        assert_eq!(effective_bone_count(&object(&vertices, &indices, &bones, 0)), 0);
+    }
+
+    /// A previous palette equal to the current pose is not tracked motion,
+    /// so the exact-cycle TAA accumulation stays enabled; a changed pose, a
+    /// previous model or a NaN palette is. The existing presence-only pins are
+    /// unchanged for a real pose change.
+    #[test]
+    fn frame_motion_requires_a_changed_pose() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let bones = [Mat4::IDENTITY, Mat4::rotation_z(0.4)];
+        fn history<'a>(
+            vertices: &'a [Vertex],
+            indices: &'a [u32],
+            bones: &'a [Mat4],
+            previous: Option<&'a [Mat4]>,
+        ) -> GpuObjectHistory<'a> {
+            let mut entry = GpuObjectHistory::new(GpuObject {
+                vertices,
+                indices,
+                model: Mat4::IDENTITY,
+                material: GpuMaterial::flat(0.5, 0.0),
+                bones: Some(bones),
+                bone_count: bones.len() as u32,
+            });
+            entry.previous_bones = previous;
+            entry
+        }
+        let none: &[GpuInstancedObject] = &[];
+        // Unchanged pose: the cycle may continue.
+        let still = [history(&vertices, &indices, &bones, Some(&bones))];
+        assert!(!frame_has_tracked_motion(&still[..], none));
+        // Changed pose: motion.
+        let moved_bones = [Mat4::IDENTITY, Mat4::rotation_z(0.5)];
+        let moved = [history(&vertices, &indices, &bones, Some(&moved_bones))];
+        assert!(frame_has_tracked_motion(&moved[..], none));
+        // A previous model keeps its existing meaning: presence is motion.
+        let mut with_model = history(&vertices, &indices, &bones, Some(&bones));
+        with_model.previous_model = Some(Mat4::IDENTITY);
+        let with_model = [with_model];
+        assert!(frame_has_tracked_motion(&with_model[..], none));
+        // A previous palette for an object with no current palette is never
+        // read by the draw, so it is not motion either.
+        let unskinned = [GpuObjectHistory::new(GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        })
+        .with_previous_bones(&bones)];
+        assert!(!frame_has_tracked_motion(&unskinned[..], none));
+        // Hostile: an unchanged NaN palette is still motion.
+        let nan = [Mat4 { m: [f32::NAN; 16] }];
+        let poisoned = [history(&vertices, &indices, &nan, Some(&nan))];
+        assert!(frame_has_tracked_motion(&poisoned[..], none));
     }
 
     #[test]
@@ -11224,6 +11397,61 @@ pub fn pack_previous_bone_palette(previous: &[Mat4], bone_count: usize, out: &mu
         let bone = previous.get(index).copied().unwrap_or(Mat4::IDENTITY);
         out.extend_from_slice(&bone.m);
     }
+}
+
+/// Number of bone matrices the geometry pass actually reads for `object`.
+///
+/// `bone_count` is clamped to the supplied palette (the shader must never
+/// read past it) and then to the upload limit: [`MAX_GPU_BONES`] through the
+/// uniform array, or [`MAX_TEXTURE_BONES`] through the palette texture when
+/// the palette is larger. The previous palette is packed to this same count
+/// ([`pack_previous_bone_palette`]), so this is also the range a pose
+/// comparison may cover.
+fn effective_bone_count(object: &GpuObject<'_>) -> usize {
+    let bone_count = match object.bones {
+        Some(bones) if object.bone_count > 0 => (object.bone_count as usize).min(bones.len()),
+        _ => 0,
+    };
+    bone_count.min(if bone_count > MAX_GPU_BONES {
+        MAX_TEXTURE_BONES
+    } else {
+        MAX_GPU_BONES
+    })
+}
+
+/// Whether a skinned object's pose differs from its previous one.
+///
+/// Only the entries the draw reads are compared (`0..bone_count`, the range
+/// [`effective_bone_count`] returns). The current palette is `current[index]`
+/// and the previous one is padded with the identity exactly like
+/// [`pack_previous_bone_palette`] uploads it, so a shorter previous palette
+/// can never read an uninitialised bone and a longer one cannot report motion
+/// the shader never sees.
+///
+/// # Comparison policy
+///
+/// The comparison is bitwise over every `f32` of the two matrices:
+///
+/// - identical bits mean the same matrix: the pose is unchanged and the
+///   exact-cycle TAA accumulation may continue;
+/// - any different bit means motion. This is conservative: a palette
+///   recomputed to a slightly different value takes the motion path, never
+///   the static one;
+/// - a NaN entry is *always* motion, even against the identical NaN bit
+///   pattern - `NaN != NaN`, and a poisoned palette must never re-enable the
+///   cycle accumulation, which assumes a static image;
+/// - `+0.0` and `-0.0` have different bits and count as motion although they
+///   compare numerically equal: the cycle is only kept on an exact match.
+fn bone_palette_changed(current: &[Mat4], previous: &[Mat4], bone_count: usize) -> bool {
+    (0..bone_count).any(|index| {
+        let current = current.get(index).copied().unwrap_or(Mat4::IDENTITY);
+        let previous = previous.get(index).copied().unwrap_or(Mat4::IDENTITY);
+        current
+            .m
+            .iter()
+            .zip(previous.m.iter())
+            .any(|(a, b)| a.is_nan() || b.is_nan() || a.to_bits() != b.to_bits())
+    })
 }
 
 /// GL entry points the platform binding does not expose, loaded on first use

@@ -2533,9 +2533,20 @@ fn check_bone_motion_vectors(gpu: &GpuDeferred) {
             .count()
     };
     let tracked_blended = blended(&tracked_resolved, &tracked_current);
+    let tracked_state = gpu.read_taa_accumulation().expect("cycle state");
+    let tracked_accumulated = mask
+        .iter()
+        .filter(|index| tracked_state[**index].w > 0.0)
+        .count();
     println!(
-        "  [bone motion] TAA kept history on {tracked_blended}/{} animated px",
+        "  [bone motion] TAA kept history on {tracked_blended}/{} animated px ({tracked_accumulated} px hold a running mean)",
         mask.len()
+    );
+    // A real pose change is motion: it must take the EMA path, never the
+    // exact-cycle mean.
+    assert_eq!(
+        tracked_accumulated, 0,
+        "a changed pose must not accumulate a cycle mean, {tracked_accumulated} px did"
     );
     // Most interior pixels clamp back to the current shading (the history is a
     // deformed copy of the same surface), so only jitter-sensitive pixels move;
@@ -2738,6 +2749,107 @@ fn check_bone_motion_vectors(gpu: &GpuDeferred) {
     assert_eq!(
         lied_blended, 0,
         "the resolve accepted a bone vector whose previous position disagrees, {lied_blended} px blended"
+    );
+
+    // (7) An unchanged pose is not motion: supplying the same palette as
+    // last frame must keep the exact-cycle accumulation a static object gets.
+    // The identity rest pose makes the skinned draw identical to the plain
+    // object, so both runs are measured against the same supersampled
+    // reference.
+    let cycle = taa_jitter_cycle();
+    gpu.reset_taa_history();
+    for _ in 0..=cycle {
+        render_pose(&rest, Some(&rest));
+    }
+    let still_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let still_current = gpu.read_lighting();
+    let still_state = gpu.read_taa_accumulation().expect("cycle state");
+    let still_position = gpu.read_position();
+    // The same frames as a plain static object (no bones at all).
+    gpu.reset_taa_history();
+    let plain = [GpuObject {
+        vertices: &vertices,
+        indices: &indices,
+        model: Mat4::IDENTITY,
+        material: GpuMaterial::flat(0.9, 0.0),
+        bones: None,
+        bone_count: 0,
+    }];
+    for _ in 0..=cycle {
+        gpu.render_for_overlays(&plain, &view, &projection, &lighting, bounds);
+        gpu.finish();
+    }
+    let plain_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let plain_state = gpu.read_taa_accumulation().expect("cycle state");
+    let still_reference = parity_reference(eye, view, projection);
+    let still_mesh = DeferredMesh::new("bone still")
+        .with_vertices(vertices.clone())
+        .with_indices(indices.clone());
+    let still_material = DeferredMaterial::new("bone still")
+        .with_base_color(ow_math::Vec4::ONE)
+        .with_roughness(0.9)
+        .with_metallic(0.0);
+    still_reference
+        .deferred_frame()
+        .submit_skinned(
+            ow_render::deferred::SkinnedObject::new(still_mesh, Mat4::IDENTITY)
+                .with_material(still_material)
+                .with_bone_palette(rest.to_vec()),
+        );
+    still_reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_direction)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    // `0..=cycle` renders phases 0..cycle-1 and then 0 again, so the last GPU
+    // frame is phase 0.
+    let still_supersampled = software_lighting_supersampled(
+        &still_reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        0,
+    );
+    let still_covered = |index: usize| still_supersampled.coverage[index] >= 1.0;
+    let (still_taa, still_count) =
+        mean_abs_difference_masked(&still_resolved, &still_supersampled.lighting, still_covered);
+    let (still_single, _) =
+        mean_abs_difference_masked(&still_current, &still_supersampled.lighting, still_covered);
+    let (plain_taa, _) =
+        mean_abs_difference_masked(&plain_resolved, &still_supersampled.lighting, still_covered);
+    let covered: Vec<usize> = (0..still_position.len())
+        .filter(|index| still_position[*index].w >= 0.5)
+        .collect();
+    let accumulated =
+        |state: &[Vec4]| covered.iter().filter(|index| state[**index].w > 0.0).count();
+    let full = |state: &[Vec4]| {
+        covered
+            .iter()
+            .filter(|index| state[**index].w >= cycle as f32 - 0.5)
+            .count()
+    };
+    let still_accumulated = accumulated(&still_state);
+    let plain_accumulated = accumulated(&plain_state);
+    println!(
+        "  [bone motion] unchanged pose: {still_accumulated}/{} covered px hold a cycle mean ({} at full count) | plain static object {plain_accumulated} | MAE over {still_count} px: TAA {still_taa:.4} vs plain {plain_taa:.4} vs one jittered frame {still_single:.4}",
+        covered.len(),
+        full(&still_state),
+    );
+    assert!(covered.len() > 10_000, "only {} covered pixels", covered.len());
+    assert!(
+        still_accumulated * 100 >= covered.len() * 90,
+        "an unchanged pose lost the cycle accumulation: only {still_accumulated}/{} px hold a mean",
+        covered.len()
+    );
+    assert!(
+        still_taa <= plain_taa + 0.001,
+        "the unchanged skinned pose ({still_taa:.4}) does not converge like a static object ({plain_taa:.4})"
+    );
+    assert!(
+        still_taa <= still_single,
+        "the cycle resolve ({still_taa:.4}) is worse than one jittered frame ({still_single:.4})"
     );
 
     gpu.set_taa_enabled(false);
