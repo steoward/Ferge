@@ -74,6 +74,9 @@ pub const SHADOW_VERTEX_GLSL: &str =
 /// HLSL-derived GLSL for the instanced depth-only shadow vertex stage.
 pub const SHADOW_VERTEX_INSTANCED_GLSL: &str =
     include_str!("../../../shaders/generated/ShadowVertexInstanced.glsl");
+/// HLSL-derived GLSL for the depth-only shadow fragment stage.
+pub const SHADOW_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/ShadowFragment.glsl");
 
 /// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
 pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
@@ -141,6 +144,9 @@ pub const SHADOW_VERTEX_GLSL_SHA256: &str =
 /// SHA-256 of [`SHADOW_VERTEX_INSTANCED_GLSL`].
 pub const SHADOW_VERTEX_INSTANCED_GLSL_SHA256: &str =
     "79ec0c00661ac81d9bd4a3981df7db80cf1a4e8c89d04ff42f63236883da3540";
+/// SHA-256 of [`SHADOW_FRAGMENT_GLSL`].
+pub const SHADOW_FRAGMENT_GLSL_SHA256: &str =
+    "606dc2b80c95759007ce12a42a0ab19b58aa94cada628dd865b628c979044315";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +264,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Vertex,
         glsl: QUAD_VERTEX_GLSL,
         sha256: QUAD_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "ShadowFragment",
+        stage: Stage::Fragment,
+        glsl: SHADOW_FRAGMENT_GLSL,
+        sha256: SHADOW_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "ShadowVertex",

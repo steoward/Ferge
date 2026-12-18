@@ -102,6 +102,7 @@ fn goldens_regenerate_byte_for_byte() {
             "PbrVertex",
             "PostFragment",
             "QuadVertex",
+            "ShadowFragment",
             "ShadowVertex",
             "ShadowVertexInstanced",
             "SkyDomeFragment",
@@ -327,6 +328,14 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "color / (color + float3(1.1, 1.0, 1.0))",
     ),
     ("QuadVertex", "input.in_position * 0.5 + 0.5", "input.in_position * 0.6 + 0.5"),
+    // ShadowFragment has no constant at all - its whole body is empty - so the
+    // edit inserts the one statement that must still change the generated GLSL.
+    // A port that lost the body would translate to the same empty main.
+    (
+        "ShadowFragment",
+        "void PSMain()\n{\n}",
+        "void PSMain()\n{\n    discard;\n}",
+    ),
     (
         "ShadowVertex",
         "float4(input.in_position, 1.0)",
@@ -746,6 +755,16 @@ const HLSL_FRAGMENT_OUTPUT_NAMES: &[(&str, &[(u32, &str)])] = &[
     ),
 ];
 
+/// Fragment ports with no render target at all.
+///
+/// A fragment stage normally returns at least one `SV_Target`, which
+/// `assert_port_interface` pins as the unnamed scalar return. The depth-only
+/// shadow fragment writes nothing: its only output is the depth attachment,
+/// which is not a colour target and does not appear in the interface. This
+/// table states that shape explicitly instead of relaxing the one-target check
+/// for every port.
+const DEPTH_ONLY_FRAGMENTS: &[&str] = &["ShadowFragment"];
+
 /// Every port whose Rust source is stable, mapped to the constant it mirrors.
 ///
 /// `PbrVertex` mirrors `MODERN_PBR_VERTEX_SHADER` in `pbr_pipeline.rs`, and
@@ -850,6 +869,13 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "CopyFragment",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "COPY_FRAGMENT",
+    },
+    PortPin {
+        // The depth-only fragment stage: its interface is empty on all three
+        // texts, and `DEPTH_ONLY_FRAGMENTS` records the missing render target.
+        name: "ShadowFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "SHADOW_FRAGMENT",
     },
     PortPin {
         // The base literal; `shadow_vertex_instanced()` assembles the
@@ -2762,16 +2788,27 @@ fn assert_port_interface(
                     );
                 }
                 None => {
-                    assert_eq!(
-                        hlsl.outputs.len(),
-                        1,
-                        "{port}: a scalar fragment return has exactly one target"
-                    );
-                    assert_eq!(
-                        hlsl.outputs[0],
-                        (0, "SV_Target".to_string(), "vec4".to_string()),
-                        "{port}: the scalar return is the unnamed SV_Target"
-                    );
+                    if DEPTH_ONLY_FRAGMENTS.contains(&port) {
+                        // The depth-only shadow fragment writes no colour: the
+                        // depth attachment is not part of the interface. The
+                        // by-location comparisons above already proved the
+                        // golden and the Rust constant are empty too.
+                        assert!(
+                            hlsl.outputs.is_empty(),
+                            "{port}: a depth-only fragment declares no render target"
+                        );
+                    } else {
+                        assert_eq!(
+                            hlsl.outputs.len(),
+                            1,
+                            "{port}: a scalar fragment return has exactly one target"
+                        );
+                        assert_eq!(
+                            hlsl.outputs[0],
+                            (0, "SV_Target".to_string(), "vec4".to_string()),
+                            "{port}: the scalar return is the unnamed SV_Target"
+                        );
+                    }
                 }
             }
         }

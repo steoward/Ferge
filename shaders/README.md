@@ -91,12 +91,15 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 | `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
 | `CopyFragment.glsl` | 290 | `A211E84A72B73415` |
+| `ShadowFragment.glsl` | 31 | `606DC2B80C957590` |
 | `ShadowVertex.glsl` | 423 | `62F5C5F544BD0192` |
 | `ShadowVertexInstanced.glsl` | 706 | `79EC0C00661AC81D` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000. It also mirrors the ortho-aware motion validation: `clip_in_view` replaces the bare `w` sign test, `orthographic_projection` reads the previous projection's last column, and the depth tolerances go through `view_depth`, which recovers view depth from `clip.z` through the projection's depth column under an orthographic projection. GLSL indexes a matrix by column and HLSL by row, so where the Rust source says `u_prev_view_proj[3]` the HLSL reads the same column through `transpose(u_prev_view_proj)[3]`.
 
 The shadow vertex port now covers both texts: `ShadowVertex` pins the base `SHADOW_VERTEX` literal, and `ShadowVertexInstanced` pins the assembled variant `shadow_vertex_instanced()` derives from it. The G-buffer vertex stage (`GeometryVertex`/`GeometryVertexInstanced`) and the lighting pass (`LightingFragment`/`CascadeLightingFragment`) have the same pairing.
+
+`ShadowFragment` is the depth-only half of the shadow program: its body is empty, so the HLSL declares nothing and the interface pin compares three empty interfaces (no uniforms, samplers, varyings or render targets). `DEPTH_ONLY_FRAGMENTS` in `crates/shader/tests/pipeline.rs` records that it has no render target, which is the one shape the usual scalar-return check cannot express.
 
 An assembled port is not pinned against its base literal: `ASSEMBLED_SOURCES` in `crates/shader/tests/pipeline.rs` names each generator and its base, and the pin re-evaluates the generator's `.replace` chain from the `gpu_deferred.rs` source text - literals, `format!` templates and local `const`/`let` bindings, applied in order - before comparing. A generator edit the evaluator cannot resolve fails the pin instead of comparing stale text. For `CascadeLightingFragment` the uniform order is part of the comparison: the injected declarations sit before `u_light_view_proj` in the assembled source, so the six `u_cascade_*` members lead the HLSL cbuffer, and the array sampler is a `Texture2DArray` (trap 13).
 
