@@ -44,11 +44,14 @@ const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 /// `GL_NO_ERROR`.
 const GL_NO_ERROR: u32 = 0;
 
-/// Upper bound on the GL errors one drain reads.
+/// Upper bound on the GL errors one drain reports.
 ///
 /// A conforming driver queues at most one error per failed command and clears
 /// it when read, so real workloads stop far below this; the cap only keeps a
-/// broken driver that reports errors forever from spinning the thread.
+/// broken driver that reports errors forever from spinning the thread. When
+/// the cap is reached the drain reads one more error to tell a queue of
+/// exactly the cap from a longer one, and counts it too, so it reads at most
+/// `MAX_GL_ERRORS_PER_DRAIN + 1` errors.
 const MAX_GL_ERRORS_PER_DRAIN: usize = 32;
 
 /// Operation names reported in [`GlError::operation`].
@@ -353,7 +356,8 @@ pub struct GlError {
     pub code: u32,
     /// How many further errors were drained after the first.
     pub additional: usize,
-    /// Whether the drain hit its cap, leaving errors queued for the next check.
+    /// Whether the drain hit its cap and found another error past it: more
+    /// errors may still be queued for the next check.
     pub truncated: bool,
 }
 
@@ -364,7 +368,7 @@ struct GlErrorDrain {
     first: u32,
     /// Further errors read after the first.
     additional: usize,
-    /// Whether the cap was reached; the queue may still hold errors.
+    /// Whether the cap was exceeded; the queue may still hold errors.
     truncated: bool,
 }
 
@@ -418,7 +422,14 @@ fn drain_gl_errors(api: &impl MeshGl) -> GlErrorDrain {
             drain.additional += 1;
         }
     }
-    drain.truncated = true;
+    // The cap was reached. Read one more error to tell a queue that held
+    // exactly the cap (now empty) from a longer one; it is counted too, so
+    // the probe is reported rather than discarded.
+    let probe = api.get_error();
+    if probe != GL_NO_ERROR {
+        drain.additional += 1;
+        drain.truncated = true;
+    }
     drain
 }
 
@@ -1038,8 +1049,10 @@ impl InstancedMeshBatch {
     /// only overwrites its contents in place: no GL object is created and no
     /// VAO state changes. Returns whether `previous` reached the buffer and
     /// the GL error check after the upload was clean; an empty slice, a batch
-    /// without a previous buffer, or a slice larger than the instance
-    /// buffer's capacity is rejected as a whole.
+    /// without a previous buffer, or a slice that is not exactly one matrix
+    /// per drawn instance ([`InstancedMeshBatch::instance_count`]) is
+    /// rejected as a whole, so a short slice can never leave stale
+    /// transforms for the remaining instances.
     pub fn upload_previous_instances(&self, previous: &[Mat4]) -> bool {
         self.upload_previous_instances_with(&RealGl, previous)
     }
@@ -1051,7 +1064,10 @@ impl InstancedMeshBatch {
         let Some(bytes) = instance_byte_size(previous.len()) else {
             return false;
         };
-        if previous.len() > self.instance_capacity {
+        // Capacity is not the contract: the draw fetches `instance_count`
+        // matrices, so a shorter slice would leave stale transforms for the
+        // rest and a longer one would upload matrices that are never drawn.
+        if previous.len() != self.instance_count as usize {
             return false;
         }
 
@@ -1334,22 +1350,27 @@ mod tests {
         BindVertexArray(u32),
         BindBuffer(u32, u32),
         BufferData {
+            /// Array/element buffer bound when the upload ran.
+            buffer: u32,
             target: u32,
             size: isize,
             usage: u32,
             null: bool,
         },
         BufferSubData {
+            buffer: u32,
             target: u32,
             offset: isize,
             size: isize,
         },
         PreviousBufferData {
+            buffer: u32,
             size: isize,
             usage: u32,
             null: bool,
         },
         PreviousBufferSubData {
+            buffer: u32,
             offset: isize,
             size: isize,
         },
@@ -1427,6 +1448,21 @@ mod tests {
             }
         }
 
+        /// The buffer a GL upload to `target` would write, from the binding
+        /// state a real context keeps.
+        fn bound_buffer(&self, target: u32) -> u32 {
+            match target {
+                gl::GL_ARRAY_BUFFER => self.array_binding.get(),
+                gl::GL_ELEMENT_ARRAY_BUFFER => self
+                    .element_binding
+                    .borrow()
+                    .get(&self.vao_binding.get())
+                    .copied()
+                    .unwrap_or(0),
+                _ => 0,
+            }
+        }
+
         fn record_upload(&self, target: u32, size: isize, data: *const c_void) {
             if data.is_null() || size <= 0 {
                 return;
@@ -1491,6 +1527,7 @@ mod tests {
                         size,
                         usage,
                         null,
+                        ..
                     } => Some((*target, *size, *usage, *null)),
                     _ => None,
                 })
@@ -1560,15 +1597,59 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The previous-instance buffer allocations, in call order.
-        fn previous_buffer_data_calls(&self) -> Vec<(isize, u32, bool)> {
+        /// The previous-instance buffer allocations, in call order, with the
+        /// buffer each one was bound to.
+        fn previous_buffer_data_calls(&self) -> Vec<(u32, isize, u32, bool)> {
             self.calls
                 .borrow()
                 .iter()
                 .filter_map(|call| match call {
-                    Call::PreviousBufferData { size, usage, null } => {
-                        Some((*size, *usage, *null))
+                    Call::PreviousBufferData {
+                        buffer,
+                        size,
+                        usage,
+                        null,
+                    } => Some((*buffer, *size, *usage, *null)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The previous-instance in-place updates, with the buffer each one
+        /// was bound to.
+        fn previous_buffer_sub_data_calls(&self) -> Vec<(u32, isize, isize)> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::PreviousBufferSubData {
+                        buffer,
+                        offset,
+                        size,
+                    } => Some((*buffer, *offset, *size)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Every regular buffer upload with the buffer it was bound to.
+        fn bound_upload_calls(&self) -> Vec<(u32, u32, isize)> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::BufferData {
+                        buffer,
+                        target,
+                        size,
+                        ..
                     }
+                    | Call::BufferSubData {
+                        buffer,
+                        target,
+                        size,
+                        ..
+                    } => Some((*buffer, *target, *size)),
                     _ => None,
                 })
                 .collect()
@@ -1610,6 +1691,7 @@ mod tests {
 
         fn buffer_data(&self, target: u32, size: isize, data: *const c_void, usage: u32) {
             self.calls.borrow_mut().push(Call::BufferData {
+                buffer: self.bound_buffer(target),
                 target,
                 size,
                 usage,
@@ -1621,6 +1703,7 @@ mod tests {
 
         fn buffer_sub_data(&self, target: u32, offset: isize, size: isize, data: *const c_void) {
             self.calls.borrow_mut().push(Call::BufferSubData {
+                buffer: self.bound_buffer(target),
                 target,
                 offset,
                 size,
@@ -1679,6 +1762,7 @@ mod tests {
 
         fn buffer_data_instances(&self, size: isize, data: *const c_void, _usage: u32) {
             self.calls.borrow_mut().push(Call::BufferData {
+                buffer: self.array_binding.get(),
                 target: gl::GL_ARRAY_BUFFER,
                 size,
                 usage: gl::GL_DYNAMIC_DRAW,
@@ -1694,6 +1778,7 @@ mod tests {
 
         fn buffer_sub_data_instances(&self, offset: isize, size: isize, data: *const c_void) {
             self.calls.borrow_mut().push(Call::BufferSubData {
+                buffer: self.array_binding.get(),
                 target: gl::GL_ARRAY_BUFFER,
                 offset,
                 size,
@@ -1708,6 +1793,7 @@ mod tests {
 
         fn buffer_data_previous_instances(&self, size: isize, data: *const c_void, usage: u32) {
             self.calls.borrow_mut().push(Call::PreviousBufferData {
+                buffer: self.array_binding.get(),
                 size,
                 usage,
                 null: data.is_null(),
@@ -1728,9 +1814,11 @@ mod tests {
             size: isize,
             data: *const c_void,
         ) {
-            self.calls
-                .borrow_mut()
-                .push(Call::PreviousBufferSubData { offset, size });
+            self.calls.borrow_mut().push(Call::PreviousBufferSubData {
+                buffer: self.array_binding.get(),
+                offset,
+                size,
+            });
             if !data.is_null() && size > 0 {
                 let count = size as usize / size_of::<Mat4>();
                 let uploaded = unsafe { std::slice::from_raw_parts(data.cast::<Mat4>(), count) };
@@ -2317,17 +2405,33 @@ mod tests {
         let drain = drain_gl_errors(&fake);
 
         assert_eq!(drain.first, GL_OUT_OF_MEMORY);
-        assert_eq!(drain.additional, MAX_GL_ERRORS_PER_DRAIN - 1);
-        assert!(drain.truncated, "the cap must be reported");
+        assert_eq!(drain.additional, MAX_GL_ERRORS_PER_DRAIN);
+        assert!(drain.truncated, "more errors remain past the cap");
         assert_eq!(
             fake.pending_error_count(),
-            5,
-            "one drain reads at most the cap"
+            4,
+            "one drain reads at most the cap plus its probe"
         );
 
         // A second check finishes the queue once the driver behaves again.
         let drain = drain_gl_errors(&fake);
         assert!(!drain.truncated);
+        assert_eq!(drain.additional, 3);
+        assert_eq!(fake.pending_error_count(), 0);
+    }
+
+    #[test]
+    fn a_drain_of_exactly_the_cap_is_not_truncated() {
+        let fake = FakeGl::new();
+        for _ in 0..MAX_GL_ERRORS_PER_DRAIN {
+            fake.inject_error(GL_OUT_OF_MEMORY);
+        }
+
+        let drain = drain_gl_errors(&fake);
+
+        assert_eq!(drain.first, GL_OUT_OF_MEMORY);
+        assert_eq!(drain.additional, MAX_GL_ERRORS_PER_DRAIN - 1);
+        assert!(!drain.truncated, "nothing remains after exactly the cap");
         assert_eq!(fake.pending_error_count(), 0);
     }
 
@@ -2375,7 +2479,7 @@ mod tests {
         );
         assert!(fake.calls.borrow().iter().any(|call| matches!(
             call,
-            Call::BufferSubData { target: gl::GL_ARRAY_BUFFER, offset: 0, size }
+            Call::BufferSubData { target: gl::GL_ARRAY_BUFFER, offset: 0, size, .. }
                 if *size == (2 * size_of::<Vertex>()) as isize
         )));
         assert!(fake.buffer_data_calls().is_empty());
@@ -2649,15 +2753,55 @@ mod tests {
             vec![(6, 4, stride, 0), (13, 4, stride, 16), (14, 4, stride, 32), (15, 4, stride, 48)]
         );
         // The previous stream is allocated once, at the instance buffer's size,
-        // with no data yet.
+        // with no data yet, and bound to the batch's previous buffer.
         assert_eq!(
             fake.previous_buffer_data_calls(),
             vec![(
+                batch.previous_buffer,
                 (instances.len() * size_of::<Mat4>()) as isize,
                 gl::GL_DYNAMIC_DRAW,
                 true
             )]
         );
+        assert!(
+            fake.bound_upload_calls().contains(&(
+                batch.instance_buffer,
+                gl::GL_ARRAY_BUFFER,
+                (instances.len() * size_of::<Mat4>()) as isize
+            )),
+            "the instance data must be uploaded into the instance buffer"
+        );
+
+        // Every attribute remembers the buffer it reads: the base layout the
+        // mesh VBO, the current columns the instance buffer and the history
+        // columns the previous buffer. A deleted bind would leave a stale id.
+        let (mesh_vao, mesh_vbo) = {
+            let mesh = batch.mesh().unwrap();
+            (mesh.vao, mesh.vbo)
+        };
+        let attributes = fake.vao_attributes(mesh_vao);
+        for &(location, ..) in &ENGINE_VERTEX_ATTRIBUTES {
+            assert_eq!(
+                attributes.get(&location).map(|state| state.buffer),
+                Some(mesh_vbo),
+                "base attribute {location} must read the mesh VBO"
+            );
+        }
+        for column in 0..4 {
+            let location = INSTANCE_ATTRIBUTE_BASE + column;
+            assert_eq!(
+                attributes.get(&location).map(|state| state.buffer),
+                Some(batch.instance_buffer),
+                "instance column {location} must read the instance buffer"
+            );
+        }
+        for &(location, ..) in &PREVIOUS_INSTANCE_ATTRIBUTE_COLUMNS {
+            assert_eq!(
+                attributes.get(&location).map(|state| state.buffer),
+                Some(batch.previous_buffer),
+                "previous column {location} must read the previous buffer"
+            );
+        }
 
         fake.calls.borrow_mut().clear();
         batch.draw_with(&fake);
@@ -2714,6 +2858,21 @@ mod tests {
             64 * 3,
             "one vertex, one index and one instance update per frame"
         );
+        let instance_updates: Vec<_> = fake
+            .bound_upload_calls()
+            .into_iter()
+            .filter(|(_, target, size)| {
+                *target == gl::GL_ARRAY_BUFFER
+                    && *size == (instances.len() * size_of::<Mat4>()) as isize
+            })
+            .collect();
+        assert_eq!(instance_updates.len(), 64, "one instance update per frame");
+        assert!(
+            instance_updates
+                .iter()
+                .all(|(buffer, ..)| *buffer == batch.instance_buffer),
+            "every instance update must bind the instance buffer"
+        );
         assert_eq!(batch.mesh().map(|mesh| (mesh.vao, mesh.vbo, mesh.ebo)), Some(ids));
 
         batch.release_with(&fake);
@@ -2756,8 +2915,9 @@ mod tests {
         let mut batch = InstancedMeshBatch::new();
         assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(2)));
         let previous_buffer = batch.previous_buffer;
+        let instance_buffer = batch.instance_buffer;
         assert_ne!(previous_buffer, 0, "the batch owns its previous buffer");
-        assert_ne!(previous_buffer, batch.instance_buffer);
+        assert_ne!(previous_buffer, instance_buffer);
 
         let previous = translation_instances(2);
         fake.calls.borrow_mut().clear();
@@ -2771,31 +2931,54 @@ mod tests {
             call,
             Call::GenBuffer | Call::GenVertexArray | Call::PreviousBufferData { .. }
         )));
-        let updates = fake
-            .calls
-            .borrow()
-            .iter()
-            .filter(|call| {
-                matches!(call, Call::PreviousBufferSubData { offset: 0, size }
-                    if *size == (2 * size_of::<Mat4>()) as isize)
-            })
-            .count();
-        assert_eq!(updates, 64, "one in-place update per history frame");
+        let updates = fake.previous_buffer_sub_data_calls();
+        assert_eq!(updates.len(), 64, "one in-place update per history frame");
+        assert!(
+            updates.iter().all(|(buffer, offset, size)| {
+                *buffer == previous_buffer
+                    && *offset == 0
+                    && *size == (2 * size_of::<Mat4>()) as isize
+            }),
+            "every history update must bind the previous buffer"
+        );
         // The stored vectors are the CPU mirror, in submission order.
         assert_eq!(fake.uploaded_previous_instances.borrow().len(), 64 * 2);
         assert_eq!(&fake.uploaded_previous_instances.borrow()[..2], previous.as_slice());
 
-        let deletes_of = |fake: &FakeGl| {
+        let (mesh_vao, mesh_vbo, mesh_ebo) = {
+            let mesh = batch.mesh().unwrap();
+            (mesh.vao, mesh.vbo, mesh.ebo)
+        };
+        let delete_count = |fake: &FakeGl, deleted: u32| {
             fake.deletes()
                 .iter()
-                .filter(|call| matches!(call, Call::DeleteBuffer(buffer) if *buffer == previous_buffer))
+                .filter(|call| matches!(call, Call::DeleteBuffer(buffer) if *buffer == deleted))
                 .count()
         };
+        let vao_delete_count = |fake: &FakeGl| {
+            fake.deletes()
+                .iter()
+                .filter(|call| matches!(call, Call::DeleteVertexArray(vao) if *vao == mesh_vao))
+                .count()
+        };
+
         batch.release_with(&fake);
         assert_eq!(batch.previous_buffer, 0);
-        assert_eq!(deletes_of(&fake), 1);
+        assert_eq!(batch.instance_buffer, 0);
+        assert_eq!(delete_count(&fake, previous_buffer), 1);
+        assert_eq!(
+            delete_count(&fake, instance_buffer),
+            1,
+            "the instance buffer is deleted exactly once"
+        );
+        assert_eq!(delete_count(&fake, mesh_vbo), 1);
+        assert_eq!(delete_count(&fake, mesh_ebo), 1);
+        assert_eq!(vao_delete_count(&fake), 1);
+
         batch.release_with(&fake);
-        assert_eq!(deletes_of(&fake), 1, "release is idempotent");
+        assert_eq!(delete_count(&fake, previous_buffer), 1, "release is idempotent");
+        assert_eq!(delete_count(&fake, instance_buffer), 1, "release is idempotent");
+        assert_eq!(vao_delete_count(&fake), 1, "release is idempotent");
     }
 
     /// Growing the instance list grows the previous stream's storage with it,
@@ -2810,15 +2993,23 @@ mod tests {
 
         fake.calls.borrow_mut().clear();
         assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(5)));
-        let sizes: Vec<isize> = fake
-            .previous_buffer_data_calls()
-            .iter()
-            .map(|(size, ..)| *size)
-            .collect();
         assert_eq!(
-            sizes,
-            vec![(5 * size_of::<Mat4>()) as isize],
+            fake.previous_buffer_data_calls(),
+            vec![(
+                batch.previous_buffer,
+                (5 * size_of::<Mat4>()) as isize,
+                gl::GL_DYNAMIC_DRAW,
+                true
+            )],
             "the previous storage covers every instance the draw fetches"
+        );
+        assert!(
+            fake.bound_upload_calls().contains(&(
+                batch.instance_buffer,
+                gl::GL_ARRAY_BUFFER,
+                (5 * size_of::<Mat4>()) as isize
+            )),
+            "growing the instance list must upload into the instance buffer"
         );
         // The full previous list then fits without another re-specification.
         assert!(batch.upload_previous_instances_with(&fake, &translation_instances(5)));
@@ -2882,7 +3073,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_instance_upload_rejects_unbacked_or_oversized_slices() {
+    fn previous_instance_upload_rejects_unbacked_short_or_oversized_slices() {
         let fake = FakeGl::new();
         let mut batch = InstancedMeshBatch::new();
         assert!(!batch.upload_previous_instances_with(&fake, &translation_instances(1)));
@@ -2896,6 +3087,10 @@ mod tests {
         ));
         fake.calls.borrow_mut().clear();
         assert!(!batch.upload_previous_instances_with(&fake, &[]));
+        assert!(
+            !batch.upload_previous_instances_with(&fake, &translation_instances(1)),
+            "a short slice would leave stale transforms for the rest"
+        );
         assert!(!batch.upload_previous_instances_with(&fake, &translation_instances(3)));
         assert!(!fake
             .calls
@@ -2903,6 +3098,24 @@ mod tests {
             .iter()
             .any(|call| matches!(call, Call::PreviousBufferSubData { .. })));
         assert!(batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+
+        // Capacity is not the contract: after drawing one instance out of a
+        // three-instance allocation, a two-matrix slice is still short.
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(3)
+        ));
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(1)
+        ));
+        assert_eq!((batch.instance_count(), batch.instance_capacity()), (1, 3));
+        assert!(!batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+        assert!(batch.upload_previous_instances_with(&fake, &translation_instances(1)));
 
         batch.release_with(&fake);
     }
