@@ -82,6 +82,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `ModernPbrFragment.glsl` | 31017 | `AF4F61E7C615318E` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
+| `PbrSimpleVertex.glsl` | 1738 | `903E71F4B845F24C` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
 | `GeometryVertex.glsl` | 10518 | `40882D8DA4277626` |
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
@@ -92,6 +93,8 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
 The shadow vertex port pins the base `SHADOW_VERTEX` literal only: `shadow_vertex_instanced()` derives the instanced variant from it by string replacement, so the golden does not cover that assembled program.
+
+The simple forward PBR vertex port completes the `PBR_VERTEX_SHADER` + `PBR_FRAGMENT_SHADER` pair: its seven TEXCOORD outputs are `PbrFragment`'s seven inputs, checked by location and type (`simple_pbr_stages_link_by_location_and_type`). Its cbuffer sits on binding 1 rather than 0 because the fragment half was ported first and owns point 0; the two stages of one program must not share a binding point.
 
 ## Fourteen traps this pipeline actually produced
 

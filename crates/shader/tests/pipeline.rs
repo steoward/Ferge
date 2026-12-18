@@ -96,6 +96,7 @@ fn goldens_regenerate_byte_for_byte() {
             "LightingFragment",
             "ModernPbrFragment",
             "PbrFragment",
+            "PbrSimpleVertex",
             "PbrVertex",
             "PostFragment",
             "QuadVertex",
@@ -301,6 +302,11 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
     ("ModernPbrFragment", "0.0035", "0.0036"),
     ("PbrFragment", "lerp(256.0, 8.0, roughness)", "lerp(255.0, 8.0, roughness)"),
+    (
+        "PbrSimpleVertex",
+        "normalize(u_cam_pos - world_pos.xyz)",
+        "normalize(u_cam_pos - world_pos.xyz * 0.5)",
+    ),
     ("PbrVertex", "min(x, 127.0) : 0.0);", "min(x, 126.0) : 0.0);"),
     (
         "PostFragment",
@@ -752,6 +758,11 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "PbrFragment",
         rust_file: "crates/render/src/shader.rs",
         rust_constant: "PBR_FRAGMENT_SHADER",
+    },
+    PortPin {
+        name: "PbrSimpleVertex",
+        rust_file: "crates/render/src/shader.rs",
+        rust_constant: "PBR_VERTEX_SHADER",
     },
     PortPin {
         name: "PostFragment",
@@ -2345,5 +2356,34 @@ fn modern_pbr_stages_link_by_location_and_type() {
         vertex.outputs.len(),
         8,
         "the modern PBR pair carries eight varyings"
+    );
+}
+
+/// The simple forward PBR pair must actually LINK: every PbrSimpleVertex output
+/// is a PbrFragment input at the same location with the same type.
+///
+/// Same reasoning as the modern pair above: each stage can match its own Rust
+/// constant while the two ports disagree with each other, and the names are
+/// discarded by the lowering, so only location and type can be compared.
+#[test]
+fn simple_pbr_stages_link_by_location_and_type() {
+    let set = GoldenSet::discover(shader_root()).expect("discover shader sources");
+    let vertex = golden_interface(&set, "PbrSimpleVertex", Stage::Vertex);
+    let fragment = golden_interface(&set, "PbrFragment", Stage::Fragment);
+    let by_location = |entries: &[(u32, String, String)]| -> Vec<(u32, String)> {
+        entries
+            .iter()
+            .map(|(location, _, ty)| (*location, ty.clone()))
+            .collect()
+    };
+    assert_eq!(
+        by_location(&vertex.outputs),
+        by_location(&fragment.inputs),
+        "PbrSimpleVertex's outputs must be PbrFragment's inputs, by location and type"
+    );
+    assert_eq!(
+        vertex.outputs.len(),
+        7,
+        "the simple PBR pair carries seven varyings"
     );
 }

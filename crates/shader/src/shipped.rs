@@ -27,6 +27,10 @@ pub const MODERN_PBR_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/ModernPbrFragment.glsl");
 /// HLSL-derived GLSL for the forward PBR fragment stage (five samplers).
 pub const PBR_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PbrFragment.glsl");
+/// HLSL-derived GLSL for the simple forward PBR vertex stage, the pair of
+/// [`PBR_FRAGMENT_GLSL`].
+pub const PBR_SIMPLE_VERTEX_GLSL: &str =
+    include_str!("../../../shaders/generated/PbrSimpleVertex.glsl");
 /// HLSL-derived GLSL for the skinned PBR vertex stage (bone palette).
 pub const PBR_VERTEX_GLSL: &str = include_str!("../../../shaders/generated/PbrVertex.glsl");
 /// HLSL-derived GLSL for the sky-dome vertex stage.
@@ -77,6 +81,9 @@ pub const MODERN_PBR_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`PBR_FRAGMENT_GLSL`].
 pub const PBR_FRAGMENT_GLSL_SHA256: &str =
     "eb43639e817886e42af69986523fa6b28f3d66c73c15916603fdcbdb702a260d";
+/// SHA-256 of [`PBR_SIMPLE_VERTEX_GLSL`].
+pub const PBR_SIMPLE_VERTEX_GLSL_SHA256: &str =
+    "903e71f4b845f24c956efb3aee508b747d4a51d0cf29d304700355970a2ed451";
 /// SHA-256 of [`PBR_VERTEX_GLSL`].
 pub const PBR_VERTEX_GLSL_SHA256: &str =
     "6f1b8e4dd77aa8cbe8c760c05973f7f64f209cd44119bc764a28591e42bf3490";
@@ -197,6 +204,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: PBR_FRAGMENT_GLSL,
         sha256: PBR_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "PbrSimpleVertex",
+        stage: Stage::Vertex,
+        glsl: PBR_SIMPLE_VERTEX_GLSL,
+        sha256: PBR_SIMPLE_VERTEX_GLSL_SHA256,
     },
     ShippedGolden {
         name: "PbrVertex",
@@ -391,6 +404,30 @@ mod tests {
             assert!(
                 !fragment.contains(binding),
                 "both modern PBR stages declare binding = {binding}: the blocks \
+                 would alias or the program would fail to link"
+            );
+        }
+    }
+
+    #[test]
+    fn pbr_simple_stages_do_not_share_a_uniform_block_binding() {
+        // The simple forward PBR vertex and fragment stages are linked into one
+        // program, and both declare a cbuffer. The fragment half was ported
+        // first and owns binding point 0, so the vertex cbuffer sits on 1:
+        // with both at 0 the driver either aliases the two buffers or fails the
+        // link, exactly like ground shadow, sky dome and modern PBR above.
+        let vertex = block_bindings(PBR_SIMPLE_VERTEX_GLSL);
+        let fragment = block_bindings(PBR_FRAGMENT_GLSL);
+        assert_eq!(
+            vertex,
+            vec![1],
+            "PbrSimpleVertexParams sits on its own point"
+        );
+        assert_eq!(fragment, vec![0], "PbrFragmentParams keeps binding point 0");
+        for binding in &vertex {
+            assert!(
+                !fragment.contains(binding),
+                "both simple PBR stages declare binding = {binding}: the blocks \
                  would alias or the program would fail to link"
             );
         }
