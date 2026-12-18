@@ -37,8 +37,9 @@ use ow_render::renderer::{
 };
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
-    clamp_history, jittered_projection, sanitize_color, taa_history_weight, taa_jitter,
-    GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
+    clamp_history, cycle_accumulate, jittered_projection, resolve_cycle, sanitize_color,
+    taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject,
+    GpuPointLight, GpuSpotLight,
 };
 use ow_platform::gl;
 
@@ -1773,20 +1774,19 @@ fn check_taa_parity(
         TAA_TEMPORAL_IDENTITY_TOLERANCE
     );
     // TAA-specific gates. The global single-frame gates cannot describe a
-    // temporal average against a supersampled reference, and the phase-weight
-    // bias is analytic: `taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
-    // (ow-render) pins the 16-phase EMA ratio at 0.9^15 = 4.85x, which moves a
-    // full-contrast step by at most 0.0743 from the uniform average.
-    //   p95 0.08          = that analytic ceiling rounded up for half-float
-    //                       rounding (measured 0.0629).
-    //   edge MAE 0.03     = regression bound: measured 0.0223 on the RX 580
-    //                       with ~35% margin (edges are where the phase bias
-    //                       meets the neighbourhood clamp).
-    //   interior max 0.15 = regression bound: measured 0.1334 at one pixel
-    //                       (half-float/corner outlier), ~12% margin.
+    // temporal average against a supersampled reference. The resolve now
+    // averages a full jitter cycle, so its phase weights are uniform by
+    // construction (`taa_cycle_converges_to_the_uniform_phase_mean` in
+    // ow-render pins that analytically) and what remains is the rejection
+    // reset at disocclusions and the half-float history:
+    //   p95 0.08          = kept from the EMA measurement; the cycle resolve
+    //                       measures 0.0059, so it is a pure regression bound.
+    //   edge MAE 0.03     = regression bound: measured 0.0028 on the RX 580.
+    //   interior max 0.15 = regression bound: measured 0.0202 at one pixel
+    //                       (half-float/corner outlier).
     // These are regression bounds for this scene, not hardware-independent
-    // limits; a different GPU may shift p95/edge within the analytic ceiling.
-    // MAE and interior MAE keep the global 0.02 / 0.005 gates unchanged.
+    // limits. MAE and interior MAE keep the global 0.02 / 0.005 gates
+    // unchanged.
     metrics.bounds = ParityBounds {
         p95: 0.08,
         edge_mae: 0.03,
@@ -1842,23 +1842,24 @@ fn check_taa_parity(
         taa_error < point_mae,
         "the supersampled reference ({taa_error:.4}) is not closer to the resolved image than the point sample ({point_mae:.4})"
     );
-    // Bounded regression pin for the quality finding: the resolve is a
-    // clamped exponential average and cannot represent the uniform cycle
-    // average, so on this scene it stays behind one jittered frame (measured
-    // 0.0124 vs 0.0087, 1.43x; the replay attribution is in the TAA_FRAGMENT
-    // docs). Bound the residual so a regression that doubles it fails,
-    // without pretending it is better than it is.
+    // Bounded regression pin: the resolve averages a full jitter cycle now
+    // (exact-cycle mean on a static camera), so it must beat one jittered
+    // frame on this scene. Measured 0.0050 vs 0.0087 (ratio 0.57), pinned at
+    // 0.7 with margin; the replay attribution is in the TAA_FRAGMENT docs.
+    assert!(
+        taa_error < single_error * 0.7,
+        "TAA-resolved MAE {taa_error:.4} no longer beats 0.7x one jittered frame ({single_error:.4})"
+    );
+    // Absolute regression bound from the EMA era, kept unchanged: a resolve
+    // that lost the cycle accumulation but kept some blending would sit
+    // between the two pins.
     assert!(
         taa_error < 0.014,
         "TAA-resolved MAE {taa_error:.4} regressed past the measured 0.0124 residual (bound 0.014)"
     );
-    // The motion-vector resolve does not beat one sample on this scene (the
-    // vector is the camera reprojection for static geometry, and the residual
-    // is the single-history EMA plus clamp), so the gap is bounded honestly
-    // instead of asserted away: TAA must stay within 1.5x of the best single
-    // jittered frame (measured 1.43x). A resolve that regressed to no
-    // accumulation at all would sit at 1.0x of the *current* frame but far
-    // from the supersampled reference, which the absolute bound above catches.
+    // The motion-vector resolve must also stay within 1.5x of the best single
+    // jittered frame; this predates the cycle resolve and is kept as the
+    // weaker of the two ratio gates.
     assert!(
         taa_error < single_error * 1.5,
         "TAA-resolved MAE {taa_error:.4} fell behind 1.5x one jittered frame ({single_error:.4})"
@@ -1950,7 +1951,13 @@ struct TaaReplay {
     reject_position: bool,
     /// Sample the history with a Catmull-Rom kernel instead of bilinear.
     catmull_rom: bool,
+    /// Mirror the exact-cycle path: maintain a bounded running mean of the
+    /// phases instead of the exponential history.
+    cycle: bool,
     history: Vec<Vec3>,
+    /// Cycle state (layer 1 of the GPU history): running mean and count.
+    running: Vec<Vec3>,
+    counts: Vec<f32>,
     sampled: u64,
     rejected: u64,
     /// Rejected by the motion-vector agreement or depth test specifically.
@@ -1967,6 +1974,7 @@ impl TaaReplay {
         velocity: bool,
         reject_position: bool,
         catmull_rom: bool,
+        cycle: bool,
         count: usize,
     ) -> Self {
         Self {
@@ -1975,7 +1983,10 @@ impl TaaReplay {
             velocity,
             reject_position,
             catmull_rom,
+            cycle,
             history: vec![Vec3::ZERO; count],
+            running: vec![Vec3::ZERO; count],
+            counts: vec![0.0; count],
             sampled: 0,
             rejected: 0,
             velocity_rejected: 0,
@@ -2089,16 +2100,17 @@ fn sample_history_catmull_rom(
 /// Re-renders the same 32-frame static sequence the parity comparison ends on
 /// (history reset, then `TAA_CONVERGENCE_FRAMES` frames) and reads back, every
 /// frame, the lighting buffer, the world-position and motion-vector
-/// attachments, the resolved history colour and the history position. Six
+/// attachments, the resolved history colour and the history position. Seven
 /// replay variants then re-run the resolve on the CPU with different
 /// mechanisms: the current GPU resolve (motion-vector reprojection, velocity/
-/// depth and position rejection, clamp), the pre-motion-vector resolve
-/// (position reprojection, position rejection, clamp), the clamp without
-/// rejection, pure EMA (no clamp, no rejection), motion-vector reprojection
-/// with only the clamp, and the current resolve with a Catmull-Rom history
-/// fetch. Each is scored against the supersampled software reference over the
-/// same covered pixels, so the printout decomposes the TAA-vs-single-frame gap
-/// instead of guessing at it.
+/// depth and position rejection, bounded exact-cycle mean, clamp), the
+/// pre-motion-vector resolve (position reprojection, position rejection,
+/// clamp), the clamp without rejection, pure EMA (no clamp, no rejection),
+/// motion-vector reprojection with only the clamp, the resolve with a
+/// Catmull-Rom history fetch, and the cycle path without the final clamp. Each
+/// is scored against the supersampled software reference over the same covered
+/// pixels, so the printout decomposes the TAA-vs-single-frame gap instead of
+/// guessing at it.
 #[allow(clippy::too_many_arguments)]
 fn taa_resolve_diagnostic(
     gpu: &GpuDeferred,
@@ -2127,13 +2139,15 @@ fn taa_resolve_diagnostic(
 
     let mut variants = [
         // The GPU resolve: motion-vector reprojection, velocity/depth and
-        // world-position rejection, neighbourhood clamp.
+        // world-position rejection, the bounded exact-cycle mean on a static
+        // camera, neighbourhood clamp.
         TaaReplay::new(
             "resolve (velocity+clamp+reject, GPU)",
             true,
             true,
             true,
             false,
+            true,
             count,
         ),
         // The pre-motion-vector resolve (position reprojection + clamp +
@@ -2144,19 +2158,31 @@ fn taa_resolve_diagnostic(
             false,
             true,
             false,
+            false,
             count,
         ),
-        TaaReplay::new("clamp only", true, false, false, false, count),
-        TaaReplay::new("ema (no clamp/reject)", false, false, false, false, count),
-        TaaReplay::new("velocity reproject, clamp only", true, true, false, false, count),
+        TaaReplay::new("clamp only", true, false, false, false, false, count),
+        TaaReplay::new("ema (no clamp/reject)", false, false, false, false, false, count),
+        TaaReplay::new(
+            "velocity reproject, clamp only",
+            true,
+            true,
+            false,
+            false,
+            false,
+            count,
+        ),
         TaaReplay::new(
             "velocity+clamp+reject, catmull-rom",
             true,
             true,
             true,
             true,
+            false,
             count,
         ),
+        // Attribution for the cycle path: the same mean without the clamp.
+        TaaReplay::new("cycle, reject, no clamp", false, true, true, false, true, count),
     ];
     let mut prev_position = vec![Vec4::ZERO; count];
     let mut uniform_sum = vec![Vec3::ZERO; count];
@@ -2330,6 +2356,9 @@ fn taa_resolve_diagnostic(
                             previous.w < 0.5 || !previous_finite || distance > tolerance;
                         if variant.reject_position && invalid {
                             rejected = true;
+                            // The GPU writes a zero cycle state on rejection.
+                            variant.running[index] = Vec3::ZERO;
+                            variant.counts[index] = 0.0;
                         } else {
                             sampled = true;
                             let history = if variant.catmull_rom {
@@ -2337,17 +2366,42 @@ fn taa_resolve_diagnostic(
                             } else {
                                 sample_history_bilinear(&variant.history, width, height, u, v)
                             };
-                            let clamped_history = if variant.clamp {
-                                clamp_history(history, lo3, hi3)
+                            if variant.cycle && frame > 0 {
+                                // Mirror the exact-cycle resolve: bounded
+                                // running mean of the phases, blended into the
+                                // previous resolved mean by count / cycle.
+                                let (running, count) = cycle_accumulate(
+                                    variant.running[index],
+                                    variant.counts[index],
+                                    centre,
+                                    cycle,
+                                );
+                                resolved = resolve_cycle(history, running, count, cycle);
+                                variant.running[index] = round_to_half3(running);
+                                variant.counts[index] = round_to_half(count);
                             } else {
-                                history
-                            };
-                            clamp_delta = (clamped_history.x - history.x)
-                                .abs()
-                                .max((clamped_history.y - history.y).abs())
-                                .max((clamped_history.z - history.z).abs());
-                            clamped = clamp_delta > 0.0;
-                            resolved = centre * (1.0 - weight) + clamped_history * weight;
+                                let clamped_history = if variant.clamp {
+                                    clamp_history(history, lo3, hi3)
+                                } else {
+                                    history
+                                };
+                                clamp_delta = (clamped_history.x - history.x)
+                                    .abs()
+                                    .max((clamped_history.y - history.y).abs())
+                                    .max((clamped_history.z - history.z).abs());
+                                clamped = clamp_delta > 0.0;
+                                resolved = centre * (1.0 - weight) + clamped_history * weight;
+                            }
+                            if variant.cycle && variant.clamp {
+                                // The GPU's final anti-ghosting clamp.
+                                let before = resolved;
+                                resolved = clamp_history(resolved, lo3, hi3);
+                                clamp_delta = (resolved.x - before.x)
+                                    .abs()
+                                    .max((resolved.y - before.y).abs())
+                                    .max((resolved.z - before.z).abs());
+                                clamped = clamp_delta > 0.0;
+                            }
                         }
                     }
                     let sanitized = sanitize_color(resolved, centre);

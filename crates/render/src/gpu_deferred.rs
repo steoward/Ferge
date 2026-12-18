@@ -1202,18 +1202,54 @@ void main() {
 ///   samples clamped: the sharper kernel leaves the neighbourhood box more
 ///   often than bilinear).
 ///
-/// The best replayed configuration was the clamp without rejection (0.0118),
-/// still behind one frame, and no tested change to the resolve beats a single
-/// sample on this scene. The uniform cycle average would, but one history
-/// buffer cannot represent it: an EMA assigns each phase the leftover of a
-/// geometric series instead of 1/16.
+/// The best replayed EMA configuration was the clamp without rejection
+/// (0.0118), still behind one frame: an EMA assigns each phase the leftover of
+/// a geometric series instead of 1/16. The exact-cycle accumulation above was
+/// then implemented and measured on the same scene (RX 580):
+/// - GPU parity against the supersampled reference: TAA MAE 0.0050 against
+///   0.0087 for one jittered frame (0.0124 before), 1.73x better than one
+///   sample; the 16-phase uniform mean of the same GPU frames is 0.0001.
+/// - the CPU replay of the real GPU buffers measures 0.0046 for the cycle
+///   resolve, and its no-clamp twin also 0.0046: the final clamp is no longer
+///   the limiter.
+/// - the residual is concentrated on pixels the reference's own identity mask
+///   excludes (coverage < 1 or a world-position jump across the cycle):
+///   replay MAE 0.0010 on stable pixels, 0.0006 interior, 0.0009 on smooth
+///   lighting, against 0.0292 on excluded ones. That is the rejection reset
+///   doing its anti-ghosting job at disocclusions, not a weighting error.
+///
+/// # Exact-cycle accumulation
+///
+/// When the camera is unchanged between frames the resolve switches from the
+/// EMA to a bounded multi-frame history: layer 1 of the history array holds the
+/// running mean of the phases in the current cycle plus their count (alpha),
+/// blended as `mix(previous_mean, running_mean, count / TAA_JITTER_FRAMES)`.
+/// The blend weights sum to one and both terms are uniform means over a whole
+/// cycle, so a static camera converges to the uniform cycle mean - the same
+/// image the supersampled reference is built from. The window is bounded to
+/// exactly one jitter cycle by restarting a pixel's mean when its count reaches
+/// the cycle length, so the represented history is at most
+/// [`TAA_JITTER_FRAMES`] = 16 frames however long the camera stays still, and
+/// the whole ring is one RGBA16F texel per pixel (layer 1 of [`TaaTargets`])
+/// instead of 16 stored frames. Moving cameras keep the EMA path unchanged:
+/// the cycle state is invalidated (written zero) and the resolve falls back to
+/// the reprojected single history. Both paths keep the same velocity/depth/
+/// world-position rejection and finish with the 3x3 clamp, so a disoccluded or
+/// moved surface restarts from its current colour instead of ghosting.
+///
+/// The mode travels in the sign of `u_history_weight` (a negative value
+/// selects the cycle path and its magnitude is the cycle length): that
+/// uniform already exists, so the shader's uniform interface - and the audit
+/// that pins it in `shader.rs` - stays unchanged.
 ///
 /// Attachment 0 is the resolved HDR colour, attachment 1 the world position
-/// saved for next frame's rejection test (RGBA32F: it must keep its sign).
+/// saved for next frame's rejection test (RGBA32F: it must keep its sign),
+/// attachment 2 the cycle state (running mean in RGB, count in alpha).
 const TAA_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_current;
-uniform sampler2D u_history;
+// Layer 0: previous resolved colour. Layer 1: running cycle mean + count.
+uniform sampler2DArray u_history;
 uniform sampler2D u_position;
 uniform sampler2D u_prev_position;
 // Motion vector attachment: xy previous-minus-current UV in pixels, z the
@@ -1221,6 +1257,8 @@ uniform sampler2D u_prev_position;
 uniform sampler2D u_velocity;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_resolution;
+// EMA history weight; negative selects the exact-cycle path and its
+// magnitude is the jitter cycle length.
 uniform float u_history_weight;
 
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
@@ -1261,7 +1299,12 @@ void main() {
         }
     }
     vec3 resolved = current;
-    if (position.a >= 0.5 && u_history_weight > 0.0 && finite3(position.xyz)) {
+    // Written every frame: the cycle state when the cycle path runs, zero
+    // otherwise, so a moving frame can never leave a stale mean behind.
+    vec4 accumulation = vec4(0.0);
+    bool cycle = u_history_weight < 0.0;
+    float cycle_length = max(-u_history_weight, 1.0);
+    if (position.a >= 0.5 && finite3(position.xyz) && u_history_weight != 0.0) {
         // Motion-vector reprojection: the attachment holds previous-minus-
         // current UV in pixels, so scaling it back to UV gives the pixel this
         // surface covered last frame. For static geometry this is the exact
@@ -1298,14 +1341,37 @@ void main() {
                     && previous.a >= 0.5
                     && finite3(previous.xyz)
                     && distance(previous.xyz, position.xyz) <= tolerance) {
-                    vec3 history = sanitize3(texture(u_history, prev_uv).rgb, current);
-                    resolved = mix(current, clamp(history, lo, hi), u_history_weight);
+                    vec3 history = sanitize3(
+                        texture(u_history, vec3(prev_uv, 0.0)).rgb, current);
+                    if (cycle) {
+                        // Bounded window: a pixel's mean restarts at the cycle
+                        // length, so it never averages more than one cycle.
+                        vec4 stored = texture(u_history, vec3(v_uv, 1.0));
+                        float count = stored.a;
+                        vec3 running = stored.rgb;
+                        if (count >= cycle_length) {
+                            count = 0.0;
+                            running = vec3(0.0);
+                        }
+                        running += (current - running) / (count + 1.0);
+                        count += 1.0;
+                        // t = 1 on the last phase: the completed cycle mean.
+                        float t = min(count / cycle_length, 1.0);
+                        resolved = mix(history, running, t);
+                        accumulation = vec4(running, count);
+                    } else {
+                        resolved = mix(current, clamp(history, lo, hi), u_history_weight);
+                    }
                 }
             }
         }
     }
+    // The anti-ghosting invariant: neither path may leave the current
+    // neighbourhood, whatever the history holds.
+    resolved = clamp(resolved, lo, hi);
     gl_FragData[0] = vec4(sanitize3(resolved, current), current4.a);
     gl_FragData[1] = vec4(sanitize_position3(position.xyz), position.a);
+    gl_FragData[2] = accumulation;
 }
 "#;
 
@@ -2086,8 +2152,16 @@ struct CascadeTargets {
 
 /// GL objects for the TAA history ping-pong, allocated on first enable.
 ///
-/// Each target is an MRT framebuffer: resolved HDR colour plus the world
-/// position that next frame's disocclusion test compares against.
+/// Each target is an MRT framebuffer: a two-layer RGBA16F array holding the
+/// resolved HDR colour (layer 0) and the exact-cycle running mean plus its
+/// sample count (layer 1), and the world position that next frame's
+/// disocclusion test compares against.
+///
+/// Memory is bounded by construction: two targets of (2 layers RGBA16F +
+/// RGBA32F position) = 2 * (16 + 16) = 64 bytes per pixel, independent of how
+/// many frames the accumulation averages - the represented window is at most
+/// one jitter cycle ([`TAA_JITTER_FRAMES`] = 16 frames) stored as one mean and
+/// one count, never as 16 frames.
 #[derive(Clone, Copy, Default)]
 struct TaaTargets {
     framebuffers: [u32; 2],
@@ -3482,7 +3556,12 @@ impl GpuDeferred {
 
             // -- Temporal resolve (optional) --
             let color_source = if taa_active {
-                let resolved = self.resolve_taa(&view_projection);
+                // An unchanged camera makes the per-pixel cycle mean an exact
+                // temporal average; any camera motion keeps the reprojected EMA.
+                let cycle = self.taa_has_history.get()
+                    && self.taa_prev_view.get() == *view
+                    && self.taa_prev_projection.get() == *projection;
+                let resolved = self.resolve_taa(&view_projection, cycle);
                 stage("taa");
                 resolved
             } else {
@@ -4065,7 +4144,12 @@ impl GpuDeferred {
     /// Resolves the lighting target against the TAA history and returns the
     /// texture holding the resolved frame. The history target ping-pongs, so
     /// the returned texture becomes the history of the next frame.
-    fn resolve_taa(&self, view_projection: &Mat4) -> u32 {
+    ///
+    /// `cycle` is true when the camera is unchanged since the previous frame:
+    /// the resolve then averages the per-pixel phases instead of the
+    /// reprojected EMA (see [`TAA_FRAGMENT`]). It is forced off when there is
+    /// no history, so a reset frame always resolves to the current image.
+    fn resolve_taa(&self, view_projection: &Mat4, cycle: bool) -> u32 {
         let targets = self.taa_targets.get();
         let history = self.taa_history.get();
         let target = 1 - history;
@@ -4081,7 +4165,9 @@ impl GpuDeferred {
             self.taa_program.bind();
             let uniforms = &self.taa_uniforms;
             bind_unit(0, self.lighting);
-            bind_unit(1, targets.colors[history]);
+            // The history is a two-layer array: resolved colour and the
+            // cycle mean the exact-cycle path reads.
+            bind_array_unit(1, targets.colors[history]);
             bind_unit(2, self.position);
             bind_unit(3, targets.positions[history]);
             bind_unit(4, self.velocity);
@@ -4096,10 +4182,14 @@ impl GpuDeferred {
                 1.0 / self.width as f32,
                 1.0 / self.height as f32,
             );
-            uniforms.history_weight.set_1f(if has_history {
-                taa_history_weight(frame)
-            } else {
+            // A negative weight selects the exact-cycle path and carries the
+            // cycle length (the shader's contract, see TAA_FRAGMENT).
+            uniforms.history_weight.set_1f(if !has_history {
                 0.0
+            } else if cycle {
+                -(TAA_JITTER_FRAMES as f32)
+            } else {
+                taa_history_weight(frame)
             });
             draw_quad(&self.quad);
         }
@@ -4127,6 +4217,18 @@ impl GpuDeferred {
     /// Reads the last TAA-resolved HDR target as top-down RGBA rows, or `None`
     /// when TAA has never been enabled (the history is allocated lazily).
     pub fn read_taa_resolved(&self) -> Option<Vec<Vec4>> {
+        self.read_taa_attachment(0)
+    }
+
+    /// Reads the exact-cycle state (running mean in RGB, sample count in
+    /// alpha) that the resolve wrote on the last frame, or `None` before the
+    /// first enable.
+    pub fn read_taa_accumulation(&self) -> Option<Vec<Vec4>> {
+        self.read_taa_attachment(2)
+    }
+
+    /// Reads one colour attachment of the current TAA history target.
+    fn read_taa_attachment(&self, attachment: u32) -> Option<Vec<Vec4>> {
         let targets = self.taa_targets.get();
         if targets.framebuffers[0] == 0 {
             return None;
@@ -4136,7 +4238,7 @@ impl GpuDeferred {
         let mut raw = vec![0f32; width * height * 4];
         unsafe {
             with_read_framebuffer(targets.framebuffers[self.taa_history.get()], || {
-                gl::glReadBuffer(GL_COLOR_ATTACHMENT0);
+                gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + attachment);
                 gl::glReadPixels(
                     0,
                     0,
@@ -5103,6 +5205,35 @@ pub fn resolve_history(
     current.lerp(&clamp_history(history, minimum, maximum), weight.clamp(0.0, 1.0))
 }
 
+/// One step of the exact-cycle TAA accumulation, mirroring the resolve: a
+/// pixel whose count reached `cycle` restarts (so the represented window never
+/// exceeds one jitter cycle), then `current` is folded into the running mean
+/// and the count grows by one.
+pub fn cycle_accumulate(running: Vec3, count: f32, current: Vec3, cycle: u32) -> (Vec3, f32) {
+    let (mut running, mut count) = if count >= cycle.max(1) as f32 {
+        (Vec3::ZERO, 0.0)
+    } else {
+        (running, count)
+    };
+    running += (current - running) / (count + 1.0);
+    count += 1.0;
+    (running, count)
+}
+
+/// Blend weight of the running cycle mean, `count / cycle`, saturating at one
+/// on the last phase. The complementary weight goes to the previous resolved
+/// mean; both terms are uniform means over a cycle, so their convex
+/// combination is uniform too and the resolve converges to the cycle mean.
+pub fn cycle_weight(count: f32, cycle: u32) -> f32 {
+    (count / cycle.max(1) as f32).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of the exact-cycle blend in the resolve: at full count it is
+/// exactly the running mean.
+pub fn resolve_cycle(previous_mean: Vec3, running: Vec3, count: f32, cycle: u32) -> Vec3 {
+    previous_mean.lerp(&running, cycle_weight(count, cycle))
+}
+
 /// Whether the camera jumped enough to invalidate TAA history: a translation
 /// over [`TAA_CUT_TRANSLATION`], a turn over [`TAA_CUT_ROTATION_COSINE`] or a
 /// focal-length change over [`TAA_CUT_FOCAL_CHANGE`].
@@ -5837,6 +5968,44 @@ mod tests {
                 / frames as f32
         };
         assert!(mean(TAA_JITTER_FRAMES).length() < mean(8).length());
+    }
+
+    #[test]
+    fn taa_cycle_converges_to_the_uniform_phase_mean() {
+        let phases = TAA_JITTER_FRAMES as usize;
+        // Basis test: give each phase a unit sample in turn. After one full
+        // cycle the recursive blend must hand every phase the same 1/16
+        // weight - the uniform cycle mean - whatever mean it started from.
+        for phase in 0..phases {
+            let mut previous = Vec3::new(3.0, 0.25, -1.0);
+            let (mut running, mut count) = (Vec3::ZERO, 0.0f32);
+            for frame in 0..phases {
+                let current = if frame == phase { Vec3::ONE } else { Vec3::ZERO };
+                let (next_running, next_count) =
+                    cycle_accumulate(running, count, current, TAA_JITTER_FRAMES);
+                running = next_running;
+                count = next_count;
+                previous = resolve_cycle(previous, running, count, TAA_JITTER_FRAMES);
+            }
+            assert!(
+                (previous - Vec3::splat(1.0 / phases as f32)).length() < 1.0e-6,
+                "phase {phase} did not get the uniform weight: {previous:?}"
+            );
+        }
+        // The window is bounded to one cycle: a full count restarts.
+        let (running, count) = cycle_accumulate(Vec3::splat(5.0), 16.0, Vec3::ONE, TAA_JITTER_FRAMES);
+        assert_eq!(count, 1.0);
+        assert_eq!(running, Vec3::ONE);
+        // A mid-cycle step extends the running mean instead.
+        let (running, count) = cycle_accumulate(Vec3::splat(5.0), 7.0, Vec3::ONE, TAA_JITTER_FRAMES);
+        assert_eq!(count, 8.0);
+        assert_eq!(running, Vec3::splat(4.5));
+        // The blend weight saturates on the last phase, so it can never
+        // extrapolate past the running mean.
+        assert_eq!(cycle_weight(0.0, TAA_JITTER_FRAMES), 0.0);
+        assert_eq!(cycle_weight(8.0, TAA_JITTER_FRAMES), 0.5);
+        assert_eq!(cycle_weight(16.0, TAA_JITTER_FRAMES), 1.0);
+        assert_eq!(cycle_weight(40.0, TAA_JITTER_FRAMES), 1.0);
     }
 
     /// Component-wise minimum of two colours.
@@ -7311,7 +7480,11 @@ mod tests {
         assert!(mean_diff < 0.01, "static TAA never converged: {mean_diff}");
 
         // Accumulation parity: the resolved frame must beat the worst single
-        // jitter phase against the average of one full jitter cycle.
+        // jitter phase against the average of one full jitter cycle. Reset so
+        // the 16 collected frames are exactly the phases the cycle averages:
+        // the first frame seeds history at weight zero, the next 16 fill it.
+        gpu.reset_taa_history();
+        render(Mat4::IDENTITY, &view);
         let mut sum = vec![Vec4::ZERO; settled.len()];
         let mut frames = Vec::new();
         for _ in 0..TAA_JITTER_FRAMES {
@@ -7326,6 +7499,9 @@ mod tests {
         let inverse = 1.0 / TAA_JITTER_FRAMES as f32;
         let average: Vec<Vec4> = sum.iter().map(|pixel| *pixel * inverse).collect();
         let resolved_cycle = resolved();
+        let cycle_state = gpu
+            .read_taa_accumulation()
+            .expect("cycle state after a full cycle");
         let mean_error = |a: &[Vec4], b: &[Vec4]| {
             a.iter()
                 .zip(b)
@@ -7359,11 +7535,27 @@ mod tests {
             })
             .fold(0.0f32, f32::max);
         println!("  [TAA] per-pixel max error vs cycle average: {resolved_max_error:.6}");
-        // Measured 0.1356 at HEAD; 0.2 leaves driver-rounding headroom while
-        // still tripping if the resolve locks onto one phase (>= 0.3 here).
+        // Measured 0.1356 at HEAD (single-history EMA); 0.2 leaves
+        // driver-rounding headroom while still tripping if the resolve locks
+        // onto one phase (>= 0.3 here). The cycle resolve measures ~1e-3.
         assert!(
             resolved_max_error < 0.2,
             "a resolved pixel is {resolved_max_error} away from the cycle average"
+        );
+        // The bounded multi-frame history: at the last frame of the cycle a
+        // pixel that was never rejected holds exactly one jitter cycle (16
+        // samples), so the window is bounded rather than growing forever.
+        let full = cycle_state
+            .iter()
+            .filter(|state| state.w >= TAA_JITTER_FRAMES as f32 - 0.5)
+            .count();
+        let accumulated = cycle_state.iter().filter(|state| state.w > 0.0).count();
+        println!(
+            "  [TAA] cycle state at the last frame: {full} px at full count of {accumulated} accumulated px"
+        );
+        assert!(
+            full * 2 > accumulated,
+            "the bounded cycle never filled: {full} of {accumulated} px reached {TAA_JITTER_FRAMES} samples"
         );
         assert!(
             resolved_error < worst_single_error,
@@ -7374,10 +7566,10 @@ mod tests {
             "TAA output equals a single frame, so nothing accumulated"
         );
         // Containment: every resolved pixel must stay inside the 3x3-dilated
-        // min/max of the jitter phases. The clamp bounds each current-frame
-        // sample and the EMA is a convex combination of recent phases, so an
-        // escaped pixel would mean history bypassed the clamp (indexing,
-        // rejection or weight bug), not antialiasing.
+        // min/max of the jitter phases. Both paths are convex combinations of
+        // current/clamped in-box values, so an escaped pixel would mean
+        // history bypassed the clamp (indexing, rejection or weight bug), not
+        // antialiasing.
         let escape = |value: f32, low: f32, high: f32| {
             (low - value).max(value - high).max(0.0)
         };
@@ -9744,8 +9936,9 @@ impl Drop for GpuDeferred {
     }
 }
 
-/// Creates one TAA history target: resolved HDR colour plus a world-position
-/// attachment used by the next frame's disocclusion test.
+/// Creates one TAA history target: a two-layer RGBA16F array (resolved HDR
+/// colour on layer 0, exact-cycle running mean and count on layer 1) plus the
+/// world-position attachment used by the next frame's disocclusion test.
 unsafe fn create_taa_target(
     width: i32,
     height: i32,
@@ -9753,15 +9946,45 @@ unsafe fn create_taa_target(
 ) -> Result<(u32, u32, u32), String> {
     let width = width.max(1);
     let height = height.max(1);
+    let (Some(tex_image_3d), Some(framebuffer_texture_layer)) =
+        (tex_image_3d(), framebuffer_texture_layer())
+    else {
+        return Err("the layered TAA history needs glTexImage3D and glFramebufferTextureLayer"
+            .to_string());
+    };
     let mut framebuffer = 0u32;
     gl::glGenFramebuffers(1, &mut framebuffer);
     resources.framebuffer(framebuffer);
     gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-    let color = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
+    // Layer 0 is the resolved image and layer 1 the cycle mean, so both fit
+    // in one allocation of a fixed two layers.
+    let mut color = 0u32;
+    gl::glGenTextures(1, &mut color);
     resources.texture(color);
+    gl::glBindTexture(GL_TEXTURE_2D_ARRAY, color);
+    for (parameter, value) in [
+        (gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32),
+        (gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32),
+        (gl::GL_TEXTURE_WRAP_S, gl::GL_CLAMP_TO_EDGE as i32),
+        (gl::GL_TEXTURE_WRAP_T, gl::GL_CLAMP_TO_EDGE as i32),
+    ] {
+        gl::glTexParameteri(GL_TEXTURE_2D_ARRAY, parameter, value);
+    }
+    tex_image_3d(
+        GL_TEXTURE_2D_ARRAY,
+        0,
+        GL_RGBA16F,
+        width,
+        height,
+        2,
+        0,
+        gl::GL_RGBA,
+        GL_FLOAT,
+        std::ptr::null(),
+    );
     let position = create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
     resources.texture(position);
-    gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, color, 0);
+    framebuffer_texture_layer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color, 0, 0);
     gl::glFramebufferTexture2D(
         GL_FRAMEBUFFER,
         GL_COLOR_ATTACHMENT0 + 1,
@@ -9769,12 +9992,11 @@ unsafe fn create_taa_target(
         position,
         0,
     );
-    gl::glDrawBuffers(2, [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1].as_ptr());
-    // History is sampled at reprojected coordinates, so it wants bilinear
-    // filtering rather than the default nearest texel.
-    gl::glBindTexture(gl::GL_TEXTURE_2D, color);
-    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32);
-    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_LINEAR as i32);
+    framebuffer_texture_layer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 2, color, 0, 1);
+    gl::glDrawBuffers(
+        3,
+        [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2].as_ptr(),
+    );
     let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
     if status != GL_FRAMEBUFFER_COMPLETE {
         return Err(format!("TAA framebuffer incomplete ({status:#x})"));
