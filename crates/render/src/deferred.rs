@@ -59,7 +59,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
@@ -1131,6 +1131,9 @@ pub struct DeferredFrame {
     cascade_casters_tested: AtomicUsize,
     /// Casters that per-cascade bounds culling rejected (CSM-16).
     cascade_casters_culled: AtomicUsize,
+    /// One-time diagnostic latch for a [`DeferredFrame::render_shadows`] call
+    /// that asks for a size other than the frame's.
+    shadow_size_mismatch_reported: AtomicBool,
 }
 
 impl std::fmt::Debug for DeferredFrame {
@@ -1168,6 +1171,7 @@ impl DeferredFrame {
             skinned: RwLock::new(Vec::new()),
             cascade_casters_tested: AtomicUsize::new(0),
             cascade_casters_culled: AtomicUsize::new(0),
+            shadow_size_mismatch_reported: AtomicBool::new(false),
         }
     }
 
@@ -1322,7 +1326,29 @@ impl DeferredFrame {
     // -- Shadow pass -------------------------------------------------------
 
     /// Renders the first enabled shadow-casting directional light.
+    ///
+    /// The frame's shadow map size is authoritative: [`Renderer::deferred_frame`]
+    /// fixes it from the renderer's `RenderConfig`, and every pass shares these
+    /// targets. `requested_size` is therefore only a hint. A call that asks for
+    /// a different size is ignored - the maps keep their size and contents -
+    /// and prints a one-time diagnostic. Resizing here would wipe every map
+    /// already rendered for this frame, while the next `deferred_frame()` call
+    /// would replace the whole target set (and drop the skinned queue) anyway.
+    /// Configure the renderer before the frame is created to change the size.
     pub fn render_shadows(&self, renderer: &Renderer, requested_size: u32) {
+        let map_size = self.shadow.read().size;
+        if requested_size != map_size {
+            if !self
+                .shadow_size_mismatch_reported
+                .swap(true, Ordering::Relaxed)
+            {
+                eprintln!(
+                    "ow-render: render_shadows requested shadow map size {requested_size} \
+                     differs from the frame's {map_size}; keeping the frame's maps"
+                );
+            }
+            return;
+        }
         // Copy out only the fields of the lights that own each shadow map; the
         // light list itself is visited by reference, never cloned.
         let (directional_direction, spot_light, point_light) = renderer.with_lights(|lights| {
@@ -1350,7 +1376,7 @@ impl DeferredFrame {
                         fit_cascades_for(
                             &camera,
                             direction,
-                            requested_size,
+                            map_size,
                             &config,
                             scene_bounds,
                         )
@@ -1361,10 +1387,10 @@ impl DeferredFrame {
             Vec::new()
         };
         if cascades.len() > 1 {
-            self.render_cascaded_directional_shadows(renderer, requested_size, &cascades);
+            self.render_cascaded_directional_shadows(renderer, map_size, &cascades);
         } else if let Some(direction) = directional_direction {
         let mut shadow = self.shadow.write();
-        shadow.ensure_size(requested_size);
+        shadow.ensure_size(map_size);
 
         // Fit an orthographic light volume around the submitted geometry.
         let mut min = Vec3::splat(f32::INFINITY);
@@ -1456,14 +1482,14 @@ impl DeferredFrame {
             // No casting directional light: clear the previous frame's map so
             // stale depths cannot leak into direct `is_lit` reads.
             let mut shadow = self.shadow.write();
-            shadow.ensure_size(requested_size);
+            shadow.ensure_size(map_size);
             shadow.clear_cascades();
         }
 
         // Spot-light shadow map: one perspective depth map from the cone apex.
         if let Some((position, direction, outer_cone_angle, range)) = spot_light {
             let mut spot_shadow = self.spot_shadow.write();
-            spot_shadow.ensure_size(requested_size.clamp(64, 512));
+            spot_shadow.ensure_size(map_size.clamp(64, 512));
             let direction = direction.normalize();
             let fov = (outer_cone_angle * 2.0).to_radians().clamp(0.1, 3.0);
             let projection = Mat4::perspective(fov, 1.0, 0.1, range.max(1.0));
@@ -1482,13 +1508,13 @@ impl DeferredFrame {
             // No casting spot light: clear the previous frame's map.
             self.spot_shadow
                 .write()
-                .ensure_size(requested_size.clamp(64, 512));
+                .ensure_size(map_size.clamp(64, 512));
         }
 
         // Point-light cube shadow map: six perspective faces.
         if let Some((position, range)) = point_light {
             let mut cube = self.point_shadow.write();
-            cube.ensure_size(requested_size.clamp(64, 256));
+            cube.ensure_size(map_size.clamp(64, 256));
             cube.set_position(position, 0.1, range.max(1.0));
             // Iterate the faces themselves: the counter was only ever an index
             // into the face array, and each face rasterises with its own view.
@@ -1499,7 +1525,7 @@ impl DeferredFrame {
             // No casting point light: clear the previous frame's cube.
             self.point_shadow
                 .write()
-                .ensure_size(requested_size.clamp(64, 256));
+                .ensure_size(map_size.clamp(64, 256));
         }
     }
 
@@ -1514,10 +1540,10 @@ impl DeferredFrame {
     fn render_cascaded_directional_shadows(
         &self,
         renderer: &Renderer,
-        requested_size: u32,
+        map_size: u32,
         cascades: &[Cascade],
     ) {
-        self.render_cascaded_directional_shadows_with(renderer, requested_size, cascades, true);
+        self.render_cascaded_directional_shadows_with(renderer, map_size, cascades, true);
     }
 
     /// [`DeferredFrame::render_cascaded_directional_shadows`] with per-cascade
@@ -1530,12 +1556,12 @@ impl DeferredFrame {
     fn render_cascaded_directional_shadows_with(
         &self,
         renderer: &Renderer,
-        requested_size: u32,
+        map_size: u32,
         cascades: &[Cascade],
         cull: bool,
     ) {
         let mut shadow = self.shadow.write();
-        shadow.resize(requested_size, cascades.len() as u32);
+        shadow.resize(map_size, cascades.len() as u32);
         self.cascade_casters_tested.store(0, Ordering::Relaxed);
         self.cascade_casters_culled.store(0, Ordering::Relaxed);
         for (position, (map, cascade)) in shadow.maps_mut().iter_mut().zip(cascades).enumerate() {
@@ -6709,6 +6735,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// One shadow map's size, depth contents and light matrix.
+    type ShadowSnapshot = (u32, Vec<f32>, Mat4);
+    /// Directional maps, spot map and cube faces of a frame.
+    type FrameShadowSnapshot = (Vec<ShadowSnapshot>, ShadowSnapshot, Vec<ShadowSnapshot>);
+
+    /// Sizes, depth contents and light matrices of every shadow map a frame
+    /// owns, used to prove a call neither resized nor wiped them.
+    fn shadow_contents(frame: &DeferredFrame) -> FrameShadowSnapshot {
+        let directional = {
+            let shadow = frame.shadow.read();
+            shadow
+                .maps()
+                .iter()
+                .map(|map| (map.size, map.depth.clone(), map.light_view_proj))
+                .collect::<Vec<_>>()
+        };
+        let spot = {
+            let spot = frame.spot_shadow.read();
+            (spot.size, spot.depth.clone(), spot.light_view_proj)
+        };
+        let point = {
+            let point = frame.point_shadow.read();
+            point
+                .faces
+                .iter()
+                .map(|face| (face.size, face.depth.clone(), face.light_view_proj))
+                .collect::<Vec<_>>()
+        };
+        (directional, spot, point)
+    }
+
+    /// A direct [`DeferredFrame::render_shadows`] call cannot resize the
+    /// frame: the frame's map size is authoritative, so a mismatched request
+    /// is ignored and every map keeps its size and contents. A matching call
+    /// still renders exactly as before.
+    #[test]
+    fn render_shadows_ignores_a_mismatched_size_and_keeps_the_maps() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        let size = frame.shadow.read().first().size;
+        assert_eq!(size, 256);
+
+        // Matching call: renders the caster into the frame's maps.
+        frame.render_shadows(&renderer, size);
+        let rendered = shadow_contents(&frame);
+        assert!(
+            rendered
+                .0
+                .iter()
+                .any(|(_, depth, _)| depth.iter().any(|d| *d < 1.0)),
+            "the matching call must rasterise the occluder"
+        );
+
+        // Give every map recognisable contents so a wipe or recreation of any
+        // of them shows up in the comparison.
+        {
+            let mut shadow = frame.shadow.write();
+            for (index, map) in shadow.maps_mut().iter_mut().enumerate() {
+                map.depth.fill(0.25 + index as f32 * 0.1);
+            }
+        }
+        frame.spot_shadow.write().depth.fill(0.5);
+        {
+            let mut point = frame.point_shadow.write();
+            for face in &mut point.faces {
+                face.depth.fill(0.5);
+            }
+        }
+        let seeded = shadow_contents(&frame);
+
+        // A mismatched request must not resize, recreate or wipe any map.
+        for requested in [size * 2, size / 2, size + 1] {
+            frame.render_shadows(&renderer, requested);
+            assert_eq!(
+                shadow_contents(&frame),
+                seeded,
+                "render_shadows({requested}) changed the frame's maps"
+            );
+        }
+
+        // A matching call is unchanged: it re-renders the same deterministic map.
+        frame.render_shadows(&renderer, size);
+        assert_eq!(shadow_contents(&frame), rendered);
     }
 
     /// CSM-15: the map a receiver samples is the map at the *position* of the
