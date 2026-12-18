@@ -20,6 +20,15 @@ pub const SNOW_COUNT: usize = 3000;
 /// The flake field is a box that follows the camera.
 pub const SNOW_BOX: f32 = 42.0;
 pub const SNOW_HEIGHT: f32 = 24.0;
+/// Largest simulation step for the flake field.
+///
+/// Unlike the FX pools (which must age entries out after a long frame), snow
+/// has no clock to fast-forward: a flake is a position, not a countdown. A huge
+/// finite delta multiplied the flake velocity past `f32::MAX` into an infinity
+/// that the wrap comparisons cannot recover from, and it overflowed `phase` to
+/// infinity, whose `sin` is NaN. Capping the step keeps every integration
+/// finite and bounded by the box.
+const MAX_SNOW_STEP: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 struct Flake {
@@ -87,8 +96,19 @@ impl Snow {
 
     pub fn set_wind(&mut self, w: Vec3) {
         // A non-finite wind would turn every flake position into NaN within a
-        // frame; fall back to calm air instead.
-        self.wind = if finite_vec(w) { w } else { Vec3::ZERO };
+        // frame; fall back to calm air instead. Finite but absurd winds are
+        // clamped to one box width per second: anything faster is integrated
+        // past `f32`'s range within a handful of frames, and the wrap logic
+        // cannot recover a position from infinity.
+        self.wind = if finite_vec(w) {
+            Vec3::new(
+                w.x.clamp(-SNOW_BOX, SNOW_BOX),
+                w.y.clamp(-SNOW_BOX, SNOW_BOX),
+                w.z.clamp(-SNOW_BOX, SNOW_BOX),
+            )
+        } else {
+            Vec3::ZERO
+        };
     }
 
     /// Advances the field and keeps it centred on `focus`.
@@ -97,14 +117,17 @@ impl Snow {
     /// against NaN is false, so the field would silently stop re-centring and
     /// drift out of view for good instead of following the camera.
     pub fn update(&mut self, dt: f32, focus: Vec3, t: f32) {
-        let dt = sanitize_dt(dt);
+        let dt = sanitize_dt(dt).min(MAX_SNOW_STEP);
         if finite_vec(focus) {
             self.focus = focus;
         }
         let focus = self.focus;
         let half = SNOW_BOX * 0.5;
         for f in &mut self.flakes {
-            f.phase += dt * 1.7;
+            // Phase is an angle: keep it in one turn instead of letting it grow
+            // until it overflows to infinity (`sin(∞)` is NaN, which poisons
+            // the position permanently).
+            f.phase = (f.phase + dt * 1.7).rem_euclid(std::f32::consts::TAU);
             let swirl = Vec3::new(f.phase.sin() * 0.55, 0.0, (f.phase * 0.73).cos() * 0.45);
             f.pos += (self.wind + swirl + Vec3::new(0.0, -f.fall, 0.0)) * dt;
 
@@ -213,11 +236,20 @@ fn finite_vec(v: Vec3) -> bool {
 /// prologue's quad output bit-identical for any sane camera.
 pub(crate) fn quad_basis(cam_right: Vec3, cam_up: Vec3) -> (Vec3, Vec3) {
     const MIN_LENGTH_SQUARED: f32 = 1.0e-8;
+    // `length_squared` overflows to infinity for very large vectors, so a
+    // merely "finite" basis can still produce an infinite cross product and an
+    // infinite normal. Requiring finite squared lengths keeps every later
+    // multiply inside the f32 range.
+    let (right_sq, up_sq) = (cam_right.length_squared(), cam_up.length_squared());
+    let cross_sq = cam_right.cross(cam_up).length_squared();
     let usable = finite_vec(cam_right)
         && finite_vec(cam_up)
-        && cam_right.length_squared() > MIN_LENGTH_SQUARED
-        && cam_up.length_squared() > MIN_LENGTH_SQUARED
-        && cam_right.cross(cam_up).length_squared() > MIN_LENGTH_SQUARED;
+        && right_sq.is_finite()
+        && up_sq.is_finite()
+        && cross_sq.is_finite()
+        && right_sq > MIN_LENGTH_SQUARED
+        && up_sq > MIN_LENGTH_SQUARED
+        && cross_sq > MIN_LENGTH_SQUARED;
     if usable {
         (cam_right, cam_up)
     } else {
@@ -637,9 +669,18 @@ impl Fx {
     }
 }
 
-/// Pushes `p` unless the particle pool is at its hard cap.
+/// Pushes `p` unless the particle pool is at its hard cap or `p` is unusable.
+///
+/// An expired entry is never allowed into the pool: [`Fx::build`] draws
+/// whatever the pool holds, so a zero/negative lifetime would become a
+/// zero-alpha quad that is still submitted, and a non-finite one would never
+/// satisfy the expiry test.
 fn push_particle(particles: &mut Vec<Particle>, p: Particle) {
-    if particles.len() < MAX_PARTICLES && particle_is_finite(&p) {
+    if particles.len() < MAX_PARTICLES
+        && p.life > 0.0
+        && p.max_life > 0.0
+        && particle_is_finite(&p)
+    {
         particles.push(p);
     }
 }
@@ -867,6 +908,19 @@ fn life_alpha(life: f32, max_life: f32) -> f32 {
     }
 }
 
+/// Clamps a blend factor into `0..=1`, mapping NaN to fully transparent.
+///
+/// Alpha is a blend factor, so a hostile stored value (negative, infinite or
+/// NaN) must never reach the GPU as-is; a NaN alpha in particular would be
+/// undefined behaviour for the blend state rather than an invisible quad.
+fn clamp_alpha(alpha: f32) -> f32 {
+    if alpha.is_nan() {
+        0.0
+    } else {
+        alpha.clamp(0.0, 1.0)
+    }
+}
+
 /// Appends one oriented, alpha-faded quad for a surface decal.
 fn push_decal_quad(out: &mut MeshBuf, d: &Decal) {
     let t = life_alpha(d.life, d.max_life);
@@ -874,7 +928,7 @@ fn push_decal_quad(out: &mut MeshBuf, d: &Decal) {
     let h = d.tangent * d.size;
     let v = bitangent * d.size;
     let c = d.pos + d.normal * DECAL_OFFSET;
-    let color = Vec4::new(d.color.x, d.color.y, d.color.z, d.color.w * t);
+    let color = Vec4::new(d.color.x, d.color.y, d.color.z, clamp_alpha(d.color.w * t));
     out.quad(c - h - v, c + h - v, c + h + v, c - h + v, d.normal, color);
 }
 
@@ -883,9 +937,14 @@ fn push_flash_quad(out: &mut MeshBuf, f: &Flash, cam_right: Vec3, cam_up: Vec3) 
     let t = life_alpha(f.life, f.max_life);
     // Shrink slightly as it dies so it reads as a puff, not a popping dot.
     let scale = f.size * (0.7 + 0.3 * t);
-    let color = Vec4::new(f.color.x, f.color.y, f.color.z, f.color.w * t);
-    // `cam_right × cam_up` points towards the camera.
-    let normal = cam_right.cross(cam_up).normalize();
+    let color = Vec4::new(f.color.x, f.color.y, f.color.z, clamp_alpha(f.color.w * t));
+    // `cam_right × cam_up` points towards the camera. Normalise each axis
+    // first: a huge (but finite) camera basis overflows the raw cross product
+    // to infinity, and normalising an infinite vector leaves it infinite.
+    let normal = cam_right
+        .normalize()
+        .cross(cam_up.normalize())
+        .normalize();
     let h = cam_right * scale;
     let v = cam_up * scale;
     let c = f.pos;
@@ -901,7 +960,7 @@ fn push_quad(out: &mut MeshBuf, p: &Particle, cam_right: Vec3, cam_up: Vec3) {
         _ => p.size,
     };
     let mut color = p.color;
-    color.w *= t.min(1.0);
+    color.w = clamp_alpha(color.w * t.min(1.0));
 
     let h = cam_right * scale;
     let v = cam_up * scale;
@@ -1754,5 +1813,555 @@ mod tests {
             0.0,
             "a spark quad stays centred on the particle"
         );
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+    //
+    // The pools are fed from gameplay events (positions, normals, seeds) and
+    // from frame deltas, all of which can arrive poisoned or absurd. The pool
+    // boundary is the contract: whatever survives it must simulate and render
+    // without a single non-finite vertex, the hard caps must hold, and the whole
+    // run must replay bit-exactly from its seed.
+
+    /// Local xorshift so the sweep is deterministic and dependency-free.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                0
+            } else {
+                (self.next() as usize) % bound
+            }
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[self.below(values.len())]
+        }
+
+        fn range(&mut self, low: f32, high: f32) -> f32 {
+            let unit = (self.next() >> 40) as f32 / (1u64 << 24) as f32;
+            low + (high - low) * unit
+        }
+
+        fn f32(&mut self) -> f32 {
+            self.pick(&HOSTILE_FLOATS)
+        }
+
+        fn vec3(&mut self) -> Vec3 {
+            Vec3::new(self.f32(), self.f32(), self.f32())
+        }
+    }
+
+    /// Every f32 class a gameplay event or a pool entry can carry.
+    const HOSTILE_FLOATS: [f32; 14] = [
+        0.0,
+        -0.0,
+        0.5,
+        -1.0,
+        1.0,
+        3.0,
+        1.0e-30,
+        -1.0e30,
+        1.0e30,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    /// Camera bases: sane, poisoned, degenerate and scaled. The huge one must
+    /// fall back (its cross product overflows), never emit an infinite normal.
+    const CAMERAS: [(Vec3, Vec3); 7] = [
+        (Vec3::RIGHT, Vec3::UP),
+        (Vec3::new(f32::NAN, 0.0, 0.0), Vec3::UP),
+        (Vec3::RIGHT, Vec3::new(0.0, f32::INFINITY, 0.0)),
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::RIGHT, Vec3::RIGHT),
+        (Vec3::new(2.0, 0.0, 0.0), Vec3::new(0.0, 3.0, 0.0)),
+        (
+            Vec3::splat(f32::MAX),
+            Vec3::new(0.0, f32::MAX, f32::MAX),
+        ),
+    ];
+
+    fn assert_finite_vertex(v: &ow_render::mesh::Vertex, context: &str) {
+        let (p, n, c) = (v.position, v.normal, v.color);
+        assert!(
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.z.is_finite()
+                && n.x.is_finite()
+                && n.y.is_finite()
+                && n.z.is_finite()
+                && c.x.is_finite()
+                && c.y.is_finite()
+                && c.z.is_finite()
+                && c.w.is_finite(),
+            "{context}: non-finite vertex {v:?}"
+        );
+        assert!(
+            (0.0..=1.0).contains(&c.w),
+            "{context}: alpha {} outside 0..=1",
+            c.w
+        );
+    }
+
+    /// One hostile pool entry: every field drawn from a hostile class.
+    fn hostile_particle(rng: &mut SweepRng) -> Particle {
+        const HOSTILE_LIVES: [f32; 8] = [
+            -1.0,
+            0.0,
+            1.0,
+            0.5,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            1.0e30,
+        ];
+        const HOSTILE_SIZES: [f32; 7] =
+            [-1.0, 0.0, 1.0e-30, 1.0, 1.0e30, f32::NAN, f32::INFINITY];
+        const KINDS: [ParticleKind; 6] = [
+            ParticleKind::Smoke,
+            ParticleKind::Spark,
+            ParticleKind::Blood,
+            ParticleKind::Debris,
+            ParticleKind::Cash,
+            ParticleKind::Dust,
+        ];
+        Particle {
+            pos: Vec3::new(
+                rng.range(-1.0e30, 1.0e30),
+                rng.range(-1.0e30, 1.0e30),
+                rng.range(-1.0e30, 1.0e30),
+            ),
+            vel: Vec3::new(
+                rng.range(-1.0e30, 1.0e30),
+                rng.range(-1.0e30, 1.0e30),
+                rng.range(-1.0e30, 1.0e30),
+            ),
+            life: rng.pick(&HOSTILE_LIVES),
+            max_life: rng.pick(&HOSTILE_LIVES),
+            size: rng.pick(&HOSTILE_SIZES),
+            color: Vec4::new(rng.f32(), rng.f32(), rng.f32(), rng.f32()),
+            kind: rng.pick(&KINDS),
+            gravity: rng.range(-9.0, 9.0),
+            drag: rng.range(0.0, 4.0),
+            spin: rng.range(-8.0, 8.0),
+        }
+    }
+
+    #[derive(PartialEq, Eq, Debug)]
+    struct BufferDigest {
+        verts: usize,
+        indices: usize,
+        hash: u64,
+    }
+
+    /// Bit-level digest of one build plus the pool counts behind it.
+    fn digest(out: &MeshBuf, fx: &Fx) -> BufferDigest {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut fold = |bits: u32| {
+            hash ^= bits as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for v in &out.verts {
+            for value in [
+                v.position.x,
+                v.position.y,
+                v.position.z,
+                v.normal.x,
+                v.normal.y,
+                v.normal.z,
+                v.color.x,
+                v.color.y,
+                v.color.z,
+                v.color.w,
+            ] {
+                fold(value.to_bits());
+            }
+        }
+        for &index in &out.indices {
+            fold(index);
+        }
+        for count in [fx.particle_count(), fx.decal_count(), fx.flash_count()] {
+            fold(count as u32);
+        }
+        BufferDigest {
+            verts: out.verts.len(),
+            indices: out.indices.len(),
+            hash,
+        }
+    }
+
+    #[test]
+    fn hostile_sweep_stays_finite_capped_and_deterministic() {
+        fn run(seed: u64) -> Vec<BufferDigest> {
+            const ITERATIONS: usize = 40;
+            let mut rng = SweepRng::new(seed);
+            let mut fx = Fx::new(seed ^ 0x51ED_2701);
+            let mut out = MeshBuf::with_capacity(0, 0);
+            let mut digests = Vec::new();
+
+            for iteration in 0..ITERATIONS {
+                // Random spawn storm; some iterations exhaust the pools.
+                let spawns = if rng.below(8) == 0 {
+                    rng.below(320)
+                } else {
+                    rng.below(8)
+                };
+                for _ in 0..spawns {
+                    let event = match rng.below(4) {
+                        0 => FxEvent::Explosion { point: rng.vec3() },
+                        1 => FxEvent::Impact {
+                            point: rng.vec3(),
+                            normal: rng.vec3(),
+                        },
+                        2 => FxEvent::MuzzleFlash { point: rng.vec3() },
+                        _ => FxEvent::Blood { point: rng.vec3() },
+                    };
+                    fx.spawn(event, rng.next());
+                }
+                for _ in 0..rng.below(4) {
+                    match rng.below(5) {
+                        0 => fx.muzzle_smoke(rng.vec3(), rng.vec3()),
+                        1 => fx.impact_sparks(rng.vec3(), rng.vec3()),
+                        2 => fx.blood(rng.vec3(), rng.vec3()),
+                        3 => fx.explosion(rng.vec3()),
+                        _ => fx.cash_burst(rng.vec3()),
+                    }
+                }
+                if rng.below(3) == 0 {
+                    fx.damage_taken();
+                }
+                if rng.below(3) == 0 {
+                    fx.snow.set_wind(rng.vec3());
+                }
+                if rng.below(3) == 0 {
+                    fx.snow.set_intensity(rng.f32());
+                }
+
+                // Hostile frame deltas, sometimes several in a row.
+                for _ in 0..rng.below(3) {
+                    fx.update(rng.f32(), rng.vec3());
+                }
+
+                // Hostile pool entries go through the same `push` boundary an
+                // emitter uses; whatever survives it must be usable.
+                for _ in 0..rng.below(3) {
+                    let before = fx.particle_count();
+                    fx.push(hostile_particle(&mut rng));
+                    if fx.particle_count() > before {
+                        let p = fx.particles.last().expect("count just grew");
+                        assert!(particle_is_finite(p), "non-finite entry accepted: {p:?}");
+                        assert!(
+                            p.life > 0.0 && p.max_life > 0.0,
+                            "expired entry accepted: {p:?}"
+                        );
+                    }
+                }
+
+                // Interleave buffer reuse, clearing and fresh allocations.
+                if iteration % 7 == 0 {
+                    out = MeshBuf::with_capacity(0, 0);
+                }
+                if iteration % 11 == 0 {
+                    out = MeshBuf::with_capacity(4096, 8192);
+                }
+                if rng.below(3) == 0 {
+                    out.clear();
+                }
+
+                let (right, up) = rng.pick(&CAMERAS);
+                let (verts_before, indices_before) = (out.verts.len(), out.indices.len());
+                fx.build(&mut out, right, up);
+                let (verts_added, indices_added) = (
+                    out.verts.len() - verts_before,
+                    out.indices.len() - indices_before,
+                );
+
+                // Hard caps hold no matter how many spawns were attempted.
+                assert!(fx.particle_count() <= MAX_PARTICLES);
+                assert!(fx.decal_count() <= MAX_DECALS);
+                assert!(fx.flash_count() <= MAX_FLASHES);
+
+                // Buffer shape, indices and every vertex/colour.
+                assert_eq!(out.verts.len() % 4, 0, "iteration {iteration}");
+                assert_eq!(out.indices.len() % 6, 0, "iteration {iteration}");
+                for v in &out.verts {
+                    assert_finite_vertex(v, "fx build");
+                }
+                for &index in &out.indices {
+                    assert!(
+                        (index as usize) < out.verts.len(),
+                        "iteration {iteration}: index {index} past {} vertices",
+                        out.verts.len()
+                    );
+                }
+                assert_eq!(
+                    verts_added,
+                    4 * (fx.decal_count() + fx.particle_count() + fx.flash_count()),
+                    "iteration {iteration}: every pool entry is drawn exactly once"
+                );
+                assert_eq!(
+                    indices_added,
+                    6 * (fx.decal_count() + fx.particle_count() + fx.flash_count()),
+                    "iteration {iteration}: one quad is two triangles"
+                );
+
+                // Snow has its own packed buffer, and it must stay finite too.
+                let packed = fx.snow.packed();
+                assert!(packed.len() <= SNOW_COUNT);
+                for row in packed {
+                    assert!(
+                        row.iter().all(|v| v.is_finite()),
+                        "iteration {iteration}: non-finite snow row {row:?}"
+                    );
+                }
+
+                // Back-to-front order is documented for the particle quads.
+                if right == Vec3::RIGHT && up == Vec3::UP {
+                    let forward = up.cross(right);
+                    let depths: Vec<f32> = out
+                        .verts
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .skip(verts_before / 4 + fx.decal_count())
+                        .take(fx.particle_count())
+                        .map(|quad| {
+                            // Scale each corner first: summing four huge
+                            // finite corners can overflow to inf and then
+                            // inf - inf = NaN in the centre.
+                            let center = quad[0].position * 0.25
+                                + quad[1].position * 0.25
+                                + quad[2].position * 0.25
+                                + quad[3].position * 0.25;
+                            center.dot(&forward)
+                        })
+                        .collect();
+                    for pair in depths.windows(2) {
+                        assert!(
+                            pair[0] >= pair[1],
+                            "iteration {iteration}: particle quads not back-to-front: {depths:?}"
+                        );
+                    }
+                }
+
+                digests.push(digest(&out, &fx));
+            }
+            digests
+        }
+
+        let first = run(0xDEAD_BEEF_0000_D001);
+        let replay = run(0xDEAD_BEEF_0000_D001);
+        let other = run(0xDEAD_BEEF_0000_D002);
+        assert_eq!(first, replay, "the same seed must replay bit-exactly");
+        assert_ne!(first, other, "a different seed must change the run");
+    }
+
+    /// A huge finite delta used to overflow `phase` to infinity (`sin(∞)` is
+    /// NaN), and a huge finite wind overflowed positions to infinity that the
+    /// wrap comparisons can never recover from. Both are permanent: one hostile
+    /// frame poisoned the whole field for the rest of the session.
+    #[test]
+    fn hostile_dt_and_wind_cannot_poison_the_snow_field() {
+        let mut snow = Snow::new(13);
+        for dt in [
+            f32::MAX,
+            f32::MAX,
+            1.0e30,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            0.016,
+        ] {
+            snow.update(dt, Vec3::new(3.0, -2.0, 1.0), 0.0);
+            for f in &snow.flakes {
+                assert!(finite_vec(f.pos), "dt {dt}: poisoned flake {f:?}");
+                assert!(f.phase.is_finite(), "dt {dt}: poisoned phase {f:?}");
+            }
+        }
+
+        snow.set_wind(Vec3::splat(f32::MAX));
+        assert!(finite_vec(snow.wind), "wind must be sanitised: {:?}", snow.wind);
+        for _ in 0..16 {
+            snow.update(0.25, Vec3::ZERO, 0.0);
+            for f in &snow.flakes {
+                assert!(finite_vec(f.pos), "huge wind: poisoned flake {f:?}");
+            }
+        }
+        for row in snow.packed() {
+            assert!(row.iter().all(|v| v.is_finite()), "snow row {row:?}");
+        }
+    }
+
+    #[test]
+    fn hostile_spawn_storm_respects_caps_and_reuses_the_pools_deterministically() {
+        let point = |i: u64| {
+            Vec3::new(
+                (i % 7) as f32 * 0.5,
+                (i % 5) as f32 * 0.25,
+                (i % 3) as f32 * -0.5,
+            )
+        };
+        let storm = |fx: &mut Fx, base: u64| {
+            for i in 0..2000u64 {
+                let p = point(i);
+                let event = match i % 4 {
+                    0 => FxEvent::Explosion { point: p },
+                    1 => FxEvent::Impact {
+                        point: p,
+                        normal: Vec3::UP,
+                    },
+                    2 => FxEvent::MuzzleFlash { point: p },
+                    _ => FxEvent::Blood { point: p },
+                };
+                fx.spawn(event, base ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            }
+        };
+
+        let mut fx = Fx::new(35);
+        let (particle_cap, decal_cap, flash_cap) = (
+            fx.particles.capacity(),
+            fx.decals.capacity(),
+            fx.flashes.capacity(),
+        );
+        storm(&mut fx, 0x1234_5678_9ABC_DEF0);
+
+        assert_eq!(fx.particle_count(), MAX_PARTICLES);
+        assert_eq!(fx.decal_count(), MAX_DECALS);
+        assert_eq!(fx.flash_count(), MAX_FLASHES);
+
+        // Decals keep the newest hits.
+        let last_impact = (0..2000u64)
+            .rev()
+            .find(|i| i % 4 == 1)
+            .expect("the storm contains impacts");
+        assert_eq!(fx.decals[MAX_DECALS - 1].pos, point(last_impact));
+
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        assert_eq!(
+            out.verts.len(),
+            4 * (MAX_PARTICLES + MAX_DECALS + MAX_FLASHES)
+        );
+        for v in &out.verts {
+            assert_finite_vertex(v, "exhausted build");
+        }
+
+        // Age everything out; the pools keep their allocations for reuse.
+        fx.update(DECAL_LIFE + 1.0, Vec3::ZERO);
+        assert_eq!(fx.particle_count(), 0);
+        assert_eq!(fx.decal_count(), 0);
+        assert_eq!(fx.flash_count(), 0);
+        assert_eq!(fx.particles.capacity(), particle_cap);
+        assert_eq!(fx.decals.capacity(), decal_cap);
+        assert_eq!(fx.flashes.capacity(), flash_cap);
+        let mut empty = MeshBuf::new();
+        fx.build(&mut empty, Vec3::RIGHT, Vec3::UP);
+        assert!(empty.is_empty(), "an empty pool must draw nothing");
+
+        // The same storm after expiry must match a fresh Fx bit for bit: the
+        // reused pools may not leak state from the previous storm.
+        storm(&mut fx, 0xAAAA_BBBB_CCCC_DDDD);
+        let mut reused = MeshBuf::new();
+        fx.build(&mut reused, Vec3::RIGHT, Vec3::UP);
+        let mut fresh = Fx::new(36);
+        storm(&mut fresh, 0xAAAA_BBBB_CCCC_DDDD);
+        let mut fresh_out = MeshBuf::new();
+        fresh.build(&mut fresh_out, Vec3::RIGHT, Vec3::UP);
+        assert_eq!(reused.verts, fresh_out.verts);
+        assert_eq!(reused.indices, fresh_out.indices);
+    }
+
+    #[test]
+    fn expired_entries_are_never_drawn() {
+        let mut fx = Fx::new(33);
+        fx.spawn(
+            FxEvent::Impact {
+                point: Vec3::new(1.0, 0.0, 0.0),
+                normal: Vec3::UP,
+            },
+            0xDEAD_BEEF_0000_E001,
+        );
+        fx.spawn(
+            FxEvent::MuzzleFlash { point: Vec3::ZERO },
+            0xDEAD_BEEF_0000_E002,
+        );
+        assert!(fx.particle_count() > 0);
+        assert_eq!(fx.decal_count(), 1);
+        assert_eq!(fx.flash_count(), 1);
+
+        // A negative, zero or NaN lifetime must be rejected at the pool
+        // boundary: `build` draws whatever the pool holds.
+        for (life, max_life) in [
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, -1.0),
+            (f32::NAN, 1.0),
+            (1.0, f32::NAN),
+            (f32::INFINITY, 1.0),
+        ] {
+            let before = fx.particle_count();
+            let mut p = particle(Vec3::ZERO, life, Vec4::ONE);
+            p.max_life = max_life;
+            fx.push(p);
+            assert_eq!(
+                fx.particle_count(),
+                before,
+                "an expired/invalid particle (life {life}, max_life {max_life}) entered the pool"
+            );
+        }
+
+        // Just past the longest lifetime, nothing is left and nothing draws.
+        fx.update(DECAL_LIFE + 1.0, Vec3::ZERO);
+        assert_eq!(fx.particle_count(), 0);
+        assert_eq!(fx.decal_count(), 0);
+        assert_eq!(fx.flash_count(), 0);
+        let mut out = MeshBuf::new();
+        fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn zero_spawn_update_draws_nothing() {
+        let mut fx = Fx::new(34);
+        for dt in [
+            0.0,
+            1.0 / 60.0,
+            f32::MAX,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+        ] {
+            fx.update(dt, Vec3::new(f32::NAN, f32::INFINITY, -1.0));
+            assert_eq!(fx.particle_count() + fx.decal_count() + fx.flash_count(), 0);
+            let mut out = MeshBuf::new();
+            fx.build(&mut out, Vec3::RIGHT, Vec3::UP);
+            assert!(
+                out.is_empty(),
+                "dt {dt} drew {} quads from an empty pool",
+                out.verts.len() / 4
+            );
+            assert!(out.verts.is_empty() && out.indices.is_empty());
+        }
     }
 }
