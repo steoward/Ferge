@@ -2051,6 +2051,23 @@ fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
     use_deferred && has_pipeline
 }
 
+/// Whether the textured skinned batch submits bind-pose vertices with its
+/// bone palette this frame instead of CPU-deformed ones.
+///
+/// The deferred pipeline is the only consumer that carries temporal history:
+/// its geometry pass reprojects a skinned range through the previous frame's
+/// bone palette ([`GpuObjectHistory::previous_bones`]), and the vertex shader
+/// evaluates that only when the current range also arrives in bind pose with
+/// its own palette (`u_is_skinned == 2`). CPU-deformed vertices carry no
+/// weights, so a pose change is invisible to the resolve and the actor either
+/// ghosts or loses its history entirely. `--gpu-skinning` remains the explicit
+/// opt-in; whenever TAA will blend, the palette is mandatory. The forward
+/// fallback never skins: its shader has no bone inputs, so it always keeps the
+/// CPU-deformed vertices.
+fn submits_bone_palette(use_deferred: bool, use_gpu_skinning: bool, taa: bool) -> bool {
+    use_deferred && (use_gpu_skinning || taa)
+}
+
 /// Blended overlay passes, in submission order.
 ///
 /// Water writes no depth, so additive emissive drawn *before* it would be
@@ -2699,9 +2716,15 @@ impl Renderer {
         self.history_batch.begin();
         self.bone_history.begin(self.frame_index);
         self.dyn_textured.clear();
-        // GPU skinning only makes sense when the deferred pipeline consumes
-        // the batch; the forward path expects CPU-deformed vertices.
-        self.dyn_textured.gpu_skinning = self.use_gpu_skinning && self.use_gpu_deferred;
+        // The deferred pipeline is the only consumer with temporal history:
+        // it reprojects a pose change only from bind-pose vertices plus the
+        // bone palette (`submits_bone_palette`). The forward path expects
+        // CPU-deformed vertices and never gets a palette.
+        self.dyn_textured.gpu_skinning = submits_bone_palette(
+            self.use_gpu_deferred,
+            self.use_gpu_skinning,
+            self.taa,
+        );
         self.dyn_emissive.clear();
         self.dyn_particles.clear();
         self.dyn_shadows.clear();
@@ -4165,7 +4188,10 @@ pub struct TexturedBatch {
     /// Concatenated bone matrices referenced by `range_skins`.
     pub bone_palettes: Vec<Mat4>,
     /// When set, appends emit bind-pose vertices with bone attributes instead
-    /// of CPU-deformed vertices. Configured per frame by the renderer.
+    /// of CPU-deformed vertices. Configured per frame by the renderer: the
+    /// deferred path sets it whenever it carries temporal history (TAA),
+    /// because previous-bone reprojection needs the palette *and* bind-pose
+    /// vertices in the same draw; the forward fallback never sets it.
     pub gpu_skinning: bool,
     /// Entity id stamped on every range appended while it is set.
     ///
@@ -7482,6 +7508,165 @@ mod tests {
         // Despawn: the next frame has no palette for the entity.
         bones.begin(3);
         assert_eq!(bones.previous(entity), None);
+    }
+
+    /// The textured-actor skinning decision: the deferred pipeline (the only
+    /// history consumer) must submit the bone palette whenever TAA will
+    /// reproject, and the forward fallback never does.
+    #[test]
+    fn bone_palettes_follow_the_deferred_history_consumer() {
+        // Forward fallback: its shader has no bone inputs, flag or not.
+        assert!(!submits_bone_palette(false, false, false));
+        assert!(!submits_bone_palette(false, true, false));
+        assert!(!submits_bone_palette(false, false, true));
+        // Deferred: the explicit opt-in still selects GPU skinning...
+        assert!(submits_bone_palette(true, true, false));
+        // ...and TAA makes it mandatory: a CPU-skinned pose change cannot be
+        // reprojected without the palette.
+        assert!(submits_bone_palette(true, false, true));
+        assert!(submits_bone_palette(true, true, true));
+    }
+
+    /// A CPU-skinned textured actor keeps TAA history across a pose change.
+    ///
+    /// On the deferred path with TAA on (and no `--gpu-skinning`) the batch now
+    /// submits bind-pose vertices with the bone palette, so the resolve
+    /// reprojects the previous pose instead of treating the actor as static.
+    /// The old model-only submission blends nothing, and a despawn retires the
+    /// palette.
+    #[test]
+    fn a_cpu_skinned_actor_keeps_taa_history_across_a_pose_change() {
+        use crate::skinned::{tiny_test_model, SkinnedModel};
+        use ow_animation::{BoneMapping, Pose};
+        use ow_render::gpu_deferred::motion_vector_between;
+
+        // Deferred frame with TAA on and the GPU-skinning flag off: the
+        // history consumer must still get the palette.
+        let palette_submitted = submits_bone_palette(true, false, true);
+        assert!(palette_submitted);
+
+        let source = tiny_test_model();
+        let mapping = BoneMapping {
+            pairs: vec![(0, 0)],
+        };
+        let textures: Vec<MaterialTextures> = Vec::new();
+        let entity = next_entity_id();
+        let mut bones = BoneHistory::default();
+
+        // Appends one CPU-skinned pose and records its palette exactly like
+        // the geometry pass does for entity-stamped ranges.
+        let mut append = |model: &mut SkinnedModel, offset: Vec3, frame: u64| -> Vec<Mat4> {
+            let mut pose = Pose::identity(1);
+            pose.locals[0].position = offset;
+            let mut batch = TexturedBatch {
+                gpu_skinning: palette_submitted,
+                entity_id: Some(entity),
+                ..TexturedBatch::default()
+            };
+            assert!(model.append_pose_retargeted_textured(
+                &mut batch,
+                Vec3::ZERO,
+                0.0,
+                Vec4::ONE,
+                &source,
+                &pose,
+                &mapping,
+                &textures,
+            ));
+            let skin = batch.range_skins[0];
+            assert!(
+                skin.bone_count > 0,
+                "the deferred history path must submit a bone palette"
+            );
+            let palette = batch.bone_palettes
+                [skin.bone_start as usize..(skin.bone_start + skin.bone_count) as usize]
+                .to_vec();
+            bones.begin(frame);
+            bones.record(entity, &palette);
+            palette
+        };
+
+        let mut model = tiny_test_model();
+        let first = append(&mut model, Vec3::ZERO, 1);
+        let second = append(&mut model, Vec3::new(0.0, 2.0, 0.0), 2);
+        let previous = bones.previous(entity).expect("the previous pose is kept");
+        assert_eq!(previous, first.as_slice());
+        assert_ne!(previous, second.as_slice());
+
+        // The resolve sample the previous palette produces: the vertex is
+        // bind-pose, so the previous pose is the previous palette applied to
+        // it, and that is the surface stored at the reprojected pixel.
+        let resolution = Vec2::new(1280.0, 720.0);
+        let inv_resolution = Vec2::new(1.0 / resolution.x, 1.0 / resolution.y);
+        let previous_view =
+            Mat4::look_at(Vec3::new(0.0, 2.0, -4.0), Vec3::new(0.0, 1.0, 2.0), Vec3::UP);
+        let current_view =
+            Mat4::look_at(Vec3::new(0.2, 2.1, -3.8), Vec3::new(0.0, 1.0, 2.0), Vec3::UP);
+        let projection =
+            Mat4::perspective(58.0f32.to_radians(), resolution.x / resolution.y, 0.08, 900.0);
+        let previous_view_projection = projection * previous_view;
+        let current_view_projection = projection * current_view;
+
+        let bind = model.base_positions[0];
+        let previous_world = previous[0].transform_point(bind);
+        let current_world = second[0].transform_point(bind);
+        let current = Vec3::new(0.2, 0.2, 0.2);
+        let history = Vec3::new(0.9, 0.9, 0.9);
+
+        let (velocity, motion_z) = motion_vector_between(
+            &previous_view_projection,
+            &current_view_projection,
+            previous_world,
+            current_world,
+            resolution,
+        )
+        .expect("both poses are on screen");
+        let (accepted, tracked) = resolve_sample(
+            &previous_view_projection,
+            &current_view_projection,
+            previous_world,
+            current_world,
+            (velocity, motion_z),
+            current,
+            history,
+            inv_resolution,
+        );
+        assert!(accepted, "the previous palette must reproduce the stored surface");
+        assert!(
+            (tracked - current).length() > 1.0e-6,
+            "the resolve must actually blend the tracked history"
+        );
+
+        // Old behaviour: no palette, so `prev_local` is the current posed
+        // vertex. The vector is the camera reprojection of the current pose,
+        // and the pixel it names holds the previous pose - rejected.
+        let (camera_velocity, camera_z) = motion_vector_between(
+            &previous_view_projection,
+            &current_view_projection,
+            current_world,
+            current_world,
+            resolution,
+        )
+        .expect("the current pose is on screen");
+        let (accepted, untracked) = resolve_sample(
+            &previous_view_projection,
+            &current_view_projection,
+            previous_world,
+            current_world,
+            (camera_velocity, camera_z),
+            current,
+            history,
+            inv_resolution,
+        );
+        assert!(!accepted, "a model-only history cannot reproject a pose change");
+        assert_eq!(untracked, current, "the old submission blended no pixel");
+
+        // Despawn: the last submitted pose is still the previous frame's, and
+        // the frame after the absence drops it.
+        bones.begin(3);
+        assert_eq!(bones.previous(entity), Some(second.as_slice()));
+        bones.begin(4);
+        assert_eq!(bones.previous(entity), None, "a despawned entity is retired");
     }
 
     #[test]

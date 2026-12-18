@@ -1041,7 +1041,9 @@ impl SkinnedModel {
     }
 
     /// Shared tail of the textured append paths: either emits bind-pose
-    /// vertices with a bone palette (GPU skinning) or deforms on the CPU.
+    /// vertices with a bone palette (GPU skinning, which the deferred history
+    /// needs to reproject a pose change) or deforms on the CPU (the forward
+    /// fallback, whose shader has no bone inputs).
     fn append_local_textured(
         &mut self,
         out: &mut TexturedBatch,
@@ -2516,6 +2518,45 @@ fn finite_rotation(rotation: Quat) -> Quat {
 /// Default search locations for the animation GLBs.
 pub fn animation_dirs(local: &Path, legacy: &Path) -> Vec<std::path::PathBuf> {
     vec![local.join("animations"), legacy.join("animations")]
+}
+
+/// A one-bone, one-vertex model for skinning tests in this module and in
+/// [`crate::render`]'s history pins.
+#[cfg(test)]
+pub(crate) fn tiny_test_model() -> SkinnedModel {
+    let mut skeleton = Skeleton::new();
+    skeleton.add_root("root");
+    let mut influence = VertexInfluences::default();
+    influence.push(0, 1.0);
+    SkinnedModel {
+        name: "tiny".into(),
+        skeleton,
+        clips: HashMap::new(),
+        skin: Skin::new(vec![influence]),
+        base_positions: vec![Vec3::new(1.0, 0.0, 0.0)],
+        base_normals: vec![Vec3::UP],
+        base_colors: vec![Vec4::ONE],
+        base_uvs: vec![Vec2::ZERO],
+        base_tangents: vec![Vec3::RIGHT],
+        base_bitangents: vec![Vec3::FORWARD],
+        vertex_materials: vec![0],
+        material_ranges: vec![(0, 0, 1)],
+        indices: vec![0],
+        bounds_min: Vec3::ZERO,
+        bounds_max: Vec3::ZERO,
+        upper_mask: BoneMask::new(1),
+        model_rotation: Quat::IDENTITY,
+        model_scale: 1.0,
+        model_offset: Vec3::ZERO,
+        ground_clamp: false,
+        scratch_model: Vec::new(),
+        scratch_matrices: Vec::new(),
+        scratch_positions: vec![Vec3::ZERO; 1],
+        scratch_normals: vec![Vec3::ZERO; 1],
+        scratch_locals: vec![Transform::identity()],
+        scratch_weights: vec![0.0; 1],
+        scratch_mesh: MeshBuf::new(),
+    }
 }
 
 #[cfg(test)]
@@ -4777,39 +4818,7 @@ mod tests {
     }
 
     fn tiny_model() -> SkinnedModel {
-        let mut skeleton = Skeleton::new();
-        skeleton.add_root("root");
-        let mut influence = VertexInfluences::default();
-        influence.push(0, 1.0);
-        SkinnedModel {
-            name: "tiny".into(),
-            skeleton,
-            clips: HashMap::new(),
-            skin: Skin::new(vec![influence]),
-            base_positions: vec![Vec3::new(1.0, 0.0, 0.0)],
-            base_normals: vec![Vec3::UP],
-            base_colors: vec![Vec4::ONE],
-            base_uvs: vec![Vec2::ZERO],
-            base_tangents: vec![Vec3::RIGHT],
-            base_bitangents: vec![Vec3::FORWARD],
-            vertex_materials: vec![0],
-            material_ranges: vec![(0, 0, 1)],
-            indices: vec![0],
-            bounds_min: Vec3::ZERO,
-            bounds_max: Vec3::ZERO,
-            upper_mask: BoneMask::new(1),
-            model_rotation: Quat::IDENTITY,
-            model_scale: 1.0,
-            model_offset: Vec3::ZERO,
-            ground_clamp: false,
-            scratch_model: Vec::new(),
-            scratch_matrices: Vec::new(),
-            scratch_positions: vec![Vec3::ZERO; 1],
-            scratch_normals: vec![Vec3::ZERO; 1],
-            scratch_locals: vec![Transform::identity()],
-            scratch_weights: vec![0.0; 1],
-            scratch_mesh: MeshBuf::new(),
-        }
+        tiny_test_model()
     }
 
     #[test]
