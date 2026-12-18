@@ -2,22 +2,34 @@
 //! must satisfy. The mission script relies on these landmarks, so a change in
 //! either source that breaks them is a bug in the level, not in the mission.
 
+use ferge_prologue::ambient::{AmbientConfig, AmbientKind, AmbientStats};
 use ferge_prologue::camera::{CameraRig, Ease};
 use ferge_prologue::collision::{
     self, ground_below, invalidate_collision_index, level_collision_revision, raycast_level,
     resolve_spawn,
 };
+use ferge_prologue::free_roam::{FreeRoam, FreeRoamConfig, MissionMarker, WorldMode};
+use ferge_prologue::interiors::{InteriorSession, InteriorSet};
 use ferge_prologue::level::{
-    BoxCollider, ColliderTag, GroundField, Level, LevelSource, MarkerKind, NavGraph, CASH_PILES,
+    BoxCollider, ColliderTag, District, GroundField, Level, LevelSource, MarkerKind, NavGraph,
+    Portal, SpawnKind, CASH_PILES,
     CASH_TOTAL,
     CEILING_Y, INTERIOR_MAX_X, INTERIOR_MAX_Z, INTERIOR_MIN_X, INTERIOR_MIN_Z, PLAYER_SPAWN,
     ROAD_END_Z, ROAD_HALF_WIDTH, ROAD_START_Z, SUV_SPAWN, TELLER_POS, TRAIN_CROSSING_Z,
     TRAIN_TRIGGER, TRAIN_TRIGGER_RADIUS, VAULT_DOOR_Z,
 };
+use ferge_prologue::missions::{content_registry, STEALTH_MISSION_ID};
+use ferge_prologue::navigator::{NavAgent, Navigator, Path, PathCursor};
+use ferge_prologue::wanted::{
+    ClearReason, Crime, SpawnSlot, UnitKind, WantedEvent, WantedRules, MAX_WAVES,
+};
+use ferge_prologue::world_stream::WorldStream;
 use ferge_prologue::FIXED_DT;
 use ow_asset::json::{parse_json, JsonValue};
 use ow_math::Vec3;
 use ow_physics::Heightfield;
+use ow_world::navigation::NavBakeConfig;
+use ow_world::streaming::{SectorId, StreamingBudget, StreamingConfig};
 use ow_world::water::{ShoreZone, WaterBody};
 
 // Layout invariant checked at compile time: the road ends before the crossing.
@@ -1955,4 +1967,561 @@ fn a_shipped_street_manifest_survives_a_v2_round_trip() {
         Some(ow_physics::Aabb::new(min, max)),
         "sectors[0].bounds is the geometry union, never a declared margin"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The generated district as a running open world
+// ---------------------------------------------------------------------------
+
+/// The fixed ambient seed the district session replays from.
+const DISTRICT_AMBIENT_SEED: u64 = 0x5EED_D157_2026;
+
+/// Length of the scripted district session (s), stepped at 60 Hz.
+const OPEN_WORLD_SECONDS: u32 = 60;
+
+/// Short police timers so the 60 s session sees escalation, waves and a
+/// clearance instead of a chase that outlives the run.
+fn fast_wanted_rules() -> WantedRules {
+    WantedRules {
+        evasion_delay: 2.0,
+        escape_delay: 1.0,
+        decay_per_second: 0.1,
+        wave_interval: 1.0,
+        ..WantedRules::default()
+    }
+}
+
+/// A 12 m sector edge and a 1 m streaming radius: the shop doorway at x = 128
+/// and the interior floor at x >= 130 sit in different sectors, so a crossing
+/// must swap the resident set.
+fn district_streaming_config() -> StreamingConfig {
+    StreamingConfig {
+        sector_size: 12.0,
+        high_lod_radius: 1.0,
+        medium_lod_radius: 1.0,
+        low_lod_radius: 1.0,
+        max_streaming_radius: 1.0,
+        velocity_anticipation_seconds: 0.0,
+    }
+}
+
+/// A coarse bake: this session only needs the grid to notice a door flip.
+fn district_nav_config() -> NavBakeConfig {
+    NavBakeConfig {
+        cell_size: 2.0,
+        agent_radius: 0.35,
+        ..NavBakeConfig::default()
+    }
+}
+
+fn portal_named<'a>(district: &'a District, name: &str) -> &'a Portal {
+    district
+        .portals()
+        .find(|(_, portal)| portal.name == name)
+        .map(|(_, portal)| portal)
+        .unwrap_or_else(|| panic!("the district has no portal '{name}'"))
+}
+
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn vec3_bits(v: Vec3) -> [u32; 3] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+}
+
+fn unit_code(kind: UnitKind) -> u32 {
+    match kind {
+        UnitKind::Cruiser => 0,
+        UnitKind::FootCop => 1,
+    }
+}
+
+fn ambient_kind_code(kind: AmbientKind) -> u8 {
+    match kind {
+        AmbientKind::Pedestrian => 0,
+        AmbientKind::Vehicle => 1,
+    }
+}
+
+/// Updates `stream` at `position` until its own sector is resident.
+fn settle_stream(stream: &mut WorldStream, position: Vec3, frame: u64) {
+    for attempt in 0..8 {
+        if stream.is_resident(stream.sector_of(position)) {
+            return;
+        }
+        stream.update(position, Vec3::ZERO, frame + attempt);
+    }
+    assert!(
+        stream.is_resident(stream.sector_of(position)),
+        "the streaming sector at {position:?} never became resident"
+    );
+}
+
+/// One cop spawned from a wanted wave slot and steered on the district grid.
+struct CopAgent {
+    agent: NavAgent,
+    cursor: PathCursor,
+    path: Path,
+}
+
+/// Everything one district session is compared on: bit patterns, so a replay
+/// must be identical, not merely close.
+#[derive(Debug, PartialEq)]
+struct SessionDigest {
+    player: [u32; 3],
+    world_player: [u32; 3],
+    wanted_level: u32,
+    wanted_heat: u32,
+    wanted_center: [u32; 3],
+    wanted_search_time: u32,
+    wanted_escape_time: u32,
+    waves: Vec<(u32, u32, u32)>,
+    ambient_bodies: Vec<(u8, u64, [u32; 3], u32, bool)>,
+    ambient_stats: AmbientStats,
+    ambient_time: u32,
+    ambient_seed: u64,
+    cops: Vec<(u32, u32, u32, [u32; 3])>,
+    max_cops: usize,
+    wave_spawn_events: u64,
+    clears: Vec<ClearReason>,
+    crossings: u64,
+    current_interior: Option<String>,
+    resident_sectors: Vec<SectorId>,
+    door_open: Option<bool>,
+    nav_generation: u64,
+    mode: WorldMode,
+    active_mission: Option<String>,
+    director_mission: Option<String>,
+}
+
+/// One scripted 60 s open-world session on a district.
+///
+/// The world owns wanted and ambient life (ambient authored from the district
+/// graphs), while the session drives the interior session, the streamed world
+/// and the navigator beside it - the same composition `app.rs` wires.
+fn run_district_session(district: &District, interiors: &InteriorSet, spawn: Vec3) -> SessionDigest {
+    let mut world = FreeRoam::from_district(
+        district,
+        FreeRoamConfig {
+            wanted_rules: fast_wanted_rules(),
+            ambient_config: AmbientConfig {
+                seed: DISTRICT_AMBIENT_SEED,
+                max_pedestrians: 10,
+                max_vehicles: 5,
+                ..AmbientConfig::default()
+            },
+            ..FreeRoamConfig::default()
+        },
+    );
+
+    // The district's authored graphs are what ambient life runs on: every
+    // road node and lane survives the conversion, and the sidewalk hints
+    // convert to a non-empty subset (see the assertion below).
+    {
+        let ambient = world
+            .ambient()
+            .expect("the district world installs ambient life");
+        assert_eq!(
+            ambient.road_network().nodes.len(),
+            district.road_graph.nodes.len(),
+            "ambient life lost road nodes"
+        );
+        assert_eq!(
+            ambient.road_network().lanes.len(),
+            district.road_graph.edges.len(),
+            "ambient life lost road lanes"
+        );
+        // Sidewalk edges are hints attached to their nearest lane: one that
+        // projects onto a crossing lane with no span is dropped by policy, so
+        // a faithful conversion keeps a non-empty subset, never more.
+        assert!(
+            !ambient.sidewalks().is_empty()
+                && ambient.sidewalks().len() <= district.sidewalk_graph.edges.len(),
+            "ambient life kept {} of {} sidewalk zones",
+            ambient.sidewalks().len(),
+            district.sidewalk_graph.edges.len()
+        );
+        assert!(
+            !ambient.crossings().is_empty(),
+            "the district's opposite sidewalks author no crossing"
+        );
+    }
+
+    let mut session = InteriorSession::new(interiors.clone());
+    let mut stream = WorldStream::new(district_streaming_config(), StreamingBudget::default());
+    stream.register_level(&district.level);
+    // Door edits happen on a copy of the level: the district itself stays the
+    // loaded truth for streaming and portal lookup, and the navigator is baked
+    // from the same copy it is later synced against.
+    let mut level = district.level.clone();
+    let mut nav = Navigator::new(&level, district_nav_config());
+    let mut director = content_registry();
+
+    let entrance = portal_named(district, "portal_street_to_shop");
+    let exit = portal_named(district, "portal_shop_to_street");
+    assert_eq!(exit.from, entrance.to, "the shop doorway is two-way");
+    assert_eq!(entrance.target, "interior_shop");
+    assert!(
+        session
+            .set()
+            .owner_of_sector("interior_shop")
+            .is_some_and(|interior| interior.id == "shop"),
+        "the shop interior owns the portal target"
+    );
+
+    let away = spawn + Vec3::new(0.0, 0.0, -150.0);
+    let frames = u64::from(OPEN_WORLD_SECONDS) * 60;
+    let mut player = spawn;
+    let mut hidden = false;
+    let mut cops: std::collections::BTreeMap<(u32, u32, u32), CopAgent> =
+        std::collections::BTreeMap::new();
+    let mut max_cops = 0usize;
+    let mut wave_spawn_events = 0u64;
+    let mut clears: Vec<ClearReason> = Vec::new();
+
+    for frame in 0..frames {
+        match frame {
+            60 => {
+                let before = world.wanted().expect("wanted is live").level();
+                let after = world.commit_crime(Crime::Gunfire).expect("wanted is live");
+                assert!(after > before, "the crime escalated the wanted level");
+                assert!(world.on_gunshot(player), "ambient life hears the shot");
+            }
+            360 => {
+                // Leave the search area hidden: the escape timer clears the level.
+                player = away;
+                hidden = true;
+            }
+            600 => {
+                player = spawn;
+                hidden = false;
+            }
+            660 => {
+                // A second crime, this time waited out in place: the police
+                // decay the level back to zero instead of the player leaving.
+                let before = world.wanted().expect("wanted is live").level();
+                let after = world.commit_crime(Crime::Gunfire).expect("wanted is live");
+                assert!(after > before, "the second crime escalated the wanted level");
+            }
+            780 => {
+                // Hidden but still inside the search radius: heat decays.
+                hidden = true;
+            }
+            1600 => {
+                hidden = false;
+            }
+            1700 => {
+                player = entrance.from;
+                settle_stream(&mut stream, player, frame);
+                assert!(
+                    stream.is_resident(stream.sector_of(player)),
+                    "the street sector must be resident before the crossing"
+                );
+            }
+            1701 => {
+                let departure = stream.sector_of(player);
+                let transition = session
+                    .travel(&mut player, district, &mut stream, frame)
+                    .expect("standing in the shop doorway crosses it");
+                assert_eq!(transition.interior.as_deref(), Some("shop"));
+                assert_eq!(transition.previous, None);
+                assert_eq!(player, entrance.to);
+                settle_stream(&mut stream, player, frame);
+                let arrival = stream.sector_of(player);
+                assert_ne!(arrival, departure, "the doorway must span streaming sectors");
+                assert!(
+                    stream.is_resident(arrival),
+                    "the interior sector is resident after the crossing"
+                );
+                assert!(
+                    !stream.is_resident(departure),
+                    "the street sector unloads after the crossing"
+                );
+            }
+            1702 => {
+                let update = session
+                    .set_door("shop", "front", true, &mut level, &mut nav)
+                    .expect("the shop's front door resolves");
+                assert!(update.changed, "the door opened");
+                assert!(update.nav.changed(), "the navigator applied the door change");
+                assert_eq!(session.door_is_open("shop", "front", &level), Some(true));
+            }
+            1705 => {
+                // Step away from the exit portal so it re-arms...
+                player = Vec3::new(exit.from.x, 0.0, exit.from.z + 5.0);
+                assert!(session.poll(player, district).is_none(), "the doorway is left");
+            }
+            1706 => {
+                // ...then cross back out.
+                player = exit.from;
+                let back = session
+                    .travel(&mut player, district, &mut stream, frame)
+                    .expect("the exit doorway crosses back");
+                assert_eq!(back.interior, None);
+                assert_eq!(back.previous.as_deref(), Some("shop"));
+                assert_eq!(player, exit.to);
+                settle_stream(&mut stream, player, frame);
+                assert!(stream.is_resident(stream.sector_of(player)));
+            }
+            1800 => {
+                world.add_mission_marker(MissionMarker::new(
+                    STEALTH_MISSION_ID,
+                    "Bank ambush",
+                    player,
+                    3.0,
+                ));
+                assert_eq!(
+                    world.use_marker(player, &mut director),
+                    Ok(STEALTH_MISSION_ID)
+                );
+                assert_eq!(world.mode(), WorldMode::Mission);
+                assert_eq!(world.active_mission(), Some(STEALTH_MISSION_ID));
+                assert_eq!(director.active_id(), Some(STEALTH_MISSION_ID));
+                assert!(director.is_running(), "the registered mission is running");
+            }
+            _ => {}
+        }
+
+        // The world: the wanted authority ticks first, then ambient life.
+        world.update(FIXED_DT, player, Vec3::FORWARD, hidden);
+
+        // The wave events are the cop spawn source.
+        let events: Vec<WantedEvent> = world
+            .wanted_mut()
+            .expect("wanted is live")
+            .drain_events()
+            .collect();
+        for event in events {
+            match event {
+                WantedEvent::WaveSpawned { .. } => wave_spawn_events += 1,
+                WantedEvent::Cleared { reason } => clears.push(reason),
+                _ => {}
+            }
+        }
+        {
+            let wanted = world.wanted().expect("wanted is live");
+            let pending: Vec<SpawnSlot> = wanted.pending_spawns().collect();
+            let live: std::collections::BTreeSet<(u32, u32, u32)> = pending
+                .iter()
+                .map(|slot| (slot.wave, unit_code(slot.kind), slot.slot))
+                .collect();
+            cops.retain(|key, _| live.contains(key));
+            for slot in pending {
+                let key = (slot.wave, unit_code(slot.kind), slot.slot);
+                if cops.contains_key(&key) {
+                    continue;
+                }
+                let index = cops.len();
+                let pos = Vec3::new(0.0, 0.0, player.z - 8.0 - 2.0 * index as f32);
+                let path = nav.find_path(pos, player).unwrap_or_else(|| {
+                    panic!("no path for cop spawn {slot:?} from {pos:?} to {player:?}")
+                });
+                cops.insert(
+                    key,
+                    CopAgent {
+                        agent: NavAgent::cop(pos, 0.0),
+                        cursor: PathCursor::new(),
+                        path,
+                    },
+                );
+            }
+            assert!(
+                wanted.waves().len() <= wanted.rules().max_waves,
+                "active waves exceed the configured cap"
+            );
+            assert_eq!(
+                cops.len(),
+                wanted.pending_spawns().count(),
+                "cop agents must mirror the wave roster"
+            );
+            assert!(
+                cops.len() <= MAX_WAVES * 9,
+                "cop agents exceed the documented per-wave caps"
+            );
+        }
+        for cop in cops.values_mut() {
+            let _ = nav.follow(&cop.path, &mut cop.cursor, &mut cop.agent, FIXED_DT);
+        }
+        max_cops = max_cops.max(cops.len());
+
+        stream.update(player, Vec3::ZERO, frame);
+
+        // Bounded populations and finite state after every step.
+        {
+            let ambient = world.ambient().expect("ambient is live");
+            assert!(
+                ambient.pedestrian_count() <= ambient.config().max_pedestrians,
+                "pedestrians exceed the configured cap at frame {frame}"
+            );
+            assert!(
+                ambient.vehicle_count() <= ambient.config().max_vehicles,
+                "vehicles exceed the configured cap at frame {frame}"
+            );
+            assert!(
+                vec3_finite(player),
+                "player position is not finite at frame {frame}"
+            );
+            assert!(
+                vec3_finite(world.player_position()),
+                "world player position is not finite at frame {frame}"
+            );
+            assert!(
+                vec3_finite(world.wanted().expect("wanted is live").search_center()),
+                "wanted search centre is not finite at frame {frame}"
+            );
+            for body in ambient.bodies() {
+                assert!(
+                    vec3_finite(body.position),
+                    "ambient body {body:?} is not finite at frame {frame}"
+                );
+            }
+        }
+        for cop in cops.values() {
+            assert!(
+                vec3_finite(cop.agent.position),
+                "cop agent position is not finite at frame {frame}"
+            );
+        }
+    }
+
+    let wanted = world.wanted().expect("wanted is live");
+    let ambient = world.ambient().expect("ambient is live");
+    SessionDigest {
+        player: vec3_bits(player),
+        world_player: vec3_bits(world.player_position()),
+        wanted_level: wanted.level(),
+        wanted_heat: wanted.heat().to_bits(),
+        wanted_center: vec3_bits(wanted.search_center()),
+        wanted_search_time: wanted.search_time().to_bits(),
+        wanted_escape_time: wanted.escape_time().to_bits(),
+        waves: wanted
+            .waves()
+            .iter()
+            .map(|wave| (wave.index, wave.level, wave.age.to_bits()))
+            .collect(),
+        ambient_bodies: ambient
+            .bodies()
+            .iter()
+            .map(|body| {
+                (
+                    ambient_kind_code(body.kind),
+                    body.id,
+                    vec3_bits(body.position),
+                    body.yaw.to_bits(),
+                    body.panicked,
+                )
+            })
+            .collect(),
+        ambient_stats: *ambient.stats(),
+        ambient_time: ambient.sim_time().to_bits(),
+        ambient_seed: ambient.rng_seed(),
+        cops: cops
+            .iter()
+            .map(|(key, cop)| (key.0, key.1, key.2, vec3_bits(cop.agent.position)))
+            .collect(),
+        max_cops,
+        wave_spawn_events,
+        clears,
+        crossings: session.crossings(),
+        current_interior: session.current_id().map(str::to_string),
+        resident_sectors: stream.resident_sectors(),
+        door_open: session.door_is_open("shop", "front", &level),
+        nav_generation: nav.generation(),
+        mode: world.mode(),
+        active_mission: world.active_mission().map(str::to_string),
+        director_mission: director.active_id().map(str::to_string),
+    }
+}
+
+/// End-to-end proof that the generated district runs as an open world: the
+/// manifest loads, a free-roam world is built over it with ambient life on its
+/// authored graphs, a deterministic 60 s loop escalates and clears a wanted
+/// level (spawning cops from the wave events), crosses an interior doorway in
+/// both directions while the streamed sectors swap and a door flip re-syncs
+/// navigation, and a registered mission starts from a world marker - twice,
+/// with identical results.
+///
+/// `prologue/assets/generated/` is gitignored, so a checkout without the
+/// district fails here with a named reason unless `FERGE_ALLOW_MISSING_ASSETS`
+/// opts into a printed skip.
+#[test]
+fn the_generated_district_runs_as_an_open_world() {
+    let Some(root) = generated_district() else {
+        missing_assets(
+            "the_generated_district_runs_as_an_open_world",
+            "the generated district",
+        );
+        return;
+    };
+    let (district, interiors) =
+        ferge_prologue::level_data::load_district_with_interiors_from_json(&root)
+            .expect("the generated district and its interiors parse")
+            .expect("the generated district exists");
+
+    // 1. The manifest loaded: sectors, portals, spawns and interiors.
+    assert!(!district.sectors.is_empty(), "the district has no sectors");
+    assert!(district.portals().count() > 0, "the district has no portals");
+    assert!(!interiors.is_empty(), "the district has no interiors");
+
+    // 2. The player starts at a street spawn the district declares.
+    let spawn = district
+        .spawn_points()
+        .find(|(_, spawn)| spawn.kind == SpawnKind::Player)
+        .map(|(_, spawn)| spawn.pos)
+        .expect("the district declares a player spawn");
+    assert!(
+        district.sector_at(spawn).is_some(),
+        "the player spawn {spawn:?} is outside every sector envelope"
+    );
+    assert!(
+        district
+            .road_graph
+            .nodes
+            .iter()
+            .any(|node| (node.pos - spawn).length() < 50.0),
+        "the player spawn {spawn:?} is not on the district's street graph"
+    );
+
+    // 3. The full 60 s session, replayed from the same seed and inputs.
+    let first = run_district_session(&district, &interiors, spawn);
+    let second = run_district_session(&district, &interiors, spawn);
+    assert_eq!(
+        first, second,
+        "the same seed and inputs must replay the district session identically"
+    );
+
+    // 4. What the session established.
+    assert!(first.wave_spawn_events > 0, "no police wave ever spawned");
+    assert!(
+        first.max_cops > 0,
+        "no cop was ever spawned from a wave event"
+    );
+    assert_eq!(
+        first.clears,
+        vec![ClearReason::LeftArea, ClearReason::Waited],
+        "the player must escape once by leaving and once by waiting it out"
+    );
+    assert!(
+        first.ambient_stats.spawned_pedestrians + first.ambient_stats.spawned_vehicles > 0,
+        "ambient life spawned nothing: {:?}",
+        first.ambient_stats
+    );
+    assert_eq!(
+        first.crossings, 2,
+        "the shop was entered and left exactly once"
+    );
+    assert_eq!(
+        first.current_interior, None,
+        "the session ends outside the shop"
+    );
+    assert_eq!(first.door_open, Some(true), "the opened door stays open");
+    assert_eq!(
+        first.mode,
+        WorldMode::Mission,
+        "the marker switched the world mode"
+    );
+    assert_eq!(first.active_mission.as_deref(), Some(STEALTH_MISSION_ID));
+    assert_eq!(first.director_mission.as_deref(), Some(STEALTH_MISSION_ID));
+    assert!(!first.resident_sectors.is_empty(), "nothing stayed streamed");
 }

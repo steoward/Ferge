@@ -59,7 +59,7 @@ use ow_math::{Vec2, Vec3};
 
 use crate::ambient::{AmbientConfig, AmbientLife, AmbientRestoreError};
 use crate::collision::dist_xz;
-use crate::level::Level;
+use crate::level::{District, Level};
 use crate::mission::{DirectorError, Mission, MissionDirector, SavedMissionPosition};
 use crate::vehicles::{Car, VehicleArchetype};
 use crate::wanted::{Crime, Wanted, WantedPhase, WantedRestoreError, WantedRules};
@@ -502,6 +502,22 @@ impl FreeRoam {
             last_player: Vec3::ZERO,
             last_forward: Vec3::FORWARD,
         }
+    }
+
+    /// A free-roam world over a revision-2 [`District`].
+    ///
+    /// Same as [`Self::new`] over the flattened level, except ambient life is
+    /// authored from the district's own road and sidewalk graphs
+    /// ([`AmbientLife::from_district`]) instead of the level's pursuit route:
+    /// the street population follows the manifest the world was built from.
+    /// A district with no graphs stays quiet, exactly like an empty street.
+    pub fn from_district(district: &District, config: FreeRoamConfig) -> Self {
+        let mut world = Self::new(&district.level, config);
+        let ambient_config = world.config.ambient_config.clone();
+        if let Some(ambient) = world.ambient.as_mut() {
+            *ambient = AmbientLife::from_district(district, ambient_config);
+        }
+        world
     }
 
     // -- Readers -----------------------------------------------------------
