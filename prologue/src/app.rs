@@ -26,7 +26,6 @@ use ow_world::streaming::{SectorId, StreamRequest};
 use crate::{
     activities::{ActivityOutcome, SideActivities},
     actors::ActorState,
-    ambient::AmbientRestoreError,
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
@@ -52,7 +51,6 @@ use crate::{
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
-    wanted::Wanted,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
     world_stream::WorldStream,
     FIXED_DT,
@@ -3710,11 +3708,10 @@ impl std::fmt::Display for ApplySaveError {
 
 /// Checks the free-roam block of `save` without touching `world`.
 ///
-/// The world-owned half mirrors what [`FreeRoam::read_save`] would adopt: the
-/// wanted snapshot is probed with the same rules and validation
-/// [`Wanted::restore`] runs, the ambient clock follows
-/// [`crate::ambient::AmbientLife::restore`]'s range rule, and a rejection is
-/// the world's own [`FreeRoamSaveError`] (converted by [`ApplySaveError::from`]
+/// The world-owned half is the world's own dry run ([`FreeRoam::check_save`]):
+/// the exact validation [`FreeRoam::read_save`] runs before it applies
+/// anything, so the app cannot drift from the loader. A rejection is the
+/// world's own [`FreeRoamSaveError`] (converted by [`ApplySaveError::from`]
 /// so the message keeps the block and field names). A module the world was
 /// built without has nothing to adopt, so its block is not judged.
 ///
@@ -3723,17 +3720,7 @@ impl std::fmt::Display for ApplySaveError {
 /// adopted whole or not at all, so an over-cap or non-finite list is refused
 /// with its own app error.
 fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), ApplySaveError> {
-    if let Some(wanted) = world.wanted() {
-        let mut probe = Wanted::with_rules(wanted.rules());
-        probe
-            .restore(save.wanted)
-            .map_err(FreeRoamSaveError::Wanted)?;
-    }
-    if world.ambient().is_some()
-        && (!save.ambient.sim_time.is_finite() || save.ambient.sim_time < 0.0)
-    {
-        return Err(FreeRoamSaveError::Ambient(AmbientRestoreError::SimTimeOutOfRange).into());
-    }
+    world.check_save(save)?;
     if save.map_waypoints.len() > MAX_WAYPOINTS {
         return Err(ApplySaveError::TooManyWaypoints(save.map_waypoints.len()));
     }
@@ -3770,8 +3757,9 @@ fn apply_save_to_run(
     }
     mission.checkpoint = Some(checkpoint_from_save(save));
     let outcome = world.read_save(save);
-    // The pre-check above mirrors the loader's own validation; if the two ever
-    // diverge, a test build must say so instead of half-applying in silence.
+    // The pre-check above runs the loader's own dry run, so this is a
+    // tripwire against the app's extra waypoint policy ever diverging from
+    // what the loader accepts, not a second validation.
     debug_assert!(
         outcome.is_ok(),
         "the pre-check admitted a world block the loader rejected: {outcome:?}"
@@ -3893,6 +3881,7 @@ mod tests {
     use super::*;
     use crate::activities::{RACE_COURSE, RACE_REWARD, STREET_RACE_ID};
     use crate::actors::Cop;
+    use crate::ambient::AmbientRestoreError;
     use crate::camera::Ease;
     use crate::interiors::{Interior, InteriorDoor};
     use crate::level::{

@@ -404,7 +404,8 @@ pub struct FreeRoam {
 // Save outcome
 // ---------------------------------------------------------------------------
 
-/// Why [`FreeRoam::read_save`] rejected a save payload.
+/// Why [`FreeRoam::read_save`] (or its non-mutating dry run,
+/// [`FreeRoam::check_save`]) rejected a save payload.
 ///
 /// A rejection is all-or-nothing: the loader validates every block this world
 /// owns before adopting any of them, so the world keeps its exact state. The
@@ -431,10 +432,11 @@ impl std::error::Error for FreeRoamSaveError {}
 
 /// What [`FreeRoam::read_save`] did with a save payload.
 ///
-/// Deliberately not a [`Result`]: the app calls the loader after its own
-/// pre-validation and ignores the answer, and an ignored `Result` is an
-/// `unused_must_use` warning. Ignoring this outcome is safe - a rejection
-/// changes nothing - and a caller that cares can use [`Self::result`].
+/// Deliberately not a [`Result`]: the app calls the loader after pre-checking
+/// with [`FreeRoam::check_save`] and ignores the answer, and an ignored
+/// `Result` is an `unused_must_use` warning. Ignoring this outcome is safe - a
+/// rejection changes nothing - and a caller that cares can use
+/// [`Self::result`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreeRoamSaveOutcome {
     /// Every block was valid and is now the world's state.
@@ -961,12 +963,45 @@ impl FreeRoam {
         save.unlocked_activities = self.unlocked_activities.clone();
     }
 
+    /// Checks a save payload without adopting it.
+    ///
+    /// Runs exactly the validation [`Self::read_save`] runs before it applies
+    /// anything, and changes nothing: the wanted snapshot must be a state the
+    /// live authority can reach ([`Wanted::restore`]'s rules against the
+    /// installed [`WantedRules`]) and the ambient clock must be finite and
+    /// non-negative. `read_save` calls this, so the dry run and the loader
+    /// cannot drift apart.
+    ///
+    /// A module the world was built without has nothing to adopt, so its
+    /// block is not judged. Map waypoints are not judged either: the batch
+    /// loader drops unplaceable entries and truncates at [`MAX_WAYPOINTS`]
+    /// instead of refusing the payload, so a caller that wants whole-or-
+    /// nothing waypoints applies its own policy.
+    pub fn check_save(&self, save: &SaveGame) -> Result<(), FreeRoamSaveError> {
+        if let Some(wanted) = self.wanted.as_ref() {
+            let mut probe = Wanted::with_rules(wanted.rules());
+            probe
+                .restore(save.wanted)
+                .map_err(FreeRoamSaveError::Wanted)?;
+        }
+        if self.ambient.is_some() {
+            let sim_time = save.ambient.sim_time;
+            if !sim_time.is_finite() || sim_time < 0.0 {
+                return Err(FreeRoamSaveError::Ambient(
+                    AmbientRestoreError::SimTimeOutOfRange,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Adopts the version-2 save state this module owns.
     ///
-    /// All-or-nothing: every block this world owns is validated before any of
-    /// them is adopted, so a corrupt wanted or ambient snapshot changes
-    /// nothing - not the modules, not the map, the completed list or the world
-    /// mode. The returned [`FreeRoamSaveOutcome`] names the offending block
+    /// All-or-nothing: every block this world owns is validated by
+    /// [`Self::check_save`] before any of them is adopted, so a corrupt wanted
+    /// or ambient snapshot changes nothing - not the modules, not the map, the
+    /// completed list or the world mode. The returned [`FreeRoamSaveOutcome`]
+    /// names the offending block
     /// and its [`FreeRoamSaveError`] carries the module error that names the
     /// field. On [`FreeRoamSaveOutcome::Applied`] the wanted state (star
     /// level, heat, evasion timers, search centre, hidden/evading flags) and
@@ -992,19 +1027,10 @@ impl FreeRoam {
     pub fn read_save(&mut self, save: &SaveGame) -> FreeRoamSaveOutcome {
         // Validate first: each module restore is atomic on its own, but
         // applying one before the other is rejected would half-load the save.
-        if let Some(wanted) = self.wanted.as_ref() {
-            let mut probe = Wanted::with_rules(wanted.rules());
-            if let Err(error) = probe.restore(save.wanted) {
-                return FreeRoamSaveOutcome::Rejected(FreeRoamSaveError::Wanted(error));
-            }
-        }
-        if self.ambient.is_some() {
-            let sim_time = save.ambient.sim_time;
-            if !sim_time.is_finite() || sim_time < 0.0 {
-                return FreeRoamSaveOutcome::Rejected(FreeRoamSaveError::Ambient(
-                    AmbientRestoreError::SimTimeOutOfRange,
-                ));
-            }
+        // The dry run is the very function the app pre-checks with, so a
+        // caller's check and this load cannot disagree.
+        if let Err(error) = self.check_save(save) {
+            return FreeRoamSaveOutcome::Rejected(error);
         }
 
         // Everything is valid: apply. The restores cannot fail after the
@@ -1943,5 +1969,205 @@ mod tests {
         let mut again = save.clone();
         restored.write_save(&mut again);
         assert_eq!(again, save);
+    }
+
+    /// The dry run and the loader are one rule, not two: for every block
+    /// shape below `check_save` returns exactly what `read_save` returns, and
+    /// the table pins the expected answer so they cannot drift together.
+    #[test]
+    fn check_save_decides_exactly_like_read_save() {
+        let level = Level::procedural();
+        let config = || FreeRoamConfig {
+            ambient_config: AmbientConfig {
+                seed: 0x5EED_1234,
+                ..AmbientConfig::default()
+            },
+            ..FreeRoamConfig::default()
+        };
+        // The dry run's world never changes; each loader case gets a fresh one
+        // so an accepted payload cannot influence the next case.
+        let dry_world = FreeRoam::new(&level, config());
+
+        let mut source = FreeRoam::new(&level, config());
+        source.commit_crime(Crime::Gunfire).expect("wanted is live");
+        source.update(0.25, Vec3::new(3.0, 0.0, 4.0), Vec3::FORWARD, false);
+        source.set_waypoint(Vec2::new(1.0, 2.0), 3).expect("finite");
+        let mut base = SaveGame::new(GameMode::Sandbox, 1);
+        source.write_save(&mut base);
+
+        let mut cases: Vec<(&str, SaveGame, Result<(), FreeRoamSaveError>)> = Vec::new();
+        cases.push(("valid payload", base.clone(), Ok(())));
+
+        // -- Wanted block ---------------------------------------------------
+        let mut save = base.clone();
+        save.wanted.level = 4;
+        save.wanted.heat = 0.0;
+        cases.push((
+            "wanted level disagrees with heat",
+            save,
+            Err(FreeRoamSaveError::Wanted(
+                WantedRestoreError::Inconsistent,
+            )),
+        ));
+
+        let mut save = base.clone();
+        save.wanted.heat = f32::NAN;
+        cases.push((
+            "wanted heat is not finite",
+            save,
+            Err(FreeRoamSaveError::Wanted(
+                WantedRestoreError::HeatOutOfRange,
+            )),
+        ));
+
+        let mut save = base.clone();
+        save.wanted.search_time = f32::INFINITY;
+        cases.push((
+            "wanted timer exceeds the escape cap",
+            save,
+            Err(FreeRoamSaveError::Wanted(
+                WantedRestoreError::TimerOutOfRange,
+            )),
+        ));
+
+        // -- Ambient block --------------------------------------------------
+        let mut save = base.clone();
+        save.ambient.sim_time = f32::NAN;
+        cases.push((
+            "ambient clock is NaN",
+            save,
+            Err(FreeRoamSaveError::Ambient(
+                AmbientRestoreError::SimTimeOutOfRange,
+            )),
+        ));
+
+        let mut save = base.clone();
+        save.ambient.sim_time = -1.0;
+        cases.push((
+            "ambient clock is negative",
+            save,
+            Err(FreeRoamSaveError::Ambient(
+                AmbientRestoreError::SimTimeOutOfRange,
+            )),
+        ));
+
+        // -- Waypoint block -------------------------------------------------
+        // Waypoints are the loader's soft block: it drops unplaceable entries
+        // and truncates at the cap instead of refusing, so the dry run must
+        // not be stricter than the loader.
+        let mut save = base.clone();
+        save.map_waypoints[0].position[0] = f32::NAN;
+        cases.push(("non-finite waypoint", save, Ok(())));
+
+        let mut save = base;
+        save.map_waypoints = vec![save.map_waypoints[0]; MAX_WAYPOINTS + 1];
+        cases.push(("over-cap waypoint list", save, Ok(())));
+
+        for (name, save, expected) in cases {
+            let dry = dry_world.check_save(&save);
+            let mut loader = FreeRoam::new(&level, config());
+            let wet = loader.read_save(&save).result();
+            assert_eq!(dry, expected, "{name}: check_save");
+            assert_eq!(wet, expected, "{name}: read_save");
+            assert_eq!(dry, wet, "{name}: the dry run and the loader disagree");
+        }
+
+        // A module the world was built without has nothing to adopt, so both
+        // accept the corrupt blocks instead of inventing a rejection.
+        let bare = || {
+            FreeRoam::new(
+                &level,
+                FreeRoamConfig {
+                    wanted: false,
+                    ambient: false,
+                    ..config()
+                },
+            )
+        };
+        let mut corrupt = SaveGame::new(GameMode::Sandbox, 1);
+        corrupt.wanted.level = 4;
+        corrupt.wanted.heat = 0.0;
+        corrupt.ambient.sim_time = f32::NAN;
+        assert_eq!(bare().check_save(&corrupt), Ok(()));
+        assert_eq!(bare().read_save(&corrupt).result(), Ok(()));
+    }
+
+    /// Every observable field of the world, gathered so two snapshots compare
+    /// equal only when the state is identical bitwise: the save payload the
+    /// world writes (wanted, ambient, mission position, map and lists) plus
+    /// the state it does not write.
+    #[derive(Debug, PartialEq)]
+    struct WorldState {
+        payload: Vec<u8>,
+        active_mission: Option<String>,
+        active_activity: Option<String>,
+        elapsed: u32,
+        entered: Option<usize>,
+    }
+
+    fn world_state(world: &FreeRoam) -> WorldState {
+        let mut save = SaveGame::new(GameMode::Sandbox, 1);
+        world.write_save(&mut save);
+        WorldState {
+            payload: save.encode(),
+            active_mission: world.active_mission().map(str::to_string),
+            active_activity: world.active_activity().map(str::to_string),
+            elapsed: world.elapsed().to_bits(),
+            entered: world.entered_index(),
+        }
+    }
+
+    /// The dry run is read-only: after an accepted and after each rejected
+    /// block, the world's state is bitwise identical.
+    #[test]
+    fn check_save_mutates_nothing() {
+        let level = Level::procedural();
+        let mut world = FreeRoam::new(
+            &level,
+            FreeRoamConfig {
+                ambient_config: AmbientConfig {
+                    seed: 0xABCD_EF01,
+                    ..AmbientConfig::default()
+                },
+                ..FreeRoamConfig::default()
+            },
+        );
+        let player = Vec3::new(6.0, 0.0, -3.0);
+        world.commit_crime(Crime::Gunfire).expect("wanted is live");
+        world.update(0.25, player, Vec3::FORWARD, false);
+        world.update(0.5, player, Vec3::FORWARD, true);
+        world.set_waypoint(Vec2::new(3.0, -4.0), 7).expect("finite");
+        world.complete_mission("kept");
+        world.unlock_activity("open");
+
+        let mut base = SaveGame::new(GameMode::Sandbox, 1);
+        world.write_save(&mut base);
+        let before = world_state(&world);
+
+        assert_eq!(world.check_save(&base), Ok(()));
+        assert_eq!(
+            world_state(&world),
+            before,
+            "an accepted check changed the world"
+        );
+
+        let mut corrupt = base.clone();
+        corrupt.wanted.level = 4;
+        corrupt.wanted.heat = 0.0;
+        assert!(world.check_save(&corrupt).is_err());
+        assert_eq!(
+            world_state(&world),
+            before,
+            "a rejected wanted check changed the world"
+        );
+
+        let mut corrupt = base;
+        corrupt.ambient.sim_time = f32::NAN;
+        assert!(world.check_save(&corrupt).is_err());
+        assert_eq!(
+            world_state(&world),
+            before,
+            "a rejected ambient check changed the world"
+        );
     }
 }
