@@ -26,10 +26,11 @@ use ow_world::streaming::{SectorId, StreamRequest};
 use crate::{
     activities::{ActivityOutcome, SideActivities},
     actors::ActorState,
+    ambient::AmbientRestoreError,
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
-    free_roam::{FreeRoam, FreeRoamConfig, MissionMarker, WorldMode},
+    free_roam::{FreeRoam, FreeRoamConfig, MissionMarker, WorldMode, MAX_WAYPOINTS},
     fx::Fx,
     geom::MeshBuf,
     hud::{self, AmmoGauge, HudExtras, HudState},
@@ -39,7 +40,7 @@ use crate::{
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, SavedMissionPosition,
-        Stage, WeaponSnapshot,
+        Stage, WeaponSnapshot, HEIST_MISSION_ID,
     },
     missions::{Status, CHASE_MISSION_ID, STEALTH_MISSION_ID},
     navigator::Navigator,
@@ -49,6 +50,7 @@ use crate::{
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
+    wanted::{Wanted, WantedRestoreError},
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
     world_stream::WorldStream,
     FIXED_DT,
@@ -2469,7 +2471,7 @@ impl App {
             return;
         }
         let (mode, slot) = quick_slot(&self.settings);
-        let save = save_from_mission(&self.mission, mode, slot);
+        let save = save_from_mission(&self.mission, Some(&self.free_roam), mode, slot);
         match save.write_slot(&self.save_dir) {
             Ok(_) => {
                 self.settings.last_mode = mode_preference(mode);
@@ -2507,8 +2509,8 @@ impl App {
         };
         let loaded_slot = save.slot;
         let loaded_mode = save.mode;
-        if !self.apply_save(&save) {
-            self.flash("SAVE NAMES AN UNKNOWN MISSION".to_string());
+        if let Err(error) = self.apply_save(&save) {
+            self.flash(error.to_string());
             return;
         }
         self.settings.last_mode = mode_preference(loaded_mode);
@@ -2524,16 +2526,13 @@ impl App {
     /// Applies a loaded save: restores the mission position it carries, then
     /// rebuilds the mission from the checkpoint.
     ///
-    /// Returns false with nothing changed when the payload names a mission or
-    /// objective this build does not know, so a damaged id cannot replace the
-    /// run in progress.
-    fn apply_save(&mut self, save: &SaveGame) -> bool {
-        if !restore_saved_mission(&mut self.mission, save) {
-            return false;
-        }
-        self.mission.checkpoint = Some(checkpoint_from_save(save));
+    /// Returns a typed error with nothing changed when the payload names a
+    /// mission or objective this build does not know, or carries a corrupt
+    /// free-roam block, so a damaged save cannot replace the run in progress.
+    fn apply_save(&mut self, save: &SaveGame) -> Result<(), ApplySaveError> {
+        apply_save_to_run(save, &mut self.mission, &mut self.free_roam)?;
         self.restart_checkpoint();
-        true
+        Ok(())
     }
 
     /// Restarts the mission from its checkpoint and drops the temporal history
@@ -3548,9 +3547,25 @@ fn decode_inventory(drift_score: u64, flags: u64) -> Option<InventorySnapshot> {
     unpack_inventory(drift_score)
 }
 
-/// Snapshots the mission into the engine's versioned save format.
-fn save_from_mission(mission: &Mission, mode: GameMode, slot: u8) -> SaveGame {
+/// Snapshots the mission and the free-roam world into the engine's versioned
+/// save format.
+///
+/// The world block is written first ([`FreeRoam::write_save`]: wanted, ambient,
+/// waypoints, progression lists and its mode) and the mission position last:
+/// the world only knows the active mission id, while the mission owns the run's
+/// progress, so the final pair is always the one [`SavedMissionPosition`]
+/// documents for the run that will be restored. A caller without a world
+/// (`None`) writes the mission fields alone.
+fn save_from_mission(
+    mission: &Mission,
+    world: Option<&FreeRoam>,
+    mode: GameMode,
+    slot: u8,
+) -> SaveGame {
     let mut save = SaveGame::new(mode, slot);
+    if let Some(world) = world {
+        world.write_save(&mut save);
+    }
     let position = mission.player.position();
     save.playtime_secs = mission.total_time.max(0.0) as f64;
     // The format has one progress field, so the id says which meaning it has
@@ -3632,6 +3647,125 @@ fn restore_saved_mission(mission: &mut Mission, save: &SaveGame) -> bool {
             mission.restore_mission_position(&id, objective as usize)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Apply a save
+// ---------------------------------------------------------------------------
+
+/// Why a save's free-roam block cannot be adopted.
+///
+/// The block is judged as a whole before anything is restored: each world
+/// module treats a rejected snapshot as a typed no-op, so adopting part of a
+/// corrupt block would leave wanted, ambient and the map from different saves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreeRoamSaveError {
+    /// The wanted snapshot is not a state a live authority can reach.
+    Wanted(WantedRestoreError),
+    /// The ambient clock is non-finite or negative.
+    Ambient(AmbientRestoreError),
+    /// More waypoints than the payload cap.
+    TooManyWaypoints(usize),
+    /// A waypoint position is not a finite point.
+    WaypointNotFinite(usize),
+}
+
+impl std::fmt::Display for FreeRoamSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wanted(error) => write!(f, "wanted: {error}"),
+            Self::Ambient(error) => write!(f, "ambient: {error}"),
+            Self::TooManyWaypoints(count) => {
+                write!(f, "{count} map waypoints exceed the payload cap")
+            }
+            Self::WaypointNotFinite(index) => {
+                write!(f, "map waypoint {index} is not a finite point")
+            }
+        }
+    }
+}
+
+/// Why [`apply_save_to_run`] refused a save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplySaveError {
+    /// The progress pair names a mission or objective this build does not
+    /// know.
+    UnknownMission,
+    /// The free-roam block is corrupt.
+    FreeRoam(FreeRoamSaveError),
+}
+
+impl std::fmt::Display for ApplySaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownMission => f.write_str("SAVE NAMES AN UNKNOWN MISSION"),
+            Self::FreeRoam(error) => write!(f, "CORRUPT FREE-ROAM SAVE: {error}"),
+        }
+    }
+}
+
+/// Checks the free-roam block of `save` without touching `world`.
+///
+/// Mirrors what [`FreeRoam::read_save`] would adopt: the wanted snapshot is
+/// probed with the same rules and validation [`Wanted::restore`] runs, the
+/// ambient clock follows [`crate::ambient::AmbientLife::restore`]'s range rule,
+/// and the waypoint list is bounded like [`FreeRoam::load_waypoints`] (finite
+/// entries, payload cap). A module the world was built without has nothing to
+/// adopt, so its block is not judged.
+fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), FreeRoamSaveError> {
+    if let Some(wanted) = world.wanted() {
+        let mut probe = Wanted::with_rules(wanted.rules());
+        probe
+            .restore(save.wanted)
+            .map_err(FreeRoamSaveError::Wanted)?;
+    }
+    if world.ambient().is_some()
+        && (!save.ambient.sim_time.is_finite() || save.ambient.sim_time < 0.0)
+    {
+        return Err(FreeRoamSaveError::Ambient(
+            AmbientRestoreError::SimTimeOutOfRange,
+        ));
+    }
+    if save.map_waypoints.len() > MAX_WAYPOINTS {
+        return Err(FreeRoamSaveError::TooManyWaypoints(
+            save.map_waypoints.len(),
+        ));
+    }
+    if let Some(index) = save
+        .map_waypoints
+        .iter()
+        .position(|waypoint| !waypoint.position.iter().all(|value| value.is_finite()))
+    {
+        return Err(FreeRoamSaveError::WaypointNotFinite(index));
+    }
+    Ok(())
+}
+
+/// Applies `save` to the run and the world, or changes nothing.
+///
+/// The free-roam block is validated first, so a corrupt block has nothing to
+/// roll back. The mission position is restored next: it refuses an unknown id
+/// or out-of-range objective without touching the active run. The checkpoint
+/// then replaces the mission's save state, and the world adopts the same
+/// payload last - the mission is the progress authority, so it is already at
+/// the position the world reads.
+fn apply_save_to_run(
+    save: &SaveGame,
+    mission: &mut Mission,
+    world: &mut FreeRoam,
+) -> Result<(), ApplySaveError> {
+    check_free_roam_save(save, world).map_err(ApplySaveError::FreeRoam)?;
+    if !restore_saved_mission(mission, save) {
+        return Err(ApplySaveError::UnknownMission);
+    }
+    mission.checkpoint = Some(checkpoint_from_save(save));
+    world.read_save(save);
+    // The heist is the boot run, not a mission the world started: adopting its
+    // id would leave the world in Mission mode with no world run to end.
+    if world.active_mission() == Some(HEIST_MISSION_ID) {
+        world.end_mission(false);
+    }
+    Ok(())
 }
 
 /// Ammo of the weapon [`InventorySnapshot::restore`] equips: the saved
@@ -4637,7 +4771,7 @@ mod tests {
         mission.in_vehicle = true;
         mission.total_time = 99.5;
 
-        let save = save_from_mission(&mission, GameMode::Sandbox, 4);
+        let save = save_from_mission(&mission, None, GameMode::Sandbox, 4);
         assert_eq!(save.mode, GameMode::Sandbox);
         assert_eq!(save.slot, 4);
         assert_eq!(save.mission_stage, Stage::ColdOpen.save_index());
@@ -4687,7 +4821,7 @@ mod tests {
         let mut mission = Mission::new(&level);
         mission.weapon_mut().shots_fired = 12;
         mission.weapon_mut().shots_hit = 9;
-        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let save = save_from_mission(&mission, None, GameMode::Story, 1);
         let checkpoint = checkpoint_from_save(&save);
 
         assert_eq!(checkpoint.stage, Stage::ColdOpen);
@@ -4728,7 +4862,7 @@ mod tests {
         let accuracy = mission.accuracy();
         assert_eq!(mission.inventory_shots(), (15, 10));
 
-        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let save = save_from_mission(&mission, None, GameMode::Story, 1);
         let mut fresh = Mission::new(&level);
         fresh.checkpoint = Some(checkpoint_from_save(&save));
         let _ = fresh.restart_from_checkpoint(&mut level);
@@ -4807,7 +4941,7 @@ mod tests {
         mission.weapon_mut().reserve = 70;
         mission.in_vehicle = true;
 
-        let save = save_from_mission(&mission, GameMode::Story, 2);
+        let save = save_from_mission(&mission, None, GameMode::Story, 2);
         assert_eq!(save.mission_id, None, "the heist keeps the stage path");
         assert_eq!(save.mission_stage, Stage::Getaway.save_index());
 
@@ -4839,7 +4973,7 @@ mod tests {
         let mut level = Level::procedural();
         let mut mission = Mission::new(&level);
         mission.stage = Stage::Getaway;
-        let mut save = save_from_mission(&mission, GameMode::Story, 2);
+        let mut save = save_from_mission(&mission, None, GameMode::Story, 2);
         assert_eq!(save.mission_id, None, "the heist writer leaves the id empty");
         // Another writer (a world, or an older build) may fill the id in.
         save.mission_id = Some(HEIST_MISSION_ID.to_string());
@@ -4896,7 +5030,7 @@ mod tests {
         let position = mission.content_mission_position();
         assert_eq!(position, Some((STEALTH_MISSION_ID, 2)));
 
-        let save = save_from_mission(&mission, GameMode::Story, 3);
+        let save = save_from_mission(&mission, None, GameMode::Story, 3);
         assert_eq!(save.mission_id.as_deref(), Some(STEALTH_MISSION_ID));
         assert_eq!(
             save.mission_stage,
@@ -4992,7 +5126,7 @@ mod tests {
         let mut camera = CameraRig::new();
         assert!(mission.switch_weapon(WeaponSlot::Pickup, &mut camera).switched());
 
-        let save = save_from_mission(&mission, GameMode::Story, 1);
+        let save = save_from_mission(&mission, None, GameMode::Story, 1);
         let mut fresh = Mission::new(&level);
         fresh.checkpoint = Some(checkpoint_from_save(&save));
         let _ = fresh.restart_from_checkpoint(&mut level);
@@ -5002,6 +5136,246 @@ mod tests {
         let pistol = fresh.inventory.slot(WeaponSlot::Pistol).expect("pistol");
         assert_eq!(pistol.in_magazine, 4);
         assert_eq!(pistol.reserve, 55);
+    }
+
+    // -- The app save path carries the free-roam world ----------------------
+
+    /// The save format's CRC-32 (IEEE), so a hand-built version-1 payload is
+    /// accepted by the real decoder.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// A version-1 save file (the payload before the progression extension)
+    /// positioned at `stage`, wrapped in the real header and checksum.
+    fn v1_save_bytes(stage: Stage) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.push(GameMode::Story as u8);
+        payload.push(1); // slot
+        payload.extend_from_slice(&0u16.to_le_bytes()); // no vehicle
+        payload.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        payload.extend_from_slice(&1234.5f64.to_le_bytes());
+        payload.extend_from_slice(&stage.save_index().to_le_bytes());
+        payload.push(0); // character
+        for value in [1.0f32, 2.0, 3.0] {
+            payload.extend_from_slice(&value.to_le_bytes()); // player position
+        }
+        payload.extend_from_slice(&0.5f32.to_le_bytes()); // yaw
+        payload.extend_from_slice(&90.0f32.to_le_bytes()); // health
+        payload.extend_from_slice(&555u32.to_le_bytes()); // cash
+        payload.push(0); // weather
+        payload.extend_from_slice(&12.0f32.to_le_bytes()); // time
+        payload.extend_from_slice(&0u64.to_le_bytes()); // drift score
+        payload.extend_from_slice(&0u64.to_le_bytes()); // progress flags
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ow_gameplay::save::SAVE_MAGIC);
+        out.extend_from_slice(&ow_gameplay::save::SAVE_FORMAT_VERSION_V1.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&crc32(&payload).to_le_bytes());
+        out
+    }
+
+    /// A world with both modules live, the shape the app builds by default.
+    fn live_world(level: &Level) -> FreeRoam {
+        FreeRoam::new(level, free_roam_config(SystemFlags::all()))
+    }
+
+    fn vec3_bits(value: Vec3) -> [u32; 3] {
+        [value.x.to_bits(), value.y.to_bits(), value.z.to_bits()]
+    }
+
+    /// The finding: a quick-save taken in the world must carry the world, and
+    /// a quick-load must bring it back exactly. The payload goes through its
+    /// real encoded form, and both halves are the functions the app's
+    /// `quick_save`/`apply_save` call.
+    #[test]
+    fn a_free_roam_save_round_trips_crime_and_waypoints_bit_exactly() {
+        let level = Level::procedural();
+        let mut world = live_world(&level);
+        assert_eq!(world.commit_crime(Crime::Gunfire), Ok(1), "wanted is live");
+        // One visible tick centres the police search, then hidden ticks accrue
+        // the evasion timers without moving that centre.
+        let player = Vec3::new(12.5, 0.0, -8.25);
+        world.update(0.25, player, Vec3::FORWARD, false);
+        world.update(0.5, player, Vec3::FORWARD, true);
+        world.set_waypoint(Vec2::new(3.5, -4.25), 7).expect("finite");
+        world.set_waypoint(Vec2::new(-9.75, 2.5), 2).expect("finite");
+
+        let mission = Mission::new(&level);
+        let save = save_from_mission(&mission, Some(&world), GameMode::Sandbox, 2);
+        let save = SaveGame::decode(&save.encode()).expect("the payload round-trips");
+
+        let mut loaded_mission = Mission::new(&level);
+        let mut loaded_world = live_world(&level);
+        apply_save_to_run(&save, &mut loaded_mission, &mut loaded_world)
+            .expect("a free-roam save applies");
+
+        let before = world.wanted().expect("wanted");
+        let after = loaded_world.wanted().expect("wanted");
+        assert_eq!(after.level(), before.level());
+        assert_eq!(
+            after.heat().to_bits(),
+            before.heat().to_bits(),
+            "heat must round-trip bitwise"
+        );
+        assert_eq!(vec3_bits(after.search_center()), vec3_bits(before.search_center()));
+        assert_eq!(after.search_time().to_bits(), before.search_time().to_bits());
+        assert_eq!(after.escape_time().to_bits(), before.escape_time().to_bits());
+        assert_eq!(after.hidden(), before.hidden());
+        assert_eq!(after.phase(), before.phase());
+
+        let ambient = world.ambient().expect("ambient");
+        let restored = loaded_world.ambient().expect("ambient");
+        assert_eq!(restored.rng_seed(), ambient.rng_seed(), "the stream resumes");
+        assert_eq!(
+            restored.sim_time().to_bits(),
+            ambient.sim_time().to_bits(),
+            "the ambient clock must round-trip bitwise"
+        );
+
+        assert_eq!(loaded_world.waypoints(), world.waypoints());
+        assert_eq!(loaded_world.waypoints().len(), 2);
+        for (before, after) in world.waypoints().iter().zip(loaded_world.waypoints()) {
+            assert_eq!(
+                [before.position.x.to_bits(), before.position.y.to_bits()],
+                [after.position.x.to_bits(), after.position.y.to_bits()]
+            );
+            assert_eq!(after.kind, before.kind);
+        }
+        assert_eq!(loaded_world.mode(), WorldMode::FreeRoam);
+    }
+
+    /// The heist half keeps its old meaning: no mission id, `mission_stage` is
+    /// the heist stage, and the checkpoint resume is unchanged.
+    #[test]
+    fn a_heist_save_still_restores_through_the_app_path() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::Getaway;
+        mission.cash = 777;
+        let world = live_world(&level);
+        let save = save_from_mission(&mission, Some(&world), GameMode::Story, 1);
+        assert_eq!(save.mission_id, None, "the heist keeps the stage path");
+        assert_eq!(save.mission_stage, Stage::Getaway.save_index());
+
+        let mut loaded = Mission::new(&level);
+        let mut loaded_world = live_world(&level);
+        apply_save_to_run(&save, &mut loaded, &mut loaded_world).expect("the heist save applies");
+        let _ = loaded.restart_from_checkpoint(&mut level);
+
+        assert_eq!(loaded.stage, Stage::Getaway);
+        assert_eq!(loaded.cash, 777);
+        assert_eq!(loaded_world.mode(), WorldMode::FreeRoam);
+    }
+
+    /// The documented rule survives the world block: the mission owns the
+    /// progress word, so a world that already ended its mission cannot rewind
+    /// a content run to the heist's cold open.
+    #[test]
+    fn the_world_block_never_reinterprets_the_missions_progress_word() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission
+            .start_mission(STEALTH_MISSION_ID)
+            .expect("the stealth mission is registered");
+        assert!(mission.restore_mission_position(STEALTH_MISSION_ID, 2));
+        let world = live_world(&level);
+        assert_eq!(world.mode(), WorldMode::FreeRoam, "the world is back outside");
+
+        let save = save_from_mission(&mission, Some(&world), GameMode::Story, 1);
+        assert_eq!(
+            SavedMissionPosition::read(&save),
+            SavedMissionPosition::Content {
+                id: STEALTH_MISSION_ID.to_string(),
+                objective: 2,
+            },
+            "the content id keeps the objective meaning"
+        );
+    }
+
+    /// A version-1 file has no world block: it migrates to the defaults and
+    /// still applies its heist stage.
+    #[test]
+    fn a_v1_payload_still_loads_through_the_app_path() {
+        let save = SaveGame::decode(&v1_save_bytes(Stage::StreetShootout))
+            .expect("a version-1 save decodes");
+        assert_eq!(save.mission_id, None);
+        assert!(save.map_waypoints.is_empty());
+
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let mut world = live_world(&level);
+        apply_save_to_run(&save, &mut mission, &mut world).expect("a v1 save applies");
+
+        assert_eq!(
+            mission.checkpoint.expect("the checkpoint was rebuilt").stage,
+            Stage::StreetShootout
+        );
+        assert_eq!(world.mode(), WorldMode::FreeRoam);
+        assert_eq!(world.wanted().expect("wanted").level(), 0);
+        assert!(world.waypoints().is_empty());
+    }
+
+    /// A corrupt world block is refused whole: neither the world nor the run
+    /// in progress may change (the modules would otherwise each adopt or skip
+    /// their own snapshot, half-applying one save).
+    #[test]
+    fn a_corrupt_free_roam_block_changes_nothing() {
+        let level = Level::procedural();
+        let mut world = live_world(&level);
+        world.commit_crime(Crime::Gunfire).expect("wanted is live");
+        world.set_waypoint(Vec2::new(4.0, 5.0), 1).expect("finite");
+        let mut mission = Mission::new(&level);
+        mission.stage = Stage::CollectCash;
+        let stage = mission.stage;
+        let position = mission.mission_position();
+        let checkpoint = mission.checkpoint.clone();
+        let level_before = world.wanted().expect("wanted").level();
+        let heat_before = world.wanted().expect("wanted").heat().to_bits();
+        let waypoints_before = world.waypoints().to_vec();
+
+        let save = save_from_mission(&mission, Some(&world), GameMode::Story, 1);
+
+        // A block no live authority can produce: four stars with no heat.
+        let mut corrupt = save.clone();
+        corrupt.wanted.level = 4;
+        corrupt.wanted.heat = 0.0;
+        assert_eq!(
+            apply_save_to_run(&corrupt, &mut mission, &mut world),
+            Err(ApplySaveError::FreeRoam(FreeRoamSaveError::Wanted(
+                WantedRestoreError::Inconsistent
+            )))
+        );
+        assert_eq!(mission.stage, stage);
+        assert_eq!(mission.mission_position(), position);
+        assert_eq!(mission.checkpoint, checkpoint, "the checkpoint must not be replaced");
+        assert_eq!(world.wanted().expect("wanted").level(), level_before);
+        assert_eq!(world.wanted().expect("wanted").heat().to_bits(), heat_before);
+        assert_eq!(world.waypoints(), waypoints_before.as_slice());
+
+        // The ambient half is judged too, even though the file format would
+        // sanitise it: a payload built in memory must not half-apply.
+        let mut corrupt = save;
+        corrupt.ambient.sim_time = f32::NAN;
+        assert_eq!(
+            apply_save_to_run(&corrupt, &mut mission, &mut world),
+            Err(ApplySaveError::FreeRoam(FreeRoamSaveError::Ambient(
+                AmbientRestoreError::SimTimeOutOfRange
+            )))
+        );
+        assert_eq!(mission.stage, stage);
+        assert_eq!(mission.checkpoint, checkpoint);
+        assert_eq!(world.waypoints(), waypoints_before.as_slice());
     }
 
     #[test]
