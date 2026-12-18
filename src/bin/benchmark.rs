@@ -39,7 +39,7 @@ use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
     clamp_history, cycle_accumulate, jittered_projection, motion_vector_between, resolve_cycle,
     sanitize_color, taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuLighting,
-    GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
+    GpuMaterial, GpuObject, GpuObjectHistory, GpuPointLight, GpuSpotLight,
 };
 use ow_platform::gl;
 
@@ -1288,6 +1288,8 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     // Object-motion vectors and the TAA history they unlock, on their own
     // scene; leaves TAA disabled again.
     check_object_motion_vectors(&gpu);
+    // The same for bone motion: a static model with a moving skinned palette.
+    check_bone_motion_vectors(&gpu);
 
     // -- Cube face depth cross-check (point shadows enabled just for this probe) --
     {
@@ -2308,6 +2310,430 @@ fn check_object_motion_vectors(gpu: &GpuDeferred) {
     assert!(
         taa_error < single_error * 4.0,
         "moving-object TAA MAE {taa_error:.4} is over 4x one jittered frame ({single_error:.4})"
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(!gpu.taa_enabled(), "TAA must be off again after the pin");
+}
+
+/// Blended skin matrix exactly as `GEOMETRY_VERTEX` builds it for a vertex:
+/// the weighted sum of the referenced palette entries with non-negative
+/// weights and no renormalisation.
+fn blended_skin_matrix(palette: &[Mat4], indices: [usize; 4], weights: [f32; 4]) -> Mat4 {
+    let mut m = [0.0f32; 16];
+    for (bone, weight) in indices.iter().zip(weights) {
+        let weight = weight.max(0.0);
+        for (slot, value) in palette[*bone].m.iter().enumerate() {
+            m[slot] += weight * value;
+        }
+    }
+    Mat4 { m }
+}
+
+/// GPU pin for bone motion vectors and the TAA history they unlock.
+///
+/// A checkerboard quad is skinned to two bones with one weight set shared by
+/// every vertex, so the blended skin matrix is uniform and the CPU mirror is
+/// exact; the model matrix stays the identity and only the palette moves:
+/// - with a previous palette supplied, every covered pixel's stored vector
+///   must reproject the previous-palette skinning of its current world point
+///   (compared against [`motion_vector_between`]) and carry that point's
+///   previous clip `w` as its depth;
+/// - the TAA resolve keeps/blends the animated pixels' history, and the same
+///   animation without a previous palette is rejected (the proof that the
+///   previous palette is what unlocks it);
+/// - a pose snap-back leaves no ghost on the pixels the old pose vacates;
+/// - the resolved image is measured against the supersampled software
+///   reference of the final pose.
+fn check_bone_motion_vectors(gpu: &GpuDeferred) {
+    println!("\n  -- bone motion vectors --");
+    // High-frequency checkerboard so a shifted history texel is visible
+    // instead of averaging into a uniform surface.
+    let cells = 4u32;
+    let extent = 2.0f32;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for row in 0..cells {
+        for column in 0..cells {
+            let x0 = -extent + 2.0 * extent * column as f32 / cells as f32;
+            let x1 = -extent + 2.0 * extent * (column + 1) as f32 / cells as f32;
+            let y0 = -extent + 2.0 * extent * row as f32 / cells as f32;
+            let y1 = -extent + 2.0 * extent * (row + 1) as f32 / cells as f32;
+            let shade = if (row + column) % 2 == 0 { 0.85 } else { 0.12 };
+            let color = Vec4::new(shade, shade * 0.4, 1.0 - shade, 1.0);
+            let base = vertices.len() as u32;
+            for (x, y) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+                vertices.push(
+                    Vertex::new(Vec3::new(x, y, 0.0))
+                        .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                        .with_color(color),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    // One weight set for every vertex: the blended skin matrix is then the
+    // same affine map for the whole mesh, so a pixel's previous world point is
+    // exactly `skin(previous) * skin(current)^-1 * current world point`.
+    const BONE_INDICES: [usize; 4] = [0, 1, 0, 0];
+    const BONE_WEIGHTS: [f32; 4] = [0.5, 0.5, 0.0, 0.0];
+    for vertex in &mut vertices {
+        vertex.bone_indices = [0, 1, 0, 0];
+        vertex.bone_weights = Vec4::new(BONE_WEIGHTS[0], BONE_WEIGHTS[1], 0.0, 0.0);
+    }
+    let eye = Vec3::new(0.0, 0.0, 8.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let view_projection = projection * view;
+    let light_direction = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let lighting = GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO);
+    let resolution = Vec2::new(PARITY_WIDTH as f32, PARITY_HEIGHT as f32);
+    let bounds = (Vec3::splat(-10.0), Vec3::splat(10.0));
+    // Bone 1 swings the quad while bone 0 stays at rest; the blended map moves
+    // it by half of that. The z component makes the surface depth really
+    // change, so a camera-only vector cannot pass the object-motion depth
+    // validation by coincidence.
+    let palette = |frame: i32| -> [Mat4; 2] {
+        let f = frame.max(0) as f32;
+        [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(0.8 * f, 0.2 * f, 0.5 * f)) * Mat4::rotation_z(0.08 * f),
+        ]
+    };
+    let skin = |frame: i32| blended_skin_matrix(&palette(frame), BONE_INDICES, BONE_WEIGHTS);
+    let render_pose = |current: &[Mat4], previous: Option<&[Mat4]>| {
+        let object = GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.9, 0.0),
+            bones: Some(current),
+            bone_count: current.len() as u32,
+        };
+        match previous {
+            Some(previous) => {
+                let history = [GpuObjectHistory::new(object).with_previous_bones(previous)];
+                gpu.render_for_overlays_with_history(
+                    &history,
+                    &view,
+                    &projection,
+                    &lighting,
+                    bounds,
+                );
+            }
+            None => {
+                let objects = [object];
+                gpu.render_for_overlays(&objects, &view, &projection, &lighting, bounds);
+            }
+        }
+        gpu.finish();
+    };
+
+    assert!(
+        !gpu.taa_enabled(),
+        "the bone-motion pin drives TAA itself and starts with it off"
+    );
+
+    // (1) Previous palette: the stored vector is the previous-pose skinning.
+    let frame = 3i32;
+    let current = palette(frame);
+    let previous = palette(frame - 1);
+    render_pose(&current, Some(&previous));
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let relative = skin(frame - 1)
+        * skin(frame)
+            .inverse()
+            .expect("the blended skin matrix is invertible");
+    let mut checked = 0usize;
+    let mut largest_error = 0.0f32;
+    for (index, (world, motion)) in position.iter().zip(velocity.iter()).enumerate() {
+        if world.w < 0.5 {
+            assert_eq!(
+                (motion.x, motion.y, motion.z, motion.w),
+                (0.0, 0.0, 0.0, 0.0),
+                "background pixel {index} carries a motion vector"
+            );
+            continue;
+        }
+        assert!(
+            motion.w >= 0.5,
+            "covered pixel {index} has no valid motion vector: {motion:?}"
+        );
+        let current_world = Vec3::new(world.x, world.y, world.z);
+        let previous_world = relative.transform_point(current_world);
+        let (expected, expected_w) = motion_vector_between(
+            &view_projection,
+            &view_projection,
+            previous_world,
+            current_world,
+            resolution,
+        )
+        .expect("the skinned object is in front of the camera in both poses");
+        assert!(
+            (motion.z - expected_w).abs() <= 1.0e-2 * expected_w.max(1.0),
+            "pixel {index} stores previous depth {} instead of {expected_w}",
+            motion.z
+        );
+        let error = Vec2::new(motion.x - expected.x, motion.y - expected.y).length();
+        assert!(
+            error <= 0.25,
+            "pixel {index} motion ({}, {}) disagrees with the previous-palette skinning ({}, {}) by {error} px",
+            motion.x,
+            motion.y,
+            expected.x,
+            expected.y
+        );
+        largest_error = largest_error.max(error);
+        checked += 1;
+    }
+    assert!(checked > 10_000, "only {checked} covered pixels were checked");
+    println!(
+        "  [bone motion] previous palette: {checked} covered px agree with the CPU skinning (largest {largest_error:.3} px)"
+    );
+
+    // (2) TAA keeps the animated pixels' history with the previous palette.
+    gpu.set_taa_enabled(true);
+    assert!(
+        gpu.taa_enabled(),
+        "TAA history targets could not be allocated"
+    );
+    gpu.reset_taa_history();
+    let frames = 8i32;
+    for frame in 0..frames {
+        let current = palette(frame);
+        let previous = palette(frame - 1);
+        render_pose(&current, Some(&previous));
+    }
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let tracked_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let tracked_current = gpu.read_lighting();
+    let mask: Vec<usize> = (0..position.len())
+        .filter(|index| {
+            position[*index].w >= 0.5
+                && velocity[*index].w >= 0.5
+                && Vec2::new(velocity[*index].x, velocity[*index].y).length() > 0.5
+        })
+        .collect();
+    assert!(mask.len() > 10_000, "only {} animated pixels", mask.len());
+    let worst_channel = |a: Vec4, b: Vec4| {
+        (a.x - b.x)
+            .abs()
+            .max((a.y - b.y).abs())
+            .max((a.z - b.z).abs())
+    };
+    let blended = |resolved: &[Vec4], current: &[Vec4]| {
+        mask.iter()
+            .filter(|index| worst_channel(resolved[**index], current[**index]) > 1.0e-3)
+            .count()
+    };
+    let tracked_blended = blended(&tracked_resolved, &tracked_current);
+    println!(
+        "  [bone motion] TAA kept history on {tracked_blended}/{} animated px",
+        mask.len()
+    );
+    // Most interior pixels clamp back to the current shading (the history is a
+    // deformed copy of the same surface), so only jitter-sensitive pixels move;
+    // a resolve that rejected the animated object would blend exactly zero.
+    // The same 2% floor the object-motion pin uses; measured 9.3%.
+    assert!(
+        tracked_blended * 50 > mask.len(),
+        "TAA did not keep the skinned object's history: only {tracked_blended}/{} px blended",
+        mask.len()
+    );
+
+    // The same animation without a previous palette: the camera-only vector
+    // makes the strict position test drop the history, so nothing blends and
+    // no cycle mean accumulates - the proof that the previous palette is what
+    // unlocks (2).
+    gpu.reset_taa_history();
+    for frame in 0..frames {
+        let current = palette(frame);
+        render_pose(&current, None);
+    }
+    let untracked_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let untracked_current = gpu.read_lighting();
+    let accumulation = gpu.read_taa_accumulation().expect("cycle state");
+    let untracked_blended = blended(&untracked_resolved, &untracked_current);
+    let untracked_accumulated = mask
+        .iter()
+        .filter(|index| accumulation[**index].w > 0.0)
+        .count();
+    println!(
+        "  [bone motion] without the previous palette TAA blended {untracked_blended} of the same px ({untracked_accumulated} px hold a running mean)"
+    );
+    assert_eq!(
+        untracked_blended, 0,
+        "camera-only vectors must drop the animated object's history, {untracked_blended} px kept it"
+    );
+    assert_eq!(
+        untracked_accumulated, 0,
+        "camera-only vectors must not accumulate a cycle mean on animated pixels, {untracked_accumulated} px did"
+    );
+
+    // (3) Snap back: the pose returns to rest in one frame while still
+    // tracking the animated pose. Pixels the old pose covered and the rest
+    // pose does not must resolve to the background, never to a ghost.
+    let animated_positions = position;
+    let rest = palette(0);
+    let animated = palette(frames - 1);
+    render_pose(&rest, Some(&animated));
+    let rest_position = gpu.read_position();
+    let snapped_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let snapped_current = gpu.read_lighting();
+    let mut vacated = 0usize;
+    let mut ghosted = 0usize;
+    for (index, animated) in animated_positions.iter().enumerate() {
+        if animated.w < 0.5 || rest_position[index].w >= 0.5 {
+            continue;
+        }
+        vacated += 1;
+        if worst_channel(snapped_resolved[index], snapped_current[index]) > 1.0e-3 {
+            ghosted += 1;
+        }
+    }
+    assert!(vacated > 0, "the animated pose vacated no pixels");
+    println!("  [bone motion] pose snapped back: {vacated} vacated px, {ghosted} ghosted");
+    assert_eq!(ghosted, 0, "the animated pose left a ghost in {ghosted} px");
+
+    // (4) Against the supersampled reference of the tracked final pose: the
+    // resolved image must not regress past one jittered frame. The reference
+    // renders the same skinned mesh through the software skinning path.
+    let final_palette = palette(frames - 1);
+    let reference = parity_reference(eye, view, projection);
+    let mesh = DeferredMesh::new("bone motion")
+        .with_vertices(vertices.clone())
+        .with_indices(indices.clone());
+    let material = DeferredMaterial::new("bone motion")
+        .with_base_color(ow_math::Vec4::ONE)
+        .with_roughness(0.9)
+        .with_metallic(0.0);
+    reference
+        .deferred_frame()
+        .submit_skinned(
+            ow_render::deferred::SkinnedObject::new(mesh, Mat4::IDENTITY)
+                .with_material(material.clone())
+                .with_bone_palette(final_palette.to_vec()),
+        );
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_direction)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let cycle = taa_jitter_cycle();
+    let last_phase = (frames as u32 - 1) % cycle;
+    let supersampled = software_lighting_supersampled(
+        &reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        last_phase,
+    );
+    let covered = |index: usize| supersampled.coverage[index] >= 1.0;
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&tracked_resolved, &supersampled.lighting, covered);
+    let (single_error, _) =
+        mean_abs_difference_masked(&tracked_current, &supersampled.lighting, covered);
+    let (untracked_error, _) =
+        mean_abs_difference_masked(&untracked_resolved, &supersampled.lighting, covered);
+    println!(
+        "  [bone motion] vs supersampled over {covered_count} px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4} | untracked TAA MAE {untracked_error:.4}"
+    );
+    // The animated object's history is one pose behind the reference, so the
+    // tracked resolve can trail a single frame slightly; it must stay close in
+    // absolute terms and never blow up into a ghost.
+    assert!(
+        taa_error < 0.01,
+        "bone-motion TAA MAE {taa_error:.4} is far from the supersampled reference"
+    );
+    assert!(
+        taa_error < single_error * 4.0,
+        "bone-motion TAA MAE {taa_error:.4} is over 4x one jittered frame ({single_error:.4})"
+    );
+
+    // (5) After the snap-back the history settles back onto the rest pose:
+    // a full settling window later the resolved image still matches the rest
+    // reference, so the animated history cannot persist as a ghost.
+    for _ in 0..32 {
+        render_pose(&rest, Some(&rest));
+    }
+    let settled = gpu.read_taa_resolved().expect("TAA history target");
+    let settled_current = gpu.read_lighting();
+    let rest_reference = parity_reference(eye, view, projection);
+    let rest_mesh = DeferredMesh::new("bone rest")
+        .with_vertices(vertices.clone())
+        .with_indices(indices.clone());
+    rest_reference
+        .deferred_frame()
+        .submit_skinned(
+            ow_render::deferred::SkinnedObject::new(rest_mesh, Mat4::IDENTITY)
+                .with_material(material)
+                .with_bone_palette(rest.to_vec()),
+        );
+    rest_reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_direction)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let rest_supersampled = software_lighting_supersampled(
+        &rest_reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        // Only the uniform cycle mean is read below, and it is independent of
+        // the phase order.
+        0,
+    );
+    let rest_covered = |index: usize| rest_supersampled.coverage[index] >= 1.0;
+    let (settled_error, settled_count) =
+        mean_abs_difference_masked(&settled, &rest_supersampled.lighting, rest_covered);
+    let (settled_single, _) =
+        mean_abs_difference_masked(&settled_current, &rest_supersampled.lighting, rest_covered);
+    println!(
+        "  [bone motion] after the snap-back and 32 rest frames over {settled_count} px: TAA MAE {settled_error:.4} | single jittered frame MAE {settled_single:.4}"
+    );
+    assert!(
+        settled_error < 0.01,
+        "the animated history never settled back: rest MAE {settled_error:.4}"
+    );
+
+    // (6) A claimed previous pose that disagrees with the previous-position
+    // buffer is rejected: the object is at rest now, so claiming the animated
+    // pose as its previous one reprojects to pixels holding a different
+    // surface (or the background). The resolve must drop that history - the
+    // same validation split the object-motion path uses.
+    render_pose(&rest, Some(&animated));
+    let lied_position = gpu.read_position();
+    let lied_velocity = gpu.read_velocity();
+    let lied_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let lied_current = gpu.read_lighting();
+    let lied_mask = (0..lied_position.len())
+        .filter(|index| {
+            lied_position[*index].w >= 0.5
+                && lied_velocity[*index].w >= 0.5
+                && Vec2::new(lied_velocity[*index].x, lied_velocity[*index].y).length() > 0.5
+        })
+        .count();
+    let lied_blended = (0..lied_position.len())
+        .filter(|index| {
+            lied_position[*index].w >= 0.5
+                && lied_velocity[*index].w >= 0.5
+                && Vec2::new(lied_velocity[*index].x, lied_velocity[*index].y).length() > 0.5
+                && worst_channel(lied_resolved[*index], lied_current[*index]) > 1.0e-3
+        })
+        .count();
+    println!(
+        "  [bone motion] claimed previous pose that never happened: {lied_blended} of {lied_mask} px blended"
+    );
+    assert!(lied_mask > 1_000, "only {lied_mask} pixels carry the lying vector");
+    assert_eq!(
+        lied_blended, 0,
+        "the resolve accepted a bone vector whose previous position disagrees, {lied_blended} px blended"
     );
 
     gpu.set_taa_enabled(false);

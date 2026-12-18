@@ -64,6 +64,13 @@ pub const MAX_GPU_BONES: usize = 64;
 /// 3.0 minimums for texture size (1024) and vertex texture units (16).
 pub const MAX_TEXTURE_BONES: usize = 256;
 
+/// First texel row of the previous-frame bone palette in the bone texture.
+///
+/// The current palette occupies rows `0..MAX_TEXTURE_BONES` and the previous
+/// one the rows above it, so one draw can read both poses. The vertex shader
+/// hard-codes the same offset (`index + 256`); keep them in sync.
+pub const PREVIOUS_BONE_PALETTE_ROW: i32 = MAX_TEXTURE_BONES as i32;
+
 /// Texture unit the bone palette is bound to during the geometry pass.
 const BONE_TEXTURE_UNIT: u32 = 6;
 
@@ -220,6 +227,17 @@ mat4 bone_matrix(int index) {
     }
     return u_bones[clamp(index, 0, 63)];
 }
+// Previous-frame bone matrix. The previous palette always lives in the upper
+// half of the bone texture (row MAX_TEXTURE_BONES + index, 256 here), so one
+// draw can read both poses whatever path the current palette uses. Keep the
+// offset in sync with the host's PREVIOUS_BONE_PALETTE_ROW.
+mat4 previous_bone_matrix(int index) {
+    return mat4(
+        texelFetch(u_bone_texture, ivec2(0, index + 256), 0),
+        texelFetch(u_bone_texture, ivec2(1, index + 256), 0),
+        texelFetch(u_bone_texture, ivec2(2, index + 256), 0),
+        texelFetch(u_bone_texture, ivec2(3, index + 256), 0));
+}
 // Bone index clamped in float space BEFORE the int conversion: GLSL int() of
 // NaN or an out-of-range float is undefined. NaN fails the comparison and
 // becomes 0, +inf saturates at the limit.
@@ -228,10 +246,16 @@ int bone_index(float x, int limit) {
 }
 void main() {
     vec4 local = vec4(in_position, 1.0);
+    // Previous-frame local position of this vertex: the current one unless a
+    // previous bone palette was supplied (u_is_skinned == 2).
+    vec4 prev_local = local;
     vec3 local_normal = in_normal;
     vec3 local_tangent = in_tangent.xyz;
     vec3 local_bitangent = in_bitangent;
-    if (u_is_skinned == 1) {
+    // u_is_skinned: 0 = no palette, 1 = current palette, 2 = current and
+    // previous palette (the previous one in the upper half of the bone
+    // texture).
+    if (u_is_skinned != 0) {
         // 63/255 are MAX_GPU_BONES/MAX_TEXTURE_BONES - 1; keep in sync.
         int limit = u_use_bone_texture == 1 ? 255 : 63;
         int i0 = bone_index(in_bone_indices.x, limit);
@@ -251,6 +275,16 @@ void main() {
             local_normal = rotation * in_normal;
             local_tangent = rotation * in_tangent.xyz;
             local_bitangent = rotation * in_bitangent;
+            if (u_is_skinned == 2) {
+                // The same indices, weights and clamp as the current pose,
+                // only the palette is last frame's: this is the vertex in its
+                // previous pose, so the motion vector follows bone motion.
+                mat4 previous_skin = w0 * previous_bone_matrix(i0)
+                    + w1 * previous_bone_matrix(i1)
+                    + w2 * previous_bone_matrix(i2)
+                    + w3 * previous_bone_matrix(i3);
+                prev_local = previous_skin * vec4(in_position, 1.0);
+            }
         }
     }
     vec4 world = u_model * local;
@@ -271,9 +305,10 @@ void main() {
     // times previous model when the object supplied one (GpuObjectHistory),
     // and previous view-projection times the current model otherwise. Static
     // geometry therefore keeps the exact camera reprojection, while a moving
-    // object reprojects its actual previous position. Bone motion needs a
-    // previous bone palette, which is not tracked here (see GpuObjectHistory).
-    v_prev_clip = u_prev_view_proj * local;
+    // object reprojects its actual previous position. `prev_local` is the
+    // current pose unless the object also supplied a previous bone palette,
+    // in which case it is the same vertex skinned with that palette.
+    v_prev_clip = u_prev_view_proj * prev_local;
 }
 "#;
 
@@ -501,7 +536,7 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
     const WORLD: &str = "vec4 world = u_model * local;";
     const NORMAL: &str = "mat3 normal_matrix = mat3(u_normal_matrix);";
     const CLIP: &str = "gl_Position = u_mvp * u_model * local;";
-    const PREV_CLIP: &str = "v_prev_clip = u_prev_view_proj * local;";
+    const PREV_CLIP: &str = "v_prev_clip = u_prev_view_proj * prev_local;";
     if !base.contains(BITANGENT)
         || !base.contains(WORLD)
         || !base.contains(NORMAL)
@@ -530,7 +565,7 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
             )
             .replace(
                 PREV_CLIP,
-                "v_prev_clip = u_prev_view_proj * instance_model * local;",
+                "v_prev_clip = u_prev_view_proj * instance_model * prev_local;",
             ),
     )
 }
@@ -1170,8 +1205,9 @@ void main() {
 /// exact camera reprojection from the previous view-projection. A
 /// [`GpuObjectHistory`] that supplies a previous model gets its actual
 /// previous position reprojected instead (`u_prev_view_proj` carries
-/// previous view-projection times previous model), so object motion is
-/// tracked for the object matrix; bone motion still needs a previous palette.
+/// previous view-projection times previous model), and one that supplies a
+/// previous bone palette reprojects the same vertex skinned with that
+/// palette, so object and bone motion are both tracked.
 /// The documented tolerances are one pixel for the vector-vs-reprojection
 /// agreement and `max(0.05, 0.02 * clip.w)` world units for the depth and
 /// position agreement (one texel footprint at that depth, floored).
@@ -1179,11 +1215,11 @@ void main() {
 /// History acceptance follows the same split: a vector that agrees with the
 /// camera reprojection must pass the original strict depth and world-position
 /// tests (static surfaces), while a vector that disagrees can only come from a
-/// supplied previous transform and is validated against the surface stored at
-/// its previous pixel (the previous position buffer's own clip `w` must equal
-/// the depth the vector carried). A disoccluded pixel reads a different
-/// surface there and is still rejected, so a moved object keeps its own
-/// history without ghosting its old position.
+/// supplied previous transform (model or bones) and is validated against the
+/// surface stored at its previous pixel (the previous position buffer's own
+/// clip `w` must equal the depth the vector carried). A disoccluded pixel
+/// reads a different surface there and is still rejected, so a moved object
+/// keeps its own history without ghosting its old position.
 ///
 /// Measured on the parity scene (RX 580) against the supersampled reference
 /// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
@@ -1749,25 +1785,26 @@ impl<'a> GpuObject<'a> {
     ///
     /// The geometry pass then emits the object's true motion vector instead of
     /// the camera-only reprojection: `v_prev_clip` becomes
-    /// `previous_view_projection * previous_model * local`. Submit the result
-    /// through [`GpuDeferred::render_with_history`] or
+    /// `previous_view_projection * previous_model * prev_local`. Submit the
+    /// result through [`GpuDeferred::render_with_history`] or
     /// [`GpuDeferred::render_for_overlays_with_history`]; the plain object
     /// methods keep the old camera-only behaviour.
     ///
-    /// The previous transform covers the object matrix only. Bone motion
-    /// still needs a previous bone palette (`previous_bones` reusing the same
-    /// weighted sum in the vertex shader); [`GpuObjectHistory`] does not carry
-    /// one, so a skinned object with animated bones gets a partially correct
-    /// vector (object motion tracked, bone motion not).
+    /// The previous transform covers the object matrix only. Bone motion is
+    /// covered too when the caller supplies a previous palette with
+    /// [`GpuObjectHistory::with_previous_bones`]; without one a skinned object
+    /// gets a partially correct vector (object motion tracked, bone motion
+    /// not).
     pub fn with_previous_model(self, previous_model: Mat4) -> GpuObjectHistory<'a> {
         GpuObjectHistory {
             object: self,
             previous_model: Some(previous_model),
+            previous_bones: None,
         }
     }
 }
 
-/// A [`GpuObject`] together with its previous-frame model transform.
+/// A [`GpuObject`] together with its previous-frame pose.
 ///
 /// This is the additive object input for motion vectors: the object API
 /// itself ([`GpuObject`]) keeps its fields unchanged, so existing submissions
@@ -1775,26 +1812,39 @@ impl<'a> GpuObject<'a> {
 /// `None` is exactly the plain object; `Some(matrix)` makes the geometry pass
 /// reproject the object's actual previous position.
 ///
-/// Bone motion is not tracked: the vertex shader skins with the current
-/// palette, so a previous bone palette (`previous_bones`) would be needed to
-/// emit a bone-correct previous clip position. It is not implemented here.
+/// `previous_bones` is the previous-frame bone palette of a skinned object,
+/// indexed like `object.bones`. When present, the geometry vertex shader
+/// evaluates the same weighted skinning sum for the previous pose (same bone
+/// indices, weights and clamp, only the palette differs), so bone motion is
+/// tracked as well as object motion. `None` keeps the previous behaviour.
 pub struct GpuObjectHistory<'a> {
     pub object: GpuObject<'a>,
     pub previous_model: Option<Mat4>,
+    pub previous_bones: Option<&'a [Mat4]>,
 }
 
 impl<'a> GpuObjectHistory<'a> {
-    /// Wraps an object with no previous transform (the camera-only vector).
+    /// Wraps an object with no previous pose (the camera-only vector).
     pub fn new(object: GpuObject<'a>) -> Self {
         Self {
             object,
             previous_model: None,
+            previous_bones: None,
         }
     }
 
     /// Builder method: sets the previous-frame model transform.
     pub fn with_previous_model(mut self, previous_model: Mat4) -> Self {
         self.previous_model = Some(previous_model);
+        self
+    }
+
+    /// Builder method: sets the previous-frame bone palette of a skinned
+    /// object. The palette is indexed exactly like `object.bones`; entries
+    /// past its length are the identity, so a shorter palette can never read
+    /// an uninitialised bone.
+    pub fn with_previous_bones(mut self, previous_bones: &'a [Mat4]) -> Self {
+        self.previous_bones = Some(previous_bones);
         self
     }
 }
@@ -1817,6 +1867,12 @@ trait ObjectFrame {
     fn object(&self, index: usize) -> &GpuObject<'_>;
     /// Previous-frame model transform of `index`, when the caller supplied one.
     fn previous_model(&self, index: usize) -> Option<Mat4> {
+        let _ = index;
+        None
+    }
+    /// Previous-frame bone palette of `index`, when the caller supplied one.
+    /// An empty palette counts as none.
+    fn previous_bones(&self, index: usize) -> Option<&[Mat4]> {
         let _ = index;
         None
     }
@@ -1843,6 +1899,12 @@ impl<'a> ObjectFrame for [GpuObjectHistory<'a>] {
 
     fn previous_model(&self, index: usize) -> Option<Mat4> {
         self[index].previous_model
+    }
+
+    fn previous_bones(&self, index: usize) -> Option<&[Mat4]> {
+        self[index]
+            .previous_bones
+            .filter(|bones| !bones.is_empty())
     }
 }
 
@@ -3617,12 +3679,16 @@ impl GpuDeferred {
                 // this vertex: previous view-projection times the object's
                 // previous model, or its current model when no previous pose
                 // is known. The shader then emits `v_prev_clip = u_prev_view_proj
-                // * local`, so a moving object reprojects its actual previous
-                // position and a static one keeps the exact camera reprojection.
+                // * prev_local`, where prev_local is the current pose unless a
+                // previous bone palette was supplied - then it is the same
+                // vertex skinned with that palette. So a moving object
+                // reprojects its actual previous position and a static one
+                // keeps the exact camera reprojection.
                 let previous_model = objects.previous_model(index).unwrap_or(object.model);
                 geometry
                     .prev_view_proj
                     .set_mat4(&(previous_view_projection * previous_model));
+                let previous_bones = objects.previous_bones(index);
                 let bone_count = match object.bones {
                     Some(bones) if object.bone_count > 0 => {
                         (object.bone_count as usize).min(bones.len())
@@ -3638,7 +3704,14 @@ impl GpuDeferred {
                 } else {
                     MAX_GPU_BONES
                 });
-                geometry.is_skinned.set_1i(i32::from(bone_count > 0));
+                let has_previous_bones = bone_count > 0 && previous_bones.is_some();
+                // 0 = no palette, 1 = current, 2 = current and previous (the
+                // shader's contract, see GEOMETRY_VERTEX).
+                geometry.is_skinned.set_1i(match (bone_count > 0, has_previous_bones) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                });
                 geometry
                     .use_bone_texture
                     .set_1i(i32::from(use_bone_texture));
@@ -3662,6 +3735,27 @@ impl GpuDeferred {
                         );
                     } else {
                         geometry.bones.set_mat4_array(&bone_palette, bone_count as i32);
+                    }
+                    if let Some(previous) = previous_bones {
+                        // The previous palette always travels through the
+                        // upper half of the bone texture, so the shader can read
+                        // both poses in one draw even when the current one fits
+                        // the uniform array. Missing entries are the identity:
+                        // an index the current palette allows must never read
+                        // an uninitialised row.
+                        pack_previous_bone_palette(previous, bone_count, &mut bone_palette);
+                        bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
+                        gl::glTexSubImage2D(
+                            gl::GL_TEXTURE_2D,
+                            0,
+                            0,
+                            PREVIOUS_BONE_PALETTE_ROW,
+                            4,
+                            bone_count as i32,
+                            gl::GL_RGBA,
+                            GL_FLOAT,
+                            bone_palette.as_ptr() as *const _,
+                        );
                     }
                 }
                 upload_geometry_material(geometry, object.material);
@@ -3773,13 +3867,15 @@ impl GpuDeferred {
             let color_source = if taa_active {
                 // An unchanged camera makes the per-pixel cycle mean an exact
                 // temporal average; any camera motion keeps the reprojected EMA.
-                // Object motion breaks the same premise (the cycle mean would
-                // mix colours from different object positions), so a frame with
-                // tracked objects also falls back to the EMA.
-                let object_motion = (0..objects.object_count())
-                    .any(|index| objects.previous_model(index).is_some());
+                // Tracked object or bone motion breaks the same premise (the
+                // cycle mean would mix colours from different poses), so a
+                // frame with tracked motion also falls back to the EMA.
+                let tracked_motion = (0..objects.object_count()).any(|index| {
+                    objects.previous_model(index).is_some()
+                        || objects.previous_bones(index).is_some()
+                });
                 let cycle = self.taa_has_history.get()
-                    && !object_motion
+                    && !tracked_motion
                     && self.taa_prev_view.get() == *view
                     && self.taa_prev_projection.get() == *projection;
                 let resolved = self.resolve_taa(&view_projection, cycle);
@@ -9578,7 +9674,7 @@ mod tests {
         // The previous clip position expands by the instance too, so an
         // ordinary object's object-motion vector and an instance's camera-only
         // one both reproject the vertex actually drawn.
-        assert!(source.contains("v_prev_clip = u_prev_view_proj * instance_model * local;"));
+        assert!(source.contains("v_prev_clip = u_prev_view_proj * instance_model * prev_local;"));
         // The normal helper mirrors the CPU inverse transpose.
         assert!(source.contains("vec3 c0 = cross(m[1], m[2]);"));
         assert!(source.contains("float determinant = dot(m[0], c0);"));
@@ -9615,7 +9711,7 @@ mod tests {
             "vec4 world = u_model * local;",
             "mat3 normal_matrix = mat3(u_normal_matrix);",
             "gl_Position = u_mvp * u_model * local;",
-            "v_prev_clip = u_prev_view_proj * local;",
+            "v_prev_clip = u_prev_view_proj * prev_local;",
         ] {
             let broken = GEOMETRY_VERTEX.replace(anchor, "");
             assert!(
@@ -9625,8 +9721,8 @@ mod tests {
         }
     }
 
-    /// The previous-transform input is additive (plain objects are unchanged)
-    /// and the TAA resolve keeps the strict static-surface tests beside the
+    /// The previous-pose input is additive (plain objects are unchanged) and
+    /// the TAA resolve keeps the strict static-surface tests beside the
     /// object-motion acceptance.
     #[test]
     fn object_history_is_additive_and_taa_accepts_tracked_motion() {
@@ -9643,15 +9739,44 @@ mod tests {
         let previous = Mat4::translation(Vec3::new(-0.5, 0.25, 0.0));
         let plain = GpuObjectHistory::new(make());
         assert!(plain.previous_model.is_none());
+        assert!(plain.previous_bones.is_none());
         let converted: GpuObjectHistory = make().into();
         assert!(converted.previous_model.is_none());
+        assert!(converted.previous_bones.is_none());
         let tracked = make().with_previous_model(previous);
         assert_eq!(tracked.previous_model, Some(previous));
         let rebuilt = plain.with_previous_model(previous);
         assert_eq!(rebuilt.previous_model, Some(previous));
+        // The previous bone palette is a separate additive field: supplying it
+        // does not touch the model, and the frame view exposes it only when
+        // non-empty.
+        let palette = [Mat4::IDENTITY, Mat4::rotation_z(0.3)];
+        let posed = GpuObjectHistory::new(make()).with_previous_bones(&palette);
+        assert_eq!(posed.previous_bones, Some(&palette[..]));
+        assert_eq!(posed.previous_model, None);
+        let frames = [posed, GpuObjectHistory::new(make())];
+        let frames: &[GpuObjectHistory] = &frames;
+        assert_eq!(frames.previous_bones(0), Some(&palette[..]));
+        assert_eq!(frames.previous_bones(1), None);
+        let empty: &[Mat4] = &[];
+        let empty_frame = [GpuObjectHistory::new(make()).with_previous_bones(empty)];
+        let empty_frame: &[GpuObjectHistory] = &empty_frame;
+        assert_eq!(
+            empty_frame.previous_bones(0),
+            None,
+            "an empty previous palette is no previous palette"
+        );
         // The geometry pass folds the previous model into the existing
-        // `u_prev_view_proj` upload, so the audited uniform list does not grow.
-        assert!(GEOMETRY_VERTEX.contains("v_prev_clip = u_prev_view_proj * local;"));
+        // `u_prev_view_proj` upload, so the audited uniform list does not grow;
+        // previous bones reuse the existing bone texture above the current
+        // palette.
+        assert!(GEOMETRY_VERTEX.contains("v_prev_clip = u_prev_view_proj * prev_local;"));
+        assert_eq!(PREVIOUS_BONE_PALETTE_ROW, 256);
+        assert!(
+            GEOMETRY_VERTEX.contains("previous_bone_matrix(i0)"),
+            "the previous pose must use the same bone indices as the current one"
+        );
+        assert!(GEOMETRY_VERTEX.contains("ivec2(0, index + 256)"));
         // TAA: a disagreeing vector is validated against the surface stored at
         // its previous pixel, while the camera-only branch keeps every strict
         // test that made moving objects drop history before.
@@ -9659,6 +9784,42 @@ mod tests {
             .contains("vec4 previous_clip = u_prev_view_proj * vec4(previous.xyz, 1.0);"));
         assert!(TAA_FRAGMENT.contains("abs(motion.z - previous_clip.w) <= tolerance"));
         assert!(TAA_FRAGMENT.contains("distance(previous.xyz, position.xyz) <= tolerance"));
+    }
+
+    /// The previous-palette upload mirrors the current one: identity padding
+    /// for rows the current palette can address, truncation past it, and the
+    /// texel layout the shader's `texelFetch(..., index + 256)` reads.
+    #[test]
+    fn previous_bone_palette_upload_is_padded_and_truncated() {
+        let previous = [
+            Mat4::translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::rotation_z(0.5),
+            Mat4::translation(Vec3::new(0.0, 2.0, 0.0)),
+        ];
+        let mut packed = Vec::new();
+        pack_previous_bone_palette(&previous, 2, &mut packed);
+        assert_eq!(packed, bone_palette_texels(&previous[..2]));
+        // A shorter previous palette pads the rows the current one can index.
+        pack_previous_bone_palette(&previous[..1], 3, &mut packed);
+        assert_eq!(
+            packed,
+            bone_palette_texels(&[
+                previous[0],
+                Mat4::IDENTITY,
+                Mat4::IDENTITY
+            ])
+        );
+        // A longer one is truncated to the current palette's effective size.
+        pack_previous_bone_palette(&previous, 1, &mut packed);
+        assert_eq!(packed, bone_palette_texels(&previous[..1]));
+        // The shader reads row `index` of the previous half with the same
+        // column layout as the current half.
+        let mut both = bone_palette_texels(&[Mat4::IDENTITY, Mat4::rotation_x(0.2)]);
+        both.extend(bone_palette_texels(&previous));
+        assert_eq!(fetch_bone(&both[..16], 0), Mat4::IDENTITY);
+        let previous_half = &both[2 * 16..];
+        assert_eq!(fetch_bone(previous_half, 0), previous[0]);
+        assert_eq!(fetch_bone(previous_half, 2), previous[2]);
     }
 
     /// The draw counter reports one batch draw for a thousand instances and
@@ -10383,8 +10544,10 @@ fn create_depth_texture(width: i32, height: i32) -> u32 {
 }
 
 /// Creates the RGBA32F bone palette texture: four texels per bone (one per
-/// `mat4` column) and one texel row per bone. The contents are uploaded per
-/// skinned draw with [`gl::glTexSubImage2D`].
+/// `mat4` column) and one texel row per bone, twice over - the lower half is
+/// the current palette and the upper half the previous one
+/// ([`PREVIOUS_BONE_PALETTE_ROW`]). The contents are uploaded per skinned draw
+/// with [`gl::glTexSubImage2D`].
 fn create_bone_texture() -> u32 {
     unsafe {
         let mut texture = 0u32;
@@ -10399,7 +10562,7 @@ fn create_bone_texture() -> u32 {
             0,
             GL_RGBA32F,
             4,
-            MAX_TEXTURE_BONES as i32,
+            2 * MAX_TEXTURE_BONES as i32,
             0,
             gl::GL_RGBA,
             GL_FLOAT,
@@ -10429,6 +10592,22 @@ pub fn bone_palette_texels(bones: &[Mat4]) -> Vec<f32> {
     let mut texels = Vec::new();
     pack_bone_palette_into(bones, &mut texels);
     texels
+}
+
+/// Packs the previous-frame palette for the upper half of the bone texture.
+///
+/// `bone_count` is the effective size of the current palette (the shader
+/// clamps every bone index to it), so the previous palette is written for the
+/// same rows: missing entries are the identity and a longer palette is
+/// truncated. The result has exactly the layout
+/// [`pack_bone_palette_into`] produces.
+pub fn pack_previous_bone_palette(previous: &[Mat4], bone_count: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(bone_count * 16);
+    for index in 0..bone_count {
+        let bone = previous.get(index).copied().unwrap_or(Mat4::IDENTITY);
+        out.extend_from_slice(&bone.m);
+    }
 }
 
 /// GL entry points the platform binding does not expose, loaded on first use
