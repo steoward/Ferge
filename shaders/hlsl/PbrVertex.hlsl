@@ -19,11 +19,14 @@
 //   * `column_major` + `mul(M, v)` is the correct lowering of the GLSL
 //     column-major `M * v` (shaders/README.md trap 2). The multiplication order
 //     mirrors the original expression left to right.
-//   * `bone_weight(in_bone_weights.x) * u_bones[i0]` is kept in the original
-//     operand order: HLSL `*` on a scalar and a matrix is component-wise, and
-//     the sum is order-sensitive in floating point. The weight is clamped in
-//     float space exactly like the index, because a NaN or infinite weight
-//     poisons the whole skin matrix.
+//   * `(w0 / total) * u_bones[i0]` keeps the sanitise-then-renormalise policy
+//     in the original operand order: HLSL `*` on a scalar and a matrix is
+//     component-wise, and the sum is order-sensitive in floating point. The weight is clamped in float space exactly like the
+//     index, because a NaN or infinite weight poisons the whole skin matrix;
+//     the four are then divided by their surviving total (a convex
+//     combination) under a `total > 0.0` guard, which keeps the bind pose when
+//     no weight survives. Weights that already sum to one are unchanged
+//     (x / 1.0 is exact).
 //   * `mat3(skin_mat)` is the upper-left 3x3, which HLSL spells as a cast,
 //     `(float3x3)skin_mat`. Same for `mat3(u_model)`.
 //   * `safe_normalize` is copied verbatim in behaviour (length bound
@@ -120,16 +123,30 @@ VSOutput VSMain(VSInput input)
         int i2 = bone_index(input.in_bone_indices.z);
         int i3 = bone_index(input.in_bone_indices.w);
 
-        float4x4 skin_mat = bone_weight(input.in_bone_weights.x) * u_bones[i0]
-                          + bone_weight(input.in_bone_weights.y) * u_bones[i1]
-                          + bone_weight(input.in_bone_weights.z) * u_bones[i2]
-                          + bone_weight(input.in_bone_weights.w) * u_bones[i3];
+        float w0 = bone_weight(input.in_bone_weights.x);
+        float w1 = bone_weight(input.in_bone_weights.y);
+        float w2 = bone_weight(input.in_bone_weights.z);
+        float w3 = bone_weight(input.in_bone_weights.w);
+        float total = w0 + w1 + w2 + w3;
+        // One weight policy on every skinning path (this program, the deferred
+        // G-buffer and the software reference): sanitise each weight, then
+        // renormalise the four into a convex combination. A vertex with no
+        // usable weight keeps its bind pose instead of collapsing onto the
+        // origin. Weights that already sum to exactly one are unchanged
+        // (x / 1.0 is exact), so a well-formed asset skins as before.
+        if (total > 0.0)
+        {
+            float4x4 skin_mat = (w0 / total) * u_bones[i0]
+                              + (w1 / total) * u_bones[i1]
+                              + (w2 / total) * u_bones[i2]
+                              + (w3 / total) * u_bones[i3];
 
-        local_pos = mul(skin_mat, local_pos);
-        float3x3 skin_rot = (float3x3)skin_mat;
-        local_normal = mul(skin_rot, local_normal);
-        local_tangent = mul(skin_rot, local_tangent);
-        local_bitangent = mul(skin_rot, local_bitangent);
+            local_pos = mul(skin_mat, local_pos);
+            float3x3 skin_rot = (float3x3)skin_mat;
+            local_normal = mul(skin_rot, local_normal);
+            local_tangent = mul(skin_rot, local_tangent);
+            local_bitangent = mul(skin_rot, local_bitangent);
+        }
     }
 
     float4 world_pos = mul(u_model, local_pos);

@@ -80,14 +80,14 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `TaaFragment.glsl` | 15034 | `DA138EE63F23812A` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `CascadeLightingFragment.glsl` | 26107 | `EFC4D4D939A6F2CD` |
-| `PbrVertex.glsl` | 6506 | `6F1B8E4DD77AA8CB` |
+| `PbrVertex.glsl` | 7009 | `0EC0BAE362E76356` |
 | `ModernPbrFragment.glsl` | 31017 | `AF4F61E7C615318E` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
 | `PbrSimpleVertex.glsl` | 1738 | `903E71F4B845F24C` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
-| `GeometryVertex.glsl` | 10518 | `40882D8DA4277626` |
-| `GeometryVertexInstanced.glsl` | 12041 | `1E8BE497797EEB76` |
+| `GeometryVertex.glsl` | 11235 | `91A5B8B912295FED` |
+| `GeometryVertexInstanced.glsl` | 12758 | `BC0671A32341EBF8` |
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 | `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
 | `CopyFragment.glsl` | 290 | `A211E84A72B73415` |

@@ -31,9 +31,12 @@
 //     out-of-range float is undefined, so clamping after the conversion would
 //     be too late. Declaring the indices int4 would move the conversion to the
 //     input load.
-//   * The bone weights keep the GLSL's `max(w, 0.0)`, NOT the forward PBR
-//     path's clamp to 1: this shader deliberately lets weights above one
-//     through, and changing it would change every skinned vertex.
+//   * The bone weights follow the one weight policy every skinning path
+//     shares: `bone_weight` clamps each weight into [0, 1] in float space
+//     (NaN and negatives -> 0), then the four are renormalised into a convex
+//     combination. The `total > 0.0` guard keeps the bind pose for a vertex
+//     with no usable weight; weights that already sum to one are unchanged
+//     (x / 1.0 is exact).
 //   * `u_is_skinned` is 0/1/2 (none / current palette / current + previous).
 //     The previous palette always lives in the UPPER half of the bone texture
 //     at row `PREVIOUS_BONE_PALETTE_ROW + index` (256 here), whatever path the
@@ -133,6 +136,16 @@ int bone_index(float x, int limit)
     return (int)((x > 0.0) ? min(x, (float)limit) : 0.0);
 }
 
+// Bone weight sanitised in float space: NaN fails the comparison and becomes
+// 0, a negative weight cannot subtract from the skin matrix, and a weight
+// above one cannot exceed the single-bone maximum. The four weights are then
+// renormalised into a convex combination below - the same policy as the
+// forward PBR vertex stage and the software deferred path.
+float bone_weight(float x)
+{
+    return (x > 0.0) ? min(x, 1.0) : 0.0;
+}
+
 VSOutput VSMain(VSInput input)
 {
     VSOutput output;
@@ -154,15 +167,23 @@ VSOutput VSMain(VSInput input)
         int i1 = bone_index(input.in_bone_indices.y, limit);
         int i2 = bone_index(input.in_bone_indices.z, limit);
         int i3 = bone_index(input.in_bone_indices.w, limit);
-        float w0 = max(input.in_bone_weights.x, 0.0);
-        float w1 = max(input.in_bone_weights.y, 0.0);
-        float w2 = max(input.in_bone_weights.z, 0.0);
-        float w3 = max(input.in_bone_weights.w, 0.0);
+        float w0 = bone_weight(input.in_bone_weights.x);
+        float w1 = bone_weight(input.in_bone_weights.y);
+        float w2 = bone_weight(input.in_bone_weights.z);
+        float w3 = bone_weight(input.in_bone_weights.w);
         float total = w0 + w1 + w2 + w3;
         if (total > 0.0)
         {
-            float4x4 skin = w0 * bone_matrix(i0) + w1 * bone_matrix(i1)
-                          + w2 * bone_matrix(i2) + w3 * bone_matrix(i3);
+            // Convex combination: one weight policy with the forward PBR and
+            // the software reference. Weights that already sum to exactly one
+            // are unchanged (x / 1.0 is exact); a vertex with no usable weight
+            // keeps its bind pose instead of collapsing.
+            float n0 = w0 / total;
+            float n1 = w1 / total;
+            float n2 = w2 / total;
+            float n3 = w3 / total;
+            float4x4 skin = n0 * bone_matrix(i0) + n1 * bone_matrix(i1)
+                          + n2 * bone_matrix(i2) + n3 * bone_matrix(i3);
             local_pos = mul(skin, float4(input.in_position, 1.0));
             float3x3 rotation = (float3x3)skin;
             local_normal = mul(rotation, input.in_normal);
@@ -173,10 +194,10 @@ VSOutput VSMain(VSInput input)
                 // The same indices, weights and clamp as the current pose,
                 // only the palette is last frame's: this is the vertex in its
                 // previous pose, so the motion vector follows bone motion.
-                float4x4 previous_skin = w0 * previous_bone_matrix(i0)
-                                       + w1 * previous_bone_matrix(i1)
-                                       + w2 * previous_bone_matrix(i2)
-                                       + w3 * previous_bone_matrix(i3);
+                float4x4 previous_skin = n0 * previous_bone_matrix(i0)
+                                       + n1 * previous_bone_matrix(i1)
+                                       + n2 * previous_bone_matrix(i2)
+                                       + n3 * previous_bone_matrix(i3);
                 prev_local = mul(previous_skin, float4(input.in_position, 1.0));
             }
         }

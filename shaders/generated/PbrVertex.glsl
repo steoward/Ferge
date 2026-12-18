@@ -33,10 +33,10 @@ mat4 spvWorkaroundRowMajor(mat4 wrap) { return wrap; }
 void main()
 {
     vec4 _72 = vec4(in_var_POSITION, 1.0);
-    vec3 _187;
-    vec3 _188;
-    vec3 _189;
-    vec4 _190;
+    vec3 _201;
+    vec3 _202;
+    vec3 _203;
+    vec4 _204;
     if (PbrVertexParams.u_is_skinned == 1)
     {
         float _84;
@@ -75,153 +75,172 @@ void main()
         {
             _108 = 0.0;
         }
-        float _118;
+        float _116;
         if (in_var_BLENDWEIGHT.x > 0.0)
         {
-            _118 = isnan(1.0) ? in_var_BLENDWEIGHT.x : (isnan(in_var_BLENDWEIGHT.x) ? 1.0 : min(in_var_BLENDWEIGHT.x, 1.0));
+            _116 = isnan(1.0) ? in_var_BLENDWEIGHT.x : (isnan(in_var_BLENDWEIGHT.x) ? 1.0 : min(in_var_BLENDWEIGHT.x, 1.0));
         }
         else
         {
-            _118 = 0.0;
+            _116 = 0.0;
         }
-        mat4 _119 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_84)]) * _118;
-        float _128;
+        float _123;
         if (in_var_BLENDWEIGHT.y > 0.0)
         {
-            _128 = isnan(1.0) ? in_var_BLENDWEIGHT.y : (isnan(in_var_BLENDWEIGHT.y) ? 1.0 : min(in_var_BLENDWEIGHT.y, 1.0));
+            _123 = isnan(1.0) ? in_var_BLENDWEIGHT.y : (isnan(in_var_BLENDWEIGHT.y) ? 1.0 : min(in_var_BLENDWEIGHT.y, 1.0));
         }
         else
         {
-            _128 = 0.0;
+            _123 = 0.0;
         }
-        mat4 _129 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_92)]) * _128;
-        float _150;
+        float _130;
         if (in_var_BLENDWEIGHT.z > 0.0)
         {
-            _150 = isnan(1.0) ? in_var_BLENDWEIGHT.z : (isnan(in_var_BLENDWEIGHT.z) ? 1.0 : min(in_var_BLENDWEIGHT.z, 1.0));
+            _130 = isnan(1.0) ? in_var_BLENDWEIGHT.z : (isnan(in_var_BLENDWEIGHT.z) ? 1.0 : min(in_var_BLENDWEIGHT.z, 1.0));
         }
         else
         {
-            _150 = 0.0;
+            _130 = 0.0;
         }
-        mat4 _151 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_100)]) * _150;
-        float _168;
+        float _137;
         if (in_var_BLENDWEIGHT.w > 0.0)
         {
-            _168 = isnan(1.0) ? in_var_BLENDWEIGHT.w : (isnan(in_var_BLENDWEIGHT.w) ? 1.0 : min(in_var_BLENDWEIGHT.w, 1.0));
+            _137 = isnan(1.0) ? in_var_BLENDWEIGHT.w : (isnan(in_var_BLENDWEIGHT.w) ? 1.0 : min(in_var_BLENDWEIGHT.w, 1.0));
         }
         else
         {
-            _168 = 0.0;
+            _137 = 0.0;
         }
-        mat4 _169 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_108)]) * _168;
-        vec4 _171 = ((_119[0] + _129[0]) + _151[0]) + _169[0];
-        vec4 _173 = ((_119[1] + _129[1]) + _151[1]) + _169[1];
-        vec4 _175 = ((_119[2] + _129[2]) + _151[2]) + _169[2];
-        mat3 _183 = mat3(_171.xyz, _173.xyz, _175.xyz);
-        _187 = in_var_BITANGENT * _183;
-        _188 = in_var_TANGENT * _183;
-        _189 = in_var_NORMAL * _183;
-        _190 = _72 * mat4(_171, _173, _175, ((_119[3] + _129[3]) + _151[3]) + _169[3]);
+        float _140 = ((_116 + _123) + _130) + _137;
+        vec3 _197;
+        vec3 _198;
+        vec3 _199;
+        vec4 _200;
+        if (_140 > 0.0)
+        {
+            mat4 _147 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_84)]) * (_116 / _140);
+            mat4 _151 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_92)]) * (_123 / _140);
+            mat4 _167 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_100)]) * (_130 / _140);
+            mat4 _179 = spvWorkaroundRowMajor(PbrVertexParams.u_bones[int(_108)]) * (_137 / _140);
+            vec4 _181 = ((_147[0] + _151[0]) + _167[0]) + _179[0];
+            vec4 _183 = ((_147[1] + _151[1]) + _167[1]) + _179[1];
+            vec4 _185 = ((_147[2] + _151[2]) + _167[2]) + _179[2];
+            mat3 _193 = mat3(_181.xyz, _183.xyz, _185.xyz);
+            _197 = in_var_BITANGENT * _193;
+            _198 = in_var_TANGENT * _193;
+            _199 = in_var_NORMAL * _193;
+            _200 = _72 * mat4(_181, _183, _185, ((_147[3] + _151[3]) + _167[3]) + _179[3]);
+        }
+        else
+        {
+            _197 = in_var_BITANGENT;
+            _198 = in_var_TANGENT;
+            _199 = in_var_NORMAL;
+            _200 = _72;
+        }
+        _201 = _197;
+        _202 = _198;
+        _203 = _199;
+        _204 = _200;
     }
     else
     {
-        _187 = in_var_BITANGENT;
-        _188 = in_var_TANGENT;
-        _189 = in_var_NORMAL;
-        _190 = _72;
+        _201 = in_var_BITANGENT;
+        _202 = in_var_TANGENT;
+        _203 = in_var_NORMAL;
+        _204 = _72;
     }
-    vec4 _193 = _190 * spvWorkaroundRowMajor(PbrVertexParams.u_model);
-    vec3 _194 = _193.xyz;
-    mat3 _201 = mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, spvWorkaroundRowMajor(PbrVertexParams.u_model)[1].xyz, spvWorkaroundRowMajor(PbrVertexParams.u_model)[2].xyz);
-    vec3 _202 = _189 * _201;
-    float _203 = length(_202);
-    bool _208;
-    if (_203 > 0.0)
+    vec4 _207 = _204 * spvWorkaroundRowMajor(PbrVertexParams.u_model);
+    vec3 _208 = _207.xyz;
+    mat3 _215 = mat3(spvWorkaroundRowMajor(PbrVertexParams.u_model)[0].xyz, spvWorkaroundRowMajor(PbrVertexParams.u_model)[1].xyz, spvWorkaroundRowMajor(PbrVertexParams.u_model)[2].xyz);
+    vec3 _216 = _203 * _215;
+    float _217 = length(_216);
+    bool _222;
+    if (_217 > 0.0)
     {
-        _208 = _203 <= 3.4028234663852885981170418348452e+38;
+        _222 = _217 <= 3.4028234663852885981170418348452e+38;
     }
     else
     {
-        _208 = false;
+        _222 = false;
     }
-    vec3 _214;
-    if (_208)
+    vec3 _228;
+    if (_222)
     {
-        _214 = _202 / vec3(_203);
+        _228 = _216 / vec3(_217);
     }
     else
     {
-        _214 = vec3(0.0, 1.0, 0.0);
+        _228 = vec3(0.0, 1.0, 0.0);
     }
-    vec3 _215 = _188 * _201;
-    float _216 = length(_215);
-    bool _221;
-    if (_216 > 0.0)
+    vec3 _229 = _202 * _215;
+    float _230 = length(_229);
+    bool _235;
+    if (_230 > 0.0)
     {
-        _221 = _216 <= 3.4028234663852885981170418348452e+38;
+        _235 = _230 <= 3.4028234663852885981170418348452e+38;
     }
     else
     {
-        _221 = false;
+        _235 = false;
     }
-    vec3 _227;
-    if (_221)
+    vec3 _241;
+    if (_235)
     {
-        _227 = _215 / vec3(_216);
+        _241 = _229 / vec3(_230);
     }
     else
     {
-        _227 = vec3(1.0, 0.0, 0.0);
+        _241 = vec3(1.0, 0.0, 0.0);
     }
-    vec3 _228 = _187 * _201;
-    float _229 = length(_228);
-    bool _234;
-    if (_229 > 0.0)
+    vec3 _242 = _201 * _215;
+    float _243 = length(_242);
+    bool _248;
+    if (_243 > 0.0)
     {
-        _234 = _229 <= 3.4028234663852885981170418348452e+38;
+        _248 = _243 <= 3.4028234663852885981170418348452e+38;
     }
     else
     {
-        _234 = false;
+        _248 = false;
     }
-    vec3 _240;
-    if (_234)
+    vec3 _254;
+    if (_248)
     {
-        _240 = _228 / vec3(_229);
+        _254 = _242 / vec3(_243);
     }
     else
     {
-        _240 = vec3(0.0, 0.0, 1.0);
+        _254 = vec3(0.0, 0.0, 1.0);
     }
-    vec3 _243 = PbrVertexParams.u_cam_pos - _194;
-    float _244 = length(_243);
-    bool _249;
-    if (_244 > 0.0)
+    vec3 _257 = PbrVertexParams.u_cam_pos - _208;
+    float _258 = length(_257);
+    bool _263;
+    if (_258 > 0.0)
     {
-        _249 = _244 <= 3.4028234663852885981170418348452e+38;
+        _263 = _258 <= 3.4028234663852885981170418348452e+38;
     }
     else
     {
-        _249 = false;
+        _263 = false;
     }
-    vec3 _255;
-    if (_249)
+    vec3 _269;
+    if (_263)
     {
-        _255 = _243 / vec3(_244);
+        _269 = _257 / vec3(_258);
     }
     else
     {
-        _255 = vec3(0.0, 0.0, 1.0);
+        _269 = vec3(0.0, 0.0, 1.0);
     }
-    out_var_TEXCOORD0 = _194;
-    out_var_TEXCOORD1 = _214;
-    out_var_TEXCOORD2 = _227;
-    out_var_TEXCOORD3 = _240;
+    out_var_TEXCOORD0 = _208;
+    out_var_TEXCOORD1 = _228;
+    out_var_TEXCOORD2 = _241;
+    out_var_TEXCOORD3 = _254;
     out_var_TEXCOORD4 = in_var_TEXCOORD0;
     out_var_TEXCOORD5 = in_var_COLOR;
-    out_var_TEXCOORD6 = _255;
-    out_var_TEXCOORD7 = _193 * spvWorkaroundRowMajor(PbrVertexParams.u_light_space_matrix);
-    gl_Position = (_193 * spvWorkaroundRowMajor(PbrVertexParams.u_view)) * spvWorkaroundRowMajor(PbrVertexParams.u_proj);
+    out_var_TEXCOORD6 = _269;
+    out_var_TEXCOORD7 = _207 * spvWorkaroundRowMajor(PbrVertexParams.u_light_space_matrix);
+    gl_Position = (_207 * spvWorkaroundRowMajor(PbrVertexParams.u_view)) * spvWorkaroundRowMajor(PbrVertexParams.u_proj);
 }
 
