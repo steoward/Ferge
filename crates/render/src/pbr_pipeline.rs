@@ -488,7 +488,14 @@ void main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deferred::{
+        deferred_material_inputs, MaterialShadingInputs, DETAIL_ALBEDO_PROPERTY,
+        DETAIL_SCALE_PROPERTY, SURFACE_MAP_PROPERTY,
+    };
+    use crate::material::{Material, MaterialProperty, Texture, TextureFormat};
     use crate::shader::{validate_program, ProgramReport, ShaderStage};
+    use ow_math::{Vec2, Vec3, Vec4};
+    use std::collections::HashMap;
 
     /// Every uniform base name either stage of the modern PBR program declares.
     ///
@@ -735,5 +742,198 @@ mod tests {
         assert!(MODERN_PBR_FRAGMENT_SHADER.contains("texture(u_wrinkle_map, v_uv * u_detail_scale)"));
         assert!(MODERN_PBR_FRAGMENT_SHADER.contains("u_has_detail == 1"));
         assert!(MODERN_PBR_FRAGMENT_SHADER.contains("u_has_wrinkle == 1"));
+    }
+
+    // -- Forward/deferred material contract --------------------------------
+
+    /// CPU twin of the shader's `bounded`: clamp to `[0, hi]`, NaN to 0.
+    fn bounded(value: f32, hi: f32) -> f32 {
+        if value > 0.0 {
+            value.min(hi)
+        } else {
+            0.0
+        }
+    }
+
+    /// Texture bound to `material`'s `name` property, if the id is live.
+    fn material_texture<'a>(
+        material: &Material,
+        name: &str,
+        textures: &'a HashMap<u32, Texture>,
+    ) -> Option<&'a Texture> {
+        match material.get_property(name)? {
+            MaterialProperty::Texture(id) => textures.get(id),
+            _ => None,
+        }
+    }
+
+    /// CPU mirror of the modern PBR fragment shader's material block.
+    ///
+    /// `specular` is the texture the forward program binds as `u_specular_map`;
+    /// the deferred path reads the same bytes through the `surface_map`
+    /// property. The mirrored shader lines are asserted verbatim in
+    /// [`material_contract_reports_both_paths_for_a_greyscale_specular_map`],
+    /// so a shader edit fails there instead of leaving this copy stale (the
+    /// same discipline as `shader.rs`'s `forward_safe_normalize`).
+    fn forward_material_inputs(
+        material: &Material,
+        specular: Option<&Texture>,
+        textures: &HashMap<u32, Texture>,
+        uv: Vec2,
+    ) -> MaterialShadingInputs {
+        // pbr_pipeline.rs:300-302, without the albedo map and the per-vertex
+        // colour both paths share.
+        let mut albedo = Vec3::new(
+            material.base_color.x,
+            material.base_color.y,
+            material.base_color.z,
+        );
+        let detail_scale = match material.get_property(DETAIL_SCALE_PROPERTY) {
+            Some(MaterialProperty::Vec2(scale)) => *scale,
+            Some(MaterialProperty::Float(scale)) => Vec2::new(*scale, *scale),
+            _ => Vec2::ONE,
+        };
+        // pbr_pipeline.rs:305-308.
+        if let Some(detail) = material_texture(material, DETAIL_ALBEDO_PROPERTY, textures) {
+            let detail = detail.sample_bilinear(uv.x * detail_scale.x, uv.y * detail_scale.y);
+            albedo = Vec3::new(
+                albedo.x * detail.x.clamp(0.0, 1.0),
+                albedo.y * detail.y.clamp(0.0, 1.0),
+                albedo.z * detail.z.clamp(0.0, 1.0),
+            );
+        }
+        // pbr_pipeline.rs:311-312.
+        albedo = Vec3::new(
+            bounded(albedo.x, 1.0),
+            bounded(albedo.y, 1.0),
+            bounded(albedo.z, 1.0),
+        );
+
+        // pbr_pipeline.rs:346-354.
+        let mut metallic = bounded(material.metallic, 1.0);
+        let mut roughness = if material.roughness > 0.04 {
+            material.roughness.min(1.0)
+        } else {
+            0.04
+        };
+        if let Some(specular) = specular {
+            let spec_tex = specular.sample_bilinear(uv.x, uv.y);
+            let gloss = 1.0 - spec_tex.y;
+            roughness = if gloss > 0.04 { gloss.min(1.0) } else { 0.04 };
+            // The shader writes `bounded(spec_tex.b, 1.0) * metallic`; the
+            // product is commutative, the assign form is clippy-clean.
+            metallic *= bounded(spec_tex.z, 1.0);
+        }
+        MaterialShadingInputs {
+            albedo,
+            roughness,
+            metallic,
+        }
+    }
+
+    fn assert_vec3_close(actual: Vec3, expected: Vec3, label: &str) {
+        assert!(
+            (actual - expected).length() < 1.0e-6,
+            "{label}: {actual:?} != {expected:?}"
+        );
+    }
+
+    /// The forward/deferred material contract, reported for a greyscale
+    /// specular map: the case that flips gloss into metal.
+    ///
+    /// Feeds one [`Material`] through the modern PBR forward rule above and
+    /// through the software deferred G-buffer resolver
+    /// ([`deferred_material_inputs`]), prints both, and pins the documented
+    /// difference (`docs/reviews/render-parity.md:26`): a greyscale texel `s`
+    /// is gloss `s` forward (`roughness = 1 - s`) but packed `metallic = s`
+    /// deferred.
+    #[test]
+    fn material_contract_reports_both_paths_for_a_greyscale_specular_map() {
+        // The twin mirrors these exact lines; a shader edit must break here.
+        for line in [
+            "vec4 spec_tex = texture(u_specular_map, v_uv);",
+            "float gloss = 1.0 - spec_tex.g;",
+            "roughness = (gloss > 0.04) ? min(gloss, 1.0) : 0.04;",
+            "metallic = bounded(spec_tex.b, 1.0) * metallic;",
+            "albedo.rgb *= clamp(detail.rgb, 0.0, 1.0);",
+            "return (x > 0.0) ? min(x, hi) : 0.0;",
+        ] {
+            assert!(
+                MODERN_PBR_FRAGMENT_SHADER.contains(line),
+                "modern PBR shader lost `{line}`"
+            );
+        }
+        // The legacy forward program is the specular-multiplier convention
+        // the parity review documented (shader.rs:449-451).
+        assert!(
+            crate::shader::PBR_FRAGMENT_SHADER
+                .contains("specular *= texture(u_specular_map, v_uv).r;"),
+            "the forward specular-multiplier convention changed"
+        );
+
+        let uv = Vec2::new(0.5, 0.5);
+        // Mid-grey specular/surface map: r == g == b == 191/255.
+        let specular = Texture::new("specular", 1, 1, TextureFormat::RGBA8)
+            .with_data(vec![191, 191, 191, 255]);
+        let detail = Texture::new("detail", 1, 1, TextureFormat::RGBA8)
+            .with_data(vec![128, 64, 255, 255]);
+        let mut textures = HashMap::new();
+        textures.insert(0, specular.clone());
+        textures.insert(1, detail);
+
+        let mut material = Material::new("chassis")
+            .with_base_color(Vec4::new(0.8, 0.6, 0.4, 1.0))
+            .with_roughness(0.5)
+            .with_metallic(0.0);
+        // One property, two readings: forward binds this texture as
+        // `u_specular_map` (prologue/src/render.rs:2144), deferred as the
+        // packed surface map (deferred.rs:2514-2523).
+        material.set_property(SURFACE_MAP_PROPERTY, MaterialProperty::Texture(0));
+        material.set_property(DETAIL_ALBEDO_PROPERTY, MaterialProperty::Texture(1));
+        material.set_property(DETAIL_SCALE_PROPERTY, MaterialProperty::Vec2(Vec2::new(2.0, 3.0)));
+
+        let forward = forward_material_inputs(&material, Some(&specular), &textures, uv);
+        let deferred = deferred_material_inputs(&material, &textures, uv);
+        println!("forward:  {forward:?}");
+        println!("deferred: {deferred:?}");
+
+        // Colour agrees: neither path lets the packed map touch albedo, and
+        // the detail multiplier is shared.
+        assert_vec3_close(forward.albedo, deferred.albedo, "albedo");
+        assert_vec3_close(
+            forward.albedo,
+            Vec3::new(
+                0.8 * 128.0 / 255.0,
+                0.6 * 64.0 / 255.0,
+                0.4,
+            ),
+            "detail multiplier",
+        );
+
+        // The flip: forward reads s as gloss (roughness 1-s), deferred reads
+        // the same byte as packed metallic.
+        let s = 191.0 / 255.0;
+        assert!((deferred.roughness - s).abs() < 1.0e-6, "{deferred:?}");
+        assert!((deferred.metallic - s).abs() < 1.0e-6, "{deferred:?}");
+        assert!((forward.roughness - (1.0 - s)).abs() < 1.0e-6, "{forward:?}");
+        assert!(forward.metallic.abs() < 1.0e-6, "{forward:?}");
+        assert!(
+            (deferred.metallic - (1.0 - forward.roughness)).abs() < 1.0e-9,
+            "the forward gloss channel is the deferred metallic channel"
+        );
+    }
+
+    /// A flat material (no maps) resolves to the same shading inputs on both
+    /// paths, so chassis geometry that only uses the scalars stays identical.
+    #[test]
+    fn flat_material_resolves_identically_in_both_paths() {
+        let material = Material::new("flat");
+        let textures = HashMap::new();
+        let uv = Vec2::new(0.25, 0.75);
+        let forward = forward_material_inputs(&material, None, &textures, uv);
+        let deferred = deferred_material_inputs(&material, &textures, uv);
+        println!("forward:  {forward:?}");
+        println!("deferred: {deferred:?}");
+        assert_eq!(forward, deferred);
     }
 }

@@ -2514,6 +2514,12 @@ pub const WRINKLE_STRENGTH_PROPERTY: &str = "wrinkle_strength";
 /// Material property holding the packed surface map: `r` = roughness,
 /// `g` = metallic. `Vec4`/`Vec3` is a constant; `Texture(id)` is sampled at the
 /// surface UV, matching the GPU geometry shader's surface map.
+///
+/// The forward programs read the same texture with other conventions
+/// (`shader.rs:449-451` uses `.r` as a specular multiplier,
+/// `pbr_pipeline.rs:348-354` uses `.g` as gloss and `.b` as metallic);
+/// [`deferred_material_inputs`] tabulates both and records why they stay
+/// distinct.
 pub const SURFACE_MAP_PROPERTY: &str = "surface_map";
 
 /// One sampled detail-map fetch: the albedo modulation and wrinkle normal.
@@ -2763,6 +2769,78 @@ impl<'a> SurfaceBinding<'a> {
             }
             None => (self.roughness, self.metallic),
         }
+    }
+}
+
+/// One material's shading inputs at one UV, as a render path derives them.
+///
+/// The comparable half of the forward/deferred material contract: both paths
+/// turn a [`Material`] into an albedo colour plus a roughness/metallic pair,
+/// but they read the packed `specular`/`surface` texture with different
+/// conventions. [`deferred_material_inputs`] documents the full table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialShadingInputs {
+    /// Albedo colour: base colour times the detail multiplier. Both paths also
+    /// multiply the interpolated vertex colour, which is per-vertex and so not
+    /// part of the material contract.
+    pub albedo: Vec3,
+    /// Roughness the lighting pass uses (`0.05..=1` on the deferred path).
+    pub roughness: f32,
+    /// Metallic the lighting pass uses (`0..=1`).
+    pub metallic: f32,
+}
+
+/// The software deferred G-buffer's shading inputs for `material` at `uv`.
+///
+/// Resolves the same [`DetailBinding`]/[`SurfaceBinding`] inputs as the
+/// geometry pass ([`DeferredFrame::render_geometry`], `deferred.rs:1717-1718`
+/// and `:1794-1810`) without rasterising, so the forward/deferred material
+/// contract can be compared in a unit test. The forward half is the CPU
+/// mirror in `crate::pbr_pipeline`'s tests.
+///
+/// # The forward/deferred material contract
+///
+/// | Material input | Forward PBR | Deferred G-buffer |
+/// |---|---|---|
+/// | albedo | albedo map (sRGB-decoded) x base colour x vertex colour x detail (`shader.rs:383-399`, `pbr_pipeline.rs:300-313`) | software: base colour x vertex colour x detail, no albedo-map property (`deferred.rs:1712-1713`, `:1794-1801`); GPU: `u_albedo_map` x vertex colour x detail (`gpu_deferred.rs:381-393`) |
+/// | normal | normal map through the TBN frame, then wrinkle (`shader.rs:401-430`, `pbr_pipeline.rs:315-343`) | software: wrinkle applied to the vertex normal, no normal-map property (`deferred.rs:1802-1808`); GPU: normal map through TBN, then wrinkle (`gpu_deferred.rs:394-416`) |
+/// | specular / surface | `shader.rs:449-451`: `.r` multiplies the specular lobe, roughness and metallic stay from the uniforms. `pbr_pipeline.rs:348-354`: `.g` sets `roughness = 1 - g`, `.b` multiplies metallic; `.r` is named as specular intensity only in the comment at `:350` and is never read | `.r` sets roughness, `.g` sets metallic, replacing the material scalars (`deferred.rs:2761-2772`, `gpu_deferred.rs:419-423`) |
+/// | detail | `uv * detail_scale`, clamped albedo multiplier (`shader.rs:396-399`, `pbr_pipeline.rs:305-308`) | same (`deferred.rs:2712-2723`, `gpu_deferred.rs:388-393`) |
+/// | wrinkle | `uv * detail_scale`, `*2-1` decode, raw TBN, strength blend (`shader.rs:416-430`, `pbr_pipeline.rs:331-343`) | same (`deferred.rs:2724-2732`, `:2856-2895`, `gpu_deferred.rs:400-416`) |
+///
+/// # Decision: keep the two packed-map conventions
+///
+/// The packed texture is not the same asset in both paths. Forward reads it as
+/// a specular intensity mask (`shader.rs:449-451`) - the modern PBR program as
+/// gloss/metallic (`pbr_pipeline.rs:348-354`) - while the deferred surface map
+/// is defined as packed roughness/metallic (`deferred.rs:2514-2523`). A
+/// greyscale specular map has `r == g == b`, so its gloss channel becomes the
+/// deferred metallic channel: the Prologue deliberately leaves the deferred
+/// surface slot unset for textured ranges and keeps the shared actor constants
+/// instead (`prologue/src/render.rs:4112-4133`, commit `bacf659`). Unifying
+/// would either reinterpret every authored surface map or change the forward
+/// look for every specular map, and neither is a parity fix, so the paths stay
+/// distinct and this table is the contract. The test
+/// `material_contract_reports_both_paths_for_a_greyscale_specular_map`
+/// (`pbr_pipeline.rs`) prints both resolutions.
+pub fn deferred_material_inputs(
+    material: &Material,
+    textures: &HashMap<u32, Texture>,
+    uv: Vec2,
+) -> MaterialShadingInputs {
+    let detail = DetailBinding::resolve(Some(material), textures).sample(uv);
+    let (roughness, metallic) = SurfaceBinding::resolve(Some(material), textures).sample(uv);
+    let base = finite_vec4_or(material.base_color, Vec4::ONE);
+    // Same product as the geometry-pass write (deferred.rs:1796-1801) without
+    // the interpolated vertex colour, which both paths share.
+    MaterialShadingInputs {
+        albedo: Vec3::new(
+            finite_or(base.x * detail.albedo.x, 0.0),
+            finite_or(base.y * detail.albedo.y, 0.0),
+            finite_or(base.z * detail.albedo.z, 0.0),
+        ),
+        roughness,
+        metallic,
     }
 }
 

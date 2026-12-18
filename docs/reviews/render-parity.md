@@ -23,7 +23,7 @@
 > | 3.5 Point PCF sub-texel step / rotating kernel / centre-depth compare | Fixed (as a parity item) | `9213033` — the approximation is retained but now mirrored identically in both paths |
 > | §4 Positive (shader error handling, `GlResources` Drop) | No action — was already true | — |
 > | 4.2 Silent uniform failure, per-frame `format!`, unchecked `glGen*`, no `glValidateProgram`, Drop/context | Partial — still open in part | `7716d20` (locations resolved once, no per-frame `format!`); `a0b501b` + `88d23a7` (uniform audits); `cbae37d` (Prologue drops GL resources while context lives). Silent `-1`, most `glGen*`, `glValidateProgram` absence and unconditional `Drop` GL calls remain — still open |
-> | 5.1 Specular texture passed as deferred "surface" map | Partial — still open in part | `bacf659` (deferred ranges now leave the surface slot unset; pinned by test). Specular-vs-surface semantics still differ between forward and deferred paths by documented design — still open in part |
+> | 5.1 Specular texture passed as deferred "surface" map | By design — documented and pinned (2026-12-18) | `bacf659` (deferred ranges now leave the surface slot unset; pinned by test). The forward specular-multiplier and deferred packed roughness/metallic conventions are tabulated on `deferred_material_inputs` (`crates/render/src/deferred.rs`) and printed by `material_contract_reports_both_paths_for_a_greyscale_specular_map` (`crates/render/src/pbr_pipeline.rs`); W25-14 |
 > | 5.2 `resize()` does not recreate `GpuDeferred` | Fixed | `fd064f2` (window resize wired to renderer); `605ad3f` (transactional resize rebuilds `GpuDeferred`, keeps old pipeline on failure) |
 > | 5.3 Deferred/forward materials disagree; deferred sun-only; skinned casters bind pose | Partial (2026-12-18) — skinned-caster part fixed; material parameters remain | `bacf659` + `a25cffd` (detail/wrinkle maps in both paths); point/spot lights in both deferred paths. Skinned shadow casters: `145e069` (software shadow paths rasterise the pose), `28505c2` (GPU shadow passes draw the posed vertices; single-map pin `4fcc1d7`, unit pins `shadow_posed_vertices_mirror_the_software_skinning` / `shadow_fit_bounds_follow_the_posed_copy`, posed light-volume fit `c70a330`) |
 
@@ -123,6 +123,15 @@ Evidence: `cargo test -p ow-render` -> 37 passed (the MAE parity check is not am
 - 5.1 HIGH: the specular texture is passed as the deferred "surface" map, but the
   deferred shader reads `.r` as roughness and `.g` as metallic while the forward
   path treats it as a specular multiplier - greyscale maps flip gloss into metal.
+  - **2026-12-18 (wave 25, W25-14):** kept apart on purpose and pinned - one
+    greyscale texel `s` is gloss forward (`roughness = 1 - s`) and metallic
+    deferred (`metallic = s`). `gpu_material_for_textured_range`
+    (`prologue/src/render.rs:4112-4133`) never feeds a specular map into the
+    deferred surface slot, so the conventions do not meet on one asset. The
+    contract table is on `deferred_material_inputs`
+    (`crates/render/src/deferred.rs`); the two-path print is
+    `material_contract_reports_both_paths_for_a_greyscale_specular_map`
+    (`crates/render/src/pbr_pipeline.rs`).
 - 5.2 MEDIUM: `resize()` does not recreate `GpuDeferred`; it keeps the old target
   size (latent, no caller today).
   - **2026-12-18:** pin in the tree -
