@@ -3011,6 +3011,15 @@ pub struct GpuDeferred {
     /// instead: recovering it as `last_view_projection * view⁻¹` trusts a stale
     /// cell and amplifies error at extreme eye positions (wave-16 F4).
     taa_last_view_projection: Cell<Mat4>,
+    /// Jitter-cycle decision of a frame paused before its post stack, consumed
+    /// by [`GpuDeferred::finish_overlay_frame`]. `None` when no frame is
+    /// paused; the resolve then has nothing to continue.
+    taa_pending_cycle: Cell<Option<bool>>,
+    /// HDR target with the G-buffer depth attached: the surface forward
+    /// overlays draw into before the TAA resolve. Sharing the depth texture
+    /// means an overlay depth-tests against the exact scene it blends over,
+    /// without the depth blit the post-overlay path needs.
+    overlay_framebuffer: u32,
     /// Instanced variants of the geometry and shadow programs. `None` when
     /// the driver or the compiler rejects them; every draw then stays on the
     /// per-object path.
@@ -3222,6 +3231,34 @@ impl GpuDeferred {
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("lighting framebuffer incomplete ({status:#x})"));
             }
+
+            // Forward overlays blend into the same HDR target the TAA resolve
+            // reads, depth-testing against the G-buffer depth that target was
+            // rasterised with. Two framebuffers share both attachments: the
+            // lighting pass never wants a depth buffer, the overlay pass does.
+            let mut overlay_framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut overlay_framebuffer);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, overlay_framebuffer);
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                lighting,
+                0,
+            );
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                gl::GL_TEXTURE_2D,
+                depth,
+                0,
+            );
+            gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
+            resources.framebuffers.push(overlay_framebuffer);
+            let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return Err(format!("overlay framebuffer incomplete ({status:#x})"));
+            }
             let shadow_size = 1024i32;
             let mut shadow_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut shadow_framebuffer);
@@ -3422,6 +3459,8 @@ impl GpuDeferred {
                 taa_prev_view: Cell::new(Mat4::IDENTITY),
                 taa_prev_projection: Cell::new(Mat4::IDENTITY),
                 taa_last_view_projection: Cell::new(Mat4::IDENTITY),
+                taa_pending_cycle: Cell::new(None),
+                overlay_framebuffer,
                 geometry_instanced,
                 geometry_instanced_uniforms,
                 shadow_instanced,
@@ -3624,7 +3663,7 @@ impl GpuDeferred {
         lighting: &GpuLighting,
     ) -> Mat4 {
         let bounds = object_bounds_of(objects);
-        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds)
+        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds, false)
     }
 
     /// Renders the scene with explicit bounds and previous transforms.
@@ -3637,7 +3676,7 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds)
+        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds, false)
     }
 
     /// Renders the scene plus pre-submitted instanced batches, with an object
@@ -3659,7 +3698,7 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+        self.render_frame(objects, instanced, view, projection, lighting, bounds, false)
     }
 
     /// Renders the scene plus instanced batches that carry their instances'
@@ -3683,7 +3722,77 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+        self.render_frame(objects, instanced, view, projection, lighting, bounds, false)
+    }
+
+    /// Renders the scene through the HDR lighting stage and pauses before the
+    /// post stack, so forward overlays can join the temporal chain.
+    ///
+    /// Returns the exact projection the G-buffer used (jitter included), like
+    /// [`Self::render_instanced_for_overlays_with_history`]. The caller then
+    /// draws its overlays with [`Self::bind_overlay_target`] bound - they
+    /// blend into the HDR image and depth-test against the scene - and calls
+    /// [`Self::finish_overlay_frame`], which runs the TAA resolve over the
+    /// combined image, bloom, tone mapping and the final composite. Without
+    /// TAA the same split is just the ordinary post stack run later; the
+    /// resolve-free path is what keeps the overlay appearance unchanged when
+    /// no history blends.
+    ///
+    /// Dropping the frame between the two calls leaves the default
+    /// framebuffer without a composite; the pair is a contract, like
+    /// [`Self::bind_overlay_target`]'s matching buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instanced_for_overlays_with_history_into_hdr(
+        &self,
+        objects: &[GpuObjectHistory],
+        instanced: &[GpuInstancedObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        self.render_frame(objects, instanced, view, projection, lighting, bounds, true)
+    }
+
+    /// Binds the HDR overlay target for the frame started by
+    /// [`Self::render_instanced_for_overlays_with_history_into_hdr`].
+    ///
+    /// The target shares the frame's G-buffer depth, so overlays depth-test
+    /// against the exact scene they blend over, and its colour is the lighting
+    /// image the TAA resolve will accumulate in [`Self::finish_overlay_frame`].
+    pub fn bind_overlay_target(&self) {
+        unsafe {
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.overlay_framebuffer);
+            gl::glViewport(0, 0, self.width, self.height);
+            gl::glEnable(gl::GL_DEPTH_TEST);
+            gl::glDepthFunc(gl::GL_LEQUAL);
+            gl::glDepthMask(1);
+        }
+    }
+
+    /// Runs the post stack of a frame paused by
+    /// [`Self::render_instanced_for_overlays_with_history_into_hdr`] after the
+    /// caller drew its overlays into [`Self::bind_overlay_target`].
+    ///
+    /// `view` and `projection` are the camera's untinted matrices for this
+    /// frame (the same ones passed to the render call); they become the
+    /// previous-frame pose the next TAA frame reprojects through. A call
+    /// without a paused frame is a no-op, so a double finish cannot resolve
+    /// the same image twice.
+    pub fn finish_overlay_frame(&self, view: &Mat4, projection: &Mat4) {
+        let Some(cycle) = self.taa_pending_cycle.take() else {
+            return;
+        };
+        let taa_active = self.taa_enabled.get();
+        let view_projection = self.taa_last_view_projection.get();
+        unsafe {
+            self.resolve_and_tonemap(taa_active, cycle, &view_projection, &mut |_| {});
+            self.composite_ldr(taa_active);
+        }
+        if taa_active {
+            self.taa_prev_view.set(*view);
+            self.taa_prev_projection.set(*projection);
+        }
     }
 
     /// Renders the scene plus pre-submitted instanced batches.
@@ -3708,13 +3817,18 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+        self.render_frame(objects, instanced, view, projection, lighting, bounds, false)
     }
 
     /// The one frame implementation: both the plain and the history object
     /// lists are read through [`ObjectFrame`], and both the plain and the
     /// history instance lists through [`InstancedFrame`], so they share every
     /// draw.
+    ///
+    /// `defer_post` stops after the HDR lighting stage, leaves the overlay
+    /// target bound and records the jitter-cycle decision for
+    /// [`Self::finish_overlay_frame`]. Every other caller passes `false` and
+    /// gets the complete frame.
     #[allow(clippy::too_many_arguments)]
     fn render_frame<F: ObjectFrame + ?Sized, I: InstancedFrame + ?Sized>(
         &self,
@@ -3724,6 +3838,7 @@ impl GpuDeferred {
         projection: &Mat4,
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
+        defer_post: bool,
     ) -> Mat4 {
         let instancing = instanced.batch_count() > 0 && self.supports_instancing();
         self.instanced_counts.set(InstancedDrawCounts::default());
@@ -4235,16 +4350,16 @@ impl GpuDeferred {
             stage("lighting");
 
             // -- Temporal resolve (optional) --
-            let color_source = if taa_active {
-                // An unchanged camera makes the per-pixel cycle mean an exact
-                // temporal average; any camera motion keeps the reprojected EMA.
-                // Tracked object, bone or instance motion breaks the same
-                // premise (the cycle mean would mix colours from different
-                // poses), so a frame whose previous pose actually differs also
-                // falls back to the EMA. A previous pose that equals the
-                // current one is a static image and keeps the cycle: the mere
-                // presence of a previous transform is not motion.
-                let cycle = taa_cycle_allowed(
+            // An unchanged camera makes the per-pixel cycle mean an exact
+            // temporal average; any camera motion keeps the reprojected EMA.
+            // Tracked object, bone or instance motion breaks the same premise
+            // (the cycle mean would mix colours from different poses), so a
+            // frame whose previous pose actually differs also falls back to
+            // the EMA. A previous pose that equals the current one is a static
+            // image and keeps the cycle: the mere presence of a previous
+            // transform is not motion.
+            let cycle = taa_active
+                && taa_cycle_allowed(
                     self.taa_has_history.get(),
                     frame_has_tracked_motion(objects, instanced),
                     &self.taa_prev_view.get(),
@@ -4252,46 +4367,23 @@ impl GpuDeferred {
                     &self.taa_prev_projection.get(),
                     projection,
                 );
-                let resolved = self.resolve_taa(&view_projection, cycle);
-                stage("taa");
-                resolved
-            } else {
-                self.lighting
-            };
-
-            // -- Bloom: bright pass + downsample --
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_half_framebuffer);
-            gl::glViewport(0, 0, self.width / 2, self.height / 2);
-            gl::glClearColor(0.0, 0.0, 0.0, 1.0);
-            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
-            self.bright_program.bind();
-            bind_unit(0, color_source);
-            self.bright_source.set_1i(0);
-            draw_quad(&self.quad);
-
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_quarter_framebuffer);
-            gl::glViewport(0, 0, self.width / 4, self.height / 4);
-            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
-            self.downsample.draw(
-                &self.quad,
-                self.bloom_half,
-                (2.0 / self.width as f32, 2.0 / self.height as f32),
-            );
-            stage("bloom");
-
-            // -- Tone map into the LDR target --
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, self.ldr_framebuffer);
-            gl::glViewport(0, 0, self.width, self.height);
-            gl::glClear(gl::GL_COLOR_BUFFER_BIT);
-            self.post.bind();
-            bind_unit(0, color_source);
-            bind_unit(1, self.bloom_half);
-            bind_unit(2, self.bloom_quarter);
-            self.post_hdr.set_1i(0);
-            self.post_bloom_half.set_1i(1);
-            self.post_bloom_quarter.set_1i(2);
-            draw_quad(&self.quad);
-            stage("post");
+            if defer_post {
+                // Hand the frame to the caller with the HDR target (and the
+                // scene depth) bound: forward overlays blend into the image
+                // the resolve below will accumulate, instead of being painted
+                // over the resolved result.
+                self.taa_pending_cycle.set(Some(cycle));
+                gl::glBindFramebuffer(GL_FRAMEBUFFER, self.overlay_framebuffer);
+                gl::glViewport(0, 0, self.width, self.height);
+                gl::glEnable(gl::GL_DEPTH_TEST);
+                gl::glDepthFunc(gl::GL_LEQUAL);
+                gl::glDepthMask(1);
+                gl::glDisable(gl::GL_BLEND);
+                drop(draw_state);
+                self.report_gl_error(WARNING_FRAME_ERROR, "deferred frame");
+                return render_projection;
+            }
+            self.resolve_and_tonemap(taa_active, cycle, &view_projection, &mut stage);
 
             // -- Copy depth for forward overlays, then FXAA over the image --
             // A window without a depth buffer silently drops the blit, so
@@ -4326,30 +4418,7 @@ impl GpuDeferred {
                         .to_string()
                 });
             }
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            gl::glViewport(0, 0, self.width, self.height);
-            gl::glEnable(gl::GL_BLEND);
-            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-            if use_fxaa(taa_active) {
-                self.fxaa_program.bind();
-                bind_unit(0, self.ldr);
-                self.fxaa_source.set_1i(0);
-                self.fxaa_inv_resolution.set_2f(
-                    1.0 / self.width as f32,
-                    1.0 / self.height as f32,
-                );
-            } else {
-                // TAA already accumulated the image; re-blurring it with FXAA
-                // would only undo the temporal resolve. Composite the LDR
-                // target with the same blend state instead.
-                self.copy_program.bind();
-                bind_unit(0, self.ldr);
-                self.copy_source.set_1i(0);
-            }
-            draw_quad(&self.quad);
-            gl::glDisable(gl::GL_BLEND);
-            gl::glEnable(gl::GL_DEPTH_TEST);
-            gl::glDepthFunc(gl::GL_LEQUAL);
+            self.composite_ldr(taa_active);
             stage("fxaa");
             // Put the caller's state back before the error check so a failure
             // inside the restore is reported against this frame too (on a
@@ -4856,6 +4925,95 @@ impl GpuDeferred {
             });
         }
         depth
+    }
+
+    /// Runs the HDR half of the post stack: the TAA resolve when enabled, then
+    /// bloom and tone mapping, leaving the LDR image in [`Self::ldr`].
+    ///
+    /// `stage` receives the pass names the traced frame always printed, so
+    /// splitting the chain between [`Self::render_frame`] and
+    /// [`Self::finish_overlay_frame`] does not change the trace.
+    ///
+    /// # Safety
+    /// Requires the GL context the frame holds.
+    unsafe fn resolve_and_tonemap(
+        &self,
+        taa_active: bool,
+        cycle: bool,
+        view_projection: &Mat4,
+        stage: &mut dyn FnMut(&str),
+    ) {
+        let color_source = if taa_active {
+            let resolved = self.resolve_taa(view_projection, cycle);
+            stage("taa");
+            resolved
+        } else {
+            self.lighting
+        };
+
+        // -- Bloom: bright pass + downsample --
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_half_framebuffer);
+        gl::glViewport(0, 0, self.width / 2, self.height / 2);
+        gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        self.bright_program.bind();
+        bind_unit(0, color_source);
+        self.bright_source.set_1i(0);
+        draw_quad(&self.quad);
+
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_quarter_framebuffer);
+        gl::glViewport(0, 0, self.width / 4, self.height / 4);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        self.downsample.draw(
+            &self.quad,
+            self.bloom_half,
+            (2.0 / self.width as f32, 2.0 / self.height as f32),
+        );
+        stage("bloom");
+
+        // -- Tone map into the LDR target --
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, self.ldr_framebuffer);
+        gl::glViewport(0, 0, self.width, self.height);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        self.post.bind();
+        bind_unit(0, color_source);
+        bind_unit(1, self.bloom_half);
+        bind_unit(2, self.bloom_quarter);
+        self.post_hdr.set_1i(0);
+        self.post_bloom_half.set_1i(1);
+        self.post_bloom_quarter.set_1i(2);
+        draw_quad(&self.quad);
+        stage("post");
+    }
+
+    /// Composites the LDR image into the default framebuffer: FXAA when TAA is
+    /// off, a pass-through when TAA already accumulated the image.
+    ///
+    /// # Safety
+    /// Requires the GL context the frame holds.
+    unsafe fn composite_ldr(&self, taa_active: bool) {
+        gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl::glViewport(0, 0, self.width, self.height);
+        gl::glEnable(gl::GL_BLEND);
+        gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+        if use_fxaa(taa_active) {
+            self.fxaa_program.bind();
+            bind_unit(0, self.ldr);
+            self.fxaa_source.set_1i(0);
+            self.fxaa_inv_resolution
+                .set_2f(1.0 / self.width as f32, 1.0 / self.height as f32);
+        } else {
+            // TAA already accumulated the image; re-blurring it with FXAA
+            // would only undo the temporal resolve. Composite the LDR target
+            // with the same blend state instead.
+            self.copy_program.bind();
+            bind_unit(0, self.ldr);
+            self.copy_source.set_1i(0);
+        }
+        draw_quad(&self.quad);
+        gl::glDisable(gl::GL_BLEND);
+        gl::glEnable(gl::GL_DEPTH_TEST);
+        gl::glDepthFunc(gl::GL_LEQUAL);
     }
 
     /// Resolves the lighting target against the TAA history and returns the

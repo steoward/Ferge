@@ -31,14 +31,15 @@ use crate::{
     camera::{CameraMode, CameraRig},
     collision,
     free_roam::{
-        FreeRoam, FreeRoamConfig, FreeRoamSaveError, MissionMarker, WorldMode, MAX_WAYPOINTS,
+        FreeRoam, FreeRoamConfig, FreeRoamSaveError, MissionMarker, Refusal, WorldMode,
+        MAX_WAYPOINTS,
     },
     fx::Fx,
     geom::{self, MeshBuf},
     hud::{self, AmmoGauge, HudExtras, HudState},
     input::{InputState, PlayerInput, Rumble},
     interiors::{DoorUpdate, InteriorError, InteriorSession, InteriorSet, PortalTransition},
-    level::{District, Level, CASH_REQUIRED},
+    level::{District, Level, NavGraph, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         stage_unit, Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent,
@@ -693,6 +694,16 @@ pub struct App {
     ui: ui::UiShell,
     /// Reused command buffer for one shell layout.
     ui_commands: Vec<ui::UiCommand>,
+    /// Full-map state kept across open/close (the shell owns the open screen).
+    map: MapSession,
+    /// One-shot map keys of the last presented frame (edge detection).
+    prev_map_keys: MapKeys,
+    /// Virtual map cursor, driven by mouse deltas while the map is open.
+    map_cursor: Option<Vec2>,
+    /// Previous left-button state, for edge-triggered waypoint clicks.
+    map_click_held: bool,
+    /// Reused buffers for one full-map frame.
+    map_frame: MapFrame,
     settings: EngineSettings,
     settings_path: PathBuf,
     /// TAA value last applied to the menu row and renderer, so a later save
@@ -1169,6 +1180,211 @@ fn restart_mission(
     camera.set_mode(CameraMode::ThirdPerson);
     taa.reset(gpu);
     events
+}
+
+// ---------------------------------------------------------------------------
+// Full map screen
+// ---------------------------------------------------------------------------
+//
+// `hud::MapScreen` (district body, roads, markers, blips, waypoint, player
+// arrow) and `ui::UiShell`'s `ScreenKind::Map(hud::MapView)` already exist;
+// this section is the app wiring that makes them reachable in game and routes
+// input to them. The shell owns the open screen; `MapSession` only keeps the
+// view (zoom, focus, waypoint) across open/close.
+
+/// Key that toggles the full map: `M`.
+///
+/// Chosen after reading the existing input map: `M` is not one of
+/// [`menu::DEFAULT_BINDINGS`] and not in [`menu::RESERVED_KEYS`], so on a
+/// fresh install nothing else reads it. The pad's `Back` button is the map
+/// toggle too; [`crate::input::merge_gamepad`] assigns no action to it.
+const MAP_TOGGLE_VKEY: i32 = 0x4D;
+/// `+`/`=` zooms the full map in.
+const MAP_ZOOM_IN_VKEY: i32 = 0xBB;
+/// `-` zooms the full map out.
+const MAP_ZOOM_OUT_VKEY: i32 = 0xBD;
+/// Backspace clears the full map's waypoint.
+const MAP_CLEAR_VKEY: i32 = 0x08;
+
+/// Screen pixels a full map pan covers per second at full deflection.
+const MAP_PAN_SPEED: f32 = 480.0;
+
+/// Most road segments the full map draws. The district graph is small; the
+/// cap only keeps a hand-built graph from growing the overlay unboundedly.
+const MAP_ROAD_LIMIT: usize = 2048;
+
+/// Blip kind of the full map's waypoint (the gold objective pin).
+const MAP_WAYPOINT_KIND: u8 = hud::MinimapLayout::BLIP_OBJECTIVE;
+
+/// One-shot keys of the full map, polled once per presented frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MapKeys {
+    toggle: bool,
+    zoom_in: bool,
+    zoom_out: bool,
+    clear: bool,
+}
+
+impl MapKeys {
+    /// The same keys edge-triggered against the previous frame: a held key
+    /// fires once, however many fixed steps the frame runs.
+    fn edges(self, previous: Self) -> Self {
+        let edge = |now: bool, before: bool| now && !before;
+        Self {
+            toggle: edge(self.toggle, previous.toggle),
+            zoom_in: edge(self.zoom_in, previous.zoom_in),
+            zoom_out: edge(self.zoom_out, previous.zoom_out),
+            clear: edge(self.clear, previous.clear),
+        }
+    }
+}
+
+/// The app's full map: the shell owns the open screen, this keeps the view
+/// (zoom, focus, waypoint) across open/close.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MapSession {
+    view: hud::MapView,
+}
+
+impl MapSession {
+    /// Opens the map above the current screen, centred on `player`. An
+    /// already visible map keeps its view: the shell refuses the second push.
+    fn open(&mut self, shell: &mut ui::UiShell, player: Vec2) -> bool {
+        self.view.open_at(player);
+        shell.open_map(self.view)
+    }
+
+    /// Closes the visible map and keeps its view.
+    ///
+    /// The shell's own `close_map` is the guard, so this can never pop a
+    /// non-map screen (the pause menu pushed above the map, for example).
+    fn close(&mut self, shell: &mut ui::UiShell) -> bool {
+        let Some(view) = shell.map_view() else {
+            return false;
+        };
+        self.view = *view;
+        self.view.close();
+        shell.close_map()
+    }
+
+    /// Toggles the visible map; returns whether it is visible afterwards.
+    ///
+    /// A map screen covered by another screen is left alone and reported
+    /// closed: the covering screen owns the input now, and popping it to reach
+    /// the map would close something the player is reading.
+    fn toggle(&mut self, shell: &mut ui::UiShell, player: Vec2) -> bool {
+        if shell.map_view().is_some() {
+            self.close(shell);
+            return false;
+        }
+        if shell.stack().screens().any(|screen| screen.is_map()) {
+            return false;
+        }
+        self.open(shell, player);
+        true
+    }
+}
+
+/// Reused buffers for one full-map frame: road segments, static markers and
+/// player-relative blips, in the shapes [`hud::MapScreen`] borrows.
+#[derive(Default)]
+struct MapFrame {
+    roads: Vec<hud::MapRoad>,
+    markers: Vec<hud::MapMarker>,
+    blips: Vec<(f32, f32, u8)>,
+}
+
+/// District rectangle of the loaded level on the map plane (x, z).
+fn map_bounds_of_level(level: &Level) -> hud::MapBounds {
+    hud::MapBounds::new(
+        Vec2::new(level.bounds_min.x, level.bounds_min.z),
+        Vec2::new(level.bounds_max.x, level.bounds_max.z),
+    )
+}
+
+/// Fills `out` with the district's road segments, capped at
+/// [`MAP_ROAD_LIMIT`].
+///
+/// An edge naming a node the graph does not have is skipped: the loader
+/// rejects those, but a hand-built graph may still hold one.
+fn map_roads_into(graph: &NavGraph, out: &mut Vec<hud::MapRoad>) {
+    out.clear();
+    for edge in graph.edges.iter().take(MAP_ROAD_LIMIT) {
+        let (Some(from), Some(to)) = (graph.node_at(edge.from), graph.node_at(edge.to)) else {
+            continue;
+        };
+        out.push(hud::MapRoad::new(
+            Vec2::new(from.pos.x, from.pos.z),
+            Vec2::new(to.pos.x, to.pos.z),
+        ));
+    }
+}
+
+/// Pans the visible map by a held axis for one fixed step.
+///
+/// `pan` is the screen-space motion of the view centre (`x` right, `y` down),
+/// the drag [`hud::MapView::pan_by`] documents. That method clamps the focus
+/// to the district, so a held key cannot walk the map off it.
+fn pan_visible_map(shell: &mut ui::UiShell, layout: &hud::MapLayout, pan: Vec2, dt: f32) {
+    let Some(view) = shell.map_view_mut() else {
+        return;
+    };
+    let dt = if dt.is_finite() {
+        dt.clamp(0.0, 0.25)
+    } else {
+        0.0
+    };
+    view.pan_by(layout, pan * (MAP_PAN_SPEED * dt));
+}
+
+/// One zoom step of the visible map; the layout's zoom policy clamps it.
+fn zoom_visible_map(shell: &mut ui::UiShell, zoom_in: bool) {
+    let Some(view) = shell.map_view_mut() else {
+        return;
+    };
+    if zoom_in {
+        view.zoom_in();
+    } else {
+        view.zoom_out();
+    }
+}
+
+/// Sets the visible map's waypoint from a screen click, returning the stored
+/// world point (already clamped to the district by the layout).
+///
+/// A click outside the map rect is ignored: the header, the footer and the
+/// window margin are not the map.
+fn click_visible_map(
+    shell: &mut ui::UiShell,
+    layout: &hud::MapLayout,
+    screen: Vec2,
+) -> Option<Vec2> {
+    if !layout.rect.contains(screen) {
+        return None;
+    }
+    let view = shell.map_view_mut()?;
+    Some(view.set_waypoint(layout, screen))
+}
+
+/// Mirrors the full map's single waypoint into the free-roam world, whose save
+/// payload already carries map waypoints.
+///
+/// The map shows one pin, so the world's list becomes exactly that pin:
+/// replacing it in place would leave older pins the map cannot show or
+/// remove. `None` clears the list. A non-finite point is refused without
+/// touching the list.
+fn mirror_map_waypoint(world: &mut FreeRoam, waypoint: Option<Vec2>) -> Result<(), Refusal> {
+    match waypoint {
+        Some(point) if point.x.is_finite() && point.y.is_finite() => {
+            world.clear_waypoints();
+            world.set_waypoint(point, MAP_WAYPOINT_KIND)
+        }
+        Some(_) => Err(Refusal::InvalidWaypoint),
+        None => {
+            world.clear_waypoints();
+            Ok(())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1656,6 +1872,11 @@ impl App {
             pause_key: None,
             ui: ui::UiShell::new(),
             ui_commands: Vec::new(),
+            map: MapSession::default(),
+            prev_map_keys: MapKeys::default(),
+            map_cursor: None,
+            map_click_held: false,
+            map_frame: MapFrame::default(),
             settings,
             settings_path,
             taa_row: taa,
@@ -1814,6 +2035,11 @@ impl App {
     pub fn simulate(&mut self, input: &PlayerInput) {
         let dt = FIXED_DT;
 
+        // The full map is a pause-like overlay: held move axes pan it instead
+        // of walking the player, and the world below stays frozen. No-op when
+        // the map is not the visible screen.
+        self.pan_map_step(input);
+
         // --- Pause / settings menu ---
         // A smoke run has no interactive user, so window key state must never
         // pause it (a stray Escape used to freeze the simulation).
@@ -1867,7 +2093,7 @@ impl App {
             MenuAction::Resume | MenuAction::None => {}
         }
 
-        if !self.menu.open {
+        if !self.world_frozen() {
             // --- Meta input (mission screens) ---
             if self.mission.is_failed() && input.reload {
                 self.restart_checkpoint();
@@ -1880,12 +2106,12 @@ impl App {
         // --- Simulation, in the fixed system order ---
         self.run_step_schedule(dt, input);
 
-        if !self.menu.open {
+        if !self.world_frozen() {
             let focus = self.camera.pivot;
             self.fx.update(dt, focus);
         }
 
-        // The pause menu owns the screen and freezes the simulation, so the HUD
+        // An overlay owns the screen and freezes the simulation, so the HUD
         // behind it freezes too instead of ageing under the overlay; the shell
         // still advances so notifications and the screen fade never stall.
         self.ui.advance(dt);
@@ -1896,10 +2122,10 @@ impl App {
     /// One fixed step through the fixed system order ([`SystemId::ORDER`]).
     ///
     /// Every enabled module is visited exactly once; a disabled one is skipped
-    /// without touching its state. The pause menu freezes the simulation
-    /// systems but not the ones in [`runs_while_paused`].
+    /// without touching its state. The pause menu and the full map freeze the
+    /// simulation systems but not the ones in [`runs_while_paused`].
     fn run_step_schedule(&mut self, dt: f32, input: &PlayerInput) {
-        let paused = self.menu.open;
+        let paused = self.world_frozen();
         // One edge for every interact consumer this step (interior doors, world
         // activities, mission markers): the press is consumed once, not by
         // each system that reads the held key.
@@ -2008,7 +2234,8 @@ impl App {
     /// the wanted system off the HUD shows no stars at all, so a wanted
     /// failure and a HUD failure can be told apart.
     fn step_hud(&mut self, dt: f32) {
-        feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
+        let frozen = self.world_frozen();
+        feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, frozen);
         // Runs while paused on purpose: the director's clock is the mixed
         // audio, not the world's, so a line's Hide still arrives on time while
         // the simulation is frozen.
@@ -2200,10 +2427,10 @@ impl App {
             self.mission.player.actor.vel,
             self.mission.player.actor.yaw,
         );
-        // The pause menu freezes the simulation; the network session keeps
-        // running, but held keys must not fire or move the predicted body while
-        // the player is reading a menu.
-        let coop_input = (!self.menu.open).then(|| self.coop_input(input));
+        // The pause menu and the full map freeze the simulation; the network
+        // session keeps running, but held keys must not fire or move the
+        // predicted body while the player is reading an overlay.
+        let coop_input = (!self.world_frozen()).then(|| self.coop_input(input));
         let mut ended = false;
         if let Some(netplay) = self.netplay.as_mut() {
             if let Err(error) = netplay.step_with_input(FIXED_DT as f64, Some(local), coop_input) {
@@ -2349,13 +2576,22 @@ impl App {
         }
 
         // --- Overlays ---
-        if self.systems.enabled(SystemId::Hud) {
+        // The full map replaces the immediate HUD body while it is visible:
+        // it is drawn after this block (before the shell's overlay layout, as
+        // `UiShell` documents) and its backdrop covers the whole window.
+        if self.systems.enabled(SystemId::Hud) && !self.map_open() {
             self.draw_overlays(w, h);
         }
         let viewport = Vec2::new(w as f32, h as f32);
         // Pointer first so a hovered row is rebuilt into the screen this frame.
         self.update_menu_pointer(viewport, input);
         self.sync_pause_screen(viewport);
+        // The map's own pointer input is applied before it is drawn, so a
+        // click shows on the frame that made it.
+        self.drive_map_pointer(viewport, input);
+        if self.systems.enabled(SystemId::Hud) {
+            self.draw_full_map(w, h);
+        }
         // The shell layers the visible screen over the HUD trees, then
         // notifications and the screen transition. Only the pause screen
         // carries the menu's fade-out alpha; every other layer keeps its own.
@@ -2449,6 +2685,22 @@ impl App {
             self.menu.invert_y,
             &mut input,
         );
+        // Pad map controls: Back toggles the full map (the keyboard's `M`),
+        // and while it is open the shoulders zoom. Checked before Start so a
+        // single frame can never both open the menu and toggle the map.
+        if !self.menu.open {
+            if pad.just_pressed(&previous, GamepadButton::Back) {
+                self.toggle_full_map();
+            }
+            if self.map_open() {
+                if pad.just_pressed(&previous, GamepadButton::RightShoulder) {
+                    zoom_visible_map(&mut self.ui, true);
+                }
+                if pad.just_pressed(&previous, GamepadButton::LeftShoulder) {
+                    zoom_visible_map(&mut self.ui, false);
+                }
+            }
+        }
         // Start opens and closes the pause menu exactly like Escape. The menu
         // owns its own edge state, so injecting one synthetic key frame is
         // enough and the next real poll clears it again.
@@ -2532,6 +2784,191 @@ impl App {
             }
         }
         self.menu_click_held = held;
+    }
+
+    // -- Full map ----------------------------------------------------------
+
+    /// Whether the full map is the visible screen.
+    fn map_open(&self) -> bool {
+        self.ui.map_view().is_some()
+    }
+
+    /// Whether an overlay freezes the world this step: the pause menu or the
+    /// full map.
+    fn world_frozen(&self) -> bool {
+        self.menu.open || self.map_open()
+    }
+
+    /// Toggles the full map (`M` / pad `Back`).
+    fn toggle_full_map(&mut self) {
+        let anchor = minimap_anchor(&self.mission);
+        let player = Vec2::new(anchor.x, anchor.z);
+        if self.map_open() {
+            self.close_full_map();
+        } else {
+            self.open_full_map(player);
+        }
+    }
+
+    /// Opens the map above the current screen and keeps the world's pin.
+    fn open_full_map(&mut self, player: Vec2) {
+        // Show the pin the world (and a save round-trip) already carries.
+        self.map.view.waypoint = self.free_roam.waypoints().last().map(|w| w.position);
+        self.map.open(&mut self.ui, player);
+        self.map_cursor = None;
+        self.map_click_held = false;
+    }
+
+    /// Closes the visible map, keeping its view and mirroring its pin.
+    fn close_full_map(&mut self) {
+        self.map.close(&mut self.ui);
+        self.persist_map_waypoint();
+        self.map_cursor = None;
+        self.map_click_held = false;
+    }
+
+    /// Copies the shell's live view into the retained one.
+    fn capture_map_view(&mut self) {
+        if let Some(view) = self.ui.map_view() {
+            self.map.view = *view;
+        }
+    }
+
+    /// Writes the retained map pin into the world, where the save reads it.
+    fn persist_map_waypoint(&mut self) {
+        if let Err(refusal) = mirror_map_waypoint(&mut self.free_roam, self.map.view.waypoint) {
+            eprintln!("[MAP] waypoint not saved: {refusal}");
+        }
+    }
+
+    /// Layout of the visible map for the current window and district.
+    fn map_layout(&self) -> Option<hud::MapLayout> {
+        let view = self.ui.map_view()?;
+        let (w, h) = self.window.client_size();
+        Some(hud::MapLayout::for_viewport(
+            Vec2::new(w as f32, h as f32),
+            map_bounds_of_level(&self.level),
+            view.focus,
+            view.zoom,
+        ))
+    }
+
+    /// One fixed step of held map panning (WASD/arrows/stick while the map
+    /// owns the screen).
+    fn pan_map_step(&mut self, input: &PlayerInput) {
+        let pan = Vec2::new(input.right, input.forward);
+        if pan == Vec2::ZERO {
+            return;
+        }
+        let Some(layout) = self.map_layout() else {
+            return;
+        };
+        pan_visible_map(&mut self.ui, &layout, pan, FIXED_DT);
+        self.capture_map_view();
+    }
+
+    /// Routes the pointer to the visible map once per presented frame: the
+    /// virtual cursor follows the mouse delta and a fresh left click sets the
+    /// waypoint. Same pattern as the pause menu's cursor (the physical one is
+    /// captured, so there is no absolute position to read).
+    fn drive_map_pointer(&mut self, viewport: Vec2, input: &PlayerInput) {
+        if !self.map_open() {
+            self.map_cursor = None;
+            self.map_click_held = false;
+            return;
+        }
+        let cursor = self
+            .map_cursor
+            .get_or_insert(Vec2::new(viewport.x * 0.5, viewport.y * 0.5));
+        cursor.x = (cursor.x + input.mouse_dx).clamp(0.0, viewport.x);
+        cursor.y = (cursor.y + input.mouse_dy).clamp(0.0, viewport.y);
+        let cursor = *cursor;
+
+        let held = self.window.is_left_mouse_down();
+        if held && !self.map_click_held {
+            self.set_map_waypoint(cursor);
+        }
+        self.map_click_held = held;
+    }
+
+    /// Sets the map pin from a screen click and persists it.
+    fn set_map_waypoint(&mut self, screen: Vec2) {
+        let Some(layout) = self.map_layout() else {
+            return;
+        };
+        if click_visible_map(&mut self.ui, &layout, screen).is_some() {
+            self.capture_map_view();
+            self.persist_map_waypoint();
+        }
+    }
+
+    /// Clears the map pin and persists the empty world list.
+    fn clear_map_waypoint(&mut self) {
+        if let Some(view) = self.ui.map_view_mut() {
+            view.clear_waypoint();
+        }
+        self.capture_map_view();
+        self.persist_map_waypoint();
+    }
+
+    /// Yaw of the map's player arrow: the vehicle's while driving, exactly
+    /// like [`Self::hud_state`]'s compass source.
+    fn map_player_yaw(&self) -> f32 {
+        if self.mission.in_vehicle {
+            self.mission.car.yaw
+        } else {
+            self.mission.player.actor.yaw
+        }
+    }
+
+    /// Refills the map frame buffers from the live world.
+    fn fill_map_frame(&mut self, anchor: Vec3) {
+        let frame = &mut self.map_frame;
+        map_roads_into(&self.district.road_graph, &mut frame.roads);
+        frame.markers.clear();
+        if let Some((position, kind)) = objective_marker(&self.mission, &self.level) {
+            frame.markers.push(hud::MapMarker::new(
+                Vec2::new(position.x, position.z),
+                kind,
+            ));
+        }
+        frame.blips.clear();
+        frame.blips.extend(mission_blips(&self.mission, &self.level, anchor));
+        if let Some(netplay) = self.netplay.as_ref() {
+            frame.blips.extend(netplay_blips(netplay.render_world(), anchor));
+        }
+    }
+
+    /// Draws the full-map body when it is the visible screen.
+    ///
+    /// Called before the shell's overlay layout, the order [`ui::UiShell`]
+    /// documents; a degenerate viewport is skipped by
+    /// [`hud::draw_map_screen`]'s own 2D policy.
+    fn draw_full_map(&mut self, w: u32, h: u32) {
+        let Some(view) = self.ui.map_view().copied() else {
+            return;
+        };
+        let anchor = minimap_anchor(&self.mission);
+        self.fill_map_frame(anchor);
+        let district = self
+            .district
+            .sector_at(anchor)
+            .map(|sector| sector.name.as_str())
+            .unwrap_or("");
+        let screen = hud::MapScreen {
+            bounds: map_bounds_of_level(&self.level),
+            district,
+            roads: &self.map_frame.roads,
+            markers: &self.map_frame.markers,
+            blips: &self.map_frame.blips,
+            anchor: Vec2::new(anchor.x, anchor.z),
+            player: Vec2::new(anchor.x, anchor.z),
+            player_yaw: self.map_player_yaw(),
+            view,
+        };
+        unsafe {
+            hud::draw_map_screen(w as f32, h as f32, &screen);
+        }
     }
 
     /// Gathers one ground-shadow candidate per drawn body for this frame.
@@ -3077,10 +3514,39 @@ impl App {
     /// frame cap and F4 the gamepad dead zone; both are written back to
     /// `settings.ini` exactly like a menu edit. 1/2/3 select an inventory slot
     /// and Q cycles weapons.
+    ///
+    /// The full map's one-shot keys are polled here too: `M` toggles it (the
+    /// pad's `Back` does the same in [`Self::sample_player_input`]), `+`/`-`
+    /// zoom and Backspace clears its waypoint. While the map owns the screen,
+    /// the gameplay quick keys below are inert.
     fn handle_hotkeys(&mut self) {
         if self.smoke.is_some() {
             return;
         }
+        let map_keys = MapKeys {
+            toggle: self.window.is_key_down(MAP_TOGGLE_VKEY),
+            zoom_in: self.window.is_key_down(MAP_ZOOM_IN_VKEY),
+            zoom_out: self.window.is_key_down(MAP_ZOOM_OUT_VKEY),
+            clear: self.window.is_key_down(MAP_CLEAR_VKEY),
+        };
+        let map_edges = map_keys.edges(self.prev_map_keys);
+        self.prev_map_keys = map_keys;
+        if map_edges.toggle && !self.menu.open {
+            self.toggle_full_map();
+        }
+        if self.map_open() {
+            if map_edges.zoom_in {
+                zoom_visible_map(&mut self.ui, true);
+            }
+            if map_edges.zoom_out {
+                zoom_visible_map(&mut self.ui, false);
+            }
+            if map_edges.clear {
+                self.clear_map_waypoint();
+            }
+        }
+        let gaming = !self.menu.open && !self.map_open();
+
         let f3 = self.window.is_key_down(0x72);
         let f4 = self.window.is_key_down(0x73);
         let f5 = self.window.is_key_down(0x74);
@@ -3092,10 +3558,10 @@ impl App {
             self.window.is_key_down(0x51),
         ];
 
-        if f5 && !self.prev_quick_save && !self.menu.open {
+        if f5 && !self.prev_quick_save && gaming {
             self.quick_save();
         }
-        if f9 && !self.prev_quick_load && !self.menu.open {
+        if f9 && !self.prev_quick_load && gaming {
             self.quick_load();
         }
         if f3 && !self.prev_frame_cap {
@@ -3112,7 +3578,7 @@ impl App {
             self.persist_settings();
             self.flash(format!("GAMEPAD DEAD ZONE: {dead_zone:.2}"));
         }
-        if !self.menu.open {
+        if gaming {
             let (slot, cycle) = weapon_switch_edges(weapon_keys, self.prev_weapon_keys);
             let mut feedback = None;
             if let Some(slot) = slot {
@@ -3241,7 +3707,8 @@ impl App {
     }
 
     fn tick_toast(&mut self, dt: f32) {
-        tick_toast_for_step(&mut self.toast, dt, self.menu.open);
+        let frozen = self.world_frozen();
+        tick_toast_for_step(&mut self.toast, dt, frozen);
     }
     /// Advances and applies the rumble envelope. Only talks to XInput while a
     /// pulse is alive, so an idle pad is never spammed with zero vibrations.
@@ -3780,11 +4247,12 @@ fn load_director_tracks(audio: &mut Audio) {
     }
 }
 
-/// Whether a system still runs while the pause menu owns the screen.
+/// Whether a system still runs while an overlay (the pause menu or the full
+/// map) owns the screen.
 ///
-/// The menu freezes the simulation, so only bookkeeping the menu itself needs
-/// keeps ticking: the HUD feed (which self-gates to freeze the widgets) and
-/// netplay (a network session must not stall on a local pause).
+/// The overlay freezes the simulation, so only bookkeeping it needs keeps
+/// ticking: the HUD feed (which self-gates to freeze the widgets) and netplay
+/// (a network session must not stall on a local pause).
 fn runs_while_paused(system: SystemId) -> bool {
     matches!(system, SystemId::Hud | SystemId::Netplay)
 }
@@ -4695,8 +5163,8 @@ mod tests {
     use crate::camera::Ease;
     use crate::interiors::{Interior, InteriorDoor};
     use crate::level::{
-        BoxCollider, CameraKey, CameraPath, ColliderTag, Level, Portal, Sector, StaticBatch,
-        TextureSlot, SUV_SPAWN,
+        BoxCollider, CameraKey, CameraPath, ColliderTag, Level, NavEdge, NavNode, Portal, Sector,
+        StaticBatch, TextureSlot, SUV_SPAWN,
     };
     use crate::mission::{response_markers, HEIST_MISSION_ID};
     use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
@@ -8525,5 +8993,324 @@ mod tests {
         }
 
         assert_stream_counters_account(&queue);
+    }
+
+    // -- Full map screen ----------------------------------------------------
+
+    /// A base screen with two focusable rows: the shape a menu screen stacked
+    /// below the map has.
+    fn two_row_screen(name: &str) -> ui::Screen {
+        let row = |label: &str| ui::Widget::Row {
+            label: label.to_string(),
+            value: String::new(),
+            selected: false,
+            enabled: true,
+        };
+        ui::Screen::new(
+            name,
+            ui::UiTree::new(ui::Widget::Panel {
+                color: [0.1, 0.1, 0.1, 1.0],
+                accent: None,
+                size: None,
+                layout: ui::StackLayout::default(),
+                children: vec![row("ONE"), row("TWO")],
+            }),
+        )
+    }
+
+    /// The app pushes the map above the current screen and pops it on close,
+    /// so the screen underneath keeps the focus it had.
+    #[test]
+    fn the_full_map_opens_over_the_previous_screen_and_returns_to_its_focus() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut shell = ui::UiShell::new();
+        shell.push(two_row_screen("pause"));
+        assert!(shell.focus_index(viewport, 1), "the second row is focused");
+        let focused = shell.focused_id().cloned();
+        assert_eq!(focused, Some(ui::FocusId::new("rect1")));
+
+        let mut map = MapSession::default();
+        assert!(map.toggle(&mut shell, Vec2::new(3.0, -4.0)));
+        assert!(shell.map_view().is_some());
+        assert_eq!(shell.depth(), 2, "the map is pushed above, not replaced");
+        assert_eq!(shell.map_view().unwrap().focus, Vec2::new(3.0, -4.0));
+
+        assert!(!map.toggle(&mut shell, Vec2::ZERO));
+        assert!(shell.map_view().is_none());
+        assert_eq!(shell.top_name(), Some("pause"));
+        assert_eq!(shell.focused_id(), focused.as_ref(), "focus is intact");
+        assert_eq!(shell.depth(), 1);
+    }
+
+    /// Opening and closing keeps the interactive view: zoom and pin are not
+    /// reset, and reopening re-centres on the player.
+    #[test]
+    fn the_full_map_keeps_its_view_and_pin_across_open_and_close() {
+        let viewport = Vec2::new(1280.0, 720.0);
+        let bounds = hud::MapBounds::new(Vec2::new(-50.0, -25.0), Vec2::new(50.0, 25.0));
+        let mut shell = ui::UiShell::new();
+        let mut map = MapSession::default();
+        assert!(map.toggle(&mut shell, Vec2::ZERO));
+
+        zoom_visible_map(&mut shell, true);
+        let view = *shell.map_view().expect("map");
+        let layout = hud::MapLayout::for_viewport(viewport, bounds, view.focus, view.zoom);
+        let pin =
+            click_visible_map(&mut shell, &layout, Vec2::new(700.0, 300.0)).expect("inside the map");
+        let zoom = shell.map_view().unwrap().zoom;
+
+        assert!(!map.toggle(&mut shell, Vec2::ZERO));
+        assert!(map.toggle(&mut shell, Vec2::new(9.0, 9.0)));
+        let reopened = *shell.map_view().expect("map");
+        assert_eq!(reopened.zoom, zoom, "zoom survives the round trip");
+        assert_eq!(reopened.waypoint, Some(pin), "the pin survives");
+        assert_eq!(
+            reopened.focus,
+            Vec2::new(9.0, 9.0),
+            "reopening re-centres on the player"
+        );
+    }
+
+    /// A covered map is left alone: toggling must not push a second map over
+    /// the covering screen or pop that screen.
+    #[test]
+    fn toggling_a_covered_map_leaves_the_covering_screen_alone() {
+        let mut shell = ui::UiShell::new();
+        let mut map = MapSession::default();
+        map.open(&mut shell, Vec2::ZERO);
+        shell.push(two_row_screen("pause"));
+
+        assert!(!map.toggle(&mut shell, Vec2::ZERO), "the covered map is not visible");
+        assert_eq!(shell.depth(), 2);
+        assert_eq!(shell.top_name(), Some("pause"));
+
+        shell.pop();
+        assert!(shell.map_view().is_some(), "the map is still there");
+    }
+
+    /// Zoom steps saturate at the layout's documented bounds instead of
+    /// wrapping or growing without limit.
+    #[test]
+    fn full_map_zoom_stays_in_the_layout_bounds() {
+        let mut shell = ui::UiShell::new();
+        let mut map = MapSession::default();
+        map.open(&mut shell, Vec2::ZERO);
+        for _ in 0..64 {
+            zoom_visible_map(&mut shell, true);
+        }
+        assert_eq!(shell.map_view().unwrap().zoom, hud::MapLayout::MAX_ZOOM);
+        for _ in 0..64 {
+            zoom_visible_map(&mut shell, false);
+        }
+        assert_eq!(shell.map_view().unwrap().zoom, hud::MapLayout::MIN_ZOOM);
+
+        // No visible map is a no-op, not a panic.
+        shell.close_map();
+        zoom_visible_map(&mut shell, true);
+    }
+
+    /// Held pan input is clamped to the district on both axes.
+    #[test]
+    fn full_map_pan_stays_inside_the_district() {
+        let bounds = hud::MapBounds::new(Vec2::new(-50.0, -25.0), Vec2::new(50.0, 25.0));
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut shell = ui::UiShell::new();
+        let mut map = MapSession::default();
+        map.open(&mut shell, Vec2::ZERO);
+        let layout = hud::MapLayout::for_viewport(viewport, bounds, Vec2::ZERO, 1.0);
+
+        for _ in 0..600 {
+            pan_visible_map(&mut shell, &layout, Vec2::new(1.0, 1.0), 1.0 / 60.0);
+        }
+        let focus = shell.map_view().unwrap().focus;
+        assert!(bounds.contains(focus), "{focus:?}");
+        assert_eq!(focus.x, bounds.max.x, "the east edge stops the pan");
+        // Screen +Y is world +Z, so dragging down moves the focus north.
+        assert_eq!(focus.y, bounds.min.y, "the north edge stops the pan");
+
+        for _ in 0..1200 {
+            pan_visible_map(&mut shell, &layout, Vec2::new(-1.0, -1.0), 1.0 / 60.0);
+        }
+        let focus = shell.map_view().unwrap().focus;
+        assert_eq!(focus.x, bounds.min.x);
+        assert_eq!(focus.y, bounds.max.y);
+    }
+
+    /// Only a click inside the map rect places a pin; the header, footer and
+    /// window margin do not.
+    #[test]
+    fn a_click_outside_the_map_rect_sets_no_waypoint() {
+        let bounds = hud::MapBounds::new(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0));
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut shell = ui::UiShell::new();
+        let mut map = MapSession::default();
+        map.open(&mut shell, Vec2::ZERO);
+        let layout = hud::MapLayout::for_viewport(viewport, bounds, Vec2::ZERO, 1.0);
+        assert!(layout.rect.w > 0.0 && layout.rect.h > 0.0);
+
+        let margin = Vec2::new(layout.rect.x * 0.5, layout.rect.y * 0.5);
+        assert_eq!(click_visible_map(&mut shell, &layout, margin), None);
+        assert_eq!(shell.map_view().unwrap().waypoint, None);
+
+        let inside = Vec2::new(
+            layout.rect.x + layout.rect.w * 0.5,
+            layout.rect.y + layout.rect.h * 0.5,
+        );
+        let world = click_visible_map(&mut shell, &layout, inside).expect("inside the map");
+        assert_eq!(shell.map_view().unwrap().waypoint, Some(world));
+        assert!(bounds.contains(world));
+    }
+
+    /// The pin the full map sets is the pin the existing save payload carries:
+    /// set -> save -> decode -> apply restores it, and clearing the map clears
+    /// the save's list.
+    #[test]
+    fn a_full_map_waypoint_survives_a_save_round_trip() {
+        let level = Level::procedural();
+        let mut world = live_world(&level);
+        let pin = Vec2::new(12.5, -7.25);
+
+        mirror_map_waypoint(&mut world, Some(pin)).expect("a finite pin is stored");
+        assert_eq!(world.waypoints().len(), 1);
+        assert_eq!(world.waypoints()[0].position, pin);
+        assert_eq!(world.waypoints()[0].kind, MAP_WAYPOINT_KIND);
+
+        let mission = Mission::new(&level);
+        let save = save_from_mission(&mission, Some(&world), GameMode::Sandbox, 3);
+        let save = SaveGame::decode(&save.encode()).expect("the payload round-trips");
+        let mut loaded = Mission::new(&level);
+        let mut loaded_world = live_world(&level);
+        apply_save_to_run(&save, &mut loaded, &mut loaded_world).expect("the save applies");
+        assert_eq!(
+            loaded_world.waypoints().last().map(|waypoint| waypoint.position),
+            Some(pin),
+            "the pin the map set is the pin a load restores"
+        );
+
+        // The map holds one pin: a second click replaces the first.
+        mirror_map_waypoint(&mut world, Some(Vec2::new(-1.0, 2.0))).expect("finite");
+        assert_eq!(world.waypoints().len(), 1);
+        assert_eq!(world.waypoints()[0].position, Vec2::new(-1.0, 2.0));
+
+        // Clearing the map clears the save's list.
+        mirror_map_waypoint(&mut world, None).expect("clear");
+        assert!(world.waypoints().is_empty());
+
+        // A hostile point is refused without touching the list.
+        world.set_waypoint(Vec2::new(1.0, 2.0), 0).expect("finite");
+        let before = world.waypoints().to_vec();
+        assert_eq!(
+            mirror_map_waypoint(&mut world, Some(Vec2::new(f32::NAN, 0.0))),
+            Err(Refusal::InvalidWaypoint)
+        );
+        assert_eq!(world.waypoints(), before.as_slice());
+    }
+
+    /// A held one-shot key fires once, however many fixed steps a frame runs.
+    #[test]
+    fn map_keys_fire_once_per_press() {
+        let none = MapKeys::default();
+        let pressed = MapKeys {
+            toggle: true,
+            zoom_in: true,
+            zoom_out: false,
+            clear: true,
+        };
+        assert_eq!(pressed.edges(none), pressed, "a fresh press fires");
+        assert_eq!(
+            pressed.edges(pressed),
+            MapKeys::default(),
+            "a held key does not repeat"
+        );
+        assert_eq!(pressed.edges(none), pressed, "a new press fires again");
+    }
+
+    /// The district's road graph becomes map segments on the (x, z) plane, a
+    /// dangling edge is skipped and the segment cap holds.
+    #[test]
+    fn the_full_map_draws_the_district_roads_on_the_map_plane() {
+        let level = Level::procedural();
+        let bounds = map_bounds_of_level(&level);
+        assert!(
+            bounds.contains(Vec2::new(0.0, 0.0)),
+            "the street lies inside the map"
+        );
+
+        let mut graph = NavGraph::default();
+        graph.nodes.push(NavNode {
+            name: "a".into(),
+            pos: Vec3::new(0.0, 0.0, 0.0),
+        });
+        graph.nodes.push(NavNode {
+            name: "b".into(),
+            pos: Vec3::new(10.0, 2.0, -5.0),
+        });
+        graph.edges.push(NavEdge {
+            from: 0,
+            to: 1,
+            width: 4.0,
+        });
+        graph.edges.push(NavEdge {
+            from: 1,
+            to: 9,
+            width: 4.0,
+        });
+        let mut roads = Vec::new();
+        map_roads_into(&graph, &mut roads);
+        assert_eq!(
+            roads,
+            [hud::MapRoad::new(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(10.0, -5.0)
+            )]
+        );
+
+        // A hand-built graph cannot grow the overlay past the cap.
+        graph.edges.clear();
+        for index in 0..(MAP_ROAD_LIMIT + 8) {
+            graph.edges.push(NavEdge {
+                from: index % 2,
+                to: (index + 1) % 2,
+                width: 1.0,
+            });
+        }
+        map_roads_into(&graph, &mut roads);
+        assert_eq!(roads.len(), MAP_ROAD_LIMIT);
+    }
+
+    /// The map body is drawn by `hud::draw_map_screen`, whose one 2D policy
+    /// skips a non-drawable viewport before any GL call. Calling it here with
+    /// the shapes the app assembles pins that policy at this call site: if the
+    /// guard ever moved below the first GL call, this test would crash instead
+    /// of passing.
+    #[test]
+    fn a_degenerate_viewport_draws_no_map() {
+        let screen = hud::MapScreen {
+            bounds: hud::MapBounds::new(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0)),
+            district: "TEST",
+            roads: &[],
+            markers: &[],
+            blips: &[],
+            anchor: Vec2::ZERO,
+            player: Vec2::ZERO,
+            player_yaw: 0.0,
+            view: hud::MapView::new(),
+        };
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            let rect = screen.layout(Vec2::new(w, h)).rect;
+            assert!(
+                rect.w <= 0.0 || rect.h <= 0.0,
+                "{w}x{h} must have no drawable map area: {rect:?}"
+            );
+            // Safe: a degenerate viewport returns before any GL call.
+            unsafe { hud::draw_map_screen(w, h, &screen) };
+        }
     }
 }

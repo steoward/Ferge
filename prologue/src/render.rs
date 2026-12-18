@@ -1906,6 +1906,14 @@ pub struct Renderer {
     pub use_gpu_skinning: bool,
     /// Temporal anti-aliasing requested for the deferred path.
     taa: bool,
+    /// Draw the blended overlays into the HDR target before the TAA resolve
+    /// instead of after the post composite.
+    ///
+    /// On by default, and only honoured while TAA is on: the overlays then
+    /// accumulate, bloom and tone-map with the scene. Off reproduces the
+    /// pre-TAA-05 chain exactly and is the legacy arm the overlay crawl
+    /// measurement compares against.
+    overlay_in_hdr: bool,
     /// Per-frame cascaded shadow fitting for the GPU deferred path.
     shadow_pass: ShadowPass,
     /// World bounds of the loaded level, used to fit the GPU light volume.
@@ -2316,6 +2324,7 @@ impl Renderer {
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             taa: false,
+            overlay_in_hdr: true,
             shadow_pass: ShadowPass::new(SHADOW_MAP_SIZE, SHADOW_CASCADE_COUNT),
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
             water,
@@ -2794,7 +2803,7 @@ impl Renderer {
                 self.draw_sky(&proj, &view, env);
             }
             if let Some(gpu) = self.gpu_deferred.as_ref() {
-                let overlay_proj = {
+                let (overlay_proj, temporal_overlays) = {
                     // The batch owns the list's allocation across frames; this
                     // frame starts cleared and only refills it.
                     let mut objects = self.object_batch.begin();
@@ -3038,14 +3047,32 @@ impl Renderer {
                             entries.push(entry);
                         }
                     }
-                    let projection = gpu.render_instanced_for_overlays_with_history(
-                        self.history_batch.as_slice(),
-                        &instanced,
-                        &view,
-                        &proj,
-                        &lighting,
-                        self.scene_bounds,
-                    );
+                    // With TAA on, the overlays join the HDR image before the
+                    // resolve so they accumulate instead of crawling over a
+                    // stabilised background; the post stack then runs in
+                    // `finish_overlay_frame` below. Without TAA there is no
+                    // history to join and the legacy chain keeps the exact
+                    // pre-TAA-05 image.
+                    let temporal_overlays = self.taa && self.overlay_in_hdr;
+                    let projection = if temporal_overlays {
+                        gpu.render_instanced_for_overlays_with_history_into_hdr(
+                            self.history_batch.as_slice(),
+                            &instanced,
+                            &view,
+                            &proj,
+                            &lighting,
+                            self.scene_bounds,
+                        )
+                    } else {
+                        gpu.render_instanced_for_overlays_with_history(
+                            self.history_batch.as_slice(),
+                            &instanced,
+                            &view,
+                            &proj,
+                            &lighting,
+                            self.scene_bounds,
+                        )
+                    };
                     // One draw per object plus one per instanced batch, never
                     // one per instance.
                     self.draw_calls += objects.len() as u32 + instanced.len() as u32;
@@ -3055,9 +3082,14 @@ impl Renderer {
                         .map(|object| object.indices.len() as u32 / 3)
                         .sum::<u32>()
                         + instanced_triangles;
-                    projection
+                    (projection, temporal_overlays)
                 };
                 unsafe {
+                    if temporal_overlays {
+                        if let Some(gpu) = self.gpu_deferred.as_ref() {
+                            gpu.bind_overlay_target();
+                        }
+                    }
                     self.pbr.bind();
                     // Overlay draws need the camera/light block even when the
                     // water (which uploads it itself) is empty.
@@ -3066,6 +3098,11 @@ impl Renderer {
                     self.draw_overlays(&overlay_proj, &view, env, camera.pos);
                     gl::glDepthMask(1);
                     GlProgram::unbind();
+                }
+                if temporal_overlays {
+                    if let Some(gpu) = self.gpu_deferred.as_ref() {
+                        gpu.finish_overlay_frame(&view, &proj);
+                    }
                 }
                 return;
             }
