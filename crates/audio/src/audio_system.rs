@@ -1122,7 +1122,10 @@ impl AudioSystem {
                 );
 
                 if channels == 1 {
-                    out[frame] += (left + right_sample) * 0.5 * gain;
+                    // Halve before adding: `(left + right) * 0.5` overflows to
+                    // infinity for same-sign samples above f32::MAX / 2, and
+                    // the final clamp would turn that into silence.
+                    out[frame] += (left * 0.5 + right_sample * 0.5) * gain;
                 } else {
                     let base = frame * channels;
                     out[base] += left * gain * gain_left;
@@ -1130,7 +1133,7 @@ impl AudioSystem {
                     // Surround/multichannel layouts still get the programme:
                     // the centre content is mirrored into the extra channels
                     // instead of leaving them silent.
-                    let centre = (left + right_sample) * 0.5 * gain;
+                    let centre = (left * 0.5 + right_sample * 0.5) * gain;
                     for channel in out[base + 2..base + channels].iter_mut() {
                         *channel += centre;
                     }
@@ -1157,7 +1160,7 @@ impl AudioSystem {
         if channels == 1 {
             for sample in rendered.iter_mut() {
                 let (left, right) = reverb.process_with_send(*sample, *sample, zone_send);
-                *sample = (left + right) * 0.5;
+                *sample = left * 0.5 + right * 0.5;
             }
         } else {
             for frame in rendered.chunks_mut(channels) {
@@ -1168,7 +1171,7 @@ impl AudioSystem {
                 frame[0] = left;
                 frame[1] = right;
                 for channel in frame.iter_mut().skip(2) {
-                    *channel = (left + right) * 0.5;
+                    *channel = left * 0.5 + right * 0.5;
                 }
             }
         }
@@ -1195,7 +1198,7 @@ impl AudioSystem {
                     frame[0] = left;
                     frame[1] = right;
                     for channel in frame.iter_mut().skip(2) {
-                        *channel = (left + right) * 0.5;
+                        *channel = left * 0.5 + right * 0.5;
                     }
                 }
             }
@@ -2430,5 +2433,432 @@ mod tests {
         let mut out = vec![0.0; 4_800 * 2];
         system.mix_interleaved(&mut out);
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    /// Rates around the buffer-sizing edges plus absurd ones.
+    const MIX_RATES: [u32; 9] = [0, 1, 8, 11, 44_100, 48_000, 96_000, 768_000, u32::MAX];
+
+    fn hostile_vec3(rng: &mut Rng) -> Vec3 {
+        Vec3::new(rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+    }
+
+    fn hostile_zone(rng: &mut Rng) -> ReverbZone {
+        use crate::reverb_zone::ZoneShape;
+
+        let mut zone = if rng.next_u32() & 1 == 0 {
+            ReverbZone::aabb(hostile_vec3(rng), hostile_vec3(rng), rng.pick(&HOSTILE))
+        } else {
+            ReverbZone::sphere(hostile_vec3(rng), rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+        };
+        // Raw public-field writes on top of the sanitising constructors.
+        zone.send = rng.pick(&HOSTILE);
+        zone.fade_distance = rng.pick(&HOSTILE);
+        if rng.next_u32() & 3 == 0 {
+            zone.shape = if rng.next_u32() & 1 == 0 {
+                ZoneShape::Aabb {
+                    min: hostile_vec3(rng),
+                    max: hostile_vec3(rng),
+                }
+            } else {
+                ZoneShape::Sphere {
+                    center: hostile_vec3(rng),
+                    radius: rng.pick(&HOSTILE),
+                }
+            };
+        }
+        zone
+    }
+
+    /// A system built entirely from hostile values: config, listener, zones,
+    /// sounds, voices and bus controls.
+    fn hostile_system(rng: &mut Rng, channels: u16) -> AudioSystem {
+        let system = AudioSystem::new(AudioConfig {
+            sample_rate: rng.pick(&MIX_RATES),
+            channels,
+            buffer_size: rng.next_u32(),
+            max_voices: 8 + (rng.next_u32() % 8) as usize,
+            master_volume: rng.pick(&HOSTILE),
+            doppler_factor: rng.pick(&HOSTILE),
+            speed_of_sound: rng.pick(&HOSTILE),
+        });
+        system.set_master_volume(rng.pick(&HOSTILE));
+        system.set_listener_position(hostile_vec3(rng));
+        system.set_listener_orientation(hostile_vec3(rng), hostile_vec3(rng));
+        system.set_listener_velocity(hostile_vec3(rng));
+        system.set_reverb_wet(rng.pick(&HOSTILE));
+        for _ in 0..(rng.next_u32() % 3) {
+            system.add_reverb_zone(hostile_zone(rng));
+        }
+        let groups = [
+            ChannelGroup::Master,
+            ChannelGroup::Music,
+            ChannelGroup::SFX,
+            ChannelGroup::Voice,
+            ChannelGroup::Ambient,
+            ChannelGroup::UI,
+        ];
+        for _ in 0..1 + (rng.next_u32() % 4) {
+            let source_channels = 1 + (rng.next_u32() % 8) as u16;
+            let source_frames = (rng.next_u32() % 32) as usize;
+            let samples: Vec<f32> = (0..source_frames * source_channels as usize)
+                .map(|_| rng.pick(&HOSTILE))
+                .collect();
+            let mut sound = Sound::new(
+                "hostile",
+                SoundFormat::PCM16,
+                rng.pick(&MIX_RATES),
+                source_channels,
+            )
+            .with_samples(samples)
+            .with_playback_mode(rng.pick(&[
+                PlaybackMode::Once,
+                PlaybackMode::Loop,
+                PlaybackMode::PingPong,
+            ]))
+            .with_volume(rng.pick(&HOSTILE))
+            .with_pitch(rng.pick(&HOSTILE))
+            .with_distance_range(rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+            .with_position(hostile_vec3(rng))
+            .with_velocity(hostile_vec3(rng));
+            // Raw public-field writes on top of the builders.
+            sound.volume = rng.pick(&HOSTILE);
+            sound.min_distance = rng.pick(&HOSTILE);
+            sound.max_distance = rng.pick(&HOSTILE);
+
+            let id = system.register_sound(sound);
+            let position = if rng.next_u32() & 1 == 0 {
+                Some(hostile_vec3(rng))
+            } else {
+                None
+            };
+            system.play_sound_on(id, position, rng.pick(&groups));
+            system.set_sound_volume(id, rng.pick(&HOSTILE));
+            system.set_sound_pitch(id, rng.pick(&HOSTILE));
+            system.set_sound_position(id, Some(hostile_vec3(rng)));
+            system.set_sound_velocity(id, hostile_vec3(rng));
+            system.set_sound_low_pass(id, rng.pick(&HOSTILE));
+            system.set_sound_occlusion(id, rng.pick(&HOSTILE));
+            system.set_sound_occlusion_params(
+                id,
+                OcclusionParams {
+                    max_attenuation: rng.pick(&HOSTILE),
+                    min_cutoff_hz: rng.pick(&HOSTILE),
+                },
+            );
+            system.set_sound_priority(id, rng.pick(&HOSTILE));
+            system.set_sound_admission_priority(id, rng.pick(&HOSTILE));
+            system.set_sound_group(id, rng.pick(&groups));
+        }
+        system.set_group_volume(rng.pick(&groups), rng.pick(&HOSTILE));
+        system.set_group_muted(rng.pick(&groups), rng.next_u32() & 1 == 0);
+        system.set_group_solo(rng.pick(&groups), rng.next_u32() & 1 == 0);
+        if rng.next_u32() & 3 == 0 {
+            system.set_voice_cap((rng.next_u32() % 5) as usize);
+        }
+        system
+    }
+
+    #[test]
+    fn mix_sweep_stays_finite_and_bounded_for_one_to_eight_channels() {
+        let mut cases = 0usize;
+        for channels in 1..=8u16 {
+            let mut rng = Rng::new(0x4D49_5800 ^ channels as u32);
+            for _ in 0..250 {
+                let system = hostile_system(&mut rng, channels);
+                let send = system.reverb_send_at(hostile_vec3(&mut rng));
+                assert!(
+                    send.is_finite() && (0.0..=1.0).contains(&send),
+                    "channels {channels}: zone send {send}"
+                );
+
+                // Full frames, plus a partial trailing chunk every other case.
+                let frames = 1 + (rng.next_u32() % 64) as usize;
+                let mut len = frames * channels as usize;
+                if rng.next_u32() & 1 == 0 {
+                    len += (rng.next_u32() % channels as u32) as usize;
+                }
+                let mut out = vec![0.0f32; len];
+                let rendered = system.mix_interleaved(&mut out);
+                assert_eq!(rendered, len / channels as usize);
+                for (index, sample) in out.iter().enumerate() {
+                    assert!(
+                        sample.is_finite() && sample.abs() <= 1.0,
+                        "channels {channels}: sample {index} is {sample}"
+                    );
+                }
+
+                // A second mix over the advanced state must stay bounded too.
+                let mut again = vec![0.0f32; len];
+                assert_eq!(system.mix_interleaved(&mut again), rendered);
+                assert!(again.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+                cases += 2;
+            }
+        }
+        assert_eq!(cases, 8 * 250 * 2);
+    }
+
+    #[test]
+    fn channel_count_zero_is_mono_and_huge_render_nothing() {
+        // `channels` is a `u16`; zero is coerced to mono, never a division by
+        // zero. The whole buffer is one frame per sample.
+        let mono = AudioSystem::new(AudioConfig {
+            channels: 1,
+            ..Default::default()
+        });
+        let zero = AudioSystem::new(AudioConfig {
+            channels: 0,
+            ..Default::default()
+        });
+        for system in [&mono, &zero] {
+            let id = system.register_sound(tone(48_000, 0.5, 440.0));
+            assert!(system.play_sound(id, None));
+        }
+        let mut mono_out = vec![0.0f32; 64];
+        let mut zero_out = vec![0.0f32; 64];
+        assert_eq!(mono.mix_interleaved(&mut mono_out), 64);
+        assert_eq!(zero.mix_interleaved(&mut zero_out), 64);
+        assert_eq!(mono_out, zero_out, "channels=0 must render exactly like mono");
+
+        // The largest count is one full frame of a u16::MAX buffer; anything
+        // shorter is zero frames and still clears the caller's buffer.
+        let huge = AudioSystem::new(AudioConfig {
+            channels: u16::MAX,
+            ..Default::default()
+        });
+        let id = huge.register_sound(tone(48_000, 0.5, 440.0));
+        assert!(huge.play_sound(id, None));
+        let mut short = vec![7.0f32; u16::MAX as usize - 1];
+        assert_eq!(huge.mix_interleaved(&mut short), 0);
+        assert!(
+            short.iter().all(|s| *s == 0.0),
+            "a zero-frame render still clears the buffer"
+        );
+
+        let mut one = vec![0.0f32; u16::MAX as usize];
+        assert_eq!(huge.mix_interleaved(&mut one), 1);
+        assert!(one.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn distance_fade_is_bounded_and_monotone_through_the_mixer() {
+        // The "fade" of a source is its distance attenuation. Every range is
+        // swept through the public mix, including raw hostile field writes.
+        let ranges = [
+            (0.0f32, 0.0f32),
+            (0.0, 1.0),
+            (1.0, 100.0),
+            (10.0, 5.0),
+            (0.5, f32::MAX),
+            (f32::MAX, f32::MAX),
+            (f32::NAN, 100.0),
+            (1.0, f32::NAN),
+            (f32::INFINITY, f32::INFINITY),
+            (-5.0, -1.0),
+        ];
+        for (min, max) in ranges {
+            let system = AudioSystem::new(AudioConfig {
+                channels: 1,
+                sample_rate: 48_000,
+                ..Default::default()
+            });
+            let mut sound = Sound::new("dc", SoundFormat::PCM16, 48_000, 1)
+                .with_samples(vec![1.0; 4_800]);
+            sound.min_distance = min;
+            sound.max_distance = max;
+            let id = system.register_sound(sound);
+            let mut previous = 1.0f32;
+            for step in 0..=200 {
+                let distance = step as f32 * 0.5;
+                system.stop_sound(id);
+                assert!(system.play_sound(id, Some(Vec3::new(distance, 0.0, 0.0))));
+                let mut out = [0.0f32; 1];
+                assert_eq!(system.mix_interleaved(&mut out), 1);
+                let gain = out[0];
+                assert!(
+                    gain.is_finite() && (0.0..=1.0).contains(&gain),
+                    "min {min} max {max} distance {distance}: {gain}"
+                );
+                assert!(
+                    gain <= previous + 1.0e-6,
+                    "the fade must not rise with distance: min {min} max {max} \
+                     distance {distance}: {gain} > {previous}"
+                );
+                previous = gain.max(0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_input_is_exact_silence_across_every_channel_count() {
+        for channels in 1..=8u16 {
+            let system = AudioSystem::new(AudioConfig {
+                channels,
+                ..Default::default()
+            });
+            system.set_reverb_wet(1.0);
+            system.add_reverb_zone(ReverbZone::sphere(Vec3::ZERO, 10.0, 1.0));
+            let id = system.register_sound(
+                Sound::new("silence", SoundFormat::PCM16, 48_000, 2)
+                    .with_samples(vec![0.0; 4_800]),
+            );
+            assert!(system.play_sound(id, Some(Vec3::new(5.0, 0.0, 0.0))));
+            let mut out = vec![0.0f32; 64 * channels as usize];
+            assert_eq!(system.mix_interleaved(&mut out), 64);
+            assert!(
+                out.iter().all(|s| *s == 0.0),
+                "channels {channels}: zero input must stay exact silence"
+            );
+
+            // A pre-filled buffer is cleared even when nothing renders.
+            let mut nothing = vec![f32::NAN; channels as usize - 1];
+            assert_eq!(system.mix_interleaved(&mut nothing), 0);
+            assert!(nothing.iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
+    fn huge_finite_samples_survive_the_mono_and_centre_downmix() {
+        // Failing-first pin: `(left + right) * 0.5` overflows to infinity for
+        // same-sign samples above f32::MAX / 2; the final clamp then turns the
+        // overflow into silence, dropping a finite signal entirely.
+        let huge = f32::MAX;
+
+        let mono = AudioSystem::new(AudioConfig {
+            channels: 1,
+            ..Default::default()
+        });
+        let id = mono.register_sound(
+            Sound::new("huge", SoundFormat::PCM16, 48_000, 1).with_samples(vec![huge; 64]),
+        );
+        assert!(mono.play_sound(id, None));
+        let mut out = vec![0.0f32; 16];
+        mono.mix_interleaved(&mut out);
+        assert!(
+            out.iter().any(|sample| *sample != 0.0),
+            "a huge finite mono source was silenced by the downmix overflow"
+        );
+        assert!(out.iter().all(|sample| sample.is_finite()));
+
+        // Surround layouts fold the centre into the extra channels the same way.
+        let surround = AudioSystem::new(AudioConfig {
+            channels: 4,
+            ..Default::default()
+        });
+        let id = surround.register_sound(
+            Sound::new("huge", SoundFormat::PCM16, 48_000, 1).with_samples(vec![huge; 64]),
+        );
+        assert!(surround.play_sound(id, None));
+        let mut out = vec![0.0f32; 16 * 4];
+        surround.mix_interleaved(&mut out);
+        for channel in 0..4 {
+            assert!(
+                out.iter()
+                    .skip(channel)
+                    .step_by(4)
+                    .any(|sample| *sample != 0.0),
+                "channel {channel} was silenced by the centre downmix overflow"
+            );
+        }
+    }
+
+    #[test]
+    fn exhausted_id_spaces_panic_without_clobbering_live_entries() {
+        let system = AudioSystem::default();
+        assert_eq!(system.register_sound(tone(48_000, 0.5, 440.0)), 0);
+        *system.next_sound_id.write() = u32::MAX;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            system.register_sound(tone(48_000, 0.5, 440.0))
+        }));
+        assert!(panic.is_err(), "the exhausted id space must panic, not wrap");
+        assert_eq!(system.sound_count(), 1);
+        assert!(system.get_sound(0).is_some(), "the live sound must survive");
+        *system.next_sound_id.write() = 1;
+
+        assert_eq!(
+            system.add_reverb_zone(ReverbZone::sphere(Vec3::ZERO, 1.0, 1.0)),
+            0
+        );
+        *system.next_zone_id.write() = u32::MAX;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            system.add_reverb_zone(ReverbZone::sphere(Vec3::ZERO, 1.0, 1.0))
+        }));
+        assert!(panic.is_err(), "the exhausted zone space must panic");
+        assert_eq!(system.reverb_zone_count(), 1);
+        assert!(system.remove_reverb_zone(0));
+        *system.next_zone_id.write() = 1;
+
+        let id = system.register_sound(tone(48_000, 0.5, 440.0));
+        *system.next_voice_id.write() = u32::MAX;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            system.play_sound(id, None)
+        }));
+        assert!(panic.is_err(), "the exhausted voice space must panic");
+        assert_eq!(system.voice_count(), 0, "no half-created voice may remain");
+    }
+
+    #[test]
+    fn the_audio_system_sweep_replays_bit_exactly() {
+        fn run(seed: u32) -> Vec<u32> {
+            let mut rng = Rng::new(seed);
+            let mut bits = Vec::new();
+            for _ in 0..20 {
+                let channels = 1 + (rng.next_u32() % 8) as u16;
+                let system = hostile_system(&mut rng, channels);
+                let frames = 1 + (rng.next_u32() % 16) as usize;
+                let mut out = vec![0.0f32; frames * channels as usize];
+                system.mix_interleaved(&mut out);
+                bits.extend(out.iter().map(|sample| sample.to_bits()));
+                let mut again = vec![0.0f32; frames * channels as usize];
+                system.mix_interleaved(&mut again);
+                bits.extend(again.iter().map(|sample| sample.to_bits()));
+            }
+            bits
+        }
+        assert_eq!(run(0xA0D1_0F00), run(0xA0D1_0F00), "same seed, same output");
+        assert_ne!(run(0xA0D1_0F00), run(0x0F00_A0D1), "the seed must matter");
     }
 }

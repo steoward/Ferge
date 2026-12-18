@@ -79,12 +79,14 @@ impl ReverbZone {
     /// Positive inside the shape, negative outside, in world units.
     ///
     /// A non-finite position is treated as infinitely far outside
-    /// (`f32::NEG_INFINITY`), so it never falls inside a zone.
+    /// (`f32::NEG_INFINITY`), so it never falls inside a zone. Garbage bounds
+    /// (for example a NaN centre written through the public fields) produce
+    /// the same "unreachable" result instead of a NaN distance.
     pub fn signed_distance(&self, position: Vec3) -> f32 {
         if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() {
             return f32::NEG_INFINITY;
         }
-        match self.shape {
+        let distance = match self.shape {
             ZoneShape::Aabb { min, max } => {
                 // Per-axis entry/exit distances straight from the bounds. A
                 // midpoint/half-extent formulation overflows to infinity for
@@ -104,6 +106,13 @@ impl ReverbZone {
                 }
             }
             ZoneShape::Sphere { center, radius } => radius - (position - center).length(),
+        };
+        // A NaN can only come from garbage bounds; treat it like a position
+        // that is infinitely far outside so the distance stays an ordering key.
+        if distance.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            distance
         }
     }
 
@@ -328,5 +337,208 @@ mod tests {
             .with_fade(0.0);
         assert_eq!(zone.send, 1.0);
         assert_eq!(zone.weight_at(Vec3::ZERO), 1.0);
+    }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    fn hostile_vec3(rng: &mut Rng) -> Vec3 {
+        Vec3::new(rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+    }
+
+    fn hostile_zone(rng: &mut Rng) -> ReverbZone {
+        let mut zone = if rng.next_u32() & 1 == 0 {
+            ReverbZone::aabb(hostile_vec3(rng), hostile_vec3(rng), rng.pick(&HOSTILE))
+        } else {
+            ReverbZone::sphere(hostile_vec3(rng), rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+        };
+        // Raw public-field writes on top of the sanitising constructors.
+        zone.send = rng.pick(&HOSTILE);
+        zone.fade_distance = rng.pick(&HOSTILE);
+        if rng.next_u32() & 3 == 0 {
+            zone.shape = if rng.next_u32() & 1 == 0 {
+                ZoneShape::Aabb {
+                    min: hostile_vec3(rng),
+                    max: hostile_vec3(rng),
+                }
+            } else {
+                ZoneShape::Sphere {
+                    center: hostile_vec3(rng),
+                    radius: rng.pick(&HOSTILE),
+                }
+            };
+        }
+        zone
+    }
+
+    #[test]
+    fn zone_sweep_keeps_weights_and_blends_bounded_and_distances_non_nan() {
+        let mut rng = Rng::new(0x20E5_F00D);
+        for _ in 0..20_000 {
+            let zone = hostile_zone(&mut rng);
+            let position = hostile_vec3(&mut rng);
+            let distance = zone.signed_distance(position);
+            assert!(
+                !distance.is_nan(),
+                "signed distance is NaN for {zone:?} at {position:?}"
+            );
+            let weight = zone.weight_at(position);
+            assert!(
+                weight.is_finite() && (0.0..=1.0).contains(&weight),
+                "weight {weight} for {zone:?} at {position:?}"
+            );
+            let send = blend_reverb_send([&zone], position);
+            assert!(
+                send.is_finite() && (0.0..=1.0).contains(&send),
+                "send {send} for {zone:?} at {position:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crossfade_is_continuous_across_enter_interior_and_exit() {
+        let zones = [
+            ReverbZone::sphere(Vec3::ZERO, 10.0, 0.6).with_fade(2.0),
+            ReverbZone::aabb(Vec3::splat(-5.0), Vec3::splat(5.0), 0.6).with_fade(2.0),
+        ];
+        const STEP: f32 = 0.001;
+        for zone in zones {
+            let fade = zone.fade_distance;
+            assert!(fade > 0.0);
+            let mut previous = zone.weight_at(Vec3::new(-30.0, 0.0, 0.0));
+            let mut previous_distance = zone.signed_distance(Vec3::new(-30.0, 0.0, 0.0));
+            assert_eq!(previous, 0.0, "far outside must have no weight");
+            let mut deepest = 0.0f32;
+            let mut x = -30.0f32;
+            while x <= 30.0 {
+                x += STEP;
+                let position = Vec3::new(x, 0.0, 0.0);
+                let weight = zone.weight_at(position);
+                let distance = zone.signed_distance(position);
+                assert!(
+                    weight.is_finite() && (0.0..=1.0).contains(&weight),
+                    "x {x}: {weight}"
+                );
+                // smoothstep's slope is at most 1.5 / (2 * fade).
+                let bound = 0.75 * STEP / fade + 1.0e-6;
+                assert!(
+                    (weight - previous).abs() <= bound,
+                    "weight jumped at x {x}: {previous} -> {weight}"
+                );
+                // Monotone in signed distance, not in x: inside a box the
+                // distance to the nearest face dips again on the way out.
+                if distance >= previous_distance {
+                    assert!(
+                        weight >= previous - 1.0e-6,
+                        "weight dipped while the distance grew at x {x}: \
+                         {previous} -> {weight} (distance {previous_distance} -> {distance})"
+                    );
+                }
+                previous = weight;
+                previous_distance = distance;
+                deepest = deepest.max(weight);
+            }
+            assert_eq!(deepest, 1.0, "the interior must reach a full weight");
+        }
+    }
+
+    #[test]
+    fn boundary_is_half_and_the_interior_is_full() {
+        let sphere = ReverbZone::sphere(Vec3::ZERO, 10.0, 0.7).with_fade(2.0);
+        assert!((sphere.weight_at(Vec3::new(10.0, 0.0, 0.0)) - 0.5).abs() < 1.0e-6);
+        assert_eq!(sphere.weight_at(Vec3::new(8.0, 0.0, 0.0)), 1.0);
+        assert_eq!(sphere.weight_at(Vec3::new(12.0, 0.0, 0.0)), 0.0);
+
+        let aabb = ReverbZone::aabb(Vec3::splat(-5.0), Vec3::splat(5.0), 0.7).with_fade(2.0);
+        assert!((aabb.weight_at(Vec3::new(5.0, 0.0, 0.0)) - 0.5).abs() < 1.0e-6);
+        assert_eq!(aabb.weight_at(Vec3::new(3.0, 0.0, 0.0)), 1.0);
+        assert_eq!(aabb.weight_at(Vec3::new(7.0, 0.0, 0.0)), 0.0);
+    }
+
+    #[test]
+    fn blended_send_is_continuous_across_a_shared_boundary() {
+        let zones = [
+            ReverbZone::aabb(Vec3::new(-10.0, -1.0, -10.0), Vec3::ZERO, 0.2).with_fade(1.0),
+            ReverbZone::aabb(Vec3::ZERO, Vec3::new(10.0, 1.0, 10.0), 0.8).with_fade(1.0),
+        ];
+        const STEP: f32 = 0.001;
+        let mut previous = blend_reverb_send(&zones, Vec3::new(-10.0, 0.0, 0.0));
+        let mut x = -10.0f32;
+        while x <= 10.0 {
+            x += STEP;
+            let send = blend_reverb_send(&zones, Vec3::new(x, 0.0, 0.0));
+            assert!(
+                send.is_finite() && (0.0..=1.0).contains(&send),
+                "x {x}: {send}"
+            );
+            assert!(
+                (send - previous).abs() <= 0.5 * STEP + 1.0e-6,
+                "send jumped at x {x}: {previous} -> {send}"
+            );
+            assert!(
+                send >= previous - 1.0e-6,
+                "send dipped at x {x}: {previous} -> {send}"
+            );
+            previous = send;
+        }
+    }
+
+    #[test]
+    fn the_zone_sweep_replays_bit_exactly() {
+        fn run(seed: u32) -> Vec<u32> {
+            let mut rng = Rng::new(seed);
+            let mut bits = Vec::new();
+            for _ in 0..1_000 {
+                let zone = hostile_zone(&mut rng);
+                let position = hostile_vec3(&mut rng);
+                bits.push(zone.weight_at(position).to_bits());
+                bits.push(blend_reverb_send([&zone], position).to_bits());
+                bits.push(zone.signed_distance(position).to_bits());
+            }
+            bits
+        }
+        assert_eq!(run(0x20E5_1234), run(0x20E5_1234), "same seed, same output");
+        assert_ne!(run(0x20E5_1234), run(0x1234_20E5), "the seed must matter");
     }
 }

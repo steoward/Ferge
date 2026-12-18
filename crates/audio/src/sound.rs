@@ -315,4 +315,213 @@ mod tests {
         let sound = sound.with_velocity(Vec3::new(-1.0, 0.5, 2.0));
         assert_eq!(sound.velocity, Vec3::new(-1.0, 0.5, 2.0));
     }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    const RATES: [u32; 8] = [0, 1, 8, 11, 44_100, 48_000, 192_000, u32::MAX];
+    const CHANNELS: [u16; 6] = [0, 1, 2, 3, 8, u16::MAX];
+
+    fn hostile_vec3(rng: &mut Rng) -> Vec3 {
+        Vec3::new(rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+    }
+
+    #[test]
+    fn builder_sweep_sanitises_every_documented_field() {
+        let mut rng = Rng::new(0x50D0_5EED);
+        for _ in 0..20_000 {
+            let rate = rng.pick(&RATES);
+            let channels = rng.pick(&CHANNELS);
+            let frames = (rng.next_u32() % 8) as usize;
+            // Cap the materialised data so a u16::MAX layout stays cheap; the
+            // layout itself is still the hostile value under test.
+            let samples: Vec<f32> = (0..frames * channels.min(8) as usize)
+                .map(|_| rng.pick(&HOSTILE))
+                .collect();
+            let sample_count = samples.len();
+            let sound = Sound::new("s", SoundFormat::PCM16, rate, channels)
+                .with_samples(samples)
+                .with_playback_mode(rng.pick(&[
+                    PlaybackMode::Once,
+                    PlaybackMode::Loop,
+                    PlaybackMode::PingPong,
+                ]))
+                .with_volume(rng.pick(&HOSTILE))
+                .with_pitch(rng.pick(&HOSTILE))
+                .with_3d(rng.next_u32() & 1 == 0)
+                .with_distance_range(rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+                .with_position(hostile_vec3(&mut rng))
+                .with_velocity(hostile_vec3(&mut rng));
+
+            assert!(
+                sound.volume.is_finite() && (0.0..=1.0).contains(&sound.volume),
+                "volume {}",
+                sound.volume
+            );
+            assert!(
+                sound.pitch.is_finite()
+                    && (Sound::MIN_PITCH..=Sound::MAX_PITCH).contains(&sound.pitch),
+                "pitch {}",
+                sound.pitch
+            );
+            assert!(
+                sound.min_distance.is_finite() && sound.min_distance >= 0.0,
+                "min distance {}",
+                sound.min_distance
+            );
+            assert!(
+                sound.max_distance.is_finite() && sound.max_distance >= sound.min_distance,
+                "max distance {} below min {}",
+                sound.max_distance,
+                sound.min_distance
+            );
+            for vector in [sound.position, sound.velocity] {
+                assert!(
+                    vector.x.is_finite() && vector.y.is_finite() && vector.z.is_finite(),
+                    "non-finite vector {vector:?}"
+                );
+            }
+            assert!(
+                sound.duration.is_finite() && sound.duration >= 0.0,
+                "duration {}",
+                sound.duration
+            );
+            assert_eq!(sound.sample_count(), sample_count);
+            assert_eq!(sound.size_in_bytes(), sample_count * 4);
+            assert_eq!(
+                sound.frame_count(),
+                if channels == 0 {
+                    0
+                } else {
+                    sample_count / channels as usize
+                }
+            );
+
+            // `sample_at` is total: in range it is exactly the stored sample,
+            // out of range (or a zero layout) it is exactly silence.
+            for frame in [0usize, 1, frames, frames + 1, usize::MAX / 2, usize::MAX] {
+                for channel in [0usize, 1, 7, usize::MAX] {
+                    let value = sound.sample_at(frame, channel);
+                    if channels == 0 || frame >= sound.frame_count() {
+                        assert_eq!(value.to_bits(), 0.0f32.to_bits());
+                    } else {
+                        let expected = sound.samples
+                            [frame * channels as usize + channel.min(channels as usize - 1)];
+                        assert_eq!(value.to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_at_is_total_for_hostile_layouts_and_indices() {
+        let mut rng = Rng::new(0x5A11_9A7E);
+        for _ in 0..2_000 {
+            let channels = rng.pick(&CHANNELS);
+            let len = (rng.next_u32() % 64) as usize;
+            let sound = Sound::new("s", SoundFormat::PCM16, rng.pick(&RATES), channels)
+                .with_samples((0..len).map(|_| rng.pick(&HOSTILE)).collect());
+            for _ in 0..32 {
+                let frame = rng.pick(&[
+                    0usize,
+                    1,
+                    2,
+                    len,
+                    len + 1,
+                    usize::MAX / 2,
+                    usize::MAX / 3,
+                    usize::MAX,
+                ]);
+                let channel = rng.pick(&[0usize, 1, 2, 7, usize::MAX]);
+                let value = sound.sample_at(frame, channel);
+                if channels == 0 || frame >= sound.frame_count() {
+                    assert_eq!(value.to_bits(), 0.0f32.to_bits());
+                } else {
+                    let expected = sound.samples
+                        [frame * channels as usize + channel.min(channels as usize - 1)];
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_sound_sweep_replays_bit_exactly() {
+        fn run(seed: u32) -> Vec<u32> {
+            let mut rng = Rng::new(seed);
+            let mut bits = Vec::new();
+            for _ in 0..1_000 {
+                let sound = Sound::new(
+                    "replay",
+                    SoundFormat::PCM16,
+                    rng.pick(&RATES),
+                    rng.pick(&CHANNELS),
+                )
+                .with_samples((0..32).map(|_| rng.pick(&HOSTILE)).collect())
+                .with_volume(rng.pick(&HOSTILE))
+                .with_pitch(rng.pick(&HOSTILE))
+                .with_distance_range(rng.pick(&HOSTILE), rng.pick(&HOSTILE))
+                .with_position(hostile_vec3(&mut rng))
+                .with_velocity(hostile_vec3(&mut rng));
+                bits.extend([
+                    sound.duration.to_bits(),
+                    sound.volume.to_bits(),
+                    sound.pitch.to_bits(),
+                    sound.min_distance.to_bits(),
+                    sound.max_distance.to_bits(),
+                    sound.position.x.to_bits(),
+                    sound.velocity.z.to_bits(),
+                ]);
+                for frame in [0usize, 1, 7, 8, usize::MAX / 3, usize::MAX] {
+                    let channel = (rng.next_u32() % 9) as usize;
+                    bits.push(sound.sample_at(frame, channel).to_bits());
+                }
+            }
+            bits
+        }
+        assert_eq!(run(0x50D0_1234), run(0x50D0_1234), "same seed, same output");
+        assert_ne!(run(0x50D0_1234), run(0x1234_50D0), "the seed must matter");
+    }
 }
