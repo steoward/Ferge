@@ -362,18 +362,22 @@ fn projected_sphere_radius(
 ///   first.
 /// - A non-finite transform is never stored: it returns `None` and drops the
 ///   id's entry, so one poisoned frame cannot reproject the next finite one
-///   through it. The object itself is still submitted by its owner.
+///   through it. The id is cleared for the rest of the frame: a later finite
+///   transform in the same frame counts as its first frame (`None`) and
+///   becomes the next frame's previous transform, while further pushes keep
+///   that `None` answer. The object itself is still submitted by its owner.
 /// - Tracking the same id twice in one frame keeps the first answer, so
 ///   several material ranges of one actor all share their actor's previous
 ///   transform instead of chaining into each other.
 #[derive(Debug, Default, Clone)]
 pub struct ObjectHistory {
-    /// Previous-frame transform per id. Immutable during a frame, so every
-    /// push of one id reads the same value.
+    /// Previous-frame transform per id. Read-only during a frame except that
+    /// a poisoned push drops the id's entry, so every later push of that id
+    /// also answers `None`.
     previous: HashMap<u64, Mat4>,
     /// Transforms tracked so far this frame; becomes `previous` at frame end.
     current: HashMap<u64, Mat4>,
-    /// Ids tracked so far this frame.
+    /// Ids tracked so far this frame with a stored (finite) transform.
     seen: HashSet<u64>,
 }
 
@@ -389,14 +393,19 @@ impl ObjectHistory {
     /// Returns `None` for a new (or forgotten, or poisoned) id. See the type
     /// docs for the full policy.
     pub fn track(&mut self, id: u64, current: Mat4) -> Option<Mat4> {
+        if !current.m.iter().all(|value| value.is_finite()) {
+            // Poisoned push: never stored, never answered. Clearing the id -
+            // including its previous transform and its seen mark - makes a
+            // later finite push in this frame its first frame instead of
+            // reprojecting it through the stale transform.
+            self.current.remove(&id);
+            self.previous.remove(&id);
+            self.seen.remove(&id);
+            return None;
+        }
         if !self.seen.insert(id) {
             // Already tracked this frame: one answer per id per frame.
             return self.previous.get(&id).copied();
-        }
-        if !current.m.iter().all(|value| value.is_finite()) {
-            // Poisoned frame: keep nothing for the next one to inherit.
-            self.current.remove(&id);
-            return None;
         }
         self.current.insert(id, current);
         self.previous.get(&id).copied()
@@ -1755,6 +1764,59 @@ mod tests {
         let mut frame = batch.begin();
         frame.push_tracked(1, object(good));
         assert_eq!(frame.as_history()[0].previous_model, Some(later));
+    }
+
+    /// A poisoned push clears the id for the rest of the frame: a later finite
+    /// push in the same frame is treated as the id's first frame (`None`)
+    /// instead of returning the stale previous transform, and it is the one
+    /// the next frame inherits.
+    #[test]
+    fn poisoned_then_finite_in_one_frame_starts_fresh() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let object = |model| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let good = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let poisoned = Mat4 { m: [f32::NAN; 16] };
+        let later = Mat4::translation(Vec3::new(4.0, 0.0, 0.0));
+        let last = Mat4::translation(Vec3::new(5.0, 0.0, 0.0));
+        let mut batch = ObjectBatch::new();
+
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(good));
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(poisoned));
+            frame.push_tracked(1, object(later));
+            frame.push_tracked(1, object(last));
+            let history = frame.as_history();
+            assert_eq!(history[0].previous_model, None);
+            assert_eq!(
+                history[1].previous_model, None,
+                "a finite transform after a poisoned one must not reuse the stale previous transform"
+            );
+            assert_eq!(
+                history[2].previous_model, None,
+                "one answer per id per frame: the poison keeps answering None"
+            );
+        }
+        {
+            let mut frame = batch.begin();
+            frame.push_tracked(1, object(good));
+            assert_eq!(
+                frame.as_history()[0].previous_model,
+                Some(later),
+                "the first finite transform after the poison is the one the next frame inherits"
+            );
+        }
     }
 
     /// Several pushes of one id in a frame all read the same previous
