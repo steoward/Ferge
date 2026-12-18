@@ -30,7 +30,9 @@ use crate::{
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
-    free_roam::{FreeRoam, FreeRoamConfig, MissionMarker, WorldMode, MAX_WAYPOINTS},
+    free_roam::{
+        FreeRoam, FreeRoamConfig, FreeRoamSaveError, MissionMarker, WorldMode, MAX_WAYPOINTS,
+    },
     fx::Fx,
     geom::MeshBuf,
     hud::{self, AmmoGauge, HudExtras, HudState},
@@ -40,7 +42,7 @@ use crate::{
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
         Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, SavedMissionPosition,
-        Stage, WeaponSnapshot, HEIST_MISSION_ID,
+        Stage, WeaponSnapshot,
     },
     missions::{Status, CHASE_MISSION_ID, STEALTH_MISSION_ID},
     navigator::Navigator,
@@ -50,7 +52,7 @@ use crate::{
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
-    wanted::{Wanted, WantedRestoreError},
+    wanted::Wanted,
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
     world_stream::WorldStream,
     FIXED_DT,
@@ -3653,46 +3655,36 @@ fn restore_saved_mission(mission: &mut Mission, save: &SaveGame) -> bool {
 // Apply a save
 // ---------------------------------------------------------------------------
 
-/// Why a save's free-roam block cannot be adopted.
-///
-/// The block is judged as a whole before anything is restored: each world
-/// module treats a rejected snapshot as a typed no-op, so adopting part of a
-/// corrupt block would leave wanted, ambient and the map from different saves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FreeRoamSaveError {
-    /// The wanted snapshot is not a state a live authority can reach.
-    Wanted(WantedRestoreError),
-    /// The ambient clock is non-finite or negative.
-    Ambient(AmbientRestoreError),
-    /// More waypoints than the payload cap.
-    TooManyWaypoints(usize),
-    /// A waypoint position is not a finite point.
-    WaypointNotFinite(usize),
-}
-
-impl std::fmt::Display for FreeRoamSaveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Wanted(error) => write!(f, "wanted: {error}"),
-            Self::Ambient(error) => write!(f, "ambient: {error}"),
-            Self::TooManyWaypoints(count) => {
-                write!(f, "{count} map waypoints exceed the payload cap")
-            }
-            Self::WaypointNotFinite(index) => {
-                write!(f, "map waypoint {index} is not a finite point")
-            }
-        }
-    }
-}
-
 /// Why [`apply_save_to_run`] refused a save.
+///
+/// The world block is judged as a whole before anything is restored: each
+/// world module treats a rejected snapshot as a typed no-op, so adopting part
+/// of a corrupt block would leave wanted, ambient and the map from different
+/// saves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApplySaveError {
     /// The progress pair names a mission or objective this build does not
     /// know.
     UnknownMission,
-    /// The free-roam block is corrupt.
+    /// The world rejected its block. Carries the world's own
+    /// [`FreeRoamSaveError`] instead of restating its variants, so the block
+    /// and field names in the message stay the loader's.
     FreeRoam(FreeRoamSaveError),
+    /// More map waypoints than the payload cap.
+    TooManyWaypoints(usize),
+    /// A map waypoint position is not a finite point.
+    WaypointNotFinite(usize),
+}
+
+/// The world's rejection becomes the app's corruption error unchanged.
+///
+/// [`FreeRoamSaveError`] already names the offending block (`wanted` /
+/// `ambient`) and wraps the module error that names the field, so converting
+/// it must not rebuild a parallel enum: one type owns the meaning.
+impl From<FreeRoamSaveError> for ApplySaveError {
+    fn from(error: FreeRoamSaveError) -> Self {
+        Self::FreeRoam(error)
+    }
 }
 
 impl std::fmt::Display for ApplySaveError {
@@ -3700,19 +3692,37 @@ impl std::fmt::Display for ApplySaveError {
         match self {
             Self::UnknownMission => f.write_str("SAVE NAMES AN UNKNOWN MISSION"),
             Self::FreeRoam(error) => write!(f, "CORRUPT FREE-ROAM SAVE: {error}"),
+            Self::TooManyWaypoints(count) => {
+                write!(
+                    f,
+                    "CORRUPT FREE-ROAM SAVE: {count} map waypoints exceed the payload cap"
+                )
+            }
+            Self::WaypointNotFinite(index) => {
+                write!(
+                    f,
+                    "CORRUPT FREE-ROAM SAVE: map waypoint {index} is not a finite point"
+                )
+            }
         }
     }
 }
 
 /// Checks the free-roam block of `save` without touching `world`.
 ///
-/// Mirrors what [`FreeRoam::read_save`] would adopt: the wanted snapshot is
-/// probed with the same rules and validation [`Wanted::restore`] runs, the
-/// ambient clock follows [`crate::ambient::AmbientLife::restore`]'s range rule,
-/// and the waypoint list is bounded like [`FreeRoam::load_waypoints`] (finite
-/// entries, payload cap). A module the world was built without has nothing to
-/// adopt, so its block is not judged.
-fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), FreeRoamSaveError> {
+/// The world-owned half mirrors what [`FreeRoam::read_save`] would adopt: the
+/// wanted snapshot is probed with the same rules and validation
+/// [`Wanted::restore`] runs, the ambient clock follows
+/// [`crate::ambient::AmbientLife::restore`]'s range rule, and a rejection is
+/// the world's own [`FreeRoamSaveError`] (converted by [`ApplySaveError::from`]
+/// so the message keeps the block and field names). A module the world was
+/// built without has nothing to adopt, so its block is not judged.
+///
+/// The waypoint list is the app's stricter policy: [`FreeRoam::load_waypoints`]
+/// drops unplaceable entries and truncates at the cap, but a save must be
+/// adopted whole or not at all, so an over-cap or non-finite list is refused
+/// with its own app error.
+fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), ApplySaveError> {
     if let Some(wanted) = world.wanted() {
         let mut probe = Wanted::with_rules(wanted.rules());
         probe
@@ -3722,21 +3732,17 @@ fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), FreeRoa
     if world.ambient().is_some()
         && (!save.ambient.sim_time.is_finite() || save.ambient.sim_time < 0.0)
     {
-        return Err(FreeRoamSaveError::Ambient(
-            AmbientRestoreError::SimTimeOutOfRange,
-        ));
+        return Err(FreeRoamSaveError::Ambient(AmbientRestoreError::SimTimeOutOfRange).into());
     }
     if save.map_waypoints.len() > MAX_WAYPOINTS {
-        return Err(FreeRoamSaveError::TooManyWaypoints(
-            save.map_waypoints.len(),
-        ));
+        return Err(ApplySaveError::TooManyWaypoints(save.map_waypoints.len()));
     }
     if let Some(index) = save
         .map_waypoints
         .iter()
         .position(|waypoint| !waypoint.position.iter().all(|value| value.is_finite()))
     {
-        return Err(FreeRoamSaveError::WaypointNotFinite(index));
+        return Err(ApplySaveError::WaypointNotFinite(index));
     }
     Ok(())
 }
@@ -3749,22 +3755,27 @@ fn check_free_roam_save(save: &SaveGame, world: &FreeRoam) -> Result<(), FreeRoa
 /// then replaces the mission's save state, and the world adopts the same
 /// payload last - the mission is the progress authority, so it is already at
 /// the position the world reads.
+///
+/// The world's loader maps a heist id (or no id at all) onto free-roam mode by
+/// itself ([`FreeRoam::read_save`]'s mission-id rule), so the app does not clear
+/// it afterwards.
 fn apply_save_to_run(
     save: &SaveGame,
     mission: &mut Mission,
     world: &mut FreeRoam,
 ) -> Result<(), ApplySaveError> {
-    check_free_roam_save(save, world).map_err(ApplySaveError::FreeRoam)?;
+    check_free_roam_save(save, world)?;
     if !restore_saved_mission(mission, save) {
         return Err(ApplySaveError::UnknownMission);
     }
     mission.checkpoint = Some(checkpoint_from_save(save));
-    world.read_save(save);
-    // The heist is the boot run, not a mission the world started: adopting its
-    // id would leave the world in Mission mode with no world run to end.
-    if world.active_mission() == Some(HEIST_MISSION_ID) {
-        world.end_mission(false);
-    }
+    let outcome = world.read_save(save);
+    // The pre-check above mirrors the loader's own validation; if the two ever
+    // diverge, a test build must say so instead of half-applying in silence.
+    debug_assert!(
+        outcome.is_ok(),
+        "the pre-check admitted a world block the loader rejected: {outcome:?}"
+    );
     Ok(())
 }
 
@@ -3893,7 +3904,7 @@ mod tests {
     use crate::navigator::NavSync;
     use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
-    use crate::wanted::Crime;
+    use crate::wanted::{Crime, WantedRestoreError};
     use ow_world::navigation::NavBakeConfig;
     use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
     use std::collections::BTreeMap;
@@ -5270,12 +5281,29 @@ mod tests {
 
         let mut loaded = Mission::new(&level);
         let mut loaded_world = live_world(&level);
+        // Put the world in a heist run first: the save must end it through the
+        // loader's own mission-id mapping, since the app no longer clears it.
+        loaded_world.add_mission_marker(MissionMarker::new(
+            HEIST_MISSION_ID,
+            "Prologue heist",
+            Vec3::ZERO,
+            3.0,
+        ));
+        let mut scratch = Mission::new(&level);
+        assert_eq!(
+            loaded_world.use_marker(Vec3::ZERO, &mut scratch),
+            Ok(HEIST_MISSION_ID)
+        );
+        assert_eq!(loaded_world.mode(), WorldMode::Mission);
         apply_save_to_run(&save, &mut loaded, &mut loaded_world).expect("the heist save applies");
         let _ = loaded.restart_from_checkpoint(&mut level);
 
         assert_eq!(loaded.stage, Stage::Getaway);
         assert_eq!(loaded.cash, 777);
         assert_eq!(loaded_world.mode(), WorldMode::FreeRoam);
+        // The loader owns the mission-id mapping: a heist id never becomes a
+        // world run, so the app no longer clears it after applying.
+        assert_eq!(loaded_world.active_mission(), None);
     }
 
     /// The documented rule survives the world block: the mission owns the
@@ -5350,12 +5378,20 @@ mod tests {
         let mut corrupt = save.clone();
         corrupt.wanted.level = 4;
         corrupt.wanted.heat = 0.0;
+        let error =
+            apply_save_to_run(&corrupt, &mut mission, &mut world).expect_err("corrupt wanted");
         assert_eq!(
-            apply_save_to_run(&corrupt, &mut mission, &mut world),
-            Err(ApplySaveError::FreeRoam(FreeRoamSaveError::Wanted(
-                WantedRestoreError::Inconsistent
-            )))
+            error,
+            ApplySaveError::FreeRoam(FreeRoamSaveError::Wanted(WantedRestoreError::Inconsistent))
         );
+        // The app wraps the world's error instead of restating it, so the
+        // message still names the block and the field rule the world applied.
+        let message = error.to_string();
+        assert!(
+            message.starts_with("CORRUPT FREE-ROAM SAVE: wanted: "),
+            "{message}"
+        );
+        assert!(message.contains("live wanted state"), "{message}");
         assert_eq!(mission.stage, stage);
         assert_eq!(mission.mission_position(), position);
         assert_eq!(mission.checkpoint, checkpoint, "the checkpoint must not be replaced");
@@ -5367,14 +5403,50 @@ mod tests {
         // sanitise it: a payload built in memory must not half-apply.
         let mut corrupt = save;
         corrupt.ambient.sim_time = f32::NAN;
+        let error =
+            apply_save_to_run(&corrupt, &mut mission, &mut world).expect_err("corrupt ambient");
         assert_eq!(
-            apply_save_to_run(&corrupt, &mut mission, &mut world),
-            Err(ApplySaveError::FreeRoam(FreeRoamSaveError::Ambient(
+            error,
+            ApplySaveError::FreeRoam(FreeRoamSaveError::Ambient(
                 AmbientRestoreError::SimTimeOutOfRange
-            )))
+            ))
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("CORRUPT FREE-ROAM SAVE: ambient: "),
+            "{message}"
         );
         assert_eq!(mission.stage, stage);
         assert_eq!(mission.checkpoint, checkpoint);
+        assert_eq!(world.waypoints(), waypoints_before.as_slice());
+    }
+
+    /// The waypoint half of the block is the app's stricter policy: the world's
+    /// batch loader would drop or truncate, but a save is adopted whole or not
+    /// at all, so an unplaceable list is refused and the world keeps its map.
+    #[test]
+    fn an_unloadable_waypoint_list_is_refused_whole() {
+        let level = Level::procedural();
+        let mut world = live_world(&level);
+        let mut mission = Mission::new(&level);
+        world.set_waypoint(Vec2::new(4.0, 5.0), 1).expect("finite");
+        let save = save_from_mission(&mission, Some(&world), GameMode::Story, 1);
+        let waypoints_before = world.waypoints().to_vec();
+
+        let mut corrupt = save.clone();
+        corrupt.map_waypoints[0].position[0] = f32::NAN;
+        assert_eq!(
+            apply_save_to_run(&corrupt, &mut mission, &mut world),
+            Err(ApplySaveError::WaypointNotFinite(0))
+        );
+        assert_eq!(world.waypoints(), waypoints_before.as_slice());
+
+        let mut corrupt = save;
+        corrupt.map_waypoints = vec![corrupt.map_waypoints[0]; MAX_WAYPOINTS + 1];
+        assert_eq!(
+            apply_save_to_run(&corrupt, &mut mission, &mut world),
+            Err(ApplySaveError::TooManyWaypoints(MAX_WAYPOINTS + 1))
+        );
         assert_eq!(world.waypoints(), waypoints_before.as_slice());
     }
 
