@@ -37,8 +37,15 @@
 //! range, weights summing to one) both compute the same sum. An empty or
 //! all-identity palette is a no-op, so a static object is bit-identical to the
 //! unskinned path, and [`SkinnedObject::world_bounds`] recomputes bounds from
-//! the skinned positions. Shadow maps rasterise skinned submits in bind pose,
-//! matching the GPU shadow program, which carries no bone inputs.
+//! the skinned positions. Every software shadow map (single-map and cascaded
+//! directional, spot, point cube) rasterises skinned casters through the same
+//! palette, so a posed caster casts its posed shadow.
+//!
+//! The GPU shadow program has no bone inputs: the GPU stays bind-pose by
+//! design. The software shadow path therefore leads the GPU one; bringing the
+//! GPU to parity (bone attribute uploads or a skinned depth prepass) is a
+//! tracked follow-up, not something this path pretends is already fixed. The
+//! geometry pass is the parity reference both paths share.
 //!
 //! # Limitations
 //!
@@ -954,13 +961,26 @@ fn directional_shadow_factor(
 
 /// World-space axis-aligned bounds of one submitted caster, or `None` when it
 /// has no vertices to bound.
-fn caster_world_bounds(mesh: &Mesh, transform: &Mat4) -> Option<(Vec3, Vec3)> {
+///
+/// `bone_palette` applies the geometry pass's skinning rule before the object
+/// transform, so a posed caster is bounded by the vertices the shadow
+/// rasteriser actually writes (a bind-pose bound could cull geometry that the
+/// pose moved into a cascade).
+fn caster_world_bounds(
+    mesh: &Mesh,
+    transform: &Mat4,
+    bone_palette: Option<&[Mat4]>,
+) -> Option<(Vec3, Vec3)> {
+    let world_of = |vertex: &Vertex| match bone_palette {
+        Some(palette) => transform.transform_point(skinned_position(vertex, palette)),
+        None => transform.transform_point(vertex.position),
+    };
     let mut vertices = mesh.vertex_buffer.vertices.iter();
-    let first = transform.transform_point(vertices.next()?.position);
+    let first = world_of(vertices.next()?);
     let mut min = first;
     let mut max = first;
     for vertex in vertices {
-        let world = transform.transform_point(vertex.position);
+        let world = world_of(vertex);
         min = Vec3::new(min.x.min(world.x), min.y.min(world.y), min.z.min(world.z));
         max = Vec3::new(max.x.max(world.x), max.y.max(world.y), max.z.max(world.z));
     }
@@ -1053,17 +1073,8 @@ impl SkinnedObject {
 
     /// World-space position of one mesh vertex after skinning.
     pub fn world_position(&self, vertex: &Vertex) -> Vec3 {
-        let local = if is_identity_palette(&self.bone_palette) {
-            vertex.position
-        } else {
-            skin_matrix(
-                &self.bone_palette,
-                vertex.bone_indices,
-                vertex.bone_weights,
-            )
-            .map_or(vertex.position, |skin| skin.transform_point(vertex.position))
-        };
-        self.transform.transform_point(local)
+        self.transform
+            .transform_point(skinned_position(vertex, &self.bone_palette))
     }
 
     /// World-space axis-aligned bounds of the skinned draw, or `None` when it
@@ -1073,22 +1084,7 @@ impl SkinnedObject {
     /// no longer describe the posed geometry. An empty or all-identity palette
     /// bounds the bind pose exactly.
     pub fn world_bounds(&self) -> Option<(Vec3, Vec3)> {
-        let mut vertices = self.mesh.vertex_buffer.vertices.iter();
-        let first = self.world_position(vertices.next()?);
-        let mut min = first;
-        let mut max = first;
-        for vertex in vertices {
-            let world = self.world_position(vertex);
-            min = Vec3::new(min.x.min(world.x), min.y.min(world.y), min.z.min(world.z));
-            max = Vec3::new(max.x.max(world.x), max.y.max(world.y), max.z.max(world.z));
-        }
-        (min.x.is_finite()
-            && min.y.is_finite()
-            && min.z.is_finite()
-            && max.x.is_finite()
-            && max.y.is_finite()
-            && max.z.is_finite())
-        .then_some((min, max))
+        caster_world_bounds(&self.mesh, &self.transform, Some(&self.bone_palette))
     }
 }
 
@@ -1371,13 +1367,21 @@ impl DeferredFrame {
                 max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
             }
         });
-        // Skinned submits cast in bind pose, like the GPU shadow program (it
-        // has no bone inputs), so their bind-pose positions are the fit.
+        // Skinned submits fit and rasterise with the same palette, so a posed
+        // caster's light volume follows its posed bounds instead of the
+        // bind-pose box the mesh was authored in.
         for object in self.skinned.read().iter() {
-            for vertex in &object.mesh.vertex_buffer.vertices {
-                let p = object.transform.transform_point(vertex.position);
-                min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
-                max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+            if let Some((object_min, object_max)) = object.world_bounds() {
+                min = Vec3::new(
+                    min.x.min(object_min.x),
+                    min.y.min(object_min.y),
+                    min.z.min(object_min.z),
+                );
+                max = Vec3::new(
+                    max.x.max(object_max.x),
+                    max.y.max(object_max.y),
+                    max.z.max(object_max.z),
+                );
             }
         }
         if !min.x.is_finite() || !max.x.is_finite() {
@@ -1403,63 +1407,38 @@ impl DeferredFrame {
         let bands = worker_bands().min(size);
         let chunk = size.div_ceil(bands);
         let mut parts: Vec<&mut [f32]> = shadow.depth.chunks_mut(chunk * size).collect();
+        // Same queue the geometry pass reads: the guard is shared by reference
+        // with each band thread, which only reads it.
+        let skinned = self.skinned.read();
+        let skinned: &[SkinnedObject] = &skinned;
         std::thread::scope(|scope| {
             for (band, part) in parts.drain(..).enumerate() {
                 let first_row = band * chunk;
                 scope.spawn(move || {
                     renderer.for_each_object(|mesh, _, transform| {
-                        let vertices = &mesh.vertex_buffer.vertices;
-                        let indices = &mesh.index_buffer.indices;
-                        let triangles = if indices.is_empty() {
-                            vertices.len() / 3
-                        } else {
-                            indices.len() / 3
-                        };
-                        for t in 0..triangles {
-                            let (i0, i1, i2) = if indices.is_empty() {
-                                (t * 3, t * 3 + 1, t * 3 + 2)
-                            } else {
-                                (
-                                    indices[t * 3] as usize,
-                                    indices[t * 3 + 1] as usize,
-                                    indices[t * 3 + 2] as usize,
-                                )
-                            };
-                            if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len()
-                            {
-                                continue;
-                            }
-                            let world = |v: &Vertex| transform.transform_point(v.position);
-                            let project = |p: Vec3| -> Option<(Vec3, f32)> {
-                                let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
-                                if clip.w <= 1.0e-5 {
-                                    return None;
-                                }
-                                let inv = 1.0 / clip.w;
-                                let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
-                                let depth = (ndc.z + 1.0) * 0.5;
-                                if !(0.0..=1.0).contains(&depth) {
-                                    return None;
-                                }
-                                Some((
-                                    Vec3::new(
-                                        (ndc.x + 1.0) * 0.5 * size as f32,
-                                        (1.0 - ndc.y) * 0.5 * size as f32,
-                                        depth,
-                                    ),
-                                    depth,
-                                ))
-                            };
-                            let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
-                                project(world(&vertices[i0])),
-                                project(world(&vertices[i1])),
-                                project(world(&vertices[i2])),
-                            ) else {
-                                continue;
-                            };
-                            raster_depth_triangle(part, size, first_row, s0, s1, s2, [d0, d1, d2]);
-                        }
+                        rasterize_shadow_mesh(
+                            part,
+                            size,
+                            first_row,
+                            mesh,
+                            &transform,
+                            None,
+                            &light_view_proj,
+                            true,
+                        );
                     });
+                    for object in skinned {
+                        rasterize_shadow_mesh(
+                            part,
+                            size,
+                            first_row,
+                            &object.mesh,
+                            &object.transform,
+                            Some(&object.bone_palette),
+                            &light_view_proj,
+                            true,
+                        );
+                    }
                 });
             }
         });
@@ -1487,8 +1466,8 @@ impl DeferredFrame {
             let view = Mat4::look_at(position, position + direction, up);
             spot_shadow.light_view_proj = projection * view;
             // Same rasterisation as the cube faces and the direction map
-            // (including queued skinned submits in bind pose); only the
-            // perspective matrix differs.
+            // (including queued skinned submits, posed by their palette);
+            // only the perspective matrix differs.
             self.rasterize_shadow(renderer, &mut spot_shadow, true);
         } else {
             // No casting spot light: clear the previous frame's map.
@@ -1609,13 +1588,13 @@ impl DeferredFrame {
     ) {
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
-        // Skinned submits cast in bind pose, like the GPU shadow program (it
-        // has no bone inputs): only the object transform applies here.
+        // The same queue the geometry pass consumes, posed by the same palette:
+        // a skinned caster writes the depth of its current pose.
         let skinned = self.skinned.read();
         let depth = &mut shadow.depth;
-        let mut raster = |mesh: &Mesh, transform: Mat4| {
+        let mut raster = |mesh: &Mesh, transform: Mat4, bone_palette: Option<&[Mat4]>| {
             if cull {
-                let bounds = caster_world_bounds(mesh, &transform);
+                let bounds = caster_world_bounds(mesh, &transform, bone_palette);
                 if bounds.is_some() {
                     self.cascade_casters_tested.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1626,60 +1605,20 @@ impl DeferredFrame {
                     }
                 }
             }
-            let vertices = &mesh.vertex_buffer.vertices;
-            let indices = &mesh.index_buffer.indices;
-            let triangles = if indices.is_empty() {
-                vertices.len() / 3
-            } else {
-                indices.len() / 3
-            };
-            for t in 0..triangles {
-                let (i0, i1, i2) = if indices.is_empty() {
-                    (t * 3, t * 3 + 1, t * 3 + 2)
-                } else {
-                    (
-                        indices[t * 3] as usize,
-                        indices[t * 3 + 1] as usize,
-                        indices[t * 3 + 2] as usize,
-                    )
-                };
-                if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
-                    continue;
-                }
-                let world = |v: &Vertex| transform.transform_point(v.position);
-                let project = |p: Vec3| -> Option<(Vec3, f32)> {
-                    let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
-                    if clip.w <= 1.0e-5 {
-                        return None;
-                    }
-                    let inv = 1.0 / clip.w;
-                    let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
-                    let depth = (ndc.z + 1.0) * 0.5;
-                    if clip_depth && !(0.0..=1.0).contains(&depth) {
-                        return None;
-                    }
-                    Some((
-                        Vec3::new(
-                            (ndc.x + 1.0) * 0.5 * size as f32,
-                            (1.0 - ndc.y) * 0.5 * size as f32,
-                            depth,
-                        ),
-                        depth,
-                    ))
-                };
-                let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
-                    project(world(&vertices[i0])),
-                    project(world(&vertices[i1])),
-                    project(world(&vertices[i2])),
-                ) else {
-                    continue;
-                };
-                raster_depth_triangle(depth, size, 0, s0, s1, s2, [d0, d1, d2]);
-            }
+            rasterize_shadow_mesh(
+                depth,
+                size,
+                0,
+                mesh,
+                &transform,
+                bone_palette,
+                &light_view_proj,
+                clip_depth,
+            );
         };
-        renderer.for_each_object(|mesh, _, transform| raster(mesh, transform));
+        renderer.for_each_object(|mesh, _, transform| raster(mesh, transform, None));
         for object in skinned.iter() {
-            raster(&object.mesh, object.transform);
+            raster(&object.mesh, object.transform, Some(&object.bone_palette));
         }
     }
 
@@ -2972,6 +2911,21 @@ fn skin_matrix(bone_palette: &[Mat4], bone_indices: [u32; 4], bone_weights: Vec4
     out.map(|m| Mat4 { m })
 }
 
+/// Local-space position of one vertex after skinning.
+///
+/// The position-only half of [`skin_vertex`], shared by the geometry-pass
+/// bounds and the shadow rasteriser: an empty or all-identity palette keeps the
+/// bind position bit for bit, and a vertex whose influences are all unusable
+/// (see [`skin_matrix`]) falls back to it too.
+#[inline]
+fn skinned_position(vertex: &Vertex, bone_palette: &[Mat4]) -> Vec3 {
+    if is_identity_palette(bone_palette) {
+        return vertex.position;
+    }
+    skin_matrix(bone_palette, vertex.bone_indices, vertex.bone_weights)
+        .map_or(vertex.position, |skin| skin.transform_point(vertex.position))
+}
+
 /// Skins one local-space vertex with `bone_palette`.
 ///
 /// The weighted matrix is applied to position, normal, tangent and bitangent
@@ -3304,6 +3258,81 @@ fn raster_triangle(
                 color,
             });
         }
+    }
+}
+
+/// Rasterises every triangle of `mesh` into one row band of a shadow map.
+///
+/// `bone_palette` applies the geometry pass's linear blend skinning in local
+/// space before the object transform, so a skinned caster writes the depth of
+/// its current pose exactly where the G-buffer draws it. Without a palette this
+/// is the plain `transform * vertex.position` path.
+///
+/// `depth_buffer` starts at `first_row` and holds `depth_buffer.len() / size`
+/// rows; each band owns disjoint rows, so bands can run concurrently.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_shadow_mesh(
+    depth_buffer: &mut [f32],
+    size: usize,
+    first_row: usize,
+    mesh: &Mesh,
+    transform: &Mat4,
+    bone_palette: Option<&[Mat4]>,
+    light_view_proj: &Mat4,
+    clip_depth: bool,
+) {
+    let vertices = &mesh.vertex_buffer.vertices;
+    let indices = &mesh.index_buffer.indices;
+    let triangles = if indices.is_empty() {
+        vertices.len() / 3
+    } else {
+        indices.len() / 3
+    };
+    for t in 0..triangles {
+        let (i0, i1, i2) = if indices.is_empty() {
+            (t * 3, t * 3 + 1, t * 3 + 2)
+        } else {
+            (
+                indices[t * 3] as usize,
+                indices[t * 3 + 1] as usize,
+                indices[t * 3 + 2] as usize,
+            )
+        };
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            continue;
+        }
+        let world = |v: &Vertex| match bone_palette {
+            Some(palette) => transform.transform_point(skinned_position(v, palette)),
+            None => transform.transform_point(v.position),
+        };
+        let project = |p: Vec3| -> Option<(Vec3, f32)> {
+            let clip = *light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
+            if clip.w <= 1.0e-5 {
+                return None;
+            }
+            let inv = 1.0 / clip.w;
+            let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
+            let depth = (ndc.z + 1.0) * 0.5;
+            if clip_depth && !(0.0..=1.0).contains(&depth) {
+                return None;
+            }
+            Some((
+                Vec3::new(
+                    (ndc.x + 1.0) * 0.5 * size as f32,
+                    (1.0 - ndc.y) * 0.5 * size as f32,
+                    depth,
+                ),
+                depth,
+            ))
+        };
+        let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
+            project(world(&vertices[i0])),
+            project(world(&vertices[i1])),
+            project(world(&vertices[i2])),
+        ) else {
+            continue;
+        };
+        raster_depth_triangle(depth_buffer, size, first_row, s0, s1, s2, [d0, d1, d2]);
     }
 }
 
@@ -6009,6 +6038,236 @@ mod tests {
         );
         frame.clear_skinned();
         assert_eq!(frame.skinned_count(), 0);
+    }
+
+    // -- Skinned shadow casters ---------------------------------------------
+
+    /// Quad whose four vertices are fully weighted to bone 0.
+    ///
+    /// The plain [`quad_mesh`] has zero weights, so no palette can move it; a
+    /// pin built on it would pass whatever the shadow path does.
+    fn weighted_quad(half: f32) -> Mesh {
+        let mut mesh = quad_mesh(half);
+        for vertex in &mut mesh.vertex_buffer.vertices {
+            vertex.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+            vertex.bone_indices = [0, 0, 0, 0];
+        }
+        mesh
+    }
+
+    /// The same geometry as a static mesh, with the palette baked into the
+    /// vertices: exactly what the skinned path must reproduce.
+    fn pre_skinned_mesh(mesh: &Mesh, palette: &[Mat4]) -> Mesh {
+        let mut posed = mesh.clone();
+        for vertex in &mut posed.vertex_buffer.vertices {
+            *vertex = skin_vertex(vertex, palette);
+        }
+        posed
+    }
+
+    /// Every software shadow map's depth as ordered bit patterns: directional
+    /// maps (one per cascade), the spot map, then the six point-cube faces.
+    fn all_shadow_depths(renderer: &Renderer) -> Vec<Vec<u32>> {
+        let frame = renderer.deferred_frame();
+        let mut maps = Vec::new();
+        {
+            let shadow = frame.shadow.read();
+            for map in shadow.maps() {
+                maps.push(map.depth.iter().map(|d| d.to_bits()).collect());
+            }
+        }
+        {
+            let spot = frame.spot_shadow.read();
+            maps.push(spot.depth.iter().map(|d| d.to_bits()).collect());
+        }
+        {
+            let point = frame.point_shadow.read();
+            for face in &point.faces {
+                maps.push(face.depth.iter().map(|d| d.to_bits()).collect());
+            }
+        }
+        maps
+    }
+
+    /// Compares two shadow snapshots, naming the first differing map and
+    /// texel instead of dumping every depth of a 256x256 map.
+    fn assert_shadow_depths_eq(actual: &[Vec<u32>], expected: &[Vec<u32>], what: &str) {
+        assert_eq!(actual.len(), expected.len(), "{what}: map count");
+        for (map, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            if let Some(index) = actual
+                .iter()
+                .zip(expected)
+                .position(|(actual, expected)| actual != expected)
+            {
+                panic!(
+                    "{what}: map {map} texel {index} is {} instead of {}",
+                    actual[index], expected[index]
+                );
+            }
+        }
+    }
+
+    /// G-buffer depth as bit patterns.
+    fn gbuffer_depths(renderer: &Renderer) -> Vec<u32> {
+        renderer
+            .deferred_frame()
+            .gbuffer
+            .read()
+            .depth
+            .depth
+            .iter()
+            .map(|d| d.to_bits())
+            .collect()
+    }
+
+    /// Camera plus one casting light of every shadow-map type (directional,
+    /// spot, point) and no geometry; each scene adds its own caster.
+    fn shadow_light_scene() -> Renderer {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_shadows(true),
+        );
+        renderer.add_light(
+            Light::new("spot", LightType::Spot)
+                .with_position(Vec3::new(0.0, 0.0, 5.0))
+                .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                .with_range(50.0)
+                .with_cone_angles(30.0, 45.0)
+                .with_shadows(true),
+        );
+        renderer.add_light(
+            Light::new("point", LightType::Point)
+                .with_position(Vec3::new(0.0, 0.0, 5.0))
+                .with_range(50.0)
+                .with_shadows(true),
+        );
+        renderer
+    }
+
+    /// A posed skinned caster writes the shadow of its posed geometry into
+    /// every software shadow map - single-map and cascaded directional, spot,
+    /// point cube - and the same frame's geometry pass draws the same pose.
+    ///
+    /// The control is the identical caster as a static mesh with the post-skin
+    /// vertices baked in, so a bind-pose-only shadow path cannot pass: the
+    /// bind-pose scene is asserted to differ from the control.
+    #[test]
+    fn skinned_shadow_casters_rasterise_with_the_pose() {
+        // A rotation changes the silhouette (and its bounds), so even the
+        // single-map directional fit, which is translation-invariant around
+        // the caster, cannot hide a bind-pose rasterisation.
+        let palette = vec![Mat4::rotation_z(0.5)];
+        let transform = Mat4::identity();
+
+        for cascade_count in [1u32, 2] {
+            let skinned = shadow_light_scene();
+            skinned.deferred_frame().submit_skinned(
+                SkinnedObject::new(weighted_quad(1.0), transform)
+                    .with_bone_palette(palette.clone()),
+            );
+
+            let control = shadow_light_scene();
+            let mesh = control.register_mesh(pre_skinned_mesh(&weighted_quad(1.0), &palette));
+            control.add_object(RenderObject::new(mesh, transform));
+
+            // What a shadow path without bone inputs would draw.
+            let bind = shadow_light_scene();
+            bind.deferred_frame()
+                .submit_skinned(SkinnedObject::new(weighted_quad(1.0), transform));
+
+            for renderer in [&skinned, &control, &bind] {
+                ShadowPass::new(256, cascade_count).execute(renderer);
+                GeometryPass::new().execute(renderer);
+            }
+
+            let posed_shadows = all_shadow_depths(&skinned);
+            assert_shadow_depths_eq(
+                &posed_shadows,
+                &all_shadow_depths(&control),
+                &format!("posed shadow vs static post-skin control (cascades {cascade_count})"),
+            );
+            assert_eq!(
+                gbuffer_depths(&skinned),
+                gbuffer_depths(&control),
+                "geometry pass and shadow pass disagree on the pose (cascades {cascade_count})"
+            );
+            assert!(
+                posed_shadows != all_shadow_depths(&bind),
+                "bind pose reproduced the posed shadow: the pin does not discriminate \
+                 (cascades {cascade_count})"
+            );
+
+            // The maps are not trivially empty: every shadow type that can see
+            // the caster actually received depth.
+            let frame = skinned.deferred_frame();
+            assert!(
+                frame
+                    .shadow
+                    .read()
+                    .maps()
+                    .iter()
+                    .any(|map| map.occluded_fraction() > 0.0),
+                "no directional map contains the caster (cascades {cascade_count})"
+            );
+            assert!(
+                frame.spot_shadow.read().occluded_fraction() > 0.0,
+                "the spot map is empty (cascades {cascade_count})"
+            );
+            assert!(
+                frame
+                    .point_shadow
+                    .read()
+                    .faces
+                    .iter()
+                    .any(|face| face.occluded_fraction() > 0.0),
+                "the point cube is empty (cascades {cascade_count})"
+            );
+        }
+    }
+
+    /// One [`Renderer::render`] feeds the same skinned queue to the shadow
+    /// pass and the geometry pass, so both draw the current pose in the same
+    /// frame - no one-frame lag between a moving caster's shadow and its image.
+    #[test]
+    fn skinned_shadow_and_geometry_passes_agree_in_the_same_frame() {
+        let palette = vec![Mat4::rotation_z(0.5)];
+        let transform = Mat4::identity();
+
+        let skinned = shadow_light_scene();
+        skinned.deferred_frame().submit_skinned(
+            SkinnedObject::new(weighted_quad(1.0), transform)
+                .with_bone_palette(palette.clone()),
+        );
+        skinned.add_render_pass(Box::new(ShadowPass::new(256, 2)));
+        skinned.add_render_pass(Box::new(GeometryPass::new()));
+        skinned.render();
+        assert_eq!(skinned.deferred_frame().skinned_count(), 1);
+
+        let control = shadow_light_scene();
+        let mesh = control.register_mesh(pre_skinned_mesh(&weighted_quad(1.0), &palette));
+        control.add_object(RenderObject::new(mesh, transform));
+        control.add_render_pass(Box::new(ShadowPass::new(256, 2)));
+        control.add_render_pass(Box::new(GeometryPass::new()));
+        control.render();
+
+        assert_shadow_depths_eq(
+            &all_shadow_depths(&skinned),
+            &all_shadow_depths(&control),
+            "the shadow pass in `render()` used a different pose than the control",
+        );
+        assert_eq!(
+            gbuffer_depths(&skinned),
+            gbuffer_depths(&control),
+            "the geometry pass in `render()` used a different pose than the control"
+        );
     }
 
     /// Hostile palettes and transforms must not poison the G-buffer or the
