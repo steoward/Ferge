@@ -196,8 +196,7 @@ impl WeatherProfile {
         WeatherProfile {
             sun_intensity_mult: self.sun_intensity_mult * (1.0 - t) + other.sun_intensity_mult * t,
             sun_color_tint: self.sun_color_tint * (1.0 - t) + other.sun_color_tint * t,
-            ambient_color_tint: self.ambient_color_tint * (1.0 - t)
-                + other.ambient_color_tint * t,
+            ambient_color_tint: self.ambient_color_tint * (1.0 - t) + other.ambient_color_tint * t,
             fog_density: self.fog_density * (1.0 - t) + other.fog_density * t,
             fog_start: self.fog_start * (1.0 - t) + other.fog_start * t,
             fog_end: self.fog_end * (1.0 - t) + other.fog_end * t,
@@ -380,8 +379,6 @@ impl EnvironmentSystem {
 
         if !self.transition_progress.is_finite() {
             self.transition_progress = 1.0;
-            self.current_weather = self.target_weather;
-            self.blend_from = self.target_weather.profile();
         }
         self.transition_progress = self.transition_progress.clamp(0.0, 1.0);
 
@@ -398,11 +395,17 @@ impl EnvironmentSystem {
             } else {
                 1.0
             };
-            if self.transition_progress >= 1.0 {
-                self.transition_progress = 1.0;
-                self.current_weather = self.target_weather;
-                self.blend_from = self.target_weather.profile();
-            }
+        }
+
+        // A completed transition displays the target exactly, whether it
+        // completed by stepping or was forced to 1 through the public field:
+        // keep the bookkeeping in sync with what is displayed. The old code
+        // only synced inside the stepping branch, so a hostile progress write
+        // left `current_weather` naming the previous preset forever.
+        if self.transition_progress >= 1.0 {
+            self.transition_progress = 1.0;
+            self.current_weather = self.target_weather;
+            self.blend_from = self.target_weather.profile();
         }
 
         // Wetness accumulates in rain and dries under direct sun
@@ -803,5 +806,882 @@ mod tests {
         assert!(a.rain_intensity.is_finite());
         assert!(a.wind_speed.is_finite());
         assert!((0.0..=1.0).contains(&a.surface_wetness));
+    }
+
+    // ------------------------------------------------------------------
+    // env-fuzz: deterministic model check of the day/night clock and the
+    // weather/wetness state machine.
+    //
+    // A fixed-seed LCG drives a bounded operation sequence (update, raw
+    // clock advance, direct field mutation, weather retarget) against an
+    // independent reference model: the clock as exact day-seconds in f64,
+    // the weather blend as weights over the eight presets, and the puddle
+    // wetness as a scalar. After every step the public readouts
+    // (`normalized`, `total_seconds`, `evaluate_atmosphere`,
+    // `surface_wetness`) are cross-checked against the model. The corpus
+    // is a pure function of the seed, so a failure reproduces exactly.
+    // ------------------------------------------------------------------
+
+    const PRESETS: [WeatherPreset; 8] = [
+        WeatherPreset::ExtraSunny,
+        WeatherPreset::Clear,
+        WeatherPreset::Clouds,
+        WeatherPreset::Overcast,
+        WeatherPreset::Rain,
+        WeatherPreset::Thunderstorm,
+        WeatherPreset::Foggy,
+        WeatherPreset::Smog,
+    ];
+
+    /// Rain rate and wind speed per preset, written out independently of
+    /// `WeatherPreset::profile` so the blend check does not share the table
+    /// under test for the values the wetness model depends on.
+    const MODEL_RAIN: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.8, 1.0, 0.0, 0.0];
+    const MODEL_WIND: [f64; 8] = [2.0, 5.0, 8.0, 12.0, 18.0, 30.0, 1.5, 3.0];
+
+    fn preset_index(preset: WeatherPreset) -> usize {
+        PRESETS
+            .iter()
+            .position(|&candidate| candidate == preset)
+            .expect("every preset is in PRESETS")
+    }
+
+    fn dot_weights(weights: &[f64; 8], values: &[f64; 8]) -> f64 {
+        weights.iter().zip(values).map(|(w, v)| w * v).sum()
+    }
+
+    /// Fixed-seed LCG: no dependency, identical corpus on every run.
+    struct EnvRng(u64);
+
+    impl EnvRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u32() as usize) % n
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+    }
+
+    /// A scalar from the hostile end of what a public f32 field can hold.
+    fn hostile_scalar(rng: &mut EnvRng) -> f32 {
+        match rng.below(10) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => f32::MAX,
+            4 => f32::MIN,
+            5 => f32::MIN_POSITIVE,
+            6 => -f32::MIN_POSITIVE,
+            7 => 1.0e30,
+            8 => -1.0e30,
+            _ => rng.range(-100.0, 100.0),
+        }
+    }
+
+    fn random_dt(rng: &mut EnvRng) -> f32 {
+        match rng.below(12) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => f32::MAX,
+            4 => -f32::MAX,
+            5 => rng.range(-1.0e6, 1.0e6),
+            6 => rng.range(-100.0, 0.0),
+            7 => 0.0,
+            8 => -0.0,
+            9 => 1.0 / 60.0,
+            10 => rng.range(0.0, 10.0),
+            _ => rng.range(-2.0, 2.0),
+        }
+    }
+
+    fn random_time_scale(rng: &mut EnvRng) -> f32 {
+        match rng.below(8) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => 0.0,
+            3 => -1.0,
+            4 => 1.0,
+            5 => 30.0,
+            6 => 1.0e10,
+            _ => rng.range(-100.0, 100.0),
+        }
+    }
+
+    fn random_duration(rng: &mut EnvRng) -> f32 {
+        match rng.below(8) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => -1.0,
+            3 => 0.0,
+            4 => 0.05,
+            5 => 1.0e9,
+            _ => rng.range(0.1, 30.0),
+        }
+    }
+
+    fn rng_time_field(rng: &mut EnvRng) -> f32 {
+        if rng.below(4) == 0 {
+            hostile_scalar(rng)
+        } else {
+            rng.range(-30.0, 30.0)
+        }
+    }
+
+    /// Reference clock: the exact f64 seconds the public `TimeOfDay` fields
+    /// represent. `advance` mirrors the documented contract (a finite step
+    /// adds `dt * time_scale` and wraps once; non-finite inputs are
+    /// ignored); the stored fields are f32, so the comparison tolerates the
+    /// documented representation error instead of demanding bit equality.
+    struct ClockModel {
+        /// Unwrapped field sum; may be hostile (huge/NaN) after a direct
+        /// mutation and is re-wrapped by the next advance.
+        raw: f64,
+    }
+
+    impl ClockModel {
+        fn from_fields(time: &TimeOfDay) -> Self {
+            Self {
+                raw: f64::from(time.hours) * 3600.0
+                    + f64::from(time.minutes) * 60.0
+                    + f64::from(time.seconds),
+            }
+        }
+
+        fn advance(&mut self, dt: f32, time_scale: f32) {
+            if !dt.is_finite() || !time_scale.is_finite() {
+                return;
+            }
+            let scaled = f64::from(dt) * f64::from(time_scale);
+            let base = if self.raw.is_finite() { self.raw } else { 0.0 };
+            self.raw = (base + scaled).rem_euclid(f64::from(SECONDS_PER_DAY));
+        }
+
+        /// Wrapped day-seconds; a non-finite field sum reads as zero,
+        /// exactly like `TimeOfDay::normalized`.
+        fn day(&self) -> f64 {
+            if self.raw.is_finite() {
+                self.raw.rem_euclid(f64::from(SECONDS_PER_DAY))
+            } else {
+                0.0
+            }
+        }
+    }
+
+    /// Shortest distance between two points (or two deltas) on the 24h
+    /// circle, in seconds.
+    fn circular_seconds(a: f64, b: f64) -> f64 {
+        let day = f64::from(SECONDS_PER_DAY);
+        let diff = (a - b).rem_euclid(day);
+        diff.min(day - diff)
+    }
+
+    /// Tolerances derived from the f32 clock fields: one advance quantizes
+    /// hours (ulp 2^-19 at 24h -> 6.9 ms), minutes (0.23 ms) and seconds
+    /// (3.8 us), so the exact f64 model can drift by at most ~7.2 ms per
+    /// step since the last exact sync.
+    fn clock_tolerance(steps_since_sync: u32) -> f64 {
+        0.02 + f64::from(steps_since_sync) * 0.0075
+    }
+
+    fn close(a: f64, b: f64, tolerance: f64) -> bool {
+        if a.is_nan() || b.is_nan() {
+            return a.is_nan() && b.is_nan();
+        }
+        // `a == b` also covers matching infinities, where `a - b` is NaN.
+        a == b || (a - b).abs() <= tolerance
+    }
+
+    /// Reference weather state: blend weights over `PRESETS`, transition
+    /// progress and surface wetness.
+    struct WeatherModel {
+        from: [f64; 8],
+        target: usize,
+        progress: f64,
+        duration: f64,
+        current: usize,
+        wetness: f64,
+    }
+
+    impl WeatherModel {
+        fn new() -> Self {
+            let mut from = [0.0; 8];
+            from[preset_index(WeatherPreset::Clear)] = 1.0;
+            Self {
+                from,
+                target: preset_index(WeatherPreset::Clear),
+                progress: 1.0,
+                duration: 15.0,
+                current: preset_index(WeatherPreset::Clear),
+                wetness: 0.0,
+            }
+        }
+
+        fn one_hot(index: usize) -> [f64; 8] {
+            let mut weights = [0.0; 8];
+            weights[index] = 1.0;
+            weights
+        }
+
+        /// Effective blend weights displayed this frame.
+        fn displayed(&self) -> [f64; 8] {
+            let t = if self.progress.is_finite() {
+                self.progress.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let target = Self::one_hot(self.target);
+            let mut weights = [0.0; 8];
+            for (index, weight) in weights.iter_mut().enumerate() {
+                *weight = self.from[index] * (1.0 - t) + target[index] * t;
+            }
+            weights
+        }
+
+        fn set_weather(&mut self, target: WeatherPreset, duration: f32) {
+            let target = preset_index(target);
+            if self.target == target {
+                return;
+            }
+            self.from = self.displayed();
+            self.target = target;
+            self.duration = if duration.is_finite() {
+                f64::from(duration).max(0.1)
+            } else {
+                0.1
+            };
+            self.progress = 0.0;
+        }
+
+        fn update(&mut self, dt: f32, daytime: bool) {
+            let dt = if dt.is_finite() {
+                f64::from(dt.max(0.0))
+            } else {
+                0.0
+            };
+            if !self.wetness.is_finite() {
+                self.wetness = 0.0;
+            }
+            if !self.progress.is_finite() {
+                self.progress = 1.0;
+                self.current = self.target;
+                self.from = Self::one_hot(self.target);
+            }
+            self.progress = self.progress.clamp(0.0, 1.0);
+            if self.progress < 1.0 {
+                let step = if self.duration.is_finite() && self.duration > 0.0 {
+                    dt / self.duration
+                } else {
+                    1.0
+                };
+                let next = self.progress + step;
+                self.progress = if next.is_finite() {
+                    next.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+            }
+            // A fully progressed transition displays the target exactly, so
+            // the bookkeeping must agree even when progress was forced to 1
+            // through the public field.
+            if self.progress >= 1.0 {
+                self.progress = 1.0;
+                self.current = self.target;
+                self.from = Self::one_hot(self.target);
+            }
+            let rain = dot_weights(&self.displayed(), &MODEL_RAIN);
+            if rain > 0.05 {
+                self.wetness = (self.wetness + rain * 0.1 * dt).min(1.0);
+            } else {
+                let drying = if daytime { 0.03 } else { 0.01 };
+                self.wetness = (self.wetness - drying * dt).max(0.0);
+            }
+            self.wetness = self.wetness.clamp(0.0, 1.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct EnvCounts {
+        steps: usize,
+        updates: usize,
+        raw_advances: usize,
+        clock_steps: usize,
+        set_times: usize,
+        time_scale_mutations: usize,
+        set_weathers: usize,
+        mid_transition_retargets: usize,
+        completions: usize,
+        progress_mutations: usize,
+        duration_mutations: usize,
+        wetness_mutations: usize,
+        hostile_mutations: usize,
+        rain_steps: usize,
+        dry_steps: usize,
+        threshold_skips: usize,
+        max_clock_drift: f64,
+    }
+
+    fn assert_weights(weights: &[f64; 8]) {
+        for (index, &weight) in weights.iter().enumerate() {
+            assert!(
+                weight.is_finite() && (-1.0e-6..=1.0 + 1.0e-6).contains(&weight),
+                "blend weight {index} out of range: {weight}"
+            );
+        }
+        let sum: f64 = weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1.0e-5, "blend weights sum to {sum}");
+    }
+
+    /// `set_weather` only re-bases the blend; it must not move a single
+    /// displayed value (the captured start equals what was on screen).
+    fn assert_atmosphere_identical(before: &AtmosphereState, after: &AtmosphereState) {
+        assert_eq!(before.sun_direction, after.sun_direction, "sun direction");
+        assert_eq!(
+            before.moon_direction, after.moon_direction,
+            "moon direction"
+        );
+        assert_eq!(before.sun_color, after.sun_color, "sun color");
+        assert_eq!(before.sun_intensity, after.sun_intensity, "sun intensity");
+        assert_eq!(before.ambient_color, after.ambient_color, "ambient color");
+        assert_eq!(
+            before.sky_zenith_color, after.sky_zenith_color,
+            "sky zenith"
+        );
+        assert_eq!(
+            before.sky_horizon_color, after.sky_horizon_color,
+            "sky horizon"
+        );
+        assert_eq!(before.fog_color, after.fog_color, "fog color");
+        assert_eq!(before.fog_density, after.fog_density, "fog density");
+        assert_eq!(before.fog_start, after.fog_start, "fog start");
+        assert_eq!(before.fog_end, after.fog_end, "fog end");
+        assert_eq!(
+            before.rain_intensity, after.rain_intensity,
+            "rain intensity"
+        );
+        assert_eq!(
+            before.wind_direction, after.wind_direction,
+            "wind direction"
+        );
+        assert_eq!(before.wind_speed, after.wind_speed, "wind speed");
+        assert_eq!(
+            before.surface_wetness, after.surface_wetness,
+            "surface wetness"
+        );
+    }
+
+    /// At `transition_progress == 1` the blend must be exactly the target
+    /// preset, not merely close to it.
+    fn assert_final_preset(env: &EnvironmentSystem) {
+        let atmosphere = env.evaluate_atmosphere();
+        let profile = env.target_weather.profile();
+        assert_eq!(atmosphere.rain_intensity, profile.rain_rate);
+        assert_eq!(atmosphere.wind_speed, profile.wind_speed);
+        assert_eq!(atmosphere.fog_density, profile.fog_density);
+        assert_eq!(atmosphere.fog_start, profile.fog_start);
+        assert_eq!(atmosphere.fog_end, profile.fog_end);
+        let sun_elevation = atmosphere.sun_direction.y.max(0.0);
+        assert_eq!(
+            atmosphere.sun_intensity,
+            sun_elevation * 1.5 * profile.sun_intensity_mult
+        );
+    }
+
+    /// Cross-check the public readouts against the model after every step.
+    /// `wetness_sanitized` is true when the step ran `update`, which is the
+    /// operation that promises a bounded wetness; a direct field write may
+    /// leave anything in the raw public field.
+    fn check_environment(
+        env: &EnvironmentSystem,
+        clock: &ClockModel,
+        weather: &WeatherModel,
+        steps_since_sync: u32,
+        wetness_sanitized: bool,
+        counts: &mut EnvCounts,
+    ) {
+        // Clock: always finite and in range, matching the exact model up to
+        // the f32 field representation.
+        let normalized = env.time.normalized();
+        assert!(
+            normalized.is_finite() && (0.0..1.0).contains(&normalized),
+            "normalized out of [0, 1): {normalized}"
+        );
+        let actual_day = f64::from(normalized) * f64::from(SECONDS_PER_DAY);
+        let drift = circular_seconds(actual_day, clock.day());
+        assert!(
+            drift <= clock_tolerance(steps_since_sync),
+            "clock drifted {drift} s from the model ({steps_since_sync} steps since sync)"
+        );
+        counts.max_clock_drift = counts.max_clock_drift.max(drift);
+
+        // total_seconds is the unwrapped field sum saturated to f32; its
+        // wrapped value must agree with the model.
+        let total = env.time.total_seconds();
+        assert!(
+            total.is_finite(),
+            "total_seconds must stay finite, got {total}"
+        );
+        let expected_total = if clock.raw.is_nan() {
+            0.0
+        } else {
+            clock.raw.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+        };
+        let total_drift = circular_seconds(f64::from(total), f64::from(expected_total));
+        assert!(
+            total_drift <= clock_tolerance(steps_since_sync),
+            "total_seconds {total} disagrees with the model {expected_total}"
+        );
+
+        // Day/night classification follows the model away from the exact
+        // boundaries.
+        let model_norm = clock.day() / f64::from(SECONDS_PER_DAY);
+        if (model_norm - 0.23).abs() > 1.0e-4 && (model_norm - 0.77).abs() > 1.0e-4 {
+            assert_eq!(
+                env.time.is_daytime(),
+                (0.23..=0.77).contains(&model_norm),
+                "day/night classification at {model_norm}"
+            );
+        }
+        assert_ne!(env.time.is_daytime(), env.time.is_nighttime());
+
+        // Atmosphere: every output finite and the blend weights agree with
+        // the model.
+        let atmosphere = env.evaluate_atmosphere();
+        assert_vec_finite(atmosphere.sun_direction, "sun direction");
+        assert_vec_finite(atmosphere.moon_direction, "moon direction");
+        assert_vec_finite(atmosphere.sun_color, "sun color");
+        assert_vec_finite(atmosphere.ambient_color, "ambient color");
+        assert_vec_finite(atmosphere.sky_zenith_color, "sky zenith");
+        assert_vec_finite(atmosphere.sky_horizon_color, "sky horizon");
+        assert_vec_finite(atmosphere.fog_color, "fog color");
+        assert_vec_finite(atmosphere.wind_direction, "wind direction");
+        assert!(atmosphere.sun_intensity.is_finite());
+        assert!(atmosphere.fog_density.is_finite());
+        assert!(atmosphere.fog_start.is_finite());
+        assert!(atmosphere.fog_end.is_finite());
+        assert!(atmosphere.rain_intensity.is_finite());
+        assert!(atmosphere.wind_speed.is_finite());
+        let sun_length = atmosphere.sun_direction.length();
+        assert!(
+            (sun_length - 1.0).abs() < 1.0e-4,
+            "sun direction not unit: {sun_length}"
+        );
+        let moon_error = (atmosphere.moon_direction + atmosphere.sun_direction).length();
+        assert!(
+            moon_error < 1.0e-5,
+            "moon must oppose the sun: {moon_error}"
+        );
+
+        let weights = weather.displayed();
+        assert_weights(&weights);
+        let expected_rain = dot_weights(&weights, &MODEL_RAIN);
+        assert!(
+            (f64::from(atmosphere.rain_intensity) - expected_rain).abs() < 1.0e-5,
+            "rain {} != model {expected_rain}",
+            atmosphere.rain_intensity
+        );
+        let expected_wind = dot_weights(&weights, &MODEL_WIND);
+        assert!(
+            (f64::from(atmosphere.wind_speed) - expected_wind).abs() < 1.0e-4,
+            "wind {} != model {expected_wind}",
+            atmosphere.wind_speed
+        );
+        let mut expected_fog = 0.0;
+        let mut expected_fog_start = 0.0;
+        let mut expected_fog_end = 0.0;
+        for (index, &weight) in weights.iter().enumerate() {
+            let profile = PRESETS[index].profile();
+            expected_fog += weight * f64::from(profile.fog_density);
+            expected_fog_start += weight * f64::from(profile.fog_start);
+            expected_fog_end += weight * f64::from(profile.fog_end);
+        }
+        assert!(
+            (f64::from(atmosphere.fog_density) - expected_fog).abs() < 1.0e-6,
+            "fog density {} != model {expected_fog}",
+            atmosphere.fog_density
+        );
+        assert!(
+            (f64::from(atmosphere.fog_start) - expected_fog_start).abs() < 1.0e-2,
+            "fog start {} != model {expected_fog_start}",
+            atmosphere.fog_start
+        );
+        assert!(
+            (f64::from(atmosphere.fog_end) - expected_fog_end).abs() < 1.0e-1,
+            "fog end {} != model {expected_fog_end}",
+            atmosphere.fog_end
+        );
+
+        // Wetness: the raw field may be hostile after a direct write, but
+        // `evaluate_atmosphere` always reports it clamped; after an update the
+        // field itself is bounded and matches the model unless the rain rate
+        // sits on the 0.05 accumulation threshold where f32 and f64 may
+        // legally pick different branches.
+        let expected_atmo_wetness = if env.surface_wetness.is_finite() {
+            env.surface_wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        assert_eq!(atmosphere.surface_wetness, expected_atmo_wetness);
+        if wetness_sanitized {
+            assert!(
+                env.surface_wetness.is_finite() && (0.0..=1.0).contains(&env.surface_wetness),
+                "wetness out of range after update: {}",
+                env.surface_wetness
+            );
+            if (expected_rain - 0.05).abs() > 1.0e-4 {
+                assert!(
+                    (f64::from(env.surface_wetness) - weather.wetness).abs() < 2.0e-4,
+                    "wetness {} != model {}",
+                    env.surface_wetness,
+                    weather.wetness
+                );
+            } else {
+                counts.threshold_skips += 1;
+            }
+        }
+
+        // Transition bookkeeping is a projection of the model state.
+        assert!(
+            close(f64::from(env.transition_progress), weather.progress, 1.0e-4),
+            "progress {} != model {}",
+            env.transition_progress,
+            weather.progress
+        );
+        assert_eq!(
+            env.current_weather, PRESETS[weather.current],
+            "current weather bookkeeping"
+        );
+    }
+
+    /// One clock-moving operation: the exact model advances and the wrapped
+    /// delta must equal `dt * time_scale` (checked only while the starting
+    /// fields are a normal clock and the f64 sum is precise enough).
+    fn check_clock_step(
+        raw_before: f64,
+        day_before: f64,
+        dt: f32,
+        time_scale: f32,
+        env: &EnvironmentSystem,
+        counts: &mut EnvCounts,
+    ) {
+        if !(raw_before.is_finite() && (0.0..f64::from(SECONDS_PER_DAY)).contains(&raw_before)) {
+            return;
+        }
+        if !dt.is_finite() || !time_scale.is_finite() {
+            return;
+        }
+        let scaled = f64::from(dt) * f64::from(time_scale);
+        // Above this the f64 sum itself cannot represent a sub-second step;
+        // the absolute phase check still covers the wrap.
+        if !scaled.is_finite() || scaled.abs() > 1.0e13 {
+            return;
+        }
+        let expected = scaled.rem_euclid(f64::from(SECONDS_PER_DAY));
+        let day_after = f64::from(env.time.normalized()) * f64::from(SECONDS_PER_DAY);
+        let actual = (day_after - day_before).rem_euclid(f64::from(SECONDS_PER_DAY));
+        let error = circular_seconds(actual, expected);
+        assert!(
+            error <= 0.05,
+            "a {dt} step at scale {time_scale} moved the clock by {actual} s, model says {expected} s"
+        );
+        counts.clock_steps += 1;
+    }
+
+    /// Invariants of one `EnvironmentSystem::update` call.
+    fn check_update_invariants(
+        env: &EnvironmentSystem,
+        wet_before: f32,
+        progress_before: f64,
+        counts: &mut EnvCounts,
+    ) {
+        if env.transition_progress >= 1.0 {
+            assert_eq!(env.transition_progress, 1.0);
+            assert_eq!(
+                env.current_weather, env.target_weather,
+                "a completed transition must be recorded as current"
+            );
+            assert_final_preset(env);
+            if progress_before < 1.0 {
+                counts.completions += 1;
+            }
+        }
+
+        // Monotonic wetness response, using the rain rate the system itself
+        // branched on (post-update, like the implementation).
+        let rain = env.evaluate_atmosphere().rain_intensity;
+        if wet_before.is_finite() && (0.0..=1.0).contains(&wet_before) {
+            if rain > 0.05 {
+                assert!(
+                    env.surface_wetness >= wet_before,
+                    "rain dried the surface: {wet_before} -> {}",
+                    env.surface_wetness
+                );
+                counts.rain_steps += 1;
+            } else {
+                assert!(
+                    env.surface_wetness <= wet_before,
+                    "dry weather wetted the surface: {wet_before} -> {}",
+                    env.surface_wetness
+                );
+                counts.dry_steps += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn environment_matches_reference_model() {
+        const STEPS: usize = 500;
+
+        let mut rng = EnvRng::new(0xE7F0_1D2C_3B4A_5968);
+        let mut env = EnvironmentSystem::new();
+        let mut clock = ClockModel::from_fields(&env.time);
+        let mut weather = WeatherModel::new();
+        let mut counts = EnvCounts::default();
+        let mut steps_since_sync = 0u32;
+
+        check_environment(&env, &clock, &weather, steps_since_sync, true, &mut counts);
+
+        for _ in 0..STEPS {
+            counts.steps += 1;
+            let raw_before = clock.raw;
+            let day_before = f64::from(env.time.normalized()) * f64::from(SECONDS_PER_DAY);
+            let mut sanitized = false;
+
+            match rng.below(100) {
+                0..=39 => {
+                    let dt = random_dt(&mut rng);
+                    let scale = env.time.time_scale;
+                    let step = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+                    let wet_before = env.surface_wetness;
+                    let progress_before = weather.progress;
+                    env.update(dt);
+                    clock.advance(step, scale);
+                    weather.update(dt, env.time.is_daytime());
+                    counts.updates += 1;
+                    steps_since_sync += 1;
+                    sanitized = true;
+                    check_clock_step(raw_before, day_before, step, scale, &env, &mut counts);
+                    check_update_invariants(&env, wet_before, progress_before, &mut counts);
+                }
+                40..=54 => {
+                    let dt = random_dt(&mut rng);
+                    let scale = env.time.time_scale;
+                    env.time.advance(dt);
+                    clock.advance(dt, scale);
+                    counts.raw_advances += 1;
+                    steps_since_sync += 1;
+                    check_clock_step(raw_before, day_before, dt, scale, &env, &mut counts);
+                }
+                55..=62 => {
+                    env.time.hours = rng_time_field(&mut rng);
+                    env.time.minutes = rng_time_field(&mut rng);
+                    env.time.seconds = rng_time_field(&mut rng);
+                    clock = ClockModel::from_fields(&env.time);
+                    steps_since_sync = 0;
+                    counts.set_times += 1;
+                    if !(env.time.hours.is_finite()
+                        && env.time.minutes.is_finite()
+                        && env.time.seconds.is_finite())
+                    {
+                        counts.hostile_mutations += 1;
+                    }
+                }
+                63..=69 => {
+                    env.time.time_scale = random_time_scale(&mut rng);
+                    counts.time_scale_mutations += 1;
+                }
+                70..=84 => {
+                    let before = env.evaluate_atmosphere();
+                    let mid_transition = env.transition_progress > 0.0
+                        && env.transition_progress < 1.0
+                        && env.current_weather != env.target_weather;
+                    let mut preset = PRESETS[rng.below(PRESETS.len())];
+                    if mid_transition && preset == env.target_weather {
+                        // Force a real retarget so the continuity check is
+                        // not a no-op.
+                        preset = PRESETS[(preset_index(preset) + 1) % PRESETS.len()];
+                    }
+                    let duration = random_duration(&mut rng);
+                    env.set_weather(preset, duration);
+                    weather.set_weather(preset, duration);
+                    let after = env.evaluate_atmosphere();
+                    assert_atmosphere_identical(&before, &after);
+                    if mid_transition {
+                        counts.mid_transition_retargets += 1;
+                    }
+                    counts.set_weathers += 1;
+                }
+                85..=89 => {
+                    let value = match rng.below(6) {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => -1.0,
+                        3 => 2.0,
+                        4 => rng.range(0.0, 1.0),
+                        _ => 1.0,
+                    };
+                    env.transition_progress = value;
+                    weather.progress = f64::from(value);
+                    counts.progress_mutations += 1;
+                    if !value.is_finite() {
+                        counts.hostile_mutations += 1;
+                    }
+                }
+                90..=93 => {
+                    let value = match rng.below(5) {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => -1.0,
+                        3 => 0.0,
+                        _ => rng.range(0.1, 60.0),
+                    };
+                    env.transition_duration = value;
+                    weather.duration = f64::from(value);
+                    counts.duration_mutations += 1;
+                    if !value.is_finite() {
+                        counts.hostile_mutations += 1;
+                    }
+                }
+                94..=97 => {
+                    let value = match rng.below(6) {
+                        0 => f32::NAN,
+                        1 => f32::INFINITY,
+                        2 => -1.0,
+                        3 => 0.5,
+                        4 => 1.5,
+                        _ => rng.range(0.0, 1.0),
+                    };
+                    env.surface_wetness = value;
+                    weather.wetness = f64::from(value);
+                    counts.wetness_mutations += 1;
+                    if !value.is_finite() {
+                        counts.hostile_mutations += 1;
+                    }
+                }
+                _ => {
+                    env.wind_direction = Vec3::new(
+                        hostile_scalar(&mut rng),
+                        hostile_scalar(&mut rng),
+                        hostile_scalar(&mut rng),
+                    );
+                    counts.hostile_mutations += 1;
+                }
+            }
+
+            check_environment(
+                &env,
+                &clock,
+                &weather,
+                steps_since_sync,
+                sanitized,
+                &mut counts,
+            );
+        }
+
+        assert_eq!(counts.steps, STEPS);
+        assert!(counts.updates > 100, "corpus: {} updates", counts.updates);
+        assert!(
+            counts.raw_advances > 30,
+            "corpus: {} raw advances",
+            counts.raw_advances
+        );
+        assert!(
+            counts.clock_steps > 50,
+            "corpus: {} checked clock steps",
+            counts.clock_steps
+        );
+        assert!(
+            counts.set_times > 15,
+            "corpus: {} time writes",
+            counts.set_times
+        );
+        assert!(
+            counts.time_scale_mutations > 15,
+            "corpus: {} time-scale writes",
+            counts.time_scale_mutations
+        );
+        assert!(
+            counts.set_weathers > 30,
+            "corpus: {} weather writes",
+            counts.set_weathers
+        );
+        assert!(
+            counts.mid_transition_retargets >= 5,
+            "corpus: {} mid-transition retargets",
+            counts.mid_transition_retargets
+        );
+        assert!(
+            counts.completions > 10,
+            "corpus: {} completed transitions",
+            counts.completions
+        );
+        assert!(
+            counts.progress_mutations > 10,
+            "corpus: {} progress writes",
+            counts.progress_mutations
+        );
+        assert!(
+            counts.duration_mutations > 10,
+            "corpus: {} duration writes",
+            counts.duration_mutations
+        );
+        assert!(
+            counts.wetness_mutations > 10,
+            "corpus: {} wetness writes",
+            counts.wetness_mutations
+        );
+        assert!(
+            counts.hostile_mutations > 15,
+            "corpus: {} hostile writes",
+            counts.hostile_mutations
+        );
+        assert!(
+            counts.rain_steps > 20,
+            "corpus: {} rain steps",
+            counts.rain_steps
+        );
+        assert!(
+            counts.dry_steps > 20,
+            "corpus: {} dry steps",
+            counts.dry_steps
+        );
+
+        println!(
+            "environment model check: {} steps, {} updates, {} raw advances ({} clock steps), {} time writes, {} scale writes, {} weather writes ({} mid-transition retargets, {} completions), {} progress / {} duration / {} wetness / {} hostile writes, {} rain / {} dry steps ({} threshold skips), max clock drift {:.6} s",
+            STEPS,
+            counts.updates,
+            counts.raw_advances,
+            counts.clock_steps,
+            counts.set_times,
+            counts.time_scale_mutations,
+            counts.set_weathers,
+            counts.mid_transition_retargets,
+            counts.completions,
+            counts.progress_mutations,
+            counts.duration_mutations,
+            counts.wetness_mutations,
+            counts.hostile_mutations,
+            counts.rain_steps,
+            counts.dry_steps,
+            counts.threshold_skips,
+            counts.max_clock_drift,
+        );
     }
 }
