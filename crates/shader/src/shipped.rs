@@ -21,6 +21,10 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
 /// HLSL-derived GLSL for the lighting pass (ambient occlusion included).
 pub const LIGHTING_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/LightingFragment.glsl");
+/// HLSL-derived GLSL for the modern PBR fragment stage (six samplers), the
+/// pair of [`PBR_VERTEX_GLSL`].
+pub const MODERN_PBR_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/ModernPbrFragment.glsl");
 /// HLSL-derived GLSL for the forward PBR fragment stage (five samplers).
 pub const PBR_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PbrFragment.glsl");
 /// HLSL-derived GLSL for the skinned PBR vertex stage (bone palette).
@@ -67,6 +71,9 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`LIGHTING_FRAGMENT_GLSL`].
 pub const LIGHTING_FRAGMENT_GLSL_SHA256: &str =
     "9a9195d12ce88562ba05ac09c673992db0b9526db34c2ce97905bde2ccc75cb5";
+/// SHA-256 of [`MODERN_PBR_FRAGMENT_GLSL`].
+pub const MODERN_PBR_FRAGMENT_GLSL_SHA256: &str =
+    "af4f61e7c615318e2244014fdb34bef10a9d8600ff9e181eb38bdf1f6bcee92e";
 /// SHA-256 of [`PBR_FRAGMENT_GLSL`].
 pub const PBR_FRAGMENT_GLSL_SHA256: &str =
     "eb43639e817886e42af69986523fa6b28f3d66c73c15916603fdcbdb702a260d";
@@ -178,6 +185,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: LIGHTING_FRAGMENT_GLSL,
         sha256: LIGHTING_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "ModernPbrFragment",
+        stage: Stage::Fragment,
+        glsl: MODERN_PBR_FRAGMENT_GLSL,
+        sha256: MODERN_PBR_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "PbrFragment",
@@ -354,6 +367,30 @@ mod tests {
             assert!(
                 !fragment.contains(binding),
                 "both sky-dome stages declare binding = {binding}: the blocks \
+                 would alias or the program would fail to link"
+            );
+        }
+    }
+
+    #[test]
+    fn modern_pbr_stages_do_not_share_a_uniform_block_binding() {
+        // The modern PBR vertex and fragment stages are linked into one
+        // program, and both declare a cbuffer: `PbrVertexParams` is binding 0,
+        // so `ModernPbrFragmentParams` must sit on its own point or the two
+        // blocks alias (or the link fails), exactly like ground shadow and sky
+        // dome above.
+        let vertex = block_bindings(PBR_VERTEX_GLSL);
+        let fragment = block_bindings(MODERN_PBR_FRAGMENT_GLSL);
+        assert_eq!(vertex, vec![0], "PbrVertexParams keeps binding point 0");
+        assert_eq!(
+            fragment,
+            vec![1],
+            "ModernPbrFragmentParams must sit on its own binding point"
+        );
+        for binding in &vertex {
+            assert!(
+                !fragment.contains(binding),
+                "both modern PBR stages declare binding = {binding}: the blocks \
                  would alias or the program would fail to link"
             );
         }

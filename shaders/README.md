@@ -79,6 +79,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `TaaFragment.glsl` | 10837 | `4BA5FD297D14BFE3` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `PbrVertex.glsl` | 6506 | `6F1B8E4DD77AA8CB` |
+| `ModernPbrFragment.glsl` | 31017 | `AF4F61E7C615318E` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
@@ -92,7 +93,7 @@ The TAA port tracks the signed clamp: its position attachment goes through `sani
 
 The shadow vertex port pins the base `SHADOW_VERTEX` literal only: `shadow_vertex_instanced()` derives the instanced variant from it by string replacement, so the golden does not cover that assembled program.
 
-## Thirteen traps this pipeline actually produced
+## Fourteen traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
@@ -106,9 +107,11 @@ trap 10 while porting `PBR_FRAGMENT`, the first port that builds a matrix from
 three vectors and multiplies it by one, traps 11-12 while porting the
 deferred G-buffer geometry pair (`GEOMETRY_VERTEX` + `GEOMETRY_FRAGMENT`): the
 first texture fetched by integer coordinate, and the first port whose Rust
-constant is assembled from a base literal plus injected declarations, and
-trap 13 while refreshing the TAA port against a newer Rust source: the first
-array texture, which the interface pin mis-typed by prefix. Each would have
+constant is assembled from a base literal plus injected declarations, trap 13
+while refreshing the TAA port against a newer Rust source: the first array
+texture, which the interface pin mis-typed by prefix, and trap 14 while porting
+the modern PBR fragment stage: the first texture that is both sampled and
+size-queried, which lowers to two combined samplers. Each would have
 shipped a wrong, invisible or unreproducible shader, and each is written up
 with the observation that produced it rather than from first principles.
 
@@ -473,6 +476,30 @@ alone would stay green, while a host that binds a `sampler2D` where the GLSL
 declares `sampler2DArray` gets `GL_INVALID_OPERATION` at draw time (the two
 types are not interchangeable in a program's uniform table). The fix checks
 `Texture2DArray` before `Texture2D`; the lesson is that a prefix is not a type.
+
+### 14. One texture can lower to TWO combined samplers
+
+`ModernPbrFragment` is the first port that both samples a texture and queries
+its size. GLSL `textureSize(u_shadow_map, 0)` is an image query with no sampler
+operand, and its HLSL spelling `u_shadow_map.GetDimensions(width, height)` has
+none either - but SPIR-V still keeps image and sampler separate, so
+`spirv-cross` has to build a combined GLSL object for the query too and names
+it after its dummy sampler, *in addition to* the ordinary combined object the
+`Sample` call already produced:
+
+```glsl
+uniform sampler2D SPIRV_Cross_Combinedu_shadow_mapSPIRV_Cross_DummySampler;
+uniform sampler2D SPIRV_Cross_Combinedu_shadow_mapu_shadow_map_sampler;
+```
+
+Trap 11 read "dummy sampler" as "texture with no `SamplerState`"; here the
+texture has one and still gets a dummy object, because the *operation*, not the
+texture, is what needs no sampler. The interface pin now scans the HLSL for
+`.GetDimensions(`/`.Load(` uses and expects the dummy object on top of the real
+pair; a pin that assumed one combined name per texture fails on this golden.
+The reverse direction is worth knowing too: the HLSL never says `textureSize`,
+yet the golden does - `GetDimensions` is lowered back to it, mip argument `0`
+included.
 
 ## What is *not* claimed here
 

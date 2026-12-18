@@ -94,6 +94,7 @@ fn goldens_regenerate_byte_for_byte() {
             "GroundShadowFragment",
             "GroundShadowVertex",
             "LightingFragment",
+            "ModernPbrFragment",
             "PbrFragment",
             "PbrVertex",
             "PostFragment",
@@ -298,6 +299,7 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "= input.in_uv0 * 2.5 - 1.0;",
     ),
     ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
+    ("ModernPbrFragment", "0.0035", "0.0036"),
     ("PbrFragment", "lerp(256.0, 8.0, roughness)", "lerp(255.0, 8.0, roughness)"),
     ("PbrVertex", "min(x, 127.0) : 0.0);", "min(x, 126.0) : 0.0);"),
     (
@@ -529,13 +531,14 @@ fn combined_sampler_names_are_reconstructed_from_the_hlsl() {
             .map(|(texture, sampler)| combined_sampler_name(&texture, &sampler))
             .collect();
         // A texture fetched by integer coordinate has no sampler of its own,
-        // and spirv-cross names the combined object after its dummy sampler.
+        // and spirv-cross names the combined object after its dummy sampler;
+        // a texture that is also queried for its dimensions gets a second,
+        // dummy-named object even when it has a real sampler (trap 14).
         expected.extend(
-            parse_hlsl(&hlsl)
-                .samplers
+            expected_combined_samplers(&hlsl, &parse_hlsl(&hlsl))
                 .into_iter()
-                .filter(|(_, combined, _)| combined.ends_with(DUMMY_SAMPLER))
-                .map(|(_, combined, _)| combined),
+                .map(|(combined, _)| combined)
+                .filter(|combined| combined.ends_with(DUMMY_SAMPLER)),
         );
         let mut declared: Vec<String> = golden
             .lines()
@@ -674,10 +677,10 @@ const HLSL_FRAGMENT_OUTPUT_NAMES: &[(&str, &[(u32, &str)])] = &[
 
 /// Every port whose Rust source is stable, mapped to the constant it mirrors.
 ///
-/// `PbrVertex` mirrors `MODERN_PBR_VERTEX_SHADER` in `pbr_pipeline.rs`, not the
-/// older `PBR_VERTEX_SHADER` in `shader.rs`; `PbrFragment` is the other way
-/// round - its seven varyings are `PBR_FRAGMENT_SHADER`'s, not the modern
-/// pipeline's eight.
+/// `PbrVertex` mirrors `MODERN_PBR_VERTEX_SHADER` in `pbr_pipeline.rs`, and
+/// `ModernPbrFragment` mirrors the other half of that pair,
+/// `MODERN_PBR_FRAGMENT_SHADER`; `PbrFragment` is the older forward port - its
+/// seven varyings are `PBR_FRAGMENT_SHADER`'s, not the modern pipeline's eight.
 const PORT_INTERFACE_PINS: &[PortPin] = &[
     PortPin {
         name: "GroundShadowVertex",
@@ -739,6 +742,11 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "PbrVertex",
         rust_file: "crates/render/src/pbr_pipeline.rs",
         rust_constant: "MODERN_PBR_VERTEX_SHADER",
+    },
+    PortPin {
+        name: "ModernPbrFragment",
+        rust_file: "crates/render/src/pbr_pipeline.rs",
+        rust_constant: "MODERN_PBR_FRAGMENT_SHADER",
     },
     PortPin {
         name: "PbrFragment",
@@ -1201,6 +1209,54 @@ fn merge_decl(declarations: &mut Vec<GlslDecl>, declaration: GlslDecl) {
 /// `spirv-cross`'s stand-in sampler name for a texture fetched by integer
 /// coordinate (`texelFetch`/`Load`), which needs no `SamplerState`.
 const DUMMY_SAMPLER: &str = "SPIRV_Cross_DummySampler";
+
+/// Textures the HLSL reads without a sampler: `GetDimensions` (`textureSize`)
+/// and `Load` (`texelFetch`).
+///
+/// A samplerless image operation still needs a GLSL combined object, so
+/// `spirv-cross` invents one named after its dummy sampler. A texture that is
+/// BOTH sampled and queried therefore appears twice in the golden - once with
+/// its real sampler and once with the dummy (shaders/README.md traps 11 and
+/// 14) - while [`parse_hlsl`] still reports it once, as a texture with one
+/// real pair.
+fn samplerless_textures(hlsl_source: &str) -> BTreeSet<String> {
+    let text = strip_line_comments(hlsl_source);
+    let mut textures = BTreeSet::new();
+    for operation in [".GetDimensions(", ".Load("] {
+        let mut rest = text.as_str();
+        while let Some(open) = rest.find(operation) {
+            let name: String = rest[..open]
+                .chars()
+                .rev()
+                .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if !name.is_empty() {
+                textures.insert(name);
+            }
+            rest = &rest[open + operation.len()..];
+        }
+    }
+    textures
+}
+
+/// Every combined sampler name a port's golden must declare: the real
+/// texture/sampler pair for each HLSL texture, plus the dummy object whenever
+/// the texture is also read without a sampler.
+fn expected_combined_samplers(hlsl_source: &str, hlsl: &Interface) -> Vec<(String, String)> {
+    let queried = samplerless_textures(hlsl_source);
+    let mut combined = Vec::new();
+    for (texture, real, ty) in &hlsl.samplers {
+        combined.push((real.clone(), ty.clone()));
+        // An unpaired texture's `real` name IS the dummy one; do not list it twice.
+        if queried.contains(texture) && !real.ends_with(DUMMY_SAMPLER) {
+            combined.push((combined_sampler_name(texture, DUMMY_SAMPLER), ty.clone()));
+        }
+    }
+    combined
+}
 
 /// The `N` of `key = N` inside a `layout(...)` qualifier.
 fn layout_value(line: &str, key: &str) -> Option<u32> {
@@ -2106,14 +2162,12 @@ fn assert_port_interface(
     );
 
     // Samplers: the HLSL texture/sampler pair is renamed by spirv-cross, so
-    // the golden must carry exactly the combined names the pairs produce.
+    // the golden must carry exactly the combined names the pairs produce -
+    // plus a dummy object for a texture also read without a sampler.
     // (The Rust sampler set maps one-to-one onto the HLSL textures in
     // `assert_body_agreement`.)
-    let mut hlsl_combined: Vec<(String, String)> = hlsl
-        .samplers
-        .iter()
-        .map(|(_, combined, ty)| (combined.clone(), ty.clone()))
-        .collect();
+    let mut hlsl_combined: Vec<(String, String)> =
+        expected_combined_samplers(hlsl_source, &hlsl);
     let mut golden_samplers: Vec<(String, String)> = golden
         .samplers
         .iter()
@@ -2251,4 +2305,45 @@ fn pbr_vertex_clamps_bone_weights_like_the_rust_source() {
             "HLSL raw bone weight {axis} reaches the skin matrix"
         );
     }
+}
+
+/// The compiled interface of one checked-in golden.
+fn golden_interface(set: &GoldenSet, name: &str, stage: Stage) -> Interface {
+    let job = set.job(name).unwrap_or_else(|| panic!("{name} is a port"));
+    let golden = set
+        .read_golden(job)
+        .expect("read golden")
+        .unwrap_or_else(|| panic!("{name} has a checked-in golden"));
+    parse_glsl(&golden, stage)
+}
+
+/// The modern PBR pair must actually LINK: every PbrVertex output is a
+/// ModernPbrFragment input at the same location with the same type.
+///
+/// The per-port pins only compare each stage against its own Rust constant, so
+/// a ported vertex and a ported fragment can both be "correct" and still not
+/// compose - a renamed or reordered TEXCOORD on one side is exactly that
+/// failure. This compares the two goldens by location and type (the names are
+/// discarded by the lowering, trap 7); it is a text-level check, not a GL link.
+#[test]
+fn modern_pbr_stages_link_by_location_and_type() {
+    let set = GoldenSet::discover(shader_root()).expect("discover shader sources");
+    let vertex = golden_interface(&set, "PbrVertex", Stage::Vertex);
+    let fragment = golden_interface(&set, "ModernPbrFragment", Stage::Fragment);
+    let by_location = |entries: &[(u32, String, String)]| -> Vec<(u32, String)> {
+        entries
+            .iter()
+            .map(|(location, _, ty)| (*location, ty.clone()))
+            .collect()
+    };
+    assert_eq!(
+        by_location(&vertex.outputs),
+        by_location(&fragment.inputs),
+        "PbrVertex's outputs must be ModernPbrFragment's inputs, by location and type"
+    );
+    assert_eq!(
+        vertex.outputs.len(),
+        8,
+        "the modern PBR pair carries eight varyings"
+    );
 }
