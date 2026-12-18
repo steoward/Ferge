@@ -1558,9 +1558,16 @@ fn transform_order(a: &Mat4, b: &Mat4) -> std::cmp::Ordering {
     a.m.map(f32::to_bits).cmp(&b.m.map(f32::to_bits))
 }
 
-/// LOD level for one object, mirroring the engine's selection policy:
-/// half-open bounds (a metric exactly on a bound selects the next level), a
-/// NaN metric keeps the highest detail, and `+infinity` selects the cheapest.
+/// LOD level for one object, mirroring the engine's selection policy.
+///
+/// Levels are ordered highest detail first and the bounds ascend, so the
+/// sorted position is read from the cheap end for [`LodMetric::ScreenRadius`]:
+/// the projected radius *shrinks* with distance, so a larger radius must
+/// select a lower index. A metric exactly on a bound belongs to the next level
+/// of the sorted list (the cheaper one for distance, the higher-detail one for
+/// screen radius); a NaN metric keeps the highest detail; `+infinity` selects
+/// the cheapest level for distance and the highest detail for screen radius
+/// (an object at the camera fills the screen).
 fn select_lod(group: &MeshLodGroup, camera: &DistrictCamera, transform: &Mat4) -> usize {
     let Some(first) = group.levels.first() else {
         return 0;
@@ -1571,12 +1578,18 @@ fn select_lod(group: &MeshLodGroup, camera: &DistrictCamera, transform: &Mat4) -
         LodMetric::Distance => (world_center - camera.position).length(),
         LodMetric::ScreenRadius => screen_radius(radius, transform, camera, world_center),
     };
-    let value = if value.is_nan() { 0.0 } else { value };
-    group
+    if value.is_nan() {
+        return 0;
+    }
+    let position = group
         .levels
         .iter()
         .position(|level| value < level.max)
-        .unwrap_or(group.levels.len() - 1)
+        .unwrap_or(group.levels.len() - 1);
+    match group.metric {
+        LodMetric::Distance => position,
+        LodMetric::ScreenRadius => group.levels.len() - 1 - position,
+    }
 }
 
 /// Projected radius in pixels, matching the engine's screen-radius metric.
@@ -3035,12 +3048,11 @@ impl Renderer {
                         for (entry, entity) in
                             objects.as_history().iter().zip(self.history_entities.iter())
                         {
-                            let previous_bones = match (entity, entry.object.bone_count) {
-                                (Some(id), count) if count > 0 => {
-                                    self.bone_history.previous(*id)
-                                }
-                                _ => None,
-                            };
+                            let previous_bones = previous_bone_palette(
+                                &self.bone_history,
+                                *entity,
+                                entry.object.bone_count,
+                            );
                             let history = GpuObjectHistory {
                                 object: GpuObject {
                                     vertices: entry.object.vertices,
@@ -4478,19 +4490,59 @@ impl BoneHistory {
     }
 
     /// Records this frame's palette for `entity`.
+    ///
+    /// One entity submits one palette per frame: all of an actor's material
+    /// ranges share the same pose, and [`Self::previous`] answers with a
+    /// single palette per entity. A second, different palette would silently
+    /// replace the first and pair every one of the entity's ranges with the
+    /// wrong previous pose on the next frame, so that mismatch is rejected
+    /// here instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `entity` already recorded a different palette this frame.
     fn record(&mut self, entity: u64, palette: &[Mat4]) {
         if palette.is_empty() {
             return;
         }
         match self.current.get_mut(&entity) {
-            Some(stored) => {
-                stored.clear();
-                stored.extend_from_slice(palette);
-            }
+            Some(stored) => assert!(
+                same_palette(stored, palette),
+                "entity {entity:#x} submitted two bone palettes in one frame; \
+                 all ranges of an entity must share one palette"
+            ),
             None => {
                 self.current.insert(entity, palette.to_vec());
             }
         }
+    }
+}
+
+/// Whether two bone palettes are the same submitted pose.
+///
+/// Compared bitwise, not numerically: the check only distinguishes "the same
+/// palette recorded by another range" from "two poses claiming one entity",
+/// and a poisoned (NaN) matrix is still the same palette when its bits match.
+fn same_palette(a: &[Mat4], b: &[Mat4]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.m.map(f32::to_bits) == b.m.map(f32::to_bits))
+}
+
+/// Previous-frame bone palette for one history entry.
+///
+/// Only an entity-stamped range that actually submits bones has a previous
+/// pose: anonymous ranges and ranges without a palette keep the camera-only
+/// vector. The frame-consecutive rule lives in [`BoneHistory::begin`].
+fn previous_bone_palette(
+    history: &BoneHistory,
+    entity: Option<u64>,
+    bone_count: u32,
+) -> Option<&[Mat4]> {
+    match (entity, bone_count) {
+        (Some(id), count) if count > 0 => history.previous(id),
+        _ => None,
     }
 }
 
@@ -7510,6 +7562,123 @@ mod tests {
         assert_eq!(bones.previous(entity), None);
     }
 
+    /// The history pairing: a deferred entry gets a previous palette only for
+    /// an entity-stamped range that submits bones, and only from the directly
+    /// preceding frame.
+    #[test]
+    fn bone_history_pairs_only_entity_stamped_skinned_ranges() {
+        let entity = next_entity_id();
+        let other = next_entity_id();
+        let palette = [Mat4::IDENTITY, Mat4::translation(Vec3::new(0.0, 1.0, 0.0))];
+        let mut bones = BoneHistory::default();
+        bones.begin(1);
+        bones.record(entity, &palette);
+        bones.begin(2);
+
+        assert_eq!(
+            previous_bone_palette(&bones, Some(entity), palette.len() as u32),
+            Some(&palette[..]),
+            "a skinned range of a recorded entity is paired"
+        );
+        assert_eq!(
+            previous_bone_palette(&bones, Some(entity), 0),
+            None,
+            "a range with no bones has no previous palette"
+        );
+        assert_eq!(
+            previous_bone_palette(&bones, None, palette.len() as u32),
+            None,
+            "an anonymous range has no entity identity"
+        );
+        assert_eq!(
+            previous_bone_palette(&bones, Some(other), palette.len() as u32),
+            None,
+            "an entity that was not submitted has no previous pose"
+        );
+
+        // A skipped frame is not a previous frame.
+        bones.begin(4);
+        assert_eq!(
+            previous_bone_palette(&bones, Some(entity), palette.len() as u32),
+            None,
+            "a skipped frame retires the palette"
+        );
+    }
+
+    /// One actor submits one palette for all of its material ranges; the
+    /// history keeps exactly that one palette per entity and pairs every range
+    /// of it on the next frame.
+    #[test]
+    fn bone_history_keeps_one_palette_per_entity() {
+        let entity = next_entity_id();
+        let palette = [Mat4::IDENTITY, Mat4::translation(Vec3::new(0.0, 1.0, 0.0))];
+        let mut bones = BoneHistory::default();
+        bones.begin(1);
+        // Every range of the actor records the same slice.
+        for _ in 0..3 {
+            bones.record(entity, &palette);
+        }
+        bones.begin(2);
+        assert_eq!(bones.previous(entity), Some(&palette[..]));
+
+        // A range without a palette records nothing, and the entity is
+        // retired once it stops submitting one.
+        bones.begin(3);
+        bones.record(entity, &[]);
+        bones.begin(4);
+        assert_eq!(bones.previous(entity), None, "an empty palette is not a pose");
+    }
+
+    /// Two different palettes for one entity in one frame would be silently
+    /// collapsed to the last one; the documented rule is enforced instead.
+    #[test]
+    #[should_panic(expected = "two bone palettes")]
+    fn bone_history_rejects_two_palettes_for_one_entity() {
+        let entity = next_entity_id();
+        let mut bones = BoneHistory::default();
+        bones.begin(1);
+        bones.record(entity, &[Mat4::IDENTITY]);
+        bones.record(entity, &[Mat4::translation(Vec3::new(0.0, 1.0, 0.0))]);
+    }
+
+    /// Every material range of one actor is stamped with the same palette
+    /// slice: the invariant [`BoneHistory::record`] enforces, and the reason
+    /// one palette per entity can pair all of the entity's ranges.
+    #[test]
+    fn an_actor_submits_one_palette_for_all_of_its_ranges() {
+        use crate::skinned::tiny_test_model;
+        use ow_animation::{BoneMapping, Pose};
+
+        let source = tiny_test_model();
+        let mut model = tiny_test_model();
+        // A multi-material actor: three ranges over the same mesh.
+        model.material_ranges = vec![(0, 0, 1), (0, 0, 1), (0, 0, 1)];
+        let mut batch = TexturedBatch {
+            gpu_skinning: true,
+            entity_id: Some(next_entity_id()),
+            ..TexturedBatch::default()
+        };
+        assert!(model.append_pose_retargeted_textured(
+            &mut batch,
+            Vec3::ZERO,
+            0.0,
+            Vec4::ONE,
+            &source,
+            &Pose::identity(1),
+            &BoneMapping { pairs: vec![(0, 0)] },
+            &[],
+        ));
+        assert_eq!(batch.range_skins.len(), 3);
+        let first = batch.range_skins[0];
+        assert!(first.bone_count > 0, "the deferred path submits a palette");
+        assert!(
+            batch.range_skins.iter().all(|skin| {
+                skin.bone_start == first.bone_start && skin.bone_count == first.bone_count
+            }),
+            "all ranges of one actor must share one palette slice"
+        );
+    }
+
     /// The textured-actor skinning decision: the deferred pipeline (the only
     /// history consumer) must submit the bone palette whenever TAA will
     /// reproject, and the forward fallback never does.
@@ -8023,6 +8192,78 @@ mod tests {
         assert_eq!(casters[0].yaw, entities[0].yaw);
     }
 
+    /// The production remote path: each replicated body is emitted in local
+    /// space with its own run, so the history can follow one entity by id and
+    /// place its slice with the entity's model. The world-space helper
+    /// expresses neither.
+    #[test]
+    fn remote_entity_runs_pair_each_body_with_its_model() {
+        let entities = [
+            NetplayEntity::new(
+                1,
+                Vec3::new(2.0, 0.0, -1.0),
+                Vec3::ZERO,
+                std::f32::consts::FRAC_PI_2,
+            )
+            .with_kind(EntityKind::Vehicle)
+            .with_model(1),
+            NetplayEntity::new(2, Vec3::new(-3.0, 1.0, 4.0), Vec3::ZERO, 0.0)
+                .with_kind(EntityKind::Ped)
+                .with_model(2),
+        ];
+        let draws = remote_entity_draws(&entities);
+        let mut out = MeshBuf::new();
+        let mut runs = Vec::new();
+        assert_eq!(push_remote_entity_runs(&mut out, &mut runs, &entities), 2);
+        assert_eq!(runs.len(), 2, "one run per drawn entity");
+
+        // The runs partition the merged index buffer in submission order and
+        // carry each entity's identity and placement.
+        let mut cursor = 0;
+        for (run, draw) in runs.iter().zip(&draws) {
+            assert_eq!(run.entity_id, remote_entity_id(draw.id));
+            assert_eq!(run.index_start, cursor);
+            assert_eq!(run.index_count, 36, "one box is 12 triangles");
+            assert_eq!(run.model, draw.transform());
+            cursor += run.index_count;
+        }
+        assert_eq!(cursor as usize, out.indices.len());
+
+        // Every body is local-space (its vertices centre on the origin); the
+        // run's model is what puts it at the replicated pose.
+        for (run, draw) in runs.iter().zip(&draws) {
+            let start = run.index_start as usize;
+            let end = start + run.index_count as usize;
+            let mut used: Vec<u32> = out.indices[start..end].to_vec();
+            used.sort_unstable();
+            used.dedup();
+            let center = used.iter().fold(Vec3::ZERO, |sum, index| {
+                sum + out.verts[*index as usize].position
+            }) * (1.0 / used.len() as f32);
+            assert!(
+                center.length() < 1e-5,
+                "the body must be emitted at the origin"
+            );
+            let placed = run.model.transform_point(center);
+            assert!(
+                (placed - draw.center()).length() < 1e-4,
+                "the run's model must place the body at the replicated pose"
+            );
+        }
+    }
+
+    /// A replicated pose the GPU cannot take is dropped before it writes a
+    /// vertex or a run: a run without geometry would index an empty slice.
+    #[test]
+    fn remote_entity_runs_skip_poisoned_poses() {
+        let poisoned = NetplayEntity::new(9, Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ZERO, 0.0);
+        let mut out = MeshBuf::new();
+        let mut runs = Vec::new();
+        assert_eq!(push_remote_entity_runs(&mut out, &mut runs, &[poisoned]), 0);
+        assert!(out.is_empty(), "a poisoned pose must write no vertices");
+        assert!(runs.is_empty(), "a poisoned pose must leave no run");
+    }
+
     // -- district batching -------------------------------------------------
 
     /// Allowed number of objects the conservative sphere test may keep beyond
@@ -8493,6 +8734,8 @@ mod tests {
 
         // Screen-radius chains switch on the projected size: at 720p and a
         // 58 degree fov a 0.87 m sphere is ~56 px at 10 m and ~70 px at 8 m.
+        // Level 0 is the highest detail, so a larger projected radius (a
+        // nearer prop) selects a lower level.
         let mut sized = DistrictScene::new();
         let prototype = sized
             .register_prototype(district_group(
@@ -8502,21 +8745,24 @@ mod tests {
             .expect("prototype");
         let group = sized.prototype(prototype).expect("prototype");
         let level_at = |z: f32| select_lod(group, &camera, &Mat4::translation(Vec3::new(0.0, 0.0, z)));
-        assert_eq!(level_at(10.0), 0);
-        assert_eq!(level_at(8.0), 1, "a larger projected radius moves up a level");
-        assert_eq!(level_at(2.0), 2, "a near prop reaches the cheapest level");
+        assert_eq!(level_at(10.0), 2, "a small projected radius drops to the cheapest level");
+        assert_eq!(level_at(8.0), 1, "a larger projected radius keeps more detail");
+        assert_eq!(level_at(2.0), 0, "a near prop gets the highest detail");
         // The engine orders levels by the metric, so a receding prop can only
-        // move back towards level 0, never oscillate.
-        let mut previous = usize::MAX;
+        // move towards the cheap end, never oscillate.
+        let mut previous = 0;
         for z in [2.0f32, 6.0, 12.0, 24.0, 48.0, 96.0] {
             let level = level_at(z);
-            assert!(level <= previous, "the level must not rise with distance");
+            assert!(
+                level >= previous,
+                "the level must not get more detailed with distance"
+            );
             previous = level;
         }
-        assert_eq!(previous, 0, "far props keep full detail");
+        assert_eq!(previous, 2, "far props reach the cheapest level");
 
-        // A NaN metric keeps full detail; an infinite one selects the
-        // cheapest level.
+        // A NaN metric keeps full detail; an infinite one does too for screen
+        // radius (an object at the camera fills the screen), unlike distance.
         assert_eq!(
             select_lod(group, &camera, &Mat4 { m: [f32::NAN; 16] }),
             0
@@ -8527,7 +8773,7 @@ mod tests {
                 &camera,
                 &Mat4::translation(Vec3::splat(f32::MAX))
             ),
-            group.levels.len() - 1
+            0
         );
     }
 
