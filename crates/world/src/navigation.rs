@@ -2181,6 +2181,601 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // Seeded xorshift reference-oracle sweep
+    // -----------------------------------------------------------------
+
+    /// A directed off-mesh edge of the reference graph: `(from, to, cost)`.
+    type RefPortal = ((usize, usize), (usize, usize), f32);
+
+    /// Directed reference edges keyed by `(from, to)` with their effective cost.
+    type RefEdges = HashMap<((usize, usize), (usize, usize)), f32>;
+
+    /// Deterministic xorshift64 generator, independent of [`Lcg`] so this
+    /// sweep cannot share a sequence (or a bug) with another test.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn new(seed: u64) -> Self {
+            Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            assert!(n > 0, "below(0) has no valid answer");
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Min-heap entry for the reference Dijkstra; ordered without reusing the
+    /// implementation's `Open`.
+    #[derive(Clone, Copy)]
+    struct RefEntry {
+        cost: f32,
+        node: usize,
+    }
+
+    impl PartialEq for RefEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.cost == other.cost && self.node == other.node
+        }
+    }
+
+    impl Eq for RefEntry {}
+
+    impl Ord for RefEntry {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .cost
+                .partial_cmp(&self.cost)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| other.node.cmp(&self.node))
+        }
+    }
+
+    impl PartialOrd for RefEntry {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    /// Eight-connected steps, written out independently of `NEIGHBOURS`.
+    const REF_STEPS: [(isize, isize); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+
+    /// Octile distance in world units, independent of `NavGrid::heuristic`.
+    fn ref_octile(g: &NavGrid, a: (usize, usize), b: (usize, usize)) -> f32 {
+        let dx = a.0.abs_diff(b.0) as f32;
+        let dz = a.1.abs_diff(b.1) as f32;
+        let (max, min) = (dx.max(dz), dx.min(dz));
+        (max + (SQRT2 - 1.0) * min) * g.cell_size()
+    }
+
+    /// Independent reference search: brute-force Dijkstra over the cell graph
+    /// described by the module docs, rebuilt from the grid's public accessors
+    /// (`is_walkable`, `cost`, `cell_size`) plus the off-mesh links the case
+    /// declared. Returns the optimal traversal cost.
+    fn reference_cost(
+        g: &NavGrid,
+        start: (usize, usize),
+        goal: (usize, usize),
+        portals: &[RefPortal],
+    ) -> Option<f32> {
+        if !g.is_walkable(start.0, start.1) || !g.is_walkable(goal.0, goal.1) {
+            return None;
+        }
+        let w = g.width();
+        let start_i = start.1 * w + start.0;
+        let goal_i = goal.1 * w + goal.0;
+        let mut dist = vec![f32::INFINITY; g.cell_count()];
+        let mut heap = BinaryHeap::new();
+        dist[start_i] = 0.0;
+        heap.push(RefEntry {
+            cost: 0.0,
+            node: start_i,
+        });
+        while let Some(RefEntry { cost, node }) = heap.pop() {
+            if cost > dist[node] {
+                continue;
+            }
+            if node == goal_i {
+                return Some(cost);
+            }
+            let (x, z) = (node % w, node / w);
+            for (dx, dz) in REF_STEPS {
+                let nx = x as isize + dx;
+                let nz = z as isize + dz;
+                if nx < 0 || nz < 0 {
+                    continue;
+                }
+                let (nx, nz) = (nx as usize, nz as usize);
+                if !g.is_walkable(nx, nz) {
+                    continue;
+                }
+                let diagonal = dx != 0 && dz != 0;
+                if diagonal
+                    && (!g.is_walkable((x as isize + dx) as usize, z)
+                        || !g.is_walkable(x, (z as isize + dz) as usize))
+                {
+                    continue;
+                }
+                let ni = nz * w + nx;
+                let step = if diagonal { SQRT2 } else { 1.0 } * g.cost(nx, nz) * g.cell_size();
+                let next = cost + step;
+                if next < dist[ni] {
+                    dist[ni] = next;
+                    heap.push(RefEntry { cost: next, node: ni });
+                }
+            }
+            for &(from, to, link) in portals {
+                if from == (x, z) && g.is_walkable(to.0, to.1) {
+                    let ni = to.1 * w + to.0;
+                    let next = cost + link;
+                    if next < dist[ni] {
+                        dist[ni] = next;
+                        heap.push(RefEntry { cost: next, node: ni });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Declares an off-mesh link the way the grid does: the effective cost is
+    /// the requested one raised to the octile floor, and duplicate directed
+    /// edges keep their minimum.
+    fn declare_portal(
+        g: &NavGrid,
+        from: (usize, usize),
+        to: (usize, usize),
+        cost: f32,
+        bidirectional: bool,
+        edges: &mut RefEdges,
+    ) {
+        let effective = cost.max(ref_octile(g, from, to));
+        let mut add = |a: (usize, usize), b: (usize, usize)| {
+            edges
+                .entry((a, b))
+                .and_modify(|known| *known = known.min(effective))
+                .or_insert(effective);
+        };
+        add(from, to);
+        if bidirectional {
+            add(to, from);
+        }
+    }
+
+    /// Structural invariants of a returned corridor: walkable cells, legal
+    /// eight-connected steps (no corner cutting) or a declared portal.
+    fn assert_corridor_valid(
+        g: &NavGrid,
+        path: &NavPath,
+        start: (usize, usize),
+        goal: (usize, usize),
+        portals: &[RefPortal],
+        context: &str,
+    ) {
+        assert_eq!(path.cells.first(), Some(&start), "{context}: first cell");
+        assert_eq!(path.cells.last(), Some(&goal), "{context}: last cell");
+        for &(x, z) in &path.cells {
+            assert!(
+                g.is_walkable(x, z),
+                "{context}: blocked cell ({x}, {z}) on the corridor"
+            );
+        }
+        for pair in path.cells.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let dx = b.0 as isize - a.0 as isize;
+            let dz = b.1 as isize - a.1 as isize;
+            let step = dx.abs() <= 1 && dz.abs() <= 1 && (dx != 0 || dz != 0);
+            let corner_clear = dx == 0
+                || dz == 0
+                || (g.is_walkable((a.0 as isize + dx) as usize, a.1)
+                    && g.is_walkable(a.0, (a.1 as isize + dz) as usize));
+            let portal = portals.iter().any(|&(from, to, _)| from == a && to == b);
+            assert!(
+                (step && corner_clear) || portal,
+                "{context}: {a:?} -> {b:?} is neither a legal step nor a declared portal"
+            );
+        }
+        for point in &path.points {
+            assert!(
+                matches!(g.cell_at(*point), Some((x, z)) if g.is_walkable(x, z)),
+                "{context}: waypoint {point:?} is not in a walkable cell"
+            );
+        }
+    }
+
+    /// Compact, order-sensitive digest of a query result for determinism and
+    /// scratch-reuse comparisons.
+    fn fingerprint(path: Option<&NavPath>) -> (u64, u32) {
+        match path {
+            None => (0, 0),
+            Some(path) => {
+                let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+                for &(x, z) in &path.cells {
+                    hash ^= ((x as u64) << 32) | z as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                (hash, path.cost.to_bits())
+            }
+        }
+    }
+
+    const SWEEP_SEED: u64 = 0x5eed_0f17_2a3b_4c5d;
+
+    /// One full deterministic sweep. Returns a per-query digest so the caller
+    /// can prove that re-running the same seed reproduces every result.
+    fn run_xorshift_sweep(seed: u64) -> Vec<(u64, u32)> {
+        let mut rng = XorShift::new(seed);
+        let mut shared = NavScratch::default();
+        let mut digests = Vec::new();
+        for case in 0..48 {
+            // Every sixth case is large enough to enable the cluster heuristic.
+            let large = case % 6 == 0;
+            let (w, h) = if large {
+                (64 + rng.below(20), 64 + rng.below(20))
+            } else {
+                (6 + rng.below(30), 6 + rng.below(30))
+            };
+            let cell_size = [0.25_f32, 1.0, 2.5][rng.below(3)];
+            let mut g = NavGrid::new(w, h, cell_size, Vec3::ZERO);
+
+            // Terrain: random walls, per-cell "slope" costs (including hostile
+            // values that must be clamped) and one sealed island.
+            for z in 0..h {
+                for x in 0..w {
+                    let roll = rng.below(100);
+                    if roll < 22 {
+                        g.set_blocked(x, z, true);
+                    } else if roll < 55 {
+                        g.set_cost(x, z, [1.0_f32, 2.0, 4.0, 8.0][rng.below(4)]);
+                    } else if roll < 58 {
+                        g.set_cost(x, z, [f32::NAN, -3.0, 0.0, 1.0e9][rng.below(4)]);
+                    }
+                }
+            }
+            let mut island = None;
+            if w >= 8 && h >= 8 {
+                let ix = 2 + rng.below(w - 4);
+                let iz = 2 + rng.below(h - 4);
+                g.set_blocked(ix, iz, false);
+                for dz in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        if dx != 0 || dz != 0 {
+                            g.set_blocked(
+                                (ix as isize + dx) as usize,
+                                (iz as isize + dz) as usize,
+                                true,
+                            );
+                        }
+                    }
+                }
+                island = Some((ix, iz));
+            }
+
+            // Off-mesh links: a mix of bidirectional doors and one-way drops.
+            let mut edge_map: RefEdges = HashMap::new();
+            for _ in 0..rng.below(5) {
+                let from = (rng.below(w), rng.below(h));
+                let to = (rng.below(w), rng.below(h));
+                let cost = [0.5_f32, 2.0, 7.5][rng.below(3)];
+                let bidirectional = rng.below(2) == 0;
+                if bidirectional {
+                    g.add_portal(from, to, cost);
+                } else {
+                    g.add_portal_one_way(from, to, cost);
+                }
+                if from != to && g.is_walkable(from.0, from.1) && g.is_walkable(to.0, to.1) {
+                    declare_portal(&g, from, to, cost, bidirectional, &mut edge_map);
+                }
+            }
+            let mut portals: Vec<RefPortal> = edge_map
+                .iter()
+                .map(|(&(from, to), &cost)| (from, to, cost))
+                .collect();
+            portals.sort_by_key(|&(from, to, _)| (from, to));
+
+            // Every fourth case gets a wall with exactly one off-mesh link
+            // across it, so the sweep must actually route through a portal
+            // instead of merely living with portals present.
+            let mut forced = None;
+            if case % 4 == 3 && w >= 4 && h >= 2 {
+                let wall = w / 2;
+                for z in 0..h {
+                    g.set_blocked(wall, z, true);
+                }
+                let from = (wall - 1, h / 2);
+                let to = (wall + 1, h / 2);
+                g.set_blocked(from.0, from.1, false);
+                g.set_blocked(to.0, to.1, false);
+                g.add_portal(from, to, 3.0);
+                declare_portal(&g, from, to, 3.0, true, &mut edge_map);
+                portals = edge_map
+                    .iter()
+                    .map(|(&(a, b), &cost)| (a, b, cost))
+                    .collect();
+                portals.sort_by_key(|&(from, to, _)| (from, to));
+                forced = Some((from, to));
+            }
+
+            let walkable: Vec<(usize, usize)> = (0..h)
+                .flat_map(|z| (0..w).map(move |x| (x, z)))
+                .filter(|&(x, z)| g.is_walkable(x, z))
+                .collect();
+            if walkable.len() < 2 {
+                continue;
+            }
+
+            let mut pairs = Vec::new();
+            for _ in 0..6 {
+                pairs.push((
+                    walkable[rng.below(walkable.len())],
+                    walkable[rng.below(walkable.len())],
+                ));
+            }
+            // Start == goal.
+            pairs.push((walkable[0], walkable[0]));
+            // The sealed island in both directions (usually unreachable).
+            if let Some(cell) = island {
+                pairs.push((cell, walkable[0]));
+                pairs.push((walkable[0], cell));
+            }
+            // Blocked endpoints must fail, not snap, in the cell API.
+            let blocked: Vec<(usize, usize)> = (0..h)
+                .flat_map(|z| (0..w).map(move |x| (x, z)))
+                .filter(|&(x, z)| !g.is_walkable(x, z))
+                .collect();
+            if let Some(&cell) = blocked.first() {
+                pairs.push((cell, walkable[0]));
+                pairs.push((walkable[0], cell));
+            }
+            if let Some(pair) = forced {
+                pairs.push(pair);
+            }
+
+            for (query, (start, goal)) in pairs.into_iter().enumerate() {
+                let context = format!(
+                    "case {case} query {query} start {start:?} goal {goal:?} \
+                     size {w}x{h} cell {cell_size}"
+                );
+                let oracle = reference_cost(&g, start, goal, &portals);
+                let fresh = g.find_path_cells_with(start, goal, &mut NavScratch::default());
+                let again = g.find_path_cells_with(start, goal, &mut NavScratch::default());
+                let reused = g.find_path_cells_with(start, goal, &mut shared);
+                let thread_local = g.find_path_cells(start, goal);
+
+                assert_eq!(
+                    fresh.is_some(),
+                    oracle.is_some(),
+                    "{context}: A* {:?} vs oracle {oracle:?}",
+                    fresh.as_ref().map(|path| path.cost)
+                );
+                if let (Some(path), Some(expected)) = (&fresh, oracle) {
+                    // Costs are f32 and A* / Dijkstra accumulate them in
+                    // different orders; equal-cost corridors may also differ
+                    // (the documented tie policy only fixes heap order), so
+                    // the oracle comparison is on cost, not on the corridor.
+                    let tolerance = 1.0e-4 * expected.max(1.0);
+                    assert!(
+                        (path.cost - expected).abs() <= tolerance,
+                        "{context}: A* cost {} vs oracle {expected}",
+                        path.cost
+                    );
+                    assert_corridor_valid(&g, path, start, goal, &portals, &context);
+                }
+                if forced == Some((start, goal)) {
+                    let path = fresh
+                        .as_ref()
+                        .expect("the sealed wall leaves the portal as the only route");
+                    assert!(
+                        path.cells
+                            .windows(2)
+                            .any(|pair| pair[0] == start && pair[1] == goal),
+                        "{context}: the corridor must use the portal across the wall"
+                    );
+                }
+
+                // Same query, same seed: bit-for-bit identical results with
+                // fresh, reused and thread-local scratch.
+                assert_eq!(
+                    fingerprint(fresh.as_ref()),
+                    fingerprint(again.as_ref()),
+                    "{context}: repeated query is not deterministic"
+                );
+                assert_eq!(
+                    fingerprint(fresh.as_ref()),
+                    fingerprint(reused.as_ref()),
+                    "{context}: reused scratch differs from fresh scratch"
+                );
+                assert_eq!(
+                    fingerprint(fresh.as_ref()),
+                    fingerprint(thread_local.as_ref()),
+                    "{context}: thread-local scratch differs from fresh scratch"
+                );
+
+                // The world-space wrapper on exact cell centres must agree.
+                if g.is_walkable(start.0, start.1) && g.is_walkable(goal.0, goal.1) {
+                    let start_world = g.world_of(start.0, start.1);
+                    let goal_world = g.world_of(goal.0, goal.1);
+                    let world = g.find_path(start_world, goal_world);
+                    assert_eq!(
+                        fingerprint(fresh.as_ref()),
+                        fingerprint(world.as_ref()),
+                        "{context}: find_path differs from find_path_cells"
+                    );
+                    if let Some(path) = &world {
+                        let polyline: f32 = path
+                            .points
+                            .windows(2)
+                            .map(|pair| (pair[1] - pair[0]).length())
+                            .sum();
+                        assert!(
+                            (path.length - polyline).abs() <= 1.0e-3 * polyline.max(1.0),
+                            "{context}: length {} vs polyline {polyline}",
+                            path.length
+                        );
+                    }
+                }
+                digests.push(fingerprint(fresh.as_ref()));
+            }
+        }
+        digests
+    }
+
+    #[test]
+    fn xorshift_sweep_matches_reference_oracle_and_replays() {
+        let first = run_xorshift_sweep(SWEEP_SEED);
+        assert!(
+            first.len() > 200,
+            "the sweep must actually run queries, ran {}",
+            first.len()
+        );
+        let second = run_xorshift_sweep(SWEEP_SEED);
+        assert_eq!(first, second, "the same seed must replay every query");
+    }
+
+    #[test]
+    fn hostile_navigation_inputs_stay_well_formed() {
+        let cost_matches = |path: &NavPath, expected: f32| {
+            let tolerance = 1.0e-4 * expected.max(1.0);
+            assert!(
+                (path.cost - expected).abs() <= tolerance,
+                "cost {} vs oracle {expected}",
+                path.cost
+            );
+        };
+
+        // NaN / infinite construction values are repaired, not propagated.
+        let g = NavGrid::new(
+            6,
+            6,
+            f32::NAN,
+            Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+        );
+        assert_eq!(g.cell_size(), 1.0);
+        assert_eq!(g.origin(), Vec3::ZERO);
+        let path = g.find_path_cells((0, 0), (5, 5)).unwrap();
+        cost_matches(&path, reference_cost(&g, (0, 0), (5, 5), &[]).unwrap());
+        assert!(path
+            .points
+            .iter()
+            .all(|point| point.x.is_finite() && point.y.is_finite() && point.z.is_finite()));
+
+        // Start == goal is a single zero-cost cell.
+        let g = grid(8, 8);
+        let path = g.find_path_cells((3, 4), (3, 4)).unwrap();
+        assert_eq!(path.cells, vec![(3, 4)]);
+        assert_eq!(path.cost, 0.0);
+        assert_eq!(path.points, vec![g.world_of(3, 4)]);
+        assert_eq!(path.length, 0.0);
+
+        // Blocked endpoints: the cell API refuses, the world API snaps within
+        // four cells and never returns a blocked first cell.
+        let mut g = grid(8, 8);
+        g.set_blocked(0, 0, true);
+        assert!(g.find_path_cells((0, 0), (7, 7)).is_none());
+        assert!(g.find_path_cells((7, 7), (0, 0)).is_none());
+        let snapped = g
+            .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(7.5, 0.0, 7.5))
+            .expect("a walkable cell exists within four cells");
+        assert!(g.is_walkable(snapped.cells[0].0, snapped.cells[0].1));
+
+        // A fully blocked grid never invents a path.
+        let mut sealed = grid(5, 5);
+        for z in 0..5 {
+            for x in 0..5 {
+                sealed.set_blocked(x, z, true);
+            }
+        }
+        assert!(sealed.find_path_cells((0, 0), (4, 4)).is_none());
+        assert!(sealed
+            .find_path(Vec3::new(0.5, 0.0, 0.5), Vec3::new(4.5, 0.0, 4.5))
+            .is_none());
+
+        // A portal is not a shortcut into a cell that is blocked later: with a
+        // sealed wall the far side is unreachable again.
+        let mut g = grid(6, 6);
+        for z in 0..6 {
+            g.set_blocked(3, z, true);
+        }
+        g.add_portal((2, 2), (4, 2), 4.0);
+        assert!(g.find_path_cells((2, 2), (4, 3)).is_some());
+        g.set_blocked(4, 2, true);
+        assert!(g.find_path_cells((2, 2), (4, 3)).is_none());
+        assert!(reference_cost(&g, (2, 2), (4, 3), &[((2, 2), (4, 2), 4.0)]).is_none());
+
+        // Huge grids: wide enough for the cluster heuristic, and ultra-wide
+        // with a single row.
+        let huge = NavGrid::new(512, 512, 1.0, Vec3::ZERO);
+        let path = huge.find_path_cells((0, 0), (511, 511)).unwrap();
+        let expected = 511.0 * SQRT2;
+        assert!(
+            (path.cost - expected).abs() <= 1.0e-2,
+            "512x512 cost {} vs {expected}",
+            path.cost
+        );
+
+        let line = NavGrid::new(40_000, 1, 1.0, Vec3::ZERO);
+        let path = line.find_path_cells((0, 0), (39_999, 0)).unwrap();
+        assert!((path.cost - 39_999.0).abs() <= 1.0e-1, "cost {}", path.cost);
+        cost_matches(
+            &path,
+            reference_cost(&line, (0, 0), (39_999, 0), &[]).unwrap(),
+        );
+
+        // Zero-radius agent plus a hostile bake configuration: sanitised
+        // values still bake a grid the reference agrees with.
+        assert_eq!(
+            NavBakeConfig {
+                max_cells: 0,
+                ..Default::default()
+            }
+            .sanitized()
+            .max_cells,
+            1
+        );
+        let field = Heightfield::flat(Vec3::ZERO, 20, 1.0, 0.0);
+        let bounds = AABB::new(Vec3::ZERO, Vec3::new(16.0, 4.0, 16.0));
+        let baker = NavBaker::bake(
+            bounds,
+            NavBakeConfig {
+                cell_size: f32::NAN,
+                agent_radius: 0.0,
+                agent_height: f32::NAN,
+                max_step: f32::INFINITY,
+                max_slope: f32::NAN,
+                slope_cost: f32::NAN,
+                max_cells: usize::MAX,
+            },
+            &field,
+        );
+        let config = baker.config();
+        assert_eq!(config.cell_size, 1.0);
+        assert_eq!(config.agent_radius, 0.0);
+        assert!(config.max_step <= config.agent_height);
+        let g = baker.grid();
+        assert!(g.is_walkable(0, 0) && g.is_walkable(15, 15));
+        let path = g.find_path_cells((0, 0), (15, 15)).unwrap();
+        cost_matches(&path, reference_cost(g, (0, 0), (15, 15), &[]).unwrap());
+    }
+
+    // -----------------------------------------------------------------
     // Baking
     // -----------------------------------------------------------------
 
