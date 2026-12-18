@@ -25,6 +25,7 @@
 use ow_math::{Mat4, Vec2};
 use ow_platform::gl;
 
+use crate::audio::SubtitleEvent;
 use crate::render::{begin_2d, end_2d};
 use crate::ui::Rect;
 
@@ -1680,6 +1681,53 @@ pub struct HudState<'a> {
     /// else neutral. Consumed by [`MinimapLayout::blip_relative`], never by the
     /// world-space [`MinimapLayout::blip`].
     pub blips: &'a [(f32, f32, u8)],
+}
+
+/// Dialogue subtitle shown by the HUD, fed by the audio director's events.
+///
+/// The director owns the line's lifetime: it advances with the mixed audio
+/// (the output thread keeps pulling even while the world is paused), so this
+/// type only mirrors its `Show`/`Hide` stream. Hides are matched by line id:
+/// starting a new line emits the old line's Hide after the new Show, and that
+/// stale hide must not clear the replacement.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Subtitle {
+    /// Id of the line on screen; `None` when nothing is shown.
+    line: Option<u64>,
+    /// Rendered text, speaker prefix included.
+    text: String,
+}
+
+impl Subtitle {
+    /// Applies one director event.
+    pub fn apply(&mut self, event: SubtitleEvent) {
+        match event {
+            SubtitleEvent::Show {
+                line,
+                speaker,
+                text,
+            } => {
+                self.line = Some(line);
+                self.text.clear();
+                if let Some(speaker) = speaker {
+                    self.text.push_str(&speaker);
+                    self.text.push_str(": ");
+                }
+                self.text.push_str(&text);
+            }
+            SubtitleEvent::Hide { line } => {
+                if self.line == Some(line) {
+                    self.line = None;
+                    self.text.clear();
+                }
+            }
+        }
+    }
+
+    /// Text on screen, if a line is showing.
+    pub fn text(&self) -> Option<&str> {
+        (self.line.is_some() && !self.text.is_empty()).then_some(self.text.as_str())
+    }
 }
 
 const PANEL: [f32; 4] = [0.02, 0.02, 0.03, 0.55];
@@ -6233,5 +6281,31 @@ mod tests {
             tallest + 2.0 * PAUSE_PANEL_MARGIN <= PAUSE_MIN_VIEWPORT_H + 0.001,
             "{which} needs {tallest} px of panel, which does not fit a {PAUSE_MIN_VIEWPORT_H} px window"
         );
+    }
+
+    /// A subtitle follows its line: a Show paints it (speaker prefixed) and
+    /// only its own Hide clears it. Starting a new line emits the old Hide
+    /// after the new Show, so a stale hide must be ignored.
+    #[test]
+    fn a_subtitle_shows_its_line_and_ignores_a_stale_hide() {
+        let mut subtitle = Subtitle::default();
+        assert_eq!(subtitle.text(), None);
+
+        subtitle.apply(SubtitleEvent::Show {
+            line: 7,
+            speaker: Some("BRAD".to_string()),
+            text: "Get in the car.".to_string(),
+        });
+        assert_eq!(subtitle.text(), Some("BRAD: Get in the car."));
+
+        // A hide for a preempted line must not clear the replacement.
+        subtitle.apply(SubtitleEvent::Hide { line: 6 });
+        assert_eq!(subtitle.text(), Some("BRAD: Get in the car."));
+
+        // The line's own hide clears it, and a repeated hide stays empty.
+        subtitle.apply(SubtitleEvent::Hide { line: 7 });
+        assert_eq!(subtitle.text(), None);
+        subtitle.apply(SubtitleEvent::Hide { line: 7 });
+        assert_eq!(subtitle.text(), None);
     }
 }

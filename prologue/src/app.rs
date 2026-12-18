@@ -27,7 +27,7 @@ use crate::{
     activities::{ActivityOutcome, SideActivities},
     actors::ActorState,
     assets::{AssetLibrary, AssetRoots},
-    audio::{Ambient, Audio, MusicState, Sound},
+    audio::{Ambient, Audio, MusicSource, MusicState, Sound, Stinger},
     camera::{CameraMode, CameraRig},
     collision,
     free_roam::{
@@ -524,8 +524,11 @@ pub struct App {
     /// Previous interact state, so a door or marker is used on the press edge
     /// instead of every held frame.
     prev_interact: bool,
-    /// Last dynamic music/ambience state pushed to the audio director.
-    director_state: Option<(MusicState, Ambient)>,
+    /// Change detector between the game's target and the audio director, so a
+    /// held stage does not re-open the beds every fixed step.
+    director: DirectorSync,
+    /// The dialogue line currently on screen, fed by the director's events.
+    subtitle: hud::Subtitle,
 
     frames: u64,
     frame_time_sum: f64,
@@ -1369,6 +1372,7 @@ impl App {
         }
 
         let mut audio = Audio::new(&Audio::resolve_root(&base), !opts.no_audio);
+        load_director_tracks(&mut audio);
         println!("[AUDIO] {}", audio.report());
 
         let settings_path = default_settings_path("Ferge");
@@ -1495,7 +1499,8 @@ impl App {
             interiors,
             district,
             prev_interact: false,
-            director_state: None,
+            director: DirectorSync::default(),
+            subtitle: hud::Subtitle::default(),
             frames: 0,
             frame_time_sum: 0.0,
             smoke,            pending_shot: None,
@@ -1862,6 +1867,10 @@ impl App {
     /// failure and a HUD failure can be told apart.
     fn step_hud(&mut self, dt: f32) {
         feed_hud_extras_for_step(&mut self.hud_extras, &self.mission, dt, self.menu.open);
+        // Runs while paused on purpose: the director's clock is the mixed
+        // audio, not the world's, so a line's Hide still arrives on time while
+        // the simulation is frozen.
+        drain_subtitles(&mut self.audio, &mut self.subtitle);
         // Once the heist has ended the free-roam world owns the wanted level.
         // Its authority is a whole star, not a scripted fractional beat.
         if self.mission.stage == Stage::Passed {
@@ -2610,11 +2619,13 @@ impl App {
             win_h: h,
             objective: &self.mission.objective,
             objective_sub: None,
-            subtitle: if self.mission.subtitle.is_empty() {
+            // A spoken line owns the slot while it runs; the mission's
+            // scripted subtitle is the fallback when no dialogue is active.
+            subtitle: self.subtitle.text().or(if self.mission.subtitle.is_empty() {
                 None
             } else {
                 Some(self.mission.subtitle.as_str())
-            },
+            }),
             money: self.mission.cash,
             money_required: CASH_REQUIRED,
             health: self.mission.player.health,
@@ -2779,25 +2790,16 @@ impl App {
     }
 
     /// Pushes the mission's dynamic music state and the ambient bed into the
-    /// audio director.
+    /// audio director, and accents a music-state change with its stinger.
     ///
     /// Only on a change: the director re-opens a bed whenever it is asked for
-    /// a state that is not running, and the prologue loads no bed yet, so an
-    /// unconditional call would re-open them every frame.
+    /// a state that is not running, and a missing track never runs, so an
+    /// unconditional call would retry the open every frame.
     fn sync_director(&mut self) {
-        let music = music_state_for(self.mission.stage);
         // The interior blend is derived from the listener against the bank
         // reverb zone, which `update_audio` just refreshed.
-        let ambient = if self.audio.interior_blend() > 0.5 {
-            Ambient::Interior
-        } else {
-            Ambient::Street
-        };
-        if self.director_state != Some((music, ambient)) {
-            self.audio.set_music_state(music);
-            self.audio.set_ambient(ambient);
-            self.director_state = Some((music, ambient));
-        }
+        let target = director_target(self.mission.stage, self.audio.interior_blend());
+        self.director.apply(&mut self.audio, target);
     }
 
     /// World position for a one-shot sound, so gunfire, explosions and the
@@ -3410,6 +3412,139 @@ fn music_state_for(stage: Stage) -> MusicState {
         Stage::Passed => MusicState::Pass,
         Stage::Failed => MusicState::Fail,
         _ => MusicState::Explore,
+    }
+}
+
+/// Ambient bed for the listener's place in the bank: the interior bed once the
+/// reverb-zone blend is more than half, the street otherwise.
+fn ambient_for_interior(interior_blend: f32) -> Ambient {
+    if interior_blend > 0.5 {
+        Ambient::Interior
+    } else {
+        Ambient::Street
+    }
+}
+
+/// Stinger that accents entering a music state; explore has no accent.
+fn stinger_for(state: MusicState) -> Option<Stinger> {
+    match state {
+        MusicState::Explore => None,
+        MusicState::Combat => Some(Stinger::Combat),
+        MusicState::Chase => Some(Stinger::Chase),
+        MusicState::Pass => Some(Stinger::Pass),
+        MusicState::Fail => Some(Stinger::Fail),
+    }
+}
+
+/// The director's target for one frame: the stage's music bed and the ambient
+/// bed selected by the bank interior blend.
+fn director_target(stage: Stage, interior_blend: f32) -> (MusicState, Ambient) {
+    (music_state_for(stage), ambient_for_interior(interior_blend))
+}
+
+/// The director changes one [`DirectorSync::plan`] decided to apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DirectorStep {
+    /// Music state to switch to, when it changed.
+    music: Option<MusicState>,
+    /// Ambient bed to switch to, when it changed.
+    ambient: Option<Ambient>,
+    /// Stinger accenting a music-state entry.
+    stinger: Option<Stinger>,
+}
+
+/// Change detector between the game's target and the audio director.
+///
+/// The director restarts a bed whenever it is asked for a state that is not
+/// running, and a missing track is never running, so pushing the target every
+/// fixed step would retry a doomed open 60 times a second. The cursor emits
+/// each music state and ambient bed once per change instead, and derives the
+/// stinger from the music change alone (an interior/street switch inside the
+/// same music state must not re-accent it).
+#[derive(Default)]
+struct DirectorSync {
+    music: Option<MusicState>,
+    ambient: Option<Ambient>,
+}
+
+impl DirectorSync {
+    /// Records `target` and returns the step to apply, or `None` when neither
+    /// the music state nor the ambient bed changed.
+    fn plan(&mut self, target: (MusicState, Ambient)) -> Option<DirectorStep> {
+        let (music, ambient) = target;
+        let music_changed = self.music != Some(music);
+        let ambient_changed = self.ambient != Some(ambient);
+        if !music_changed && !ambient_changed {
+            return None;
+        }
+        self.music = Some(music);
+        self.ambient = Some(ambient);
+        Some(DirectorStep {
+            music: music_changed.then_some(music),
+            ambient: ambient_changed.then_some(ambient),
+            stinger: if music_changed { stinger_for(music) } else { None },
+        })
+    }
+
+    /// Plans the change for `target` and pushes it to the director: the bed
+    /// switch, the ambient switch and the stinger, each only when changed.
+    fn apply(&mut self, audio: &mut Audio, target: (MusicState, Ambient)) -> Option<DirectorStep> {
+        let step = self.plan(target)?;
+        if let Some(music) = step.music {
+            audio.set_music_state(music);
+        }
+        if let Some(ambient) = step.ambient {
+            audio.set_ambient(ambient);
+        }
+        if let Some(stinger) = step.stinger {
+            audio.play_stinger(stinger);
+        }
+        Some(step)
+    }
+}
+
+/// Drains the director's subtitle events into the HUD's subtitle slot.
+fn drain_subtitles(audio: &mut Audio, subtitle: &mut hud::Subtitle) {
+    for event in audio.take_subtitle_events() {
+        subtitle.apply(event);
+    }
+}
+
+/// Music bed file for `state`, under the audio root.
+fn music_bed_path(root: &Path, state: MusicState) -> PathBuf {
+    root.join(format!("music_{}.wav", state.name()))
+}
+
+/// Ambient bed file for `ambient`, under the audio root.
+fn ambient_bed_path(root: &Path, ambient: Ambient) -> PathBuf {
+    root.join(format!("ambient_{}.wav", ambient.name()))
+}
+
+/// Loads the director's beds from the audio root when the WAVs are present.
+///
+/// Missing tracks are normal (the prologue ships no music yet): the director
+/// simply has nothing to play, and a state change then cross-fades to
+/// silence. A track that exists but cannot be decoded is reported and
+/// skipped, never fatal.
+fn load_director_tracks(audio: &mut Audio) {
+    let root = audio.root().to_path_buf();
+    for state in MusicState::ALL {
+        let path = music_bed_path(&root, state);
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = audio.load_music(state, MusicSource::File(path.clone())) {
+            eprintln!("[AUDIO] music bed {} rejected: {error}", path.display());
+        }
+    }
+    for ambient in Ambient::ALL {
+        let path = ambient_bed_path(&root, ambient);
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(error) = audio.load_ambient(ambient, MusicSource::File(path.clone())) {
+            eprintln!("[AUDIO] ambient bed {} rejected: {error}", path.display());
+        }
     }
 }
 
@@ -7059,6 +7194,203 @@ mod tests {
         }
         assert_eq!(music_state_for(Stage::Passed), MusicState::Pass);
         assert_eq!(music_state_for(Stage::Failed), MusicState::Fail);
+    }
+
+    /// Every stage in mission order pushes exactly one music state per real
+    /// change: the director is told Explore, Combat, Chase, Pass and Fail
+    /// once each, not once per stage that holds them.
+    #[test]
+    fn a_stage_transition_pushes_the_music_state_exactly_once() {
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), false);
+        let mut sync = DirectorSync::default();
+        let stages = [
+            Stage::ColdOpen,
+            Stage::FollowTrevor,
+            Stage::HostageControl,
+            Stage::PlantC4,
+            Stage::BlowVault,
+            Stage::CollectCash,
+            Stage::PoliceArrival,
+            Stage::StreetShootout,
+            Stage::Getaway,
+            Stage::TrainCrossing,
+            Stage::Passed,
+            Stage::Failed,
+        ];
+        let mut pushed = Vec::new();
+        for stage in stages {
+            if let Some(step) = sync.apply(&mut audio, director_target(stage, 0.0)) {
+                pushed.extend(step.music);
+            }
+            assert_eq!(audio.music_state(), music_state_for(stage), "{stage:?}");
+        }
+        assert_eq!(
+            pushed,
+            vec![
+                MusicState::Explore,
+                MusicState::Combat,
+                MusicState::Chase,
+                MusicState::Pass,
+                MusicState::Fail,
+            ],
+            "each music state is pushed on entry only"
+        );
+        // Holding the final stage changes nothing.
+        assert!(sync
+            .apply(&mut audio, director_target(Stage::Failed, 0.0))
+            .is_none());
+    }
+
+    /// The bank reverb zone is the ambient authority: entering selects the
+    /// interior bed once, leaving returns to the street.
+    #[test]
+    fn the_bank_interior_switches_the_ambient_bed_both_ways() {
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), false);
+        let mut sync = DirectorSync::default();
+
+        audio.set_listener(Vec3::new(0.0, 1.0, -30.0), Vec3::FORWARD);
+        let target = director_target(Stage::ColdOpen, audio.interior_blend());
+        assert!(sync.apply(&mut audio, target).is_some());
+        assert_eq!(audio.ambient(), Some(Ambient::Street), "the street is outside");
+
+        // Enter the bank: the blend crosses into the interior bed.
+        audio.set_listener(
+            Vec3::new(0.0, crate::level::CEILING_Y * 0.5, 20.0),
+            Vec3::FORWARD,
+        );
+        let target = director_target(Stage::ColdOpen, audio.interior_blend());
+        let step = sync.apply(&mut audio, target).expect("entering changes the bed");
+        assert_eq!(step.ambient, Some(Ambient::Interior));
+        assert_eq!(step.music, None, "the stage did not change");
+        assert_eq!(step.stinger, None, "an ambient switch is not a stinger");
+        assert_eq!(audio.ambient(), Some(Ambient::Interior));
+        // Standing inside does not re-push the bed every step.
+        let target = director_target(Stage::ColdOpen, audio.interior_blend());
+        assert!(sync.apply(&mut audio, target).is_none());
+
+        // Leave again: the interior selection is cleared back to the street.
+        audio.set_listener(Vec3::new(0.0, 1.0, -30.0), Vec3::FORWARD);
+        let target = director_target(Stage::ColdOpen, audio.interior_blend());
+        let step = sync.apply(&mut audio, target).expect("leaving changes the bed");
+        assert_eq!(step.ambient, Some(Ambient::Street));
+        assert_eq!(audio.ambient(), Some(Ambient::Street));
+    }
+
+    /// Entering each accented music state plays its stinger once; a stage that
+    /// stays in the same state fires nothing.
+    #[test]
+    fn each_combat_chase_pass_fail_entry_fires_its_stinger_once() {
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), true);
+        let mut sync = DirectorSync::default();
+
+        let step = sync
+            .apply(&mut audio, director_target(Stage::ColdOpen, 0.0))
+            .expect("the first push");
+        assert_eq!(step.stinger, None, "explore has no accent");
+
+        let mut stingers = Vec::new();
+        for stage in [
+            Stage::PoliceArrival,
+            Stage::StreetShootout,
+            Stage::Getaway,
+            Stage::Passed,
+            Stage::Failed,
+        ] {
+            if let Some(step) = sync.apply(&mut audio, director_target(stage, 0.0)) {
+                stingers.extend(step.stinger);
+            }
+        }
+        assert_eq!(
+            stingers,
+            vec![
+                Stinger::Combat,
+                Stinger::Chase,
+                Stinger::Pass,
+                Stinger::Fail,
+            ],
+            "one stinger per state entry, none for a held state"
+        );
+        assert!(sync
+            .apply(&mut audio, director_target(Stage::Failed, 0.0))
+            .is_none());
+    }
+
+    /// A spoken line owns the HUD subtitle for its lifetime. The lifetime is
+    /// the director's (mixed-audio frames), so the Hide lands while the world
+    /// clock is frozen - the drain runs from the HUD system, which keeps
+    /// stepping behind the pause menu.
+    #[test]
+    fn a_dialogue_subtitle_shows_and_hides_while_the_world_is_paused() {
+        assert!(
+            runs_while_paused(SystemId::Hud),
+            "the subtitle drain must live in a system that runs while paused"
+        );
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), true);
+        let mut subtitle = hud::Subtitle::default();
+        audio.start_dialogue(
+            crate::audio::DialogueLine::new("Get in the car.")
+                .with_speaker("BRAD")
+                .with_seconds(0.5),
+        );
+        drain_subtitles(&mut audio, &mut subtitle);
+        assert_eq!(subtitle.text(), Some("BRAD: Get in the car."));
+
+        // Only the mixer pull advances: no world clock is stepped here. A
+        // 48 kHz stereo mix of 480 frames per call ends the 0.5 s line after
+        // exactly 50 pulls.
+        let mut buffer = vec![0.0f32; 480 * 2];
+        let mut pulls = 0;
+        while subtitle.text().is_some() {
+            assert!(pulls < 200, "the line never hid");
+            audio.mix(&mut buffer);
+            drain_subtitles(&mut audio, &mut subtitle);
+            pulls += 1;
+        }
+        assert_eq!(pulls, 50, "the hide follows the line's own lifetime");
+    }
+
+    /// With no music on disk the director still accepts every state and bed:
+    /// the missing track fades to silence instead of panicking.
+    #[test]
+    fn a_missing_music_track_does_not_panic_and_stays_silent() {
+        let mut audio = Audio::new(Path::new("__missing_audio_assets__"), true);
+        load_director_tracks(&mut audio);
+        let mut buffer = vec![0.0f32; 480 * 2];
+        for state in MusicState::ALL {
+            audio.set_music_state(state);
+            assert_eq!(audio.music_state(), state);
+            audio.mix(&mut buffer);
+            assert!(
+                buffer.iter().all(|sample| *sample == 0.0),
+                "{} has no track, so it is silent",
+                state.name()
+            );
+        }
+        for ambient in Ambient::ALL {
+            audio.set_ambient(ambient);
+            assert_eq!(audio.ambient(), Some(ambient));
+            audio.mix(&mut buffer);
+            assert!(buffer.iter().all(|sample| *sample == 0.0));
+        }
+    }
+
+    /// A file that exists but is not a WAV is rejected by the loader, not by a
+    /// panic on the audio path.
+    #[test]
+    fn a_corrupt_music_track_is_rejected_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("ferge-director-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(music_bed_path(&dir, MusicState::Explore), b"not a wav").unwrap();
+
+        let mut audio = Audio::new(&dir, true);
+        load_director_tracks(&mut audio);
+        audio.set_music_state(MusicState::Explore);
+        let mut buffer = vec![0.0f32; 480 * 2];
+        audio.mix(&mut buffer);
+        assert!(buffer.iter().all(|sample| *sample == 0.0));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The app-level driver over the authenticated transport completes the real
