@@ -82,10 +82,12 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
 | `PbrFragment.glsl` | 15560 | `EB43639E817886E4` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
+| `GeometryVertex.glsl` | 8144 | `882687F90F0FACDE` |
+| `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
 
-## Ten traps this pipeline actually produced
+## Twelve traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
@@ -94,9 +96,12 @@ porting the first multi-target, multi-sampler shader (`TAA_FRAGMENT`), trap 8
 while porting `LIGHTING_FRAGMENT` - the first shader with a cube sampler,
 uniform arrays indexed at runtime, and a component-wise vector ternary - trap 9
 while porting the first skinned vertex shader (`PbrVertex`: a bone matrix
-palette indexed by converted float attributes and two `mat4 -> mat3` casts), and
+palette indexed by converted float attributes and two `mat4 -> mat3` casts),
 trap 10 while porting `PBR_FRAGMENT`, the first port that builds a matrix from
-three vectors and multiplies it by one.
+three vectors and multiplies it by one, and traps 11-12 while porting the
+deferred G-buffer geometry pair (`GEOMETRY_VERTEX` + `GEOMETRY_FRAGMENT`): the
+first texture fetched by integer coordinate, and the first port whose Rust
+constant is assembled from a base literal plus injected declarations.
 Each would have shipped a wrong, invisible or unreproducible shader, and each is
 written up with the observation that produced it rather than from first
 principles.
@@ -115,6 +120,16 @@ The fix is explicit:
 
 `spirv-cross` has no location-remapping flag, so this annotation is the only
 control point.
+
+`GEOMETRY_VERTEX` adds the second half of the trap: the slot numbers come from
+the host's `glBindAttribLocation` table, not from the GLSL declaration order.
+Its Rust constant declares `in_bone_weights`/`in_bone_indices` sixth and
+seventh, but the renderer binds them at locations 7 and 8 (6 and 9-12 belong to
+other streams). The HLSL annotates the slots the host binds, and the interface
+pin carries the real table (`ATTRIBUTE_BINDINGS` in
+`crates/shader/tests/pipeline.rs`) instead of inferring locations from
+declaration order - an inference that was correct for every earlier port and
+would have silently mislabelled this one.
 
 ### 2. The generated matrix form looks transposed and is not
 
@@ -331,6 +346,13 @@ side follows the same rule: `in vec2 v_uv` becomes
 `layout(location = 0) in vec2 in_var_TEXCOORD0`, so the vertex stage's varying
 must be matched by location too - the name is discarded by the lowering.
 
+`GEOMETRY_FRAGMENT` is the four-target version of the same shape: it writes
+`gl_FragData[0..3]` and its HLSL returns `SV_Target0..3`, lowered to
+`layout(location = 0..3) out vec4 out_var_SV_TargetN`. It also reads
+`gl_FragCoord` (for the motion vector), which in HLSL is the `SV_Position`
+input - a builtin, lowered back to `gl_FragCoord`, not a varying, so it is not
+part of the location contract and the interface pin skips `SV_*` inputs.
+
 ### 8. A vector ternary becomes `mix` with a `bvec` selector
 
 HLSL's component-wise ternary on vectors,
@@ -373,6 +395,47 @@ vec3 _263 = mat3(_249, _261, _225) * ((_234.xyz * 2.0) - vec3(1.0));
 ```
 
 - exactly the original shape, with the constructor's operands in HLSL row order but printed as GLSL columns. Do not "fix" the HLSL to match the golden's visual order: the golden is already the transpose rewrite, and swapping the `mul` operands swaps it back.
+
+### 11. A texture fetched by integer coordinate gets spirv-cross's dummy sampler
+
+`texelFetch`/`Load` takes an integer texel coordinate and needs no sampler.
+The geometry vertex stage's bone palette is exactly that
+(`u_bone_texture.Load(int3(column, bone, 0))`), so its HLSL declares a
+`Texture2D` with no `SamplerState` - and a sampler declared but unused is
+dropped by dxc anyway. GLSL 4.50 has no separate texture object, so
+`spirv-cross` still has to build a combined object and invents a sampler name
+for it:
+
+```glsl
+uniform sampler2D SPIRV_Cross_Combinedu_bone_textureSPIRV_Cross_DummySampler;
+...
+texelFetch(SPIRV_Cross_Combinedu_bone_textureSPIRV_Cross_DummySampler, ivec2(0, _91), 0)
+```
+
+The name ends in `SPIRV_Cross_DummySampler`, not in any sampler the HLSL
+declared (there is none), so a name mapping derived from the HLSL
+texture/sampler pairs alone misses it. The engine binds textures by unit, so
+the palette still reaches the shader on the same unit; what breaks is any code
+that resolves `u_bone_texture` by name. The interface pin synthesises the dummy
+combined name for an unpaired texture, and
+`combined_sampler_names_are_reconstructed_from_the_hlsl` checks the golden's
+declaration against that synthesis.
+
+### 12. A port's Rust constant can be assembled before it is compiled
+
+`GEOMETRY_FRAGMENT` is not the program the renderer compiles:
+`geometry_fragment()` in `gpu_deferred.rs` inserts the detail/wrinkle
+declarations after `u_surface_map`, and the base literal alone references six
+undeclared uniforms - it does not compile on its own. A port that mirrors only
+the literal is truncated (no detail, no wrinkle), while a port of the assembled
+program cannot be compared with the literal by name.
+
+The pin states the injected names (`INJECTED_UNIFORMS` in
+`crates/shader/tests/pipeline.rs`), filters them out of the HLSL side before
+comparing it with the literal, and separately checks the list against the
+assembly function's body. Adding, dropping or renaming a declaration in
+`geometry_fragment()` without updating the port fails that check instead of
+leaving the pin comparing stale text.
 
 ## What is *not* claimed here
 

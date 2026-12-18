@@ -86,6 +86,8 @@ fn goldens_regenerate_byte_for_byte() {
         vec![
             "DownsampleFragment",
             "FxaaFragment",
+            "GeometryFragment",
+            "GeometryVertex",
             "GroundShadowFragment",
             "GroundShadowVertex",
             "LightingFragment",
@@ -275,6 +277,12 @@ fn repeated_translation_is_byte_identical() {
 const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("DownsampleFragment", "= 0.25 * (", "= 0.35 * ("),
     ("FxaaFragment", "0.2126", "0.3126"),
+    (
+        "GeometryFragment",
+        "clamp(surface.r, 0.05, 1.0)",
+        "clamp(surface.r, 0.06, 1.0)",
+    ),
+    ("GeometryVertex", "clamp(index, 0, 63)", "clamp(index, 0, 62)"),
     ("GroundShadowFragment", "0.78", "0.88"),
     (
         "GroundShadowVertex",
@@ -314,6 +322,12 @@ fn cache_key_is_source_sensitive_for_every_port() {
         assert!(
             original.contains(constant),
             "{name} must still contain {constant:?} for this pin to mean anything"
+        );
+        assert_eq!(
+            original.matches(constant).count(),
+            1,
+            "{name}: {constant:?} must occur exactly once, or the edit below could \
+             change a different occurrence than the one it names"
         );
         let baseline = translator
             .translate(&TranslationRequest::new(&original, job.stage))
@@ -497,10 +511,19 @@ fn combined_sampler_names_are_reconstructed_from_the_hlsl() {
             .expect("read golden")
             .unwrap_or_else(|| panic!("{} has no golden", job.name));
         let hlsl = read_source(job);
-        let expected: Vec<String> = hlsl_texture_sampler_pairs(&hlsl)
+        let mut expected: Vec<String> = hlsl_texture_sampler_pairs(&hlsl)
             .into_iter()
             .map(|(texture, sampler)| combined_sampler_name(&texture, &sampler))
             .collect();
+        // A texture fetched by integer coordinate has no sampler of its own,
+        // and spirv-cross names the combined object after its dummy sampler.
+        expected.extend(
+            parse_hlsl(&hlsl)
+                .samplers
+                .into_iter()
+                .filter(|(_, combined, _)| combined.ends_with(DUMMY_SAMPLER))
+                .map(|(_, combined, _)| combined),
+        );
         let mut declared: Vec<String> = golden
             .lines()
             .filter(|line| line.trim_start().starts_with("uniform"))
@@ -558,6 +581,51 @@ struct PortPin {
     rust_constant: &'static str,
 }
 
+/// Uniforms the renderer injects into a Rust constant before compiling it,
+/// keyed by port name.
+///
+/// `GeometryFragment` mirrors the *assembled* program: `gpu_deferred.rs`'s
+/// `geometry_fragment()` is `GEOMETRY_FRAGMENT` plus the detail/wrinkle
+/// declarations inserted after `u_surface_map`, and the base literal alone does
+/// not even compile. `ow-shader` cannot call the render-side assembly, so the
+/// HLSL side is filtered down to the literal's interface for the comparison,
+/// and `geometry_injection_matches_the_render_assembly` checks this list
+/// against the assembly function itself.
+const INJECTED_UNIFORMS: &[(&str, &[&str])] = &[(
+    "GeometryFragment",
+    &[
+        "u_detail_map",
+        "u_wrinkle_map",
+        "u_has_detail",
+        "u_has_wrinkle",
+        "u_detail_scale",
+        "u_wrinkle_strength",
+    ],
+)];
+
+/// Vertex attribute locations the renderer binds by name
+/// (`GlProgram::from_source_with_attribs`), for ports whose Rust constant
+/// declares attributes in an order different from that binding table.
+///
+/// `parse_glsl` can only see declaration order, and that is the location
+/// contract for every other port. The geometry program declares
+/// `in_bone_weights`/`in_bone_indices` sixth and seventh but binds them at 7
+/// and 8 (locations 6 and 9-12 belong to other streams), so its real table is
+/// stated here instead of inferred.
+const ATTRIBUTE_BINDINGS: &[(&str, &[(u32, &str)])] = &[(
+    "GeometryVertex",
+    &[
+        (0, "in_position"),
+        (1, "in_normal"),
+        (2, "in_color"),
+        (3, "in_uv0"),
+        (4, "in_tangent"),
+        (5, "in_bitangent"),
+        (7, "in_bone_weights"),
+        (8, "in_bone_indices"),
+    ],
+)];
+
 /// Every port whose Rust source is stable, mapped to the constant it mirrors.
 ///
 /// `PbrVertex` mirrors `MODERN_PBR_VERTEX_SHADER` in `pbr_pipeline.rs`, not the
@@ -599,6 +667,17 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "FxaaFragment",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "FXAA_FRAGMENT",
+    },
+    PortPin {
+        name: "GeometryVertex",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "GEOMETRY_VERTEX",
+    },
+    PortPin {
+        // The base literal; `INJECTED_UNIFORMS` carries the assembly on top.
+        name: "GeometryFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "GEOMETRY_FRAGMENT",
     },
     PortPin {
         name: "TaaFragment",
@@ -856,7 +935,9 @@ fn parse_hlsl(source: &str) -> Interface {
                     if let Some(field) = parse_hlsl_field(line) {
                         if let Some(location) = field.location {
                             interface.attributes.push((location, field.name, field.ty));
-                        } else if *input {
+                        } else if *input && !field.semantic.starts_with("SV_") {
+                            // A builtin input (`SV_Position` for gl_FragCoord)
+                            // has no varying location and no GLSL declaration.
                             interface.inputs.push((semantic_index(&field.semantic), field.ty));
                         } else if let Some(location) = output_location(&field.semantic) {
                             interface.outputs.push((location, field.ty));
@@ -924,6 +1005,13 @@ fn parse_hlsl(source: &str) -> Interface {
         if let Some((_, sampler)) = sampler_states.iter().find(|(index, _)| *index == slot) {
             let combined = combined_sampler_name(&texture, sampler);
             interface.samplers.push((texture, combined, ty));
+        } else {
+            // A texture fetched by integer coordinate (`texelFetch`/`Load`)
+            // needs no sampler, so the HLSL declares none; spirv-cross still
+            // has to build a GLSL combined object and names it after its
+            // dummy sampler (shaders/README.md trap 11).
+            let combined = combined_sampler_name(&texture, DUMMY_SAMPLER);
+            interface.samplers.push((texture, combined, ty));
         }
     }
     interface.attributes.sort_by_key(|(location, _, _)| *location);
@@ -970,6 +1058,10 @@ fn merge_decl(declarations: &mut Vec<GlslDecl>, declaration: GlslDecl) {
         declarations.push(declaration);
     }
 }
+
+/// `spirv-cross`'s stand-in sampler name for a texture fetched by integer
+/// coordinate (`texelFetch`/`Load`), which needs no `SamplerState`.
+const DUMMY_SAMPLER: &str = "SPIRV_Cross_DummySampler";
 
 /// The `N` of `key = N` inside a `layout(...)` qualifier.
 fn layout_value(line: &str, key: &str) -> Option<u32> {
@@ -1201,7 +1293,23 @@ fn is_padding(name: &str) -> bool {
 }
 
 /// Compares the three texts of one port.
-fn assert_port_interface(port: &str, stage: Stage, hlsl_source: &str, golden: &str, rust: &str) {
+///
+/// `injected` names the uniforms the renderer adds to the Rust literal before
+/// compiling it (see [`INJECTED_UNIFORMS`]); they are compared on the golden
+/// and HLSL side and filtered out of the literal comparison.
+///
+/// `attribute_bindings` is the renderer's by-name attribute table when it
+/// differs from the Rust constant's declaration order (see
+/// [`ATTRIBUTE_BINDINGS`]).
+fn assert_port_interface(
+    port: &str,
+    stage: Stage,
+    hlsl_source: &str,
+    golden: &str,
+    rust: &str,
+    injected: &[&str],
+    attribute_bindings: Option<&[(u32, &str)]>,
+) {
     let hlsl = parse_hlsl(hlsl_source);
     let golden = parse_glsl(golden, stage);
     let rust = parse_glsl(rust, stage);
@@ -1213,11 +1321,36 @@ fn assert_port_interface(port: &str, stage: Stage, hlsl_source: &str, golden: &s
         .iter()
         .map(|(location, _, ty)| (*location, ty.clone()))
         .collect();
-    let rust_attributes: Vec<(u32, String)> = rust
-        .attributes
-        .iter()
-        .map(|(location, _, ty)| (*location, ty.clone()))
-        .collect();
+    let rust_attributes: Vec<(u32, String)> = match attribute_bindings {
+        Some(bindings) => {
+            assert_eq!(
+                bindings.len(),
+                rust.attributes.len(),
+                "{port}: the binding table must cover every declared attribute"
+            );
+            let mut bound: Vec<(u32, String)> = rust
+                .attributes
+                .iter()
+                .map(|(_, name, ty)| {
+                    let location = bindings
+                        .iter()
+                        .find(|(_, bound)| bound == name)
+                        .unwrap_or_else(|| {
+                            panic!("{port}: {name} has no bound attribute location")
+                        })
+                        .0;
+                    (location, ty.clone())
+                })
+                .collect();
+            bound.sort_by_key(|(location, _)| *location);
+            bound
+        }
+        None => rust
+            .attributes
+            .iter()
+            .map(|(location, _, ty)| (*location, ty.clone()))
+            .collect(),
+    };
     assert_eq!(
         hlsl_attributes, rust_attributes,
         "{port}: the HLSL attribute locations/types must be the Rust constant's"
@@ -1285,8 +1418,25 @@ fn assert_port_interface(port: &str, stage: Stage, hlsl_source: &str, golden: &s
             .cloned()
             .collect()
     };
+    // The injected names exist in the HLSL and the golden but not in the base
+    // literal, so only the literal comparison drops them. A name that the HLSL
+    // does not declare means the injection list is stale, not that the port is
+    // missing something.
+    for name in injected {
+        assert!(
+            hlsl.uniforms.iter().any(|(declared, _)| declared == name)
+                || hlsl.samplers.iter().any(|(texture, _, _)| texture == name),
+            "{port}: injected uniform {name} is not declared by the HLSL"
+        );
+    }
+    let hlsl_mirroring_the_literal: Vec<(String, String)> = hlsl
+        .uniforms
+        .iter()
+        .filter(|(name, _)| !injected.contains(&name.as_str()))
+        .cloned()
+        .collect();
     assert_eq!(
-        without_padding(&hlsl.uniforms),
+        without_padding(&hlsl_mirroring_the_literal),
         without_padding(&rust.uniforms),
         "{port}: the HLSL cbuffer members must be the Rust constant's uniforms, in order"
     );
@@ -1301,6 +1451,7 @@ fn assert_port_interface(port: &str, stage: Stage, hlsl_source: &str, golden: &s
     let mut hlsl_textures: Vec<(String, String)> = hlsl
         .samplers
         .iter()
+        .filter(|(texture, _, _)| !injected.contains(&texture.as_str()))
         .map(|(texture, _, ty)| (texture.clone(), ty.clone()))
         .collect();
     let mut rust_textures: Vec<(String, String)> = rust
@@ -1356,8 +1507,67 @@ fn every_port_declares_the_interface_of_the_rust_constant_it_mirrors() {
             .expect("read golden")
             .unwrap_or_else(|| panic!("{} has no checked-in golden", pin.name));
         let rust = rust_constant(pin.rust_file, pin.rust_constant);
-        assert_port_interface(pin.name, job.stage, &hlsl_source, &golden, &rust);
+        let injected: &[&str] = INJECTED_UNIFORMS
+            .iter()
+            .find(|(name, _)| *name == pin.name)
+            .map(|(_, names)| *names)
+            .unwrap_or(&[]);
+        let bindings = ATTRIBUTE_BINDINGS
+            .iter()
+            .find(|(name, _)| *name == pin.name)
+            .map(|(_, bindings)| *bindings);
+        assert_port_interface(
+            pin.name,
+            job.stage,
+            &hlsl_source,
+            &golden,
+            &rust,
+            injected,
+            bindings,
+        );
     }
+}
+
+/// The injection list must be what the renderer actually injects.
+///
+/// `geometry_fragment()` is a plain `.replace(anchor, injected)` over the base
+/// literal, so every `uniform` declaration in its body except the anchor is an
+/// injected name. If the renderer adds, drops or renames one, this fails
+/// instead of the interface pin silently comparing stale text.
+#[test]
+fn geometry_injection_matches_the_render_assembly() {
+    let source = std::fs::read_to_string(repo_root().join("crates/render/src/gpu_deferred.rs"))
+        .expect("read gpu_deferred.rs");
+    let start = source
+        .find("fn geometry_fragment()")
+        .expect("gpu_deferred.rs declares geometry_fragment()");
+    let rest = &source[start..];
+    let end = rest.find("\n}").expect("geometry_fragment() ends");
+    let body = &rest[..end];
+    let mut declared: Vec<&str> = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.find("uniform ") {
+        let after = &rest[open + "uniform ".len()..];
+        let end = after.find(';').expect("a uniform declaration ends");
+        if let Some(name) = after[..end].split_whitespace().nth(1) {
+            declared.push(name);
+        }
+        rest = &after[end..];
+    }
+    // The anchor is the base literal's declaration; the rest is the injection.
+    declared.retain(|name| *name != "u_surface_map");
+    let pinned: &[&str] = INJECTED_UNIFORMS
+        .iter()
+        .find(|(port, _)| *port == "GeometryFragment")
+        .map(|(_, names)| *names)
+        .expect("GeometryFragment is pinned");
+    declared.sort_unstable();
+    let mut pinned = pinned.to_vec();
+    pinned.sort_unstable();
+    assert_eq!(
+        declared, pinned,
+        "INJECTED_UNIFORMS must be exactly what geometry_fragment() inserts"
+    );
 }
 
 /// W22-HLSL-1: the bone weights are clamped like the bone indices.

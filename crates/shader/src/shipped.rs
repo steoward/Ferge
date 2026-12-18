@@ -38,6 +38,12 @@ pub const DOWNSAMPLE_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/DownsampleFragment.glsl");
 /// HLSL-derived GLSL for the FXAA stage (five taps, one combined sampler).
 pub const FXAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/FxaaFragment.glsl");
+/// HLSL-derived GLSL for the G-buffer geometry vertex stage (bone palette).
+pub const GEOMETRY_VERTEX_GLSL: &str =
+    include_str!("../../../shaders/generated/GeometryVertex.glsl");
+/// HLSL-derived GLSL for the G-buffer geometry fragment stage (four targets).
+pub const GEOMETRY_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/GeometryFragment.glsl");
 /// HLSL-derived GLSL for the TAA resolve stage (two render targets, four samplers).
 pub const TAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/TaaFragment.glsl");
 /// HLSL-derived GLSL for the post composite (three samplers, Reinhard + gamma).
@@ -73,6 +79,12 @@ pub const DOWNSAMPLE_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`FXAA_FRAGMENT_GLSL`].
 pub const FXAA_FRAGMENT_GLSL_SHA256: &str =
     "9de40ba495e1092b495cf345f20adf9ed4bb1451bd2039672fd90c701676fcaf";
+/// SHA-256 of [`GEOMETRY_VERTEX_GLSL`].
+pub const GEOMETRY_VERTEX_GLSL_SHA256: &str =
+    "882687f90f0facdedd10f4bce6dd652bbaa02fb8c016c94be1a7ba77ab163f7f";
+/// SHA-256 of [`GEOMETRY_FRAGMENT_GLSL`].
+pub const GEOMETRY_FRAGMENT_GLSL_SHA256: &str =
+    "af47e39825ee8ac8a817297ac877a7fe08706a4c6d9d7aa1c482a1f7c87dfe36";
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
     "37dafd676902e2c08a3c0e2b1165c36c23cd15ed8c48f511e3dbdde95fef58b9";
@@ -106,6 +118,18 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: FXAA_FRAGMENT_GLSL,
         sha256: FXAA_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "GeometryFragment",
+        stage: Stage::Fragment,
+        glsl: GEOMETRY_FRAGMENT_GLSL,
+        sha256: GEOMETRY_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "GeometryVertex",
+        stage: Stage::Vertex,
+        glsl: GEOMETRY_VERTEX_GLSL,
+        sha256: GEOMETRY_VERTEX_GLSL_SHA256,
     },
     ShippedGolden {
         name: "GroundShadowFragment",
