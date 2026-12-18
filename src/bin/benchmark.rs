@@ -1924,32 +1924,50 @@ fn check_taa_parity(
     );
 }
 
-/// One CPU replay of the TAA resolve with a single mechanism toggled.
+/// One CPU replay of the TAA resolve with a combination of mechanisms.
 ///
 /// The history is RGB only: the position history is the previous frame's
-/// G-buffer position attachment, exactly what the shader samples.
+/// G-buffer position attachment and the motion history its velocity
+/// attachment, exactly what the shader samples.
 struct TaaReplay {
     name: &'static str,
     /// Apply the 3x3 neighbourhood clamp.
     clamp: bool,
-    reject: bool,
+    /// Reproject with the motion vector and apply its agreement/depth tests.
+    velocity: bool,
+    /// Reject when the previous world position disagrees with the current one.
+    reject_position: bool,
+    /// Sample the history with a Catmull-Rom kernel instead of bilinear.
+    catmull_rom: bool,
     history: Vec<Vec3>,
     sampled: u64,
     rejected: u64,
+    /// Rejected by the motion-vector agreement or depth test specifically.
+    velocity_rejected: u64,
     clamped: u64,
     clamp_sum: f64,
     half_sum: f64,
 }
 
 impl TaaReplay {
-    fn new(name: &'static str, clamp: bool, reject: bool, count: usize) -> Self {
+    fn new(
+        name: &'static str,
+        clamp: bool,
+        velocity: bool,
+        reject_position: bool,
+        catmull_rom: bool,
+        count: usize,
+    ) -> Self {
         Self {
             name,
             clamp,
-            reject,
+            velocity,
+            reject_position,
+            catmull_rom,
             history: vec![Vec3::ZERO; count],
             sampled: 0,
             rejected: 0,
+            velocity_rejected: 0,
             clamped: 0,
             clamp_sum: 0.0,
             half_sum: 0.0,
@@ -2008,6 +2026,52 @@ fn sample_history_bilinear(buffer: &[Vec3], width: usize, height: usize, u: f32,
     lower * (1.0 - fy) + upper * fy
 }
 
+/// Catmull-Rom weights for the four taps at fractional offset `t` in `0..1`.
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        0.5 * (-t3 + 2.0 * t2 - t),
+        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+        0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+        0.5 * (t3 - t2),
+    ]
+}
+
+/// Bicubic (Catmull-Rom) fetch of the history colour at GL-convention `(u, v)`,
+/// the sharper alternative to [`sample_history_bilinear`]: a bilinear fetch
+/// blurs the history a little every frame it is resampled, and the EMA
+/// reuses it ~10 times.
+fn sample_history_catmull_rom(
+    buffer: &[Vec3],
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+) -> Vec3 {
+    let x = u * width as f32 - 0.5;
+    let y = v * height as f32 - 0.5;
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let wx = catmull_rom_weights(x - x0);
+    let wy = catmull_rom_weights(y - y0);
+    let fetch = |ix: i64, iy: i64| -> Vec3 {
+        let ix = ix.clamp(0, width as i64 - 1) as usize;
+        let iy = iy.clamp(0, height as i64 - 1) as usize;
+        buffer[(height - 1 - iy) * width + ix]
+    };
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let mut sum = Vec3::ZERO;
+    for (j, weight_y) in wy.iter().enumerate() {
+        let mut row = Vec3::ZERO;
+        for (i, weight_x) in wx.iter().enumerate() {
+            row += fetch(x0 + i as i64, y0 + j as i64) * *weight_x;
+        }
+        sum += row * *weight_y;
+    }
+    sum
+}
+
 /// CPU replay of the TAA resolve fed by the real GPU buffers, to attribute the
 /// TAA-resolved parity error to one mechanism at a time.
 ///
@@ -2049,9 +2113,37 @@ fn taa_resolve_diagnostic(
     gpu.reset_taa_history();
 
     let mut variants = [
-        TaaReplay::new("resolve (clamp+reject, GPU)", true, true, count),
-        TaaReplay::new("clamp only", true, false, count),
-        TaaReplay::new("ema (no clamp/reject)", false, false, count),
+        // The GPU resolve: motion-vector reprojection, velocity/depth and
+        // world-position rejection, neighbourhood clamp.
+        TaaReplay::new(
+            "resolve (velocity+clamp+reject, GPU)",
+            true,
+            true,
+            true,
+            false,
+            count,
+        ),
+        // The pre-motion-vector resolve (position reprojection + clamp +
+        // position rejection), kept so one run reports the before number.
+        TaaReplay::new(
+            "old resolve (position+clamp+reject)",
+            true,
+            false,
+            true,
+            false,
+            count,
+        ),
+        TaaReplay::new("clamp only", true, false, false, false, count),
+        TaaReplay::new("ema (no clamp/reject)", false, false, false, false, count),
+        TaaReplay::new("velocity reproject, clamp only", true, true, false, false, count),
+        TaaReplay::new(
+            "velocity+clamp+reject, catmull-rom",
+            true,
+            true,
+            true,
+            true,
+            count,
+        ),
     ];
     let mut prev_position = vec![Vec4::ZERO; count];
     let mut uniform_sum = vec![Vec3::ZERO; count];
@@ -2075,6 +2167,7 @@ fn taa_resolve_diagnostic(
         gpu.finish();
         let current = gpu.read_lighting();
         let position = gpu.read_position();
+        let motion = gpu.read_velocity();
         let actual = gpu.read_taa_resolved().expect("TAA history target");
         let weight = taa_history_weight(frame);
         let phase = frame % cycle;
@@ -2109,18 +2202,23 @@ fn taa_resolve_diagnostic(
                         hi3 = Vec3::new(hi3.x.max(n.x), hi3.y.max(n.y), hi3.z.max(n.z));
                     }
                 }
-                // Reprojection of the current world position through the
-                // previous frame's (jittered) view-projection.
-                let mut previous_uv = None;
+                // Camera reprojection of the current world position through
+                // the previous frame's (jittered) view-projection: the
+                // previous pixel the old resolve sampled and the view depth
+                // every rejection tolerance scales with.
+                let mut camera_reprojection = None;
                 if p.w >= 0.5 && weight > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
                 {
                     let clip = prev_vp * Vec4::new(p.x, p.y, p.z, 1.0);
                     if clip.w > 0.0 {
-                        let u = clip.x / clip.w * 0.5 + 0.5;
-                        let v = clip.y / clip.w * 0.5 + 0.5;
-                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                            previous_uv = Some((u, v, clip.w));
-                        }
+                        camera_reprojection =
+                            Some((clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5, clip.w));
+                    }
+                }
+                let mut previous_uv = None;
+                if let Some((u, v, clip_w)) = camera_reprojection {
+                    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                        previous_uv = Some((u, v, clip_w));
                     }
                 }
 
@@ -2146,24 +2244,86 @@ fn taa_resolve_diagnostic(
                     previous_sample = Some((u, v, clip_w, previous, previous_finite, distance));
                 }
 
+                // Motion-vector reprojection. The G-buffer rows are read back
+                // top-down while the attachment is written in GL window space
+                // (v from the bottom), so the current v is flipped here; the
+                // stored vector itself is in that GL space.
+                let motion_pixel = motion[index];
+                let mut velocity_uv = None;
+                if p.w >= 0.5
+                    && weight > 0.0
+                    && p.x.is_finite()
+                    && p.y.is_finite()
+                    && p.z.is_finite()
+                    && motion_pixel.w >= 0.5
+                    && motion_pixel.x.is_finite()
+                    && motion_pixel.y.is_finite()
+                {
+                    let u = (x as f32 + 0.5) / width as f32 + motion_pixel.x / width as f32;
+                    let v = ((height - 1 - y) as f32 + 0.5) / height as f32
+                        + motion_pixel.y / height as f32;
+                    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                        velocity_uv = Some((u, v));
+                    }
+                }
+
                 for variant in variants.iter_mut() {
                     let mut resolved = centre;
                     let mut rejected = false;
+                    let mut velocity_rejected = false;
                     let mut clamped = false;
                     let mut clamp_delta = 0.0f32;
                     let mut sampled = false;
-                    if let Some((u, v, clip_w, previous, previous_finite, distance)) =
-                        previous_sample
-                    {
+                    // Which previous pixel this variant samples, and the view
+                    // depth its rejection tolerance scales with.
+                    let mut candidate = None;
+                    if variant.velocity {
+                        if let Some((u, v)) = velocity_uv {
+                            // The shader's velocity/depth agreement tests: the
+                            // stored vector must name the camera-reprojected
+                            // pixel to within one pixel, and carry the same
+                            // previous view depth.
+                            let agrees = match camera_reprojection {
+                                Some((expected_u, expected_v, clip_w)) => {
+                                    let error_px = ((u - expected_u) * width as f32)
+                                        .hypot((v - expected_v) * height as f32);
+                                    let tolerance = 0.05f32.max(0.02 * clip_w);
+                                    error_px <= 1.0
+                                        && (motion_pixel.z - clip_w).abs() <= tolerance
+                                }
+                                None => false,
+                            };
+                            if agrees {
+                                candidate = Some((u, v, camera_reprojection.map_or(0.0, |c| c.2)));
+                            } else {
+                                rejected = true;
+                                velocity_rejected = true;
+                            }
+                        }
+                    } else {
+                        candidate = previous_sample.map(|(u, v, w, _, _, _)| (u, v, w));
+                    }
+                    if let Some((u, v, clip_w)) = candidate {
+                        let ix = ((u * width as f32) as i32).clamp(0, width as i32 - 1) as usize;
+                        let iy = ((v * height as f32) as i32).clamp(0, height as i32 - 1) as usize;
+                        let previous = prev_position[(height - 1 - iy) * width + ix];
+                        let previous_finite = previous.x.is_finite()
+                            && previous.y.is_finite()
+                            && previous.z.is_finite();
+                        let distance =
+                            Vec3::new(previous.x - p.x, previous.y - p.y, previous.z - p.z).length();
                         let tolerance = 0.05f32.max(0.02 * clip_w);
                         let invalid =
                             previous.w < 0.5 || !previous_finite || distance > tolerance;
-                        if variant.reject && invalid {
+                        if variant.reject_position && invalid {
                             rejected = true;
                         } else {
                             sampled = true;
-                            let history =
-                                sample_history_bilinear(&variant.history, width, height, u, v);
+                            let history = if variant.catmull_rom {
+                                sample_history_catmull_rom(&variant.history, width, height, u, v)
+                            } else {
+                                sample_history_bilinear(&variant.history, width, height, u, v)
+                            };
                             let clamped_history = if variant.clamp {
                                 clamp_history(history, lo3, hi3)
                             } else {
@@ -2190,6 +2350,9 @@ fn taa_resolve_diagnostic(
                         }
                         if rejected {
                             variant.rejected += 1;
+                        }
+                        if velocity_rejected {
+                            variant.velocity_rejected += 1;
                         }
                         if clamped {
                             variant.clamped += 1;
@@ -2362,7 +2525,7 @@ fn taa_resolve_diagnostic(
         }
         let total = variant.sampled + variant.rejected;
         println!(
-            "  [TAA diag] {:36} MAE {:.4} (interior {:.4} edge {:.4} stable {:.4} excluded {:.4} smooth {:.4} lighting-edge {:.4}) | vs single better {better} worse {worse} | sampled {:5.1}% rejected {:5.1}% | clamp {:5.1}% D {:.5} | half D {:.6}",
+            "  [TAA diag] {:36} MAE {:.4} (interior {:.4} edge {:.4} stable {:.4} excluded {:.4} smooth {:.4} lighting-edge {:.4}) | vs single better {better} worse {worse} | sampled {:5.1}% rejected {:5.1}% | clamp {:5.1}% D {:.5} | half D {:.6} | v-rejected {:5.1}%",
             variant.name,
             mae(&buffer),
             interior_sum / interior_n.max(1) as f64,
@@ -2376,6 +2539,7 @@ fn taa_resolve_diagnostic(
             100.0 * variant.clamped as f64 / variant.sampled.max(1) as f64,
             variant.clamp_sum / variant.clamped.max(1) as f64,
             variant.half_sum / (count * TAA_CONVERGENCE_FRAMES as usize) as f64,
+            100.0 * variant.velocity_rejected as f64 / total.max(1) as f64,
         );
     }
     println!("  [TAA diag] single jittered frame MAE {single_mae:.4}");

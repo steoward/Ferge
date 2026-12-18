@@ -4,7 +4,7 @@
 //! implementation; this module renders the same stages on the GPU:
 //!
 //! ```text
-//! geometry pass  -> MRT G-buffer (albedo | normal | world position) + depth
+//! geometry pass  -> MRT G-buffer (albedo | normal | world position | motion vector) + depth
 //! lighting pass  -> full-screen shader reading the G-buffer into an HDR target
 //! post pass      -> tone map + gamma into the default framebuffer
 //! ```
@@ -189,6 +189,10 @@ in vec4 in_bone_weights;
 in vec4 in_bone_indices;
 uniform mat4 u_mvp;
 uniform mat4 u_model;
+// Previous frame's view-projection, used only to emit the motion vector
+// (the camera reprojection of this vertex). Unrelated to the TAA resolve's
+// uniform of the same name: this is the geometry program's copy.
+uniform mat4 u_prev_view_proj;
 uniform mat4 u_normal_matrix;
 uniform int u_is_skinned;
 // 64 mat4 = 1024 floats: the guaranteed GL 3.0 vertex uniform minimum.
@@ -203,6 +207,9 @@ out vec4 v_color;
 out vec2 v_uv;
 out vec3 v_tangent;
 out vec3 v_bitangent;
+// Clip-space position of this vertex in the previous frame, for the motion
+// vector written to G-buffer attachment 3.
+out vec4 v_prev_clip;
 mat4 bone_matrix(int index) {
     if (u_use_bone_texture == 1) {
         return mat4(
@@ -259,6 +266,10 @@ void main() {
     // per-instance matrix into the same place) computes the identical
     // floating-point result.
     gl_Position = u_mvp * u_model * local;
+    // Camera reprojection for the motion vector. The frame carries no previous
+    // object transform, so object motion is camera-only for now (see the
+    // module docs): this is exact for static geometry under any camera move.
+    v_prev_clip = u_prev_view_proj * u_model * local;
 }
 "#;
 
@@ -269,9 +280,13 @@ in vec4 v_color;
 in vec2 v_uv;
 in vec3 v_tangent;
 in vec3 v_bitangent;
+// Previous-frame clip position of this fragment's surface point.
+in vec4 v_prev_clip;
 uniform sampler2D u_albedo_map;
 uniform sampler2D u_normal_map;
 uniform sampler2D u_surface_map;
+// G-buffer size in pixels, to convert the reprojection delta to pixel units.
+uniform vec2 u_resolution;
 uniform int u_has_albedo;
 uniform int u_has_normal;
 uniform int u_has_surface;
@@ -367,6 +382,21 @@ void main() {
     gl_FragData[0] = vec4(albedo.rgb, roughness);
     gl_FragData[1] = vec4(normal, metallic);
     gl_FragData[2] = vec4(v_world, 1.0);
+    // Motion vector: previous UV minus current UV in pixels, plus the
+    // previous-frame clip w (view depth) and a validity flag. The TAA resolve
+    // reprojects history with it and rejects on disagreement with the world
+    // position. A vertex behind the previous camera has no valid previous
+    // pixel; its fragment stores an invalid vector instead of a mirrored one.
+    // `w` is also bounded above so an infinite clip position cannot leak into
+    // the attachment (NaN fails both comparisons and stays invalid too).
+    if (v_prev_clip.w > 1.0e-5 && v_prev_clip.w < 1.0e30) {
+        vec2 previous_ndc = v_prev_clip.xy / v_prev_clip.w;
+        vec2 current_ndc = gl_FragCoord.xy / u_resolution * 2.0 - 1.0;
+        gl_FragData[3] = vec4(
+            (previous_ndc - current_ndc) * 0.5 * u_resolution, v_prev_clip.w, 1.0);
+    } else {
+        gl_FragData[3] = vec4(0.0, 0.0, 0.0, 0.0);
+    }
 }
 "#;
 
@@ -467,10 +497,12 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
     const WORLD: &str = "vec4 world = u_model * local;";
     const NORMAL: &str = "mat3 normal_matrix = mat3(u_normal_matrix);";
     const CLIP: &str = "gl_Position = u_mvp * u_model * local;";
+    const PREV_CLIP: &str = "v_prev_clip = u_prev_view_proj * u_model * local;";
     if !base.contains(BITANGENT)
         || !base.contains(WORLD)
         || !base.contains(NORMAL)
         || !base.contains(CLIP)
+        || !base.contains(PREV_CLIP)
     {
         return None;
     }
@@ -491,6 +523,10 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
             .replace(
                 CLIP,
                 "gl_Position = u_mvp * u_model * instance_model * local;",
+            )
+            .replace(
+                PREV_CLIP,
+                "v_prev_clip = u_prev_view_proj * u_model * instance_model * local;",
             ),
     )
 }
@@ -1159,6 +1195,9 @@ uniform sampler2D u_current;
 uniform sampler2D u_history;
 uniform sampler2D u_position;
 uniform sampler2D u_prev_position;
+// Motion vector attachment: xy previous-minus-current UV in pixels, z the
+// previous-frame clip w (view depth), w validity.
+uniform sampler2D u_velocity;
 uniform mat4 u_prev_view_proj;
 uniform vec2 u_inv_resolution;
 uniform float u_history_weight;
@@ -1185,6 +1224,7 @@ vec3 sanitize_position3(vec3 p) {
 
 void main() {
     vec4 position = texture(u_position, v_uv);
+    vec4 motion = texture(u_velocity, v_uv);
     vec4 current4 = texture(u_current, v_uv);
     vec3 current = sanitize3(current4.rgb, vec3(0.0));
     // Axis-aligned neighbourhood box of the current frame. Non-finite
@@ -1201,19 +1241,40 @@ void main() {
     }
     vec3 resolved = current;
     if (position.a >= 0.5 && u_history_weight > 0.0 && finite3(position.xyz)) {
+        // Motion-vector reprojection: the attachment holds previous-minus-
+        // current UV in pixels, so scaling it back to UV gives the pixel this
+        // surface covered last frame. For static geometry this is the exact
+        // camera reprojection; object motion is camera-only for now (the
+        // frame carries no previous object transform), so a moved object's
+        // vector points where the camera would have put it, and the
+        // disagreement tests below are what drops its stale history.
+        vec2 prev_uv = v_uv + motion.xy * u_inv_resolution;
+        bool motion_valid = motion.w >= 0.5
+            && all(equal(motion.xy, motion.xy))
+            && all(lessThan(abs(motion.xy), vec2(1.0e30)));
         vec4 clip = u_prev_view_proj * vec4(position.xyz, 1.0);
-        if (clip.w > 0.0) {
-            vec2 prev_uv = clip.xy / clip.w * 0.5 + 0.5;
+        if (clip.w > 0.0 && motion_valid) {
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
-                // Depth-relative rejection: the previous frame's surface at the
-                // reprojected pixel must be the same world point. The tolerance
-                // covers one or two texel footprints (nearest-neighbour history
-                // lookup plus sub-pixel jitter), while moving objects and
-                // disocclusions are metres away. Full motion vectors would be
-                // needed for exact object motion; see the module docs.
-                vec4 previous = texture(u_prev_position, prev_uv);
+                // Velocity agreement: the stored vector and the camera
+                // reprojection of the same world point must name the same
+                // previous pixel to within one pixel. They diverge when the
+                // object moved independently of the camera or the attachment
+                // is stale - exactly when sampling history would be wrong.
+                vec2 expected = clip.xy / clip.w * 0.5 + 0.5;
+                float velocity_error_px = length((prev_uv - expected) / u_inv_resolution);
+                // Depth-relative tolerance shared by the depth and position
+                // tests: one texel footprint of world position at this depth,
+                // floored so very near surfaces still clear interpolation.
                 float tolerance = max(0.05, 0.02 * clip.w);
-                if (previous.a >= 0.5
+                // Depth agreement: the previous-frame view depth carried by
+                // the motion vector must match the depth the reprojection
+                // implies (a surface behind the previous camera or a
+                // mismatched vector fails here).
+                float depth_error = abs(motion.z - clip.w);
+                vec4 previous = texture(u_prev_position, prev_uv);
+                if (velocity_error_px <= 1.0
+                    && depth_error <= tolerance
+                    && previous.a >= 0.5
                     && finite3(previous.xyz)
                     && distance(previous.xyz, position.xyz) <= tolerance) {
                     vec3 history = sanitize3(texture(u_history, prev_uv).rgb, current);
@@ -1665,6 +1726,8 @@ struct GeometryUniforms {
     bone_texture: UniformLocation,
     mvp: UniformLocation,
     model: UniformLocation,
+    prev_view_proj: UniformLocation,
+    resolution: UniformLocation,
     normal_matrix: UniformLocation,
     is_skinned: UniformLocation,
     use_bone_texture: UniformLocation,
@@ -1691,6 +1754,8 @@ impl GeometryUniforms {
             bone_texture: UniformLocation::resolve(program, "u_bone_texture"),
             mvp: UniformLocation::resolve(program, "u_mvp"),
             model: UniformLocation::resolve(program, "u_model"),
+            prev_view_proj: UniformLocation::resolve(program, "u_prev_view_proj"),
+            resolution: UniformLocation::resolve(program, "u_resolution"),
             normal_matrix: UniformLocation::resolve(program, "u_normal_matrix"),
             is_skinned: UniformLocation::resolve(program, "u_is_skinned"),
             use_bone_texture: UniformLocation::resolve(program, "u_use_bone_texture"),
@@ -1963,6 +2028,7 @@ struct TaaUniforms {
     history: UniformLocation,
     position: UniformLocation,
     prev_position: UniformLocation,
+    velocity: UniformLocation,
     prev_view_proj: UniformLocation,
     inv_resolution: UniformLocation,
     history_weight: UniformLocation,
@@ -1975,6 +2041,7 @@ impl TaaUniforms {
             history: UniformLocation::resolve(program, "u_history"),
             position: UniformLocation::resolve(program, "u_position"),
             prev_position: UniformLocation::resolve(program, "u_prev_position"),
+            velocity: UniformLocation::resolve(program, "u_velocity"),
             prev_view_proj: UniformLocation::resolve(program, "u_prev_view_proj"),
             inv_resolution: UniformLocation::resolve(program, "u_inv_resolution"),
             history_weight: UniformLocation::resolve(program, "u_history_weight"),
@@ -2248,6 +2315,9 @@ pub struct GpuDeferred {
     albedo: u32,
     normal: u32,
     position: u32,
+    /// Motion vector attachment: `xy` previous-minus-current UV in pixels,
+    /// `z` previous-frame clip `w`, `w` validity. Consumed by the TAA resolve.
+    velocity: u32,
     depth: u32,
     lighting_framebuffer: u32,
     lighting: u32,
@@ -2489,8 +2559,11 @@ impl GpuDeferred {
             let normal = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
             let position =
                 create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
+            // Motion vectors need sub-pixel precision (the jitter is a fraction
+            // of a pixel); half floats would quantise them to ~0.25 px.
+            let velocity = create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
             let depth = create_depth_texture(width, height);
-            for (index, texture) in [albedo, normal, position].into_iter().enumerate() {
+            for (index, texture) in [albedo, normal, position, velocity].into_iter().enumerate() {
                 gl::glFramebufferTexture2D(
                     GL_FRAMEBUFFER,
                     GL_COLOR_ATTACHMENT0 + index as u32,
@@ -2506,9 +2579,9 @@ impl GpuDeferred {
                 depth,
                 0,
             );
-            let attachments = [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2];
-            gl::glDrawBuffers(3, attachments.as_ptr());
-            resources.textures.extend([albedo, normal, position, depth]);
+            let attachments = [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_COLOR_ATTACHMENT0 + 3];
+            gl::glDrawBuffers(4, attachments.as_ptr());
+            resources.textures.extend([albedo, normal, position, velocity, depth]);
             resources.framebuffers.push(framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
@@ -2674,6 +2747,7 @@ impl GpuDeferred {
                 albedo,
                 normal,
                 position,
+                velocity,
                 depth,
                 lighting_framebuffer,
                 lighting,
@@ -3198,6 +3272,16 @@ impl GpuDeferred {
             geometry.detail_map.set_1i(DETAIL_TEXTURE_UNIT as i32);
             geometry.wrinkle_map.set_1i(WRINKLE_TEXTURE_UNIT as i32);
             geometry.bone_texture.set_1i(BONE_TEXTURE_UNIT as i32);
+            // The motion vector is the camera reprojection of each vertex: the
+            // previous frame's view-projection (identity until TAA has run
+            // once, in which case the attachment is unused because the first
+            // resolve has weight zero) and the G-buffer size in pixels.
+            geometry
+                .prev_view_proj
+                .set_mat4(&self.taa_prev_view_projection.get());
+            geometry
+                .resolution
+                .set_2f(self.width as f32, self.height as f32);
             bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
             for object in objects {
@@ -3908,10 +3992,12 @@ impl GpuDeferred {
             bind_unit(1, targets.colors[history]);
             bind_unit(2, self.position);
             bind_unit(3, targets.positions[history]);
+            bind_unit(4, self.velocity);
             uniforms.current.set_1i(0);
             uniforms.history.set_1i(1);
             uniforms.position.set_1i(2);
             uniforms.prev_position.set_1i(3);
+            uniforms.velocity.set_1i(4);
             let previous = self.taa_prev_view_projection.get();
             uniforms.prev_view_proj.set_mat4(&previous);
             uniforms.inv_resolution.set_2f(
@@ -3936,6 +4022,14 @@ impl GpuDeferred {
     /// RGBA rows: the exact buffer the TAA resolve reprojects and rejects on.
     pub fn read_position(&self) -> Vec<Vec4> {
         read_attachment_rows(self.framebuffer, 2, self.width, self.height)
+    }
+
+    /// Reads the motion-vector G-buffer attachment (RGBA32F) as top-down RGBA
+    /// rows: `xy` previous-minus-current UV in pixels, `z` the previous-frame
+    /// clip `w`, `w` validity (0 for background or a surface behind the
+    /// previous camera).
+    pub fn read_velocity(&self) -> Vec<Vec4> {
+        read_attachment_rows(self.framebuffer, 3, self.width, self.height)
     }
 
     /// Reads the last TAA-resolved HDR target as top-down RGBA rows, or `None`
@@ -4835,6 +4929,50 @@ pub fn reproject_previous(prev_view_projection: &Mat4, world: Vec3) -> Option<Ve
     Some(uv)
 }
 
+/// CPU mirror of the motion-vector G-buffer attachment for static geometry:
+/// previous-minus-current UV in pixels, plus the previous-frame clip `w`.
+///
+/// The geometry pass computes it per vertex as
+/// `(prev_ndc - current_ndc) * 0.5 * resolution` from the previous and current
+/// view-projections; this is the same expression at an exact world point.
+/// Returns `None` when either projection puts the point behind its camera.
+pub fn motion_vector(
+    prev_view_projection: &Mat4,
+    current_view_projection: &Mat4,
+    world: Vec3,
+    resolution: Vec2,
+) -> Option<(Vec2, f32)> {
+    let point = Vec4::new(world.x, world.y, world.z, 1.0);
+    let previous = *prev_view_projection * point;
+    let current = *current_view_projection * point;
+    if previous.w <= 1.0e-5 || current.w <= 1.0e-5 {
+        return None;
+    }
+    let prev_ndc = Vec2::new(previous.x / previous.w, previous.y / previous.w);
+    let current_ndc = Vec2::new(current.x / current.w, current.y / current.w);
+    Some((
+        Vec2::new(
+            (prev_ndc.x - current_ndc.x) * 0.5 * resolution.x,
+            (prev_ndc.y - current_ndc.y) * 0.5 * resolution.y,
+        ),
+        previous.w,
+    ))
+}
+
+/// CPU mirror of the resolve's motion-vector reprojection: the current UV plus
+/// the pixel-space vector scaled back to UV, or `None` when that leaves the
+/// screen (the shader's bounds test).
+pub fn reproject_with_velocity(uv: Vec2, velocity_px: Vec2, inv_resolution: Vec2) -> Option<Vec2> {
+    let previous = Vec2::new(
+        uv.x + velocity_px.x * inv_resolution.x,
+        uv.y + velocity_px.y * inv_resolution.y,
+    );
+    if !(0.0..=1.0).contains(&previous.x) || !(0.0..=1.0).contains(&previous.y) {
+        return None;
+    }
+    Some(previous)
+}
+
 /// Clamps a history colour to the current frame's neighbourhood box.
 pub fn clamp_history(history: Vec3, minimum: Vec3, maximum: Vec3) -> Vec3 {
     Vec3::new(
@@ -5494,6 +5632,43 @@ mod tests {
         // Behind the camera and outside the frustum have no history.
         assert!(reproject_previous(&previous, Vec3::new(0.0, 0.0, 20.0)).is_none());
         assert!(reproject_previous(&previous, Vec3::new(500.0, 0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn motion_vectors_agree_with_position_reprojection() {
+        let resolution = Vec2::new(320.0, 240.0);
+        let inv_resolution = Vec2::new(1.0 / resolution.x, 1.0 / resolution.y);
+        let view = Mat4::look_at(Vec3::new(0.3, -0.2, 8.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 4.0 / 3.0, 0.1, 100.0);
+        let previous = jittered_projection(&projection, taa_jitter(5), 320, 240) * view;
+        let current = jittered_projection(&projection, taa_jitter(6), 320, 240) * view;
+        for world in [
+            Vec3::new(0.4, -0.2, 0.0),
+            Vec3::new(-1.5, 0.7, -3.0),
+            Vec3::new(2.0, 1.0, 1.5),
+        ] {
+            // The current frame draws the point at this UV...
+            let clip = current * Vec4::new(world.x, world.y, world.z, 1.0);
+            let uv = Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
+            // ...and the motion vector must take it to the previous frame's UV.
+            let (velocity, previous_w) =
+                motion_vector(&previous, &current, world, resolution).expect("visible");
+            assert!(previous_w > 0.0);
+            let reprojected = reproject_with_velocity(uv, velocity, inv_resolution)
+                .expect("previous position on screen");
+            let expected = reproject_previous(&previous, world).expect("visible before");
+            assert!((reprojected.x - expected.x).abs() < 1.0e-5);
+            assert!((reprojected.y - expected.y).abs() < 1.0e-5);
+        }
+        // A static camera produces exactly zero motion.
+        let (still, _) = motion_vector(&current, &current, Vec3::new(0.4, -0.2, 0.0), resolution)
+            .expect("visible");
+        assert_eq!(still, Vec2::ZERO);
+        // Behind the previous camera there is no valid previous pixel.
+        assert!(motion_vector(&previous, &current, Vec3::new(0.0, 0.0, 20.0), resolution).is_none());
+        // A reprojection that leaves the screen is rejected like the shader.
+        assert!(reproject_with_velocity(Vec2::new(0.5, 0.5), Vec2::new(1000.0, 0.0), inv_resolution)
+            .is_none());
     }
 
     #[test]
@@ -6892,6 +7067,67 @@ mod tests {
         render(Mat4::IDENTITY, &view);
         let lighting_second = gpu.read_lighting();
         let second = resolved();
+
+        // Motion-vector attachment: every covered pixel stores a valid vector
+        // whose pixel offset is the camera reprojection of its world position
+        // between the two jitter phases, and background pixels store none.
+        let previous_vp = jittered_projection(&projection, taa_jitter(0), 64, 64) * view;
+        let current_vp = jittered_projection(&projection, taa_jitter(1), 64, 64) * view;
+        let resolution = Vec2::new(64.0, 64.0);
+        let positions = gpu.read_position();
+        let velocity = gpu.read_velocity();
+        let mut checked = 0usize;
+        let mut largest = 0.0f32;
+        for (index, (world, motion)) in positions.iter().zip(velocity.iter()).enumerate() {
+            if world.w < 0.5 {
+                assert_eq!(
+                    (motion.x, motion.y, motion.z, motion.w),
+                    (0.0, 0.0, 0.0, 0.0),
+                    "background pixel {index} carries a motion vector"
+                );
+                continue;
+            }
+            assert!(
+                motion.w >= 0.5,
+                "covered pixel {index} has no valid motion vector: {motion:?}"
+            );
+            assert!(
+                motion.z > 0.0,
+                "covered pixel {index} lost its previous view depth: {motion:?}"
+            );
+            let (expected, expected_w) = motion_vector(
+                &previous_vp,
+                &current_vp,
+                Vec3::new(world.x, world.y, world.z),
+                resolution,
+            )
+            .expect("a covered point is in front of both cameras");
+            assert!(
+                (motion.z - expected_w).abs() <= 1.0e-2 * expected_w.max(1.0),
+                "pixel {index} stores previous depth {} instead of {expected_w}",
+                motion.z
+            );
+            let error = Vec2::new(motion.x - expected.x, motion.y - expected.y).length();
+            assert!(
+                error <= 0.15,
+                "pixel {index} motion ({}, {}) disagrees with the reprojection ({}, {}) by {error} px",
+                motion.x,
+                motion.y,
+                expected.x,
+                expected.y
+            );
+            largest = largest.max(Vec2::new(motion.x, motion.y).length());
+            checked += 1;
+        }
+        assert!(checked > 1_000, "only {checked} covered pixels were checked");
+        assert!(
+            largest > 0.05,
+            "the motion-vector attachment is identically zero ({largest} px)"
+        );
+        println!(
+            "  [TAA] motion vectors: {checked} covered px agree with the camera reprojection (largest {largest:.3} px)"
+        );
+
         let read_history_position = |x: i32, y: i32| {
             let mut pixel = [0f32; 4];
             unsafe {
@@ -9107,6 +9343,7 @@ impl Drop for GpuDeferred {
                 self.albedo,
                 self.normal,
                 self.position,
+                self.velocity,
                 self.depth,
                 self.lighting,
                 self.shadow_color,

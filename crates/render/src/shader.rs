@@ -2324,6 +2324,8 @@ pub const GPU_GEOMETRY_SET_UNIFORMS: &[&str] = &[
     "u_mvp",
     "u_model",
     "u_normal_matrix",
+    "u_prev_view_proj",
+    "u_resolution",
     "u_is_skinned",
     "u_use_bone_texture",
     "u_bones",
@@ -2406,6 +2408,7 @@ pub const GPU_TAA_SET_UNIFORMS: &[&str] = &[
     "u_prev_view_proj",
     "u_inv_resolution",
     "u_history_weight",
+    "u_velocity",
 ];
 
 /// Uniforms resolved for the bloom bright-pass program in `gpu_deferred.rs`.
