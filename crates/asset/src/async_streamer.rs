@@ -599,8 +599,9 @@ mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
-    use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
     use std::sync::mpsc;
+    use std::sync::Barrier;
     use std::time::{Duration, Instant};
 
     /// Unique scratch directory removed on drop.
@@ -1328,5 +1329,463 @@ mod tests {
         }
         streamer.shutdown();
         assert_eq!(streamer.poll().len(), 1);
+    }
+
+    /// Deterministic SplitMix64 generator for the stress test: a fixed seed
+    /// makes every scheduling decision reproducible from run to run.
+    struct StressRng(u64);
+
+    impl StressRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            assert!(bound > 0, "bound must be positive");
+            (self.next_u64() % bound as u64) as usize
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next_u64() % 100 < percent
+        }
+
+        fn priority(&mut self) -> f32 {
+            match self.below(8) {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => 0.0,
+                4 => 0.5,
+                5 => 1.0,
+                6 => 2.0,
+                _ => (self.next_u64() % 10_000) as f32 / 100.0 - 50.0,
+            }
+        }
+    }
+
+    /// Condvar latch for the stress reader: gated reads park until
+    /// [`StressGate::release`], and the test waits for a given number of
+    /// entrants on a condvar instead of sleeping.
+    struct StressGate {
+        started: (Mutex<usize>, Condvar),
+        released: (Mutex<bool>, Condvar),
+    }
+
+    impl StressGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: (Mutex::new(0), Condvar::new()),
+                released: (Mutex::new(false), Condvar::new()),
+            })
+        }
+
+        fn enter_and_wait(&self) {
+            {
+                let mut started = lock(&self.started.0);
+                *started += 1;
+                self.started.1.notify_all();
+            }
+            let mut released = lock(&self.released.0);
+            while !*released {
+                released = self
+                    .released
+                    .1
+                    .wait(released)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn wait_started(&self, expected: usize) {
+            let mut started = lock(&self.started.0);
+            while *started < expected {
+                started = self
+                    .started
+                    .1
+                    .wait(started)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            *lock(&self.released.0) = true;
+            self.released.1.notify_all();
+        }
+    }
+
+    #[derive(Default)]
+    struct SubmitterOutcome {
+        accepted: Vec<u64>,
+        full_refusals: u32,
+        shutdown_refusals: u32,
+    }
+
+    struct StressOutcome {
+        submitters: Vec<SubmitterOutcome>,
+        completions: Vec<CompletedRead>,
+    }
+
+    /// Tries to submit until the request is accepted or refused, yielding while
+    /// a bounded queue is full. After `max_full_retries` refusals it reports the
+    /// typed `Full` refusal instead of spinning forever (which would deadlock
+    /// against workers parked on the gate).
+    fn submit_retrying(
+        streamer: &AsyncStreamer,
+        request: &ReadRequest,
+        max_full_retries: u32,
+    ) -> (Result<(), SubmitError>, u32) {
+        let mut full = 0u32;
+        loop {
+            match streamer.try_submit(request.clone()) {
+                Ok(()) => return (Ok(()), full),
+                Err(SubmitError::Full) => {
+                    full += 1;
+                    if full > max_full_retries {
+                        return (Err(SubmitError::Full), full);
+                    }
+                    std::thread::yield_now();
+                }
+                Err(SubmitError::Shutdown) => return (Err(SubmitError::Shutdown), full),
+            }
+        }
+    }
+
+    /// One bounded stress round: submitters, pollers, blocking waiters, a
+    /// worker-panic job, a shutdown racing all of them, and a deliberately
+    /// poisoned mutex. Every blocking point is a latch or condvar; the only
+    /// timeouts are the fixed read/join deadlines.
+    fn stress_iteration(seed: u64) {
+        let dir = TempDir::new();
+        let mut rng = StressRng::new(seed);
+        let worker_count = 1 + rng.below(4);
+        let capacity = if rng.chance(50) {
+            Some(1 + rng.below(4))
+        } else {
+            None
+        };
+        let submitter_count = 2 + rng.below(3);
+        let per_submitter = 8 + rng.below(12);
+        let poller_count = 2;
+        let waiter_count = 2;
+
+        let streamer = match capacity {
+            Some(capacity) => AsyncStreamer::new_with_capacity(worker_count, capacity),
+            None => AsyncStreamer::new(worker_count),
+        };
+
+        let gate = StressGate::new();
+        let gate_path = dir.path().join("stress-gate.bin");
+        let panic_path = dir.path().join("stress-panic.bin");
+        {
+            let gate = Arc::clone(&gate);
+            let gate_path = gate_path.clone();
+            let panic_path = panic_path.clone();
+            *lock(&streamer.shared.read_hook) = Some(Arc::new(move |path: &Path| {
+                if path == panic_path {
+                    panic!("stress-injected worker panic");
+                }
+                if path == gate_path {
+                    gate.enter_and_wait();
+                }
+                Ok(path.to_string_lossy().into_owned().into_bytes())
+            }));
+        }
+
+        // Park every worker on the gate so submissions really queue up and
+        // shutdown has in-flight reads to wait for.
+        let mut direct_ids = Vec::new();
+        for index in 0..worker_count {
+            let id = index as u64;
+            direct_ids.push(id);
+            let (submitted, _) = submit_retrying(
+                &streamer,
+                &ReadRequest::new(id, gate_path.clone(), ReadPriority::Low),
+                5_000_000,
+            );
+            assert_eq!(submitted, Ok(()), "gate request must be accepted");
+            gate.wait_started(index + 1);
+        }
+
+        // A designated job whose read panics: the worker must surface it as an
+        // `Err` completion and keep serving the rest of the pool.
+        const PANIC_ID: u64 = 999_999;
+        direct_ids.push(PANIC_ID);
+        let (submitted, _) = submit_retrying(
+            &streamer,
+            &ReadRequest::new(PANIC_ID, panic_path.clone(), ReadPriority::Critical),
+            5_000_000,
+        );
+        assert_eq!(submitted, Ok(()), "panic request must be accepted");
+
+        let start = Barrier::new(submitter_count + poller_count + waiter_count + 3);
+        let mid = Barrier::new(submitter_count + 1);
+        let stop = AtomicBool::new(false);
+        let shutdown_started = (Mutex::new(false), Condvar::new());
+
+        let outcome = std::thread::scope(|scope| {
+            let dir_path = dir.path();
+            let mut submitter_handles = Vec::new();
+            for submitter in 0..submitter_count {
+                let streamer = &streamer;
+                let start = &start;
+                let mid = &mid;
+                let mut thread_rng = StressRng::new(
+                    seed ^ (submitter as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                );
+                submitter_handles.push(scope.spawn(move || {
+                    start.wait();
+                    let mut outcome = SubmitterOutcome::default();
+                    for index in 0..per_submitter {
+                        // The barrier is at a fixed point in the loop, never
+                        // behind a retry: a full queue must not stop a
+                        // submitter from reaching it (that would deadlock the
+                        // gate release below).
+                        if index == per_submitter / 2 {
+                            mid.wait();
+                        }
+                        let id = 1000 + (submitter * per_submitter + index) as u64;
+                        let request = ReadRequest::new(
+                            id,
+                            dir_path.join(format!("stress-{id}.bin")),
+                            thread_rng.priority(),
+                        );
+                        let retry_budget = 500 + thread_rng.below(500) as u32;
+                        match submit_retrying(streamer, &request, retry_budget) {
+                            (Ok(()), _) => outcome.accepted.push(id),
+                            (Err(SubmitError::Full), _) => outcome.full_refusals += 1,
+                            (Err(SubmitError::Shutdown), _) => outcome.shutdown_refusals += 1,
+                        }
+                    }
+                    outcome
+                }));
+            }
+
+            let mut poller_handles = Vec::new();
+            for _ in 0..poller_count {
+                let streamer = &streamer;
+                let stop = &stop;
+                let start = &start;
+                poller_handles.push(scope.spawn(move || {
+                    start.wait();
+                    let mut collected = Vec::new();
+                    loop {
+                        collected.extend(streamer.poll());
+                        if stop.load(AtomicOrdering::SeqCst)
+                            || lock(&streamer.shared.state).completions_closed
+                        {
+                            collected.extend(streamer.poll());
+                            return collected;
+                        }
+                        std::thread::yield_now();
+                    }
+                }));
+            }
+
+            let mut waiter_handles = Vec::new();
+            for _ in 0..waiter_count {
+                let streamer = &streamer;
+                let start = &start;
+                waiter_handles.push(scope.spawn(move || {
+                    start.wait();
+                    let mut collected = Vec::new();
+                    // Only exits when the stream is closed and drained, so a
+                    // join proves no wakeup was lost.
+                    while let Some(read) = streamer.wait() {
+                        collected.push(read);
+                    }
+                    collected
+                }));
+            }
+
+            let releaser = {
+                let gate = Arc::clone(&gate);
+                let start = &start;
+                let (started, condvar) = (&shutdown_started.0, &shutdown_started.1);
+                scope.spawn(move || {
+                    start.wait();
+                    let mut started = lock(started);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !*started {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let (next, _) = condvar
+                            .wait_timeout(started, deadline - now)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        started = next;
+                    }
+                    drop(started);
+                    gate.release();
+                })
+            };
+
+            let shutdown = {
+                let streamer = &streamer;
+                let start = &start;
+                let mid = &mid;
+                let stop = &stop;
+                let (started, condvar) = (&shutdown_started.0, &shutdown_started.1);
+                scope.spawn(move || {
+                    start.wait();
+                    mid.wait();
+                    {
+                        let mut started = lock(started);
+                        *started = true;
+                        condvar.notify_all();
+                    }
+                    streamer.shutdown();
+                    stop.store(true, AtomicOrdering::SeqCst);
+                })
+            };
+
+            start.wait();
+
+            // Poison the central locks while every other role is running: the
+            // documented policy is recovery, never a cascading panic.
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = streamer
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                panic!("stress: deliberately poisoning the state mutex");
+            }));
+            assert!(poisoned.is_err(), "the deliberate poison panic must unwind");
+            if rng.chance(50) {
+                let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = streamer
+                        .workers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    panic!("stress: deliberately poisoning the workers mutex");
+                }));
+                assert!(poisoned.is_err(), "the deliberate poison panic must unwind");
+            }
+
+            let submitters = submitter_handles
+                .into_iter()
+                .map(|handle| handle.join().expect("submitter thread panicked"))
+                .collect();
+            shutdown.join().expect("shutdown thread panicked");
+            releaser.join().expect("releaser thread panicked");
+            let mut completions = Vec::new();
+            for handle in poller_handles {
+                completions.extend(handle.join().expect("poller thread panicked"));
+            }
+            for handle in waiter_handles {
+                completions.extend(handle.join().expect("waiter thread panicked"));
+            }
+
+            StressOutcome {
+                submitters,
+                completions,
+            }
+        });
+
+        let mut accepted_ids = direct_ids;
+        for submitter in &outcome.submitters {
+            accepted_ids.extend(submitter.accepted.iter().copied());
+            assert_eq!(
+                submitter.accepted.len()
+                    + submitter.full_refusals as usize
+                    + submitter.shutdown_refusals as usize,
+                per_submitter,
+                "every attempted submission is either accepted or typed-refused"
+            );
+        }
+        accepted_ids.sort_unstable();
+        let accepted: HashSet<u64> = accepted_ids.iter().copied().collect();
+        assert_eq!(accepted.len(), accepted_ids.len(), "an id was accepted twice");
+
+        // Sequences are assigned once per accepted submission, so a sorted
+        // completion list must be exactly 0..accepted: nothing lost, nothing
+        // duplicated, no completion invented.
+        let mut sequences: Vec<u64> = outcome
+            .completions
+            .iter()
+            .map(|read| read.sequence)
+            .collect();
+        sequences.sort_unstable();
+        assert_eq!(
+            sequences,
+            (0..accepted.len() as u64).collect::<Vec<_>>(),
+            "every accepted request must complete exactly once"
+        );
+
+        let mut completed = HashSet::new();
+        for read in &outcome.completions {
+            assert!(
+                completed.insert(read.id),
+                "id {} completed more than once",
+                read.id
+            );
+            assert!(
+                accepted.contains(&read.id),
+                "completion for never-accepted id {}",
+                read.id
+            );
+            if read.id == PANIC_ID {
+                let message = read
+                    .result
+                    .as_ref()
+                    .expect_err("the designated panic job must complete as Err");
+                assert!(
+                    message.contains("panicked"),
+                    "panic completion should describe the panic, got {message}"
+                );
+            } else {
+                let expected = read.path.to_string_lossy().into_owned().into_bytes();
+                let payload = read
+                    .result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("id {} failed: {error}", read.id));
+                assert_eq!(payload, &expected, "payload for id {}", read.id);
+            }
+        }
+        assert_eq!(completed, accepted, "every accepted request must complete");
+
+        assert_eq!(streamer.pending(), 0, "queue must be empty after shutdown");
+        assert_eq!(streamer.in_flight(), 0, "in-flight accounting must be exact");
+        assert!(streamer.poll().is_empty(), "no completion may be left behind");
+        assert!(streamer.wait().is_none(), "a closed streamer returns None");
+    }
+
+    /// Whole-pipeline stress: multiple submitters race pollers and blocking
+    /// waiters, a designated read panics in a worker, shutdown starts while
+    /// submissions are still running, and a mutex is poisoned mid-flight -
+    /// repeated over seeded iterations. Each iteration runs under a bounded
+    /// watchdog so a deadlock fails the test instead of hanging it.
+    #[test]
+    fn concurrent_stress_with_panic_shutdown_race_and_poisoning_stays_exact() {
+        const ITERATIONS: u64 = 8;
+        let mut rng = StressRng::new(0x5EED_0A55_3E7F_0001);
+        for iteration in 0..ITERATIONS {
+            let seed = rng.next_u64();
+            let (done_tx, done_rx) = mpsc::channel();
+            let stress = std::thread::spawn(move || {
+                stress_iteration(seed);
+                let _ = done_tx.send(());
+            });
+            match done_rx.recv_timeout(Duration::from_secs(60)) {
+                Ok(()) => stress.join().expect("stress iteration panicked"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let payload = stress
+                        .join()
+                        .expect_err("stress thread must have panicked");
+                    std::panic::resume_unwind(payload);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                    "stress iteration {iteration} did not finish within 60s: deadlock or lost wakeup"
+                ),
+            }
+        }
     }
 }
