@@ -23,7 +23,7 @@ use ow_render::gpu_deferred::{
 use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
 use ow_render::renderer::{
-    LodMetric, MeshLodGroup, ObjectBatch, ObjectBatchKey, ObjectDrawBatch, ObjectFrame,
+    Frustum, LodMetric, MeshLodGroup, ObjectBatch, ObjectBatchKey, ObjectDrawBatch, ObjectFrame,
     ObjectInstance,
 };
 use ow_render::{
@@ -1124,9 +1124,6 @@ fn sync_district_lods(district: &mut DistrictScene, stream: &StreamedLevel) {
 /// being silently truncated.
 pub const DISTRICT_MAX_LODS: usize = 4;
 
-/// Planes in a view frustum: left, right, bottom, top, near, far.
-const FRUSTUM_PLANES: usize = 6;
-
 /// Surface family a district batch draws with.
 ///
 /// The variants mirror the Prologue's four static material groups, so a
@@ -1461,6 +1458,8 @@ impl DistrictScene {
     ///   (`unresolved`) instead of panicking;
     /// - a non-finite world centre or radius is kept (`+infinity` radius): a
     ///   conservative bound must never lose drawable geometry;
+    /// - a camera matrix with a non-finite element keeps every object, the
+    ///   same untrusted-camera rule [`Frustum`] documents;
     /// - an empty district plans to zero batches and the draw is skipped.
     pub fn plan(&self, camera: &DistrictCamera) -> DistrictPlan {
         let frustum = Frustum::from_view_projection(&camera.view_projection);
@@ -1653,69 +1652,6 @@ fn sphere_world_radius(radius: f32, transform: &Mat4) -> f32 {
     } else {
         f32::INFINITY
     }
-}
-
-/// View frustum as six inward-facing, normalised planes (`ax + by + cz + d >= 0`
-/// inside).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Frustum {
-    planes: [Vec4; FRUSTUM_PLANES],
-}
-
-impl Frustum {
-    /// Extracts the planes from a world -> clip matrix (`projection * view`).
-    ///
-    /// Gribb-Hartmann: each plane is the clip-space `w` row plus or minus one
-    /// of the `x`/`y`/`z` rows. `Mat4` is column-major (`m[col * 4 + row]`), so
-    /// a row is gathered across the four columns.
-    fn from_view_projection(view_projection: &Mat4) -> Self {
-        let m = &view_projection.m;
-        let row = |r: usize| Vec4::new(m[r], m[4 + r], m[8 + r], m[12 + r]);
-        let (x, y, z, w) = (row(0), row(1), row(2), row(3));
-        Self {
-            planes: [
-                normalize_plane(w + x),
-                normalize_plane(w - x),
-                normalize_plane(w + y),
-                normalize_plane(w - y),
-                normalize_plane(w + z),
-                normalize_plane(w - z),
-            ],
-        }
-    }
-
-    /// Whether a bounding sphere touches the frustum.
-    ///
-    /// Conservative: a sphere straddling a plane is kept, and an unusable
-    /// centre or radius is kept too (see [`DistrictScene::plan`]).
-    fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
-        if !vec3_is_finite(center) {
-            return true;
-        }
-        // Infinite radius always passes every plane; NaN is folded to it.
-        let radius = if radius.is_nan() {
-            f32::INFINITY
-        } else {
-            radius
-        };
-        self.planes.iter().all(|plane| {
-            plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w
-                >= -radius
-        })
-    }
-}
-
-/// Normalises one frustum plane.
-///
-/// A degenerate plane (zero normal, or a non-finite one from a hostile
-/// matrix) is replaced by `(0, 0, 0, 1)`, which rejects nothing: a camera the
-/// renderer cannot trust must never cull the whole scene.
-fn normalize_plane(plane: Vec4) -> Vec4 {
-    let length = Vec3::new(plane.x, plane.y, plane.z).length();
-    if !length.is_finite() || length <= 1.0e-6 {
-        return Vec4::new(0.0, 0.0, 0.0, 1.0);
-    }
-    plane * (1.0 / length)
 }
 
 // ---------------------------------------------------------------------------
@@ -8583,6 +8519,134 @@ mod tests {
             plan.stats.batches,
             plan.stats.triangles
         );
+    }
+
+    /// Snapshot of the Prologue's private frustum predicate, exactly as it was
+    /// before the refactor to [`Frustum`].
+    ///
+    /// Test-only oracle: the shipped code keeps the engine type, and this copy
+    /// exists so the pins below can prove the visible set did not move. It is
+    /// the old code verbatim, including its quirks (a NaN radius is infinite,
+    /// a negative infinite one is not), so it must never be "fixed".
+    struct LegacyFrustum {
+        planes: [Vec4; 6],
+    }
+
+    impl LegacyFrustum {
+        fn from_view_projection(view_projection: &Mat4) -> Self {
+            let m = &view_projection.m;
+            let row = |r: usize| Vec4::new(m[r], m[4 + r], m[8 + r], m[12 + r]);
+            let (x, y, z, w) = (row(0), row(1), row(2), row(3));
+            Self {
+                planes: [
+                    legacy_normalize_plane(w + x),
+                    legacy_normalize_plane(w - x),
+                    legacy_normalize_plane(w + y),
+                    legacy_normalize_plane(w - y),
+                    legacy_normalize_plane(w + z),
+                    legacy_normalize_plane(w - z),
+                ],
+            }
+        }
+
+        fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+            if !vec3_is_finite(center) {
+                return true;
+            }
+            let radius = if radius.is_nan() {
+                f32::INFINITY
+            } else {
+                radius
+            };
+            self.planes.iter().all(|plane| {
+                plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w
+                    >= -radius
+            })
+        }
+    }
+
+    fn legacy_normalize_plane(plane: Vec4) -> Vec4 {
+        let length = Vec3::new(plane.x, plane.y, plane.z).length();
+        if !length.is_finite() || length <= 1.0e-6 {
+            return Vec4::new(0.0, 0.0, 0.0, 1.0);
+        }
+        plane * (1.0 / length)
+    }
+
+    /// The refactor to [`Frustum`] keeps the 1280x720 reference frame exactly:
+    /// the same counters and the same submitted transforms as the private
+    /// predicate produced. The expected transform set is recomputed from the
+    /// legacy snapshot instead of stored, so the pin follows the scene if a
+    /// future change adds props while still demanding plan == old predicate.
+    #[test]
+    fn district_reference_frame_is_unchanged_by_the_frustum_refactor() {
+        let scene = reference_district();
+        let camera = DistrictCamera::from_view(&CameraView::default(), 1280, 720);
+        let plan = scene.plan(&camera);
+
+        // Captured from the private predicate before the refactor.
+        assert_eq!(plan.stats.objects, 256);
+        assert_eq!(plan.stats.resident, 256);
+        assert_eq!(plan.stats.invalid, 0);
+        assert_eq!(plan.stats.unresolved, 0);
+        assert_eq!(plan.stats.culled, 60);
+        assert_eq!(plan.stats.visible, 196);
+        assert_eq!(plan.stats.batches, 35);
+        assert_eq!(plan.stats.triangles, 702);
+
+        // Every object the old predicate kept is submitted, and nothing else.
+        let legacy = LegacyFrustum::from_view_projection(&camera.view_projection);
+        let mut expected = std::collections::BTreeSet::new();
+        for object in &scene.objects {
+            if !scene.chunk_is_resident(object.chunk)
+                || !object.transform.m.iter().all(|value| value.is_finite())
+            {
+                continue;
+            }
+            let group = &scene.prototypes[object.prototype as usize];
+            let (center, radius) = group.levels[0].mesh.bounding_sphere;
+            let world_center = object.transform.transform_point(center);
+            let world_radius = sphere_world_radius(radius, &object.transform);
+            if legacy.intersects_sphere(world_center, world_radius) {
+                expected.insert(object.transform.m.map(f32::to_bits));
+            }
+        }
+        assert_eq!(planned_transforms(&plan), expected);
+    }
+
+    /// An untrusted bound is still visible through the engine frustum: a
+    /// non-finite centre or radius keeps the object even behind the camera,
+    /// where a trusted bound is culled.
+    #[test]
+    fn district_hostile_bounds_stay_visible_through_the_engine_frustum() {
+        let mut scene = DistrictScene::new();
+        let hostile = [
+            (Vec3::new(f32::NAN, 0.0, 0.0), 1.0),
+            (Vec3::new(f32::INFINITY, 0.0, 0.0), 1.0),
+            (Vec3::ZERO, f32::NAN),
+            (Vec3::ZERO, f32::NEG_INFINITY),
+            (Vec3::ZERO, f32::INFINITY),
+        ];
+        for &(center, radius) in &hostile {
+            let mut group = district_group(LodMetric::Distance, [f32::INFINITY; 3]);
+            group.levels[0].mesh.bounding_sphere = (center, radius);
+            let prototype = scene.register_prototype(group).expect("prototype");
+            scene.add_object(DistrictObject::new(
+                prototype,
+                DistrictMaterial::Street,
+                // Behind the camera: only an untrusted bound can keep it.
+                Mat4::translation(Vec3::new(0.0, 0.0, -50.0)),
+                0,
+            ));
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+        assert_eq!(plan.stats.objects, hostile.len() as u32);
+        assert_eq!(
+            plan.stats.culled, 0,
+            "an untrusted bound must never be culled"
+        );
+        assert_eq!(plan.stats.visible, hostile.len() as u32);
     }
 
     /// Streaming keeps the whole district in the scene but plans and draws
