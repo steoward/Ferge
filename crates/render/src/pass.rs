@@ -1181,10 +1181,10 @@ mod tests {
     }
 
     /// A scene whose shadow volume is pinned by [`bounds_anchor`] and whose
-    /// pipeline is the production `ShadowPass -> GeometryPass` order. Two
-    /// cascades are configured because the single-map directional path does
-    /// not rasterise skinned casters at all; the cascade path does.
-    fn shadow_scene() -> (Renderer, u32) {
+    /// pipeline is the production `ShadowPass -> GeometryPass` order with
+    /// `cascade_count` cascades. The single-map directional path (one cascade)
+    /// and the cascaded path both rasterise skinned casters with their pose.
+    fn shadow_scene(cascade_count: u32) -> (Renderer, u32) {
         let renderer = Renderer::new(RenderConfig {
             width: 64,
             height: 64,
@@ -1200,68 +1200,75 @@ mod tests {
         let anchor = renderer.register_mesh(bounds_anchor());
         renderer.add_object(RenderObject::new(anchor, Mat4::identity()));
         let mesh = renderer.register_mesh(influenced_quad());
-        renderer.add_render_pass(Box::new(ShadowPass::new(256, 2)));
+        renderer.add_render_pass(Box::new(ShadowPass::new(256, cascade_count)));
         renderer.add_render_pass(Box::new(GeometryPass::new()));
         (renderer, mesh)
     }
 
     /// A skinned caster that moves between two frames casts its shadow where
-    /// its geometry is drawn in the SAME frame, not one frame later.
+    /// its geometry is drawn in the SAME frame, not one frame later - on the
+    /// single-map directional path and on the cascaded path alike.
     #[test]
     fn skinned_shadow_matches_its_geometry_in_the_same_frame() {
         let at = |x: f32| Mat4::translation(Vec3::new(x, 0.0, 0.0));
         let moved = at(4.0);
 
-        // Frame 1 at the left, then move right and render frame 2.
-        let (moving, mesh) = shadow_scene();
-        moving.add_skinned_object(SkinnedRenderObject::new(mesh, at(-4.0)));
-        moving.render();
-        moving.remove_skinned_object(0);
-        moving.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
-        moving.render();
+        // One cascade is the single-map directional path; two is cascaded.
+        for cascade_count in [1u32, 2] {
+            // Frame 1 at the left, then move right and render frame 2.
+            let (moving, mesh) = shadow_scene(cascade_count);
+            moving.add_skinned_object(SkinnedRenderObject::new(mesh, at(-4.0)));
+            moving.render();
+            moving.remove_skinned_object(0);
+            moving.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
+            moving.render();
 
-        // Reference: the object has been at the target position for both
-        // frames, so its queue never held the old position.
-        let (reference, mesh) = shadow_scene();
-        reference.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
-        reference.render();
-        reference.render();
+            // Reference: the object has been at the target position for both
+            // frames, so its queue never held the old position.
+            let (reference, mesh) = shadow_scene(cascade_count);
+            reference.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
+            reference.render();
+            reference.render();
 
-        let (moving_depths, moving_covered) = shadow_snapshot(&moving);
-        let (reference_depths, reference_covered) = shadow_snapshot(&reference);
-        assert!(
-            reference_covered > 0,
-            "the reference shadow must cover texels"
-        );
-        assert_eq!(moving_depths.len(), reference_depths.len());
-        if let Some(index) = moving_depths
-            .iter()
-            .zip(&reference_depths)
-            .position(|(a, b)| a != b)
-        {
-            panic!(
-                "the second frame's shadow must be the moved object's, not the first \
-                 frame's: texel {index} is {} instead of {}",
-                moving_depths[index], reference_depths[index]
+            let (moving_depths, moving_covered) = shadow_snapshot(&moving);
+            let (reference_depths, reference_covered) = shadow_snapshot(&reference);
+            assert!(
+                reference_covered > 0,
+                "the reference shadow must cover texels (cascades {cascade_count})"
+            );
+            assert_eq!(moving_depths.len(), reference_depths.len());
+            if let Some(index) = moving_depths
+                .iter()
+                .zip(&reference_depths)
+                .position(|(a, b)| a != b)
+            {
+                panic!(
+                    "the second frame's shadow must be the moved object's, not the first \
+                     frame's (cascades {cascade_count}): texel {index} is {} instead of {}",
+                    moving_depths[index], reference_depths[index]
+                );
+            }
+
+            // Probe: the texel under the object's current position is covered.
+            let frame = moving.deferred_frame();
+            let shadow = frame.shadow.read();
+            let mut covered = false;
+            for map in shadow.maps() {
+                let Some((u, v, _)) = map.project(Vec3::new(4.0, 0.0, 0.0)) else {
+                    continue;
+                };
+                let texel = map.get((u * map.size as f32) as u32, (v * map.size as f32) as u32);
+                covered |= texel < 1.0;
+            }
+            assert!(
+                covered,
+                "the shadow must cover the object's current position (cascades {cascade_count})"
+            );
+            assert!(
+                moving_covered > 0,
+                "the moving shadow must cover texels (cascades {cascade_count})"
             );
         }
-
-        // Probe: the texel under the object's current position is covered.
-        let frame = moving.deferred_frame();
-        let shadow = frame.shadow.read();
-        let mut covered = false;
-        for map in shadow.maps() {
-            let Some((u, v, _)) = map.project(Vec3::new(4.0, 0.0, 0.0)) else {
-                continue;
-            };
-            let texel = map.get((u * map.size as f32) as u32, (v * map.size as f32) as u32);
-            covered |= texel < 1.0;
-        }
-        assert!(
-            covered,
-            "the shadow must cover the object's current position"
-        );
-        assert!(moving_covered > 0, "the moving shadow must cover texels");
     }
 
     /// Without skinned objects the pass renders exactly the unskinned scene
