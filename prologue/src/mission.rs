@@ -17,7 +17,7 @@ use ow_gameplay::script::{
     FinishedFiber, Instruction, NativeContext, NativeRegistry, ScriptError, ScriptManager,
     ScriptProgram, ScriptProgramBuilder, ScriptVm,
 };
-use ow_math::Vec3;
+use ow_math::{Mat4, Quat, Vec3};
 
 use crate::actors::{self, ActorState, Companion, Cop, Hostage, Player, PLAYER_HEIGHT, PLAYER_RADIUS};
 use crate::assets::AssetLibrary;
@@ -36,7 +36,7 @@ use crate::missions::{
     MissionRun, ObjectiveDef, ObjectiveHooks, Reward, Status, Step, HEIST_STAGES,
 };
 use crate::navigator::Navigator;
-use crate::render::next_entity_id;
+use crate::render::{next_entity_id, ActorRun};
 use crate::wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent};
 use crate::vehicles::{Car, PursuitCar, Train};
 use crate::weapons::{
@@ -3257,7 +3257,15 @@ impl Mission {
                     *budget -= 1;
                     return;
                 }
+                // The procedural fallback ([`Actor::build_body`]) bakes feet and
+                // yaw into every vertex and records nothing by itself. Localize
+                // the append and record it as this actor's run, so a far,
+                // budget-exhausted or down actor keeps its own TAA history
+                // instead of being reprojected with camera-only vectors.
+                let first_vertex = out.verts.len();
+                let first_index = out.indices.len();
                 actor.build_body(out, 1.8);
+                record_fallback_actor_run(out, textured, actor, id, first_vertex, first_index);
             };
         draw(&self.player.actor, Some(self.actor_ids.player), out, &mut budget);
         draw(&self.trevor.actor, Some(self.actor_ids.trevor), out, &mut budget);
@@ -3289,6 +3297,68 @@ impl Mission {
             .find(|unit| unit.slot.kind == UnitKind::FootCop && unit.entity == index)
             .map(|unit| unit.id)
     }
+}
+
+/// Model transform of a fallback body's entity frame: feet and facing.
+///
+/// This is the same frame the skinned paths use (the actor's private
+/// `model`), rebuilt from the public pose fields because the fallback is
+/// localized here in the mission, not inside `actors.rs`.
+fn fallback_actor_model(actor: &crate::actors::Actor) -> Mat4 {
+    Mat4::IDENTITY
+        .translate(actor.feet)
+        .rotate(Quat::from_axis_angle(Vec3::UP, actor.yaw))
+}
+
+/// Re-expresses a procedural fallback body in its entity frame and records the
+/// run for the merged dynamic buffer.
+///
+/// [`crate::actors::Actor::build_body`] bakes feet and yaw into every vertex
+/// (the dead pose also bakes its fall rotation) and, unlike the skinned paths
+/// in `actors.rs`, records nothing on the batch by itself. The batch is the
+/// only per-entity channel the build loop hands the mission, so the appended
+/// slice is localized here after the append: the inverse of the feet/yaw model
+/// is applied to the new vertices and the model itself is recorded as the run.
+/// The picture is unchanged - the model re-applies exactly the removed
+/// transform - while the render history gets a per-entity transform to
+/// reproject; its previous value comes from the object history keyed by the
+/// same id, so a despawn is retired by absence.
+///
+/// The dead pose's fall rotation stays in local space, like any animation
+/// pose: the run tracks the body's root, not each limb. An anonymous actor
+/// (no stable id) or an empty append keeps the geometry world-baked and
+/// records nothing, exactly like the old merged draw.
+fn record_fallback_actor_run(
+    out: &mut MeshBuf,
+    textured: &mut crate::render::TexturedBatch,
+    actor: &crate::actors::Actor,
+    entity_id: Option<u64>,
+    first_vertex: usize,
+    first_index: usize,
+) {
+    let index_end = out.indices.len();
+    if index_end == first_index {
+        return;
+    }
+    let Some(entity_id) = entity_id else {
+        return;
+    };
+    let model = fallback_actor_model(actor);
+    let Some(inverse) = model.inverse() else {
+        return;
+    };
+    for vertex in &mut out.verts[first_vertex..] {
+        vertex.position = inverse.transform_point(vertex.position);
+        vertex.normal = inverse.transform_vector(vertex.normal).normalize();
+        vertex.tangent = inverse.transform_vector(vertex.tangent).normalize();
+        vertex.bitangent = inverse.transform_vector(vertex.bitangent).normalize();
+    }
+    textured.actor_runs.push(ActorRun {
+        entity_id,
+        index_start: first_index as u32,
+        index_count: (index_end - first_index) as u32,
+        model,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -6198,5 +6268,173 @@ mod tests {
         );
         assert_eq!(mission.objective, "Collect the cash - at least $170,000");
         assert_eq!(mission.content_mission_position(), None);
+    }
+
+    // -- Dynamic actor runs ------------------------------------------------
+
+    /// World-space body of one actor, exactly as the fallback path draws it.
+    fn world_body(actor: &crate::actors::Actor) -> MeshBuf {
+        let mut out = MeshBuf::new();
+        actor.build_body(&mut out, 1.8);
+        out
+    }
+
+    /// A far viewer refuses the skinned path, and no asset library is even
+    /// needed: every actor takes the procedural fallback this package targets.
+    fn fallback_viewer(mission: &Mission) -> Vec3 {
+        mission.player.actor.feet + Vec3::new(0.0, 0.0, 500.0)
+    }
+
+    #[test]
+    fn a_fallback_actor_is_recorded_as_its_own_localized_run() {
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+
+        // Every fallback actor is tracked, not just the skinned ones: the
+        // player, both companions and each hostage.
+        let (out, batch) = fallback_frame(&mission);
+        assert_eq!(
+            batch.actor_runs.len(),
+            3 + mission.hostages.len(),
+            "every fallback body must be recorded as a run"
+        );
+        assert_player_run_matches_world(&mission, &out, &batch);
+
+        // A down actor always falls back (the clips have no death pose), and
+        // its baked fall rotation is still exactly undone by the run.
+        mission.player.actor.state = ActorState::Dead;
+        mission.player.actor.fall = 0.7;
+        let (out, batch) = fallback_frame(&mission);
+        assert_player_run_matches_world(&mission, &out, &batch);
+    }
+
+    /// Draws the fallback actors of `mission` into a fresh buffer and batch.
+    fn fallback_frame(mission: &Mission) -> (MeshBuf, crate::render::TexturedBatch) {
+        let mut out = MeshBuf::new();
+        let mut batch = crate::render::TexturedBatch::default();
+        mission.build_actors(&mut out, &mut batch, None, fallback_viewer(mission), 4);
+        (out, batch)
+    }
+
+    /// Checks the player's recorded run against the world-baked body it came
+    /// from.
+    ///
+    /// Localizing then re-applying the model must be the identity: every
+    /// vertex of the run lands exactly where the world-baked body drew it.
+    /// This is what keeps the picture unchanged while the run gains a model.
+    /// The player is the first draw, so its run starts at vertex and index 0.
+    fn assert_player_run_matches_world(
+        mission: &Mission,
+        out: &MeshBuf,
+        batch: &crate::render::TexturedBatch,
+    ) {
+        let reference = world_body(&mission.player.actor);
+        let run = batch
+            .actor_runs
+            .iter()
+            .find(|run| run.entity_id == mission.actor_ids.player)
+            .expect("the fallback player must be recorded as a tracked run");
+
+        assert_eq!(run.index_start, 0, "the player is the first draw");
+        assert_eq!(run.index_count as usize, reference.indices.len());
+        assert_eq!(
+            run.model,
+            Mat4::IDENTITY
+                .translate(mission.player.actor.feet)
+                .rotate(Quat::from_axis_angle(Vec3::UP, mission.player.actor.yaw))
+        );
+
+        let range = run.index_start as usize..(run.index_start + run.index_count) as usize;
+        for &vertex in &out.indices[range] {
+            let local = out.verts[vertex as usize];
+            let world = run.model.transform_point(local.position);
+            let expected = reference.verts[vertex as usize];
+            assert!(
+                (world - expected.position).length() < 1e-4,
+                "vertex {vertex}: localized {world:?} + model != world-baked {:?}",
+                expected.position
+            );
+            assert!(
+                (run.model.transform_vector(local.normal) - expected.normal).length() < 1e-3,
+                "vertex {vertex}: the normal must be re-expressed with the run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fallback_actor_keeps_its_model_history_and_a_despawn_retires_it() {
+        use ow_render::gpu_deferred::{GpuMaterial, GpuObject};
+        use ow_render::mesh::Vertex;
+        use ow_render::renderer::ObjectBatch;
+
+        let level = test_level(Vec::new());
+        let mut mission = shooting_mission(&level);
+        let id = mission.actor_ids.player;
+        let hostage_id = mission.actor_ids.hostages[0];
+
+        // Two frames of a moving actor: the run model is its feet/yaw frame,
+        // so it changes with the actor instead of staying camera-only.
+        let first_runs = fallback_frame(&mission).1.actor_runs;
+        let first = first_runs
+            .iter()
+            .find(|run| run.entity_id == id)
+            .expect("the player is tracked on the first frame")
+            .model;
+        let hostage = first_runs
+            .iter()
+            .find(|run| run.entity_id == hostage_id)
+            .expect("a hostage is tracked on the first frame")
+            .model;
+        mission.player.actor.feet += Vec3::new(1.0, 0.0, 0.0);
+        mission.player.actor.yaw += 0.3;
+        let second = fallback_frame(&mission)
+            .1
+            .actor_runs
+            .iter()
+            .find(|run| run.entity_id == id)
+            .expect("the player stays tracked while it lives")
+            .model;
+        assert_ne!(first, second, "the run model must follow the actor");
+
+        // The object history keys the previous model by the run's entity id:
+        // the second frame reprojects from the first, which is exactly the
+        // history a fallback actor did not have before.
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let mut objects = ObjectBatch::new();
+        let submit = |objects: &mut ObjectBatch, id: u64, model: Mat4| {
+            let mut submission = objects.begin();
+            submission.push_tracked(
+                id,
+                GpuObject {
+                    vertices: &vertices,
+                    indices: &indices,
+                    model,
+                    material: GpuMaterial::flat(0.5, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            );
+            submission.as_history()[0].previous_model
+        };
+        assert_eq!(submit(&mut objects, id, first), None);
+        assert_eq!(submit(&mut objects, id, second), Some(first));
+        assert_eq!(submit(&mut objects, hostage_id, hostage), None);
+        assert_eq!(submit(&mut objects, hostage_id, hostage), Some(hostage));
+
+        // Despawn: the emptied hostage list stops submitting the id...
+        mission.hostages.clear();
+        assert!(
+            fallback_frame(&mission)
+                .1
+                .actor_runs
+                .iter()
+                .all(|run| run.entity_id != hostage_id),
+            "a despawned actor must not leave a run behind"
+        );
+        // ...and the object history retires an absent id, so even a later
+        // submission of the same number starts fresh instead of inheriting.
+        objects.begin();
+        assert_eq!(submit(&mut objects, hostage_id, hostage), None);
     }
 }
