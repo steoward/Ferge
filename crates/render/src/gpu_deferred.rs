@@ -4528,10 +4528,8 @@ impl GpuDeferred {
     /// call can fail silently instead of returning an error.
     fn report_gl_error(&self, flag: u32, scope: &str) {
         let error = unsafe { take_gl_error() };
-        if error != 0 {
-            self.warn_once(flag, || {
-                format!("[GPU] {scope} failed: {} ({error:#x})", gl_error_name(error))
-            });
+        if !error.is_clean() {
+            self.warn_once(flag, || format!("[GPU] {scope} failed: {}", error.summary()));
         }
     }
 
@@ -4984,20 +4982,71 @@ fn read_attachment_rows(framebuffer: u32, attachment: u32, width: i32, height: i
     out
 }
 
-/// Drains the GL error queue, returning the first error code (0 when clean).///
-/// GL errors are sticky until read, so every check must clear the whole queue
-/// or a later check would report an older failure.
-unsafe fn take_gl_error() -> u32 {
-    let mut first = 0;
-    loop {
-        let error = gl::glGetError();
-        if error == 0 {
-            return first;
+/// Upper bound on the GL errors one drain reads.
+///
+/// A driver that keeps returning an error would otherwise spin forever; the
+/// mesh upload drains in `gpu_mesh.rs` use the same cap.
+const MAX_GL_ERRORS_PER_DRAIN: usize = 32;
+
+/// Errors read from the GL queue by one bounded drain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GlErrorDrain {
+    /// First error code read, or `GL_NO_ERROR` when the queue was clean.
+    first: u32,
+    /// How many further errors were read after the first.
+    additional: usize,
+    /// Whether the cap was reached, leaving errors queued for the next check.
+    truncated: bool,
+}
+
+impl GlErrorDrain {
+    /// Whether the queue was empty.
+    fn is_clean(self) -> bool {
+        self.first == 0
+    }
+
+    /// One-line diagnostic: the first error's name and code, then how much of
+    /// the queue was folded into it.
+    fn summary(self) -> String {
+        let mut text = format!("{} ({:#x})", gl_error_name(self.first), self.first);
+        if self.additional > 0 {
+            text.push_str(&format!(" +{} more", self.additional));
         }
-        if first == 0 {
-            first = error;
+        if self.truncated {
+            text.push_str(" (truncated)");
+        }
+        text
+    }
+}
+
+/// Reads the GL error queue up to [`MAX_GL_ERRORS_PER_DRAIN`] entries, keeping
+/// the first error.
+///
+/// GL errors are sticky until read, so every check must clear the whole queue
+/// or a later check would report an older failure. The drain is bounded so a
+/// stuck driver cannot hang the process; when the cap is hit the remaining
+/// errors stay queued and the report is marked truncated.
+fn drain_gl_errors(mut get_error: impl FnMut() -> u32) -> GlErrorDrain {
+    let mut drain = GlErrorDrain::default();
+    for _ in 0..MAX_GL_ERRORS_PER_DRAIN {
+        let error = get_error();
+        if error == 0 {
+            return drain;
+        }
+        if drain.is_clean() {
+            drain.first = error;
+        } else {
+            drain.additional += 1;
         }
     }
+    drain.truncated = true;
+    drain
+}
+
+/// Drains the GL error queue (bounded), returning the first error and how
+/// many more were folded into it.
+unsafe fn take_gl_error() -> GlErrorDrain {
+    drain_gl_errors(|| gl::glGetError())
 }
 
 /// Name of a GL error code, for actionable diagnostics.
@@ -6764,6 +6813,213 @@ mod tests {
         assert_eq!(cycle_weight(40.0, TAA_JITTER_FRAMES), 1.0);
     }
 
+    /// The f16 encoding of an f32: round to nearest, ties to even.
+    fn to_half(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mantissa = bits & 0x7f_ffff;
+        if exponent <= 0 {
+            if exponent < -10 {
+                return sign;
+            }
+            let mantissa = mantissa | 0x80_0000;
+            let shift = 14 - exponent;
+            let mut half = (mantissa >> shift) as u16;
+            let remainder = mantissa & ((1 << shift) - 1);
+            let halfway = 1 << (shift - 1);
+            if remainder > halfway || (remainder == halfway && half & 1 == 1) {
+                half += 1;
+            }
+            sign | half
+        } else if exponent >= 31 {
+            sign | 0x7c00 | if mantissa == 0 { 0 } else { 0x200 }
+        } else {
+            let mut half = ((exponent as u16) << 10) | (mantissa >> 13) as u16;
+            let remainder = mantissa & 0x1fff;
+            if remainder > 0x1000 || (remainder == 0x1000 && half & 1 == 1) {
+                half += 1;
+            }
+            sign | half
+        }
+    }
+
+    /// Decode an f16; exact for every half value.
+    fn from_half(half: u16) -> f32 {
+        let sign = if half & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+        let magnitude = if (half & 0x7c00) == 0 {
+            (half & 0x3ff) as f32 * 2.0f32.powi(-24)
+        } else if (half & 0x7c00) == 0x7c00 {
+            if half & 0x3ff == 0 { f32::INFINITY } else { f32::NAN }
+        } else {
+            (1.0 + (half & 0x3ff) as f32 / 1024.0)
+                * 2.0f32.powi(((half >> 10) & 0x1f) as i32 - 15)
+        };
+        sign * magnitude
+    }
+
+    /// Round an f32 to the nearest f16 value: the RGBA16F cycle state
+    /// attachment stores the running mean and the count this way between
+    /// frames, so a mirror comparison that ignores it is testing a buffer the
+    /// GPU never has.
+    fn round_to_half(value: f32) -> f32 {
+        from_half(to_half(value))
+    }
+
+    /// The pieces of the resolve's cycle branch that the CPU mirror depends
+    /// on. GLSL cannot be evaluated from Rust, so the shader side of the pin
+    /// is its exact text and constants; the formula they spell out is then
+    /// evaluated in Rust (below) and compared with the public mirror.
+    #[test]
+    fn taa_glsl_cycle_branch_matches_the_cpu_mirror() {
+        let branch = TAA_FRAGMENT
+            .split("if (cycle) {")
+            .nth(1)
+            .expect("the resolve has a cycle branch")
+            .split("} else {")
+            .next()
+            .expect("the cycle branch ends before the EMA branch");
+        for line in [
+            "vec4 stored = texture(u_history, vec3(v_uv, 1.0));",
+            "float count = stored.a;",
+            "vec3 running = stored.rgb;",
+            "if (count >= cycle_length) {",
+            "count = 0.0;",
+            "running = vec3(0.0);",
+            "running += (current - running) / (count + 1.0);",
+            "count += 1.0;",
+            "float t = min(count / cycle_length, 1.0);",
+            "resolved = mix(history, running, t);",
+            "accumulation = vec4(running, count);",
+        ] {
+            assert!(
+                branch.contains(line),
+                "the cycle branch no longer contains `{line}`:\n{branch}"
+            );
+        }
+        // The mode and length travel in the sign and magnitude of the one
+        // uniform; the CPU passes -TAA_JITTER_FRAMES to select the cycle.
+        assert!(TAA_FRAGMENT.contains("bool cycle = u_history_weight < 0.0;"));
+        assert!(TAA_FRAGMENT.contains("float cycle_length = max(-u_history_weight, 1.0);"));
+
+        // The branch evaluated in f32, line by line as pinned above.
+        let shader_step =
+            |stored_running: Vec3, stored_count: f32, current: Vec3, cycle_length: f32| {
+                let mut running = stored_running;
+                let mut count = stored_count;
+                if count >= cycle_length {
+                    count = 0.0;
+                    running = Vec3::ZERO;
+                }
+                running += (current - running) / (count + 1.0);
+                count += 1.0;
+                let t = (count / cycle_length).min(1.0);
+                (running, count, t)
+            };
+        let largest = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+
+        // Known half encodings first: the storage model itself is pinned,
+        // including the round-to-nearest-even ties.
+        assert_eq!(to_half(1.0), 0x3c00);
+        assert_eq!(to_half(0.5), 0x3800);
+        assert_eq!(to_half(-1.0), 0xbc00);
+        assert_eq!(to_half(0.0), 0x0000);
+        assert_eq!(to_half(0.1), 0x2e66);
+        assert_eq!(to_half(2049.0), 0x6800, "2049 ties to even 2048");
+        assert_eq!(to_half(2051.0), 0x6802, "2051 ties to even 2052");
+        assert_eq!(to_half(1.0 / 3.0), 0x3555);
+        assert_eq!(from_half(0x3c00), 1.0);
+        assert_eq!(from_half(0xbc00), -1.0);
+        assert_eq!(round_to_half(0.1), from_half(0x2e66));
+
+        let runnings = [
+            Vec3::ZERO,
+            Vec3::new(0.1, 0.5, 0.9),
+            Vec3::splat(1.0 / 3.0),
+            Vec3::new(0.123, 0.456, 0.789),
+            Vec3::splat(2.5),
+        ];
+        let counts = [0.0f32, 1.0, 7.0, 15.0, 16.0, 20.0];
+        let currents = [
+            Vec3::ZERO,
+            Vec3::new(0.25, 0.5, 0.75),
+            Vec3::ONE,
+            Vec3::new(0.001, 0.999, 0.5),
+        ];
+        let histories = [Vec3::ZERO, Vec3::splat(0.5), Vec3::new(0.9, 0.1, 0.4)];
+        let cycles = [1u32, 8, 16];
+        let mut checked = 0usize;
+        for &running in &runnings {
+            for &count in &counts {
+                for &current in &currents {
+                    for &history in &histories {
+                        for &cycle in &cycles {
+                            // The attachment is RGBA16F: the previous frame's
+                            // write is rounded on the way in, and the lighting
+                            // sample is already half precision.
+                            let stored_running = Vec3::new(
+                                round_to_half(running.x),
+                                round_to_half(running.y),
+                                round_to_half(running.z),
+                            );
+                            let stored_count = round_to_half(count);
+                            let current = Vec3::new(
+                                round_to_half(current.x),
+                                round_to_half(current.y),
+                                round_to_half(current.z),
+                            );
+                            let cycle_length = cycle.max(1) as f32;
+                            let (shader_running, shader_count, shader_t) = shader_step(
+                                stored_running,
+                                stored_count,
+                                current,
+                                cycle_length,
+                            );
+                            let (mirror_running, mirror_count) =
+                                cycle_accumulate(stored_running, stored_count, current, cycle);
+                            assert_eq!(
+                                mirror_count, shader_count,
+                                "count diverged: mirror {mirror_count} vs shader {shader_count} \
+                                 (running {stored_running:?}, count {stored_count}, current {current:?}, cycle {cycle})"
+                            );
+                            assert!(
+                                largest(mirror_running - shader_running) <= 1.0e-6,
+                                "running mean diverged: mirror {mirror_running:?} vs shader \
+                                 {shader_running:?} (count {stored_count}, current {current:?}, cycle {cycle})"
+                            );
+                            assert_eq!(
+                                cycle_weight(mirror_count, cycle),
+                                shader_t,
+                                "blend weight diverged from the shader's t"
+                            );
+                            // GLSL `mix(history, running, t)` in f32 against
+                            // the mirror's convex f64 lerp.
+                            let shader_resolved =
+                                history * (1.0 - shader_t) + shader_running * shader_t;
+                            let mirror_resolved =
+                                resolve_cycle(history, mirror_running, mirror_count, cycle);
+                            assert!(
+                                largest(mirror_resolved - shader_resolved) <= 1.0e-6,
+                                "resolved blend diverged: mirror {mirror_resolved:?} vs shader \
+                                 {shader_resolved:?} (t {shader_t}, history {history:?})"
+                            );
+                            // The restart is the branch this pin exists for.
+                            if stored_count >= cycle_length {
+                                assert_eq!(shader_count, 1.0, "a full count must restart at one");
+                                assert_eq!(
+                                    shader_running, current,
+                                    "a restart must discard the old mean"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 300, "only {checked} table entries were compared");
+    }
+
     /// Component-wise minimum of two colours.
     fn min3(a: Vec3, b: Vec3) -> Vec3 {
         Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
@@ -7630,7 +7886,7 @@ mod tests {
             );
 
             let error = take_gl_error();
-            assert_eq!(error, 0, "GL error {} ({})", error, gl_error_name(error));
+            assert!(error.is_clean(), "GL error {}", error.summary());
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glDeleteFramebuffers(1, &framebuffer);
@@ -7916,7 +8172,7 @@ mod tests {
             );
 
             let error = take_gl_error();
-            assert_eq!(error, 0, "GL error {} ({})", error, gl_error_name(error));
+            assert!(error.is_clean(), "GL error {}", error.summary());
 
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glDeleteFramebuffers(1, &framebuffer);
@@ -8276,42 +8532,173 @@ mod tests {
             resolved_error < 0.02,
             "TAA diverges from the supersampled average: {resolved_error}"
         );
-        // Per-pixel bound: the mean above can hide one pixel that never
-        // averages. Every resolved pixel must stay within a bounded distance
-        // of the uniform cycle average, which catches a resolve that stops
-        // blending or locks onto a single jitter phase.
+        // Per-pixel bounds. The plain max is not a cycle-quality metric: it is
+        // dominated by pixels whose history was rejected on the last frame
+        // (count 0, so the resolve wrote the clamped history/current instead of
+        // a cycle mean). Measured on the RX 580 at HEAD: overall max 0.116013
+        // on the cycle path and 0.116013 with the EMA path forced - identical,
+        // so the 0.2 bound can never discriminate and stays only as a gross
+        // sanity bound. Two bounds that do:
+        // - p95: the rejected tail is under 10% of the screen, so the 95th
+        //   percentile is a cycle mean. Measured 0.001194 on the cycle path
+        //   against 0.062531 on the forced EMA path; 0.01 is 8x above the
+        //   cycle and 6x below the EMA.
+        // - max over pixels that completed a cycle (count >= 16): measured
+        //   0.001377, the half-float storage of the running mean. 0.01 leaves
+        //   ~7x margin. The EMA path writes no cycle state at all, so it has no
+        //   full-count pixel; the count assertion below keeps that set
+        //   non-empty and this bound non-vacuous.
+        let error = |p: &Vec4, q: &Vec4| {
+            (p.x - q.x).abs().max((p.y - q.y).abs()).max((p.z - q.z).abs())
+        };
         let resolved_max_error = resolved_cycle
             .iter()
             .zip(average.iter())
-            .map(|(p, q)| {
-                (p.x - q.x)
-                    .abs()
-                    .max((p.y - q.y).abs())
-                    .max((p.z - q.z).abs())
-            })
+            .map(|(p, q)| error(p, q))
             .fold(0.0f32, f32::max);
-        println!("  [TAA] per-pixel max error vs cycle average: {resolved_max_error:.6}");
-        // Measured 0.1356 at HEAD (single-history EMA); 0.2 leaves
-        // driver-rounding headroom while still tripping if the resolve locks
-        // onto one phase (>= 0.3 here). The cycle resolve measures ~1e-3.
+        let mut errors: Vec<f32> = resolved_cycle
+            .iter()
+            .zip(average.iter())
+            .map(|(p, q)| error(p, q))
+            .collect();
+        errors.sort_by(f32::total_cmp);
+        // Nearest-rank 95th percentile.
+        let p95_error = errors[(errors.len() - 1) * 95 / 100];
+        println!(
+            "  [TAA] per-pixel error vs cycle average: max {resolved_max_error:.6} | p95 {p95_error:.6}"
+        );
         assert!(
             resolved_max_error < 0.2,
             "a resolved pixel is {resolved_max_error} away from the cycle average"
         );
+        assert!(
+            p95_error < 0.01,
+            "the p95 resolved pixel is {p95_error} away from the cycle average \
+             (cycle path measured 0.0012, forced EMA 0.0625)"
+        );
         // The bounded multi-frame history: at the last frame of the cycle a
         // pixel that was never rejected holds exactly one jitter cycle (16
         // samples), so the window is bounded rather than growing forever.
-        let full = cycle_state
+        let full_pixels: Vec<usize> = cycle_state
             .iter()
-            .filter(|state| state.w >= TAA_JITTER_FRAMES as f32 - 0.5)
-            .count();
+            .enumerate()
+            .filter(|(_, state)| state.w >= TAA_JITTER_FRAMES as f32 - 0.5)
+            .map(|(index, _)| index)
+            .collect();
+        let full = full_pixels.len();
         let accumulated = cycle_state.iter().filter(|state| state.w > 0.0).count();
         println!(
             "  [TAA] cycle state at the last frame: {full} px at full count of {accumulated} accumulated px"
         );
         assert!(
-            full * 2 > accumulated,
+            accumulated > 0 && full * 2 > accumulated,
             "the bounded cycle never filled: {full} of {accumulated} px reached {TAA_JITTER_FRAMES} samples"
+        );
+        let full_max_error = full_pixels
+            .iter()
+            .map(|&index| error(&resolved_cycle[index], &average[index]))
+            .fold(0.0f32, f32::max);
+        println!("  [TAA] max error over full-count px: {full_max_error:.6}");
+        assert!(
+            full_max_error < 0.01,
+            "a full-count pixel is {full_max_error} away from the cycle average"
+        );
+
+        // The bounded window restarts at the cycle length: the 17th frame
+        // must reset the count to one and restart the mean at its sample
+        // instead of folding a 17th phase into the cycle. The frame after the
+        // completed cycle is jitter phase 1 again, so its sample is
+        // `frames[0]` in a static scene, but read it back instead of assuming.
+        render(Mat4::IDENTITY, &view);
+        let restart_frame = gpu.read_lighting();
+        let restarted_state = gpu
+            .read_taa_accumulation()
+            .expect("cycle state after the restart frame");
+        let mut worst_restart = 0.0f32;
+        let mut largest_jump = 0.0f32;
+        for &index in &full_pixels {
+            assert_eq!(
+                restarted_state[index].w, 1.0,
+                "px {index}: the count must restart at one after {TAA_JITTER_FRAMES} samples"
+            );
+            let running = Vec3::new(
+                restarted_state[index].x,
+                restarted_state[index].y,
+                restarted_state[index].z,
+            );
+            let current = Vec3::new(
+                restart_frame[index].x,
+                restart_frame[index].y,
+                restart_frame[index].z,
+            );
+            worst_restart = worst_restart.max((running - current).length());
+            let before = Vec3::new(
+                cycle_state[index].x,
+                cycle_state[index].y,
+                cycle_state[index].z,
+            );
+            largest_jump = largest_jump.max((before - current).length());
+        }
+        println!(
+            "  [TAA] restart at frame {}: |mean - sample| before {largest_jump:.4} -> after {worst_restart:.6}",
+            TAA_JITTER_FRAMES + 1
+        );
+        assert!(
+            largest_jump > 0.02,
+            "the restart frame is indistinguishable from the completed mean ({largest_jump}): \
+             the pin would not notice a missing restart"
+        );
+        // A restart writes running = current and count = 1, both exact in the
+        // RGBA16F attachment (the lighting sample is already half precision).
+        assert!(
+            worst_restart < 1.0e-6,
+            "the running mean did not restart at the current sample: {worst_restart}"
+        );
+
+        // Four more frames grow the restarted mean again, and the GPU state
+        // must match the CPU mirror stepped over the same samples: the mirror
+        // restarts on the first step (count 16) and then averages 2..4.
+        let mut tail = vec![restart_frame];
+        for _ in 0..3 {
+            render(Mat4::IDENTITY, &view);
+            tail.push(gpu.read_lighting());
+        }
+        let grown_state = gpu
+            .read_taa_accumulation()
+            .expect("cycle state after four frames of the new cycle");
+        let mut worst_mirror = 0.0f32;
+        for &index in &full_pixels {
+            let mut running = Vec3::new(
+                cycle_state[index].x,
+                cycle_state[index].y,
+                cycle_state[index].z,
+            );
+            let mut count = cycle_state[index].w;
+            for frame in &tail {
+                let current = Vec3::new(frame[index].x, frame[index].y, frame[index].z);
+                let (next_running, next_count) =
+                    cycle_accumulate(running, count, current, TAA_JITTER_FRAMES);
+                running = next_running;
+                count = next_count;
+            }
+            assert_eq!(
+                grown_state[index].w, count,
+                "px {index}: the restarted count does not match the CPU mirror"
+            );
+            let gpu_running = Vec3::new(
+                grown_state[index].x,
+                grown_state[index].y,
+                grown_state[index].z,
+            );
+            worst_mirror = worst_mirror.max((gpu_running - running).length());
+        }
+        println!(
+            "  [TAA] four frames after the restart: count {:.0} | GPU vs CPU mirror {worst_mirror:.6}",
+            grown_state[full_pixels[0]].w
+        );
+        assert!(
+            worst_mirror < 0.01,
+            "the restarted GPU mean diverged from the CPU mirror: {worst_mirror}"
         );
         assert!(
             resolved_error < worst_single_error,
@@ -10879,6 +11266,53 @@ mod tests {
         }
         assert_eq!(gl_error_name(0), "GL_NO_ERROR");
         assert_eq!(gl_error_name(0xDEAD), "unknown GL error");
+    }
+
+    /// The GL error drain is bounded: a stuck driver cannot spin the process
+    /// forever, the first error survives, and the rest are counted.
+    #[test]
+    fn gl_error_drain_is_bounded_and_keeps_the_first_error() {
+        // Clean queue: one read of zero and nothing to report.
+        let mut reads = 0;
+        let clean = drain_gl_errors(|| {
+            reads += 1;
+            0
+        });
+        assert!(clean.is_clean());
+        assert_eq!(reads, 1);
+        assert_eq!(clean.summary(), "GL_NO_ERROR (0x0)");
+
+        // Two errors then clean: both drained, the first kept.
+        let mut queue = vec![0x0502u32, 0x0501].into_iter();
+        let drain = drain_gl_errors(|| queue.next().unwrap_or(0));
+        assert_eq!(drain.first, 0x0502);
+        assert_eq!(drain.additional, 1);
+        assert!(!drain.truncated);
+        assert!(drain.summary().contains("+1 more"));
+        assert!(!drain.summary().contains("truncated"));
+
+        // A stuck driver: exactly the cap is read, then the drain gives up
+        // instead of looping forever, and the report says so.
+        let mut reads = 0;
+        let stuck = drain_gl_errors(|| {
+            reads += 1;
+            0x0502
+        });
+        assert_eq!(reads, MAX_GL_ERRORS_PER_DRAIN);
+        assert_eq!(stuck.first, 0x0502);
+        assert_eq!(stuck.additional, MAX_GL_ERRORS_PER_DRAIN - 1);
+        assert!(stuck.truncated);
+        assert!(stuck.summary().contains(&format!("+{} more", MAX_GL_ERRORS_PER_DRAIN - 1)));
+        assert!(stuck.summary().contains("truncated"));
+
+        // A queue that empties inside the budget is not truncated.
+        let mut reads = 0;
+        let exact = drain_gl_errors(|| {
+            reads += 1;
+            if reads < MAX_GL_ERRORS_PER_DRAIN { 0x0500 } else { 0 }
+        });
+        assert_eq!(exact.additional, MAX_GL_ERRORS_PER_DRAIN - 2);
+        assert!(!exact.truncated);
     }
 
     #[test]
