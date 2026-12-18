@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ow_math::{Mat4, Vec3};
 
 use crate::camera::{Camera, CameraType};
@@ -315,6 +317,17 @@ pub struct GeometryPass {
     render_opaque: bool,
     render_transparent: bool,
     render_skybox: bool,
+    /// Whether a previous execution queued the renderer's skinned objects on
+    /// the deferred frame.
+    ///
+    /// The frame's skinned queue is append-only, so a per-frame submitter must
+    /// clear it before re-submitting or a second frame draws the first frame's
+    /// objects again. The first execution leaves a caller's direct
+    /// [`crate::deferred::DeferredFrame::submit_skinned`] draws alone (the
+    /// documented low-level API); once this pass has submitted, it owns the
+    /// queue and rebuilds it from [`Renderer::submit_skinned_objects`] every
+    /// frame.
+    skinned_submitted: AtomicBool,
 }
 
 impl Default for GeometryPass {
@@ -330,6 +343,7 @@ impl GeometryPass {
             render_opaque: true,
             render_transparent: true,
             render_skybox: true,
+            skinned_submitted: AtomicBool::new(false),
         }
     }
 
@@ -367,7 +381,19 @@ impl RenderPass for GeometryPass {
         if !self.enabled {
             return;
         }
-        renderer.deferred_frame().render_geometry(renderer);
+        let frame = renderer.deferred_frame();
+        // One submission per frame, before the geometry pass consumes the
+        // queue. After the first execution the queue belongs to this pass, so
+        // it is rebuilt instead of appended to (a second frame must not draw
+        // the first frame's skinned objects again). The very first execution
+        // keeps direct `submit_skinned` draws a caller queued, which is the
+        // documented low-level API.
+        if self.skinned_submitted.load(Ordering::Relaxed) {
+            frame.clear_skinned();
+        }
+        renderer.submit_skinned_objects(&frame);
+        self.skinned_submitted.store(true, Ordering::Relaxed);
+        frame.render_geometry(renderer);
     }
 
     fn is_enabled(&self) -> bool {
@@ -531,8 +557,11 @@ impl RenderPass for PostProcessPass {
 mod tests {
     use super::*;
     use crate::camera::Viewport;
+    use crate::deferred::SkinnedObject;
     use crate::light::{Light, LightType};
-    use crate::renderer::{RenderConfig, Renderer};
+    use crate::material::Material;
+    use crate::mesh::{Mesh, Vertex};
+    use crate::renderer::{RenderConfig, RenderObject, Renderer, SkinnedRenderObject};
     use crate::shadow_map::{frustum_slice_corners_orthographic, select_cascade};
     use ow_math::Vec4;
 
@@ -927,5 +956,185 @@ mod tests {
 
         pass = pass.without_scene_bounds();
         assert_eq!(pass.scene_bounds(), None);
+    }
+
+    // -- Geometry pass: skinned object wiring ------------------------------
+
+    /// G-buffer contents of one frame, as exact bits, for pixel-equality pins.
+    type GbufferSnapshot = (
+        Vec<[u32; 4]>,
+        Vec<[u32; 4]>,
+        Vec<[u32; 4]>,
+        Vec<u32>,
+        usize,
+    );
+
+    fn gbuffer_snapshot(renderer: &Renderer) -> GbufferSnapshot {
+        let frame = renderer.deferred_frame();
+        let gbuffer = frame.gbuffer.read();
+        let exact = |p: Vec4| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), p.w.to_bits()];
+        (
+            gbuffer.albedo.pixels.iter().map(|p| exact(*p)).collect(),
+            gbuffer.normal.pixels.iter().map(|p| exact(*p)).collect(),
+            gbuffer.position.pixels.iter().map(|p| exact(*p)).collect(),
+            gbuffer.depth.depth.iter().map(|d| d.to_bits()).collect(),
+            gbuffer.occupied(),
+        )
+    }
+
+    /// A camera-facing quad whose vertices are fully influenced by bone 0.
+    fn influenced_quad() -> Mesh {
+        let vertex = |x: f32, y: f32| {
+            let mut vertex = Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD);
+            vertex.bone_indices = [0, 0, 0, 0];
+            vertex.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+            vertex
+        };
+        Mesh::new("influenced-quad")
+            .with_vertices(vec![
+                vertex(-1.0, -1.0),
+                vertex(1.0, -1.0),
+                vertex(1.0, 1.0),
+                vertex(-1.0, 1.0),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// Camera at +Z looking at the origin, so a quad at the origin is in view.
+    fn facing_camera() -> Camera {
+        let mut camera = Camera::new_perspective(
+            Vec3::new(0.0, 0.0, 5.0),
+            60f32.to_radians(),
+            0.1,
+            100.0,
+        );
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        camera.view_projection_matrix = camera.projection_matrix * camera.view_matrix;
+        camera
+    }
+
+    fn skinned_scene() -> (Renderer, Mesh, Material) {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(facing_camera());
+        (
+            renderer,
+            influenced_quad(),
+            Material::new("skin").with_base_color(Vec4::new(1.0, 0.2, 0.1, 1.0)),
+        )
+    }
+
+    /// Keeps `for_each_object`'s "no objects" fallback out of a skinned scene:
+    /// with an empty ordinary object list the fallback draws every registered
+    /// mesh at identity, adding a second, unskinned copy of the skinned mesh.
+    fn suppress_mesh_fallback(renderer: &Renderer) {
+        let empty = renderer.register_mesh(Mesh::new("fallback-suppressor"));
+        renderer.add_object(RenderObject::new(empty, Mat4::identity()));
+    }
+
+    /// An object registered through the skinned list reaches the G-buffer
+    /// through the geometry pass with exactly the pixels a direct
+    /// `submit_skinned` produces.
+    #[test]
+    fn geometry_pass_submits_the_skinned_object_list_like_a_direct_submit() {
+        let (listed, mesh, material) = skinned_scene();
+        suppress_mesh_fallback(&listed);
+        let mesh_id = listed.register_mesh(mesh.clone());
+        let material_id = listed.register_material(material.clone());
+        let transform = Mat4::translation(Vec3::new(0.25, 0.0, 0.0));
+        let palette = vec![Mat4::translation(Vec3::new(0.0, 0.5, 0.0))];
+        listed.add_skinned_object(
+            SkinnedRenderObject::new(mesh_id, transform)
+                .with_material(material_id)
+                .with_bone_palette(palette.clone()),
+        );
+
+        GeometryPass::new().execute(&listed);
+        assert_eq!(listed.deferred_frame().skinned_count(), 1);
+        let listed_image = gbuffer_snapshot(&listed);
+
+        let (direct, _, _) = skinned_scene();
+        suppress_mesh_fallback(&direct);
+        let frame = direct.deferred_frame();
+        frame.submit_skinned(
+            SkinnedObject::new(mesh, transform)
+                .with_material(material)
+                .with_bone_palette(palette),
+        );
+        frame.render_geometry(&direct);
+        let direct_image = gbuffer_snapshot(&direct);
+
+        assert_eq!(
+            listed_image, direct_image,
+            "the skinned object list must draw the same pixels as a direct submit"
+        );
+        assert!(
+            listed_image.4 > 100,
+            "the posed quad must cover pixels, got {}",
+            listed_image.4
+        );
+    }
+
+    /// Running the geometry pass twice draws the skinned list once: the
+    /// append-only queue is rebuilt, not appended to.
+    #[test]
+    fn geometry_pass_rebuilds_the_skinned_queue_every_frame() {
+        let (renderer, mesh, material) = skinned_scene();
+        suppress_mesh_fallback(&renderer);
+        let mesh_id = renderer.register_mesh(mesh);
+        let material_id = renderer.register_material(material);
+        renderer.add_skinned_object(
+            SkinnedRenderObject::new(mesh_id, Mat4::identity()).with_material(material_id),
+        );
+
+        let frame = renderer.deferred_frame();
+        let pass = GeometryPass::new();
+        pass.execute(&renderer);
+        assert_eq!(frame.skinned_count(), 1);
+        let first_frame = gbuffer_snapshot(&renderer);
+
+        pass.execute(&renderer);
+        assert_eq!(
+            frame.skinned_count(),
+            1,
+            "a second frame must not append the same skinned list again"
+        );
+        assert_eq!(
+            gbuffer_snapshot(&renderer),
+            first_frame,
+            "the second frame must draw the same pixels, not the object twice"
+        );
+    }
+
+    /// Without skinned objects the pass renders exactly the unskinned scene
+    /// and queues nothing.
+    #[test]
+    fn geometry_pass_keeps_the_unskinned_path_unchanged() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(facing_camera());
+        let mesh = renderer.register_mesh(influenced_quad());
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+
+        let frame = renderer.deferred_frame();
+        frame.render_geometry(&renderer);
+        let direct_image = gbuffer_snapshot(&renderer);
+
+        GeometryPass::new().execute(&renderer);
+        assert_eq!(frame.skinned_count(), 0, "no skinned draw is invented");
+        assert_eq!(
+            gbuffer_snapshot(&renderer),
+            direct_image,
+            "the unskinned path must render the same image through the pass"
+        );
     }
 }

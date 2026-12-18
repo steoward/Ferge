@@ -53,7 +53,7 @@ pub use shader::{
 };
 pub use light::{Light, LightType, LightParams, DirectionalLight, PointLight, SpotLight};
 pub use renderer::{
-    Renderer, RenderConfig, RenderStats, RenderObject,
+    Renderer, RenderConfig, RenderStats, RenderObject, SkinnedRenderObject,
     MeshLod, LodMetric, MeshLodGroup, ObjectInstance, ObjectBatchKey, ObjectDrawBatch,
     ObjectBatch, ObjectFrame,
 };
@@ -97,6 +97,7 @@ mod public_surface_tests {
         let _: Option<ParticleInstance> = None::<particles::ParticleInstance>;
         let _: Option<ParticleQuadVertex> = None::<particles::ParticleQuadVertex>;
         let _: Option<ParticleBatch> = None::<particles::ParticleBatch>;
+        let _: Option<SkinnedRenderObject> = None::<renderer::SkinnedRenderObject>;
         let _: fn(&mut [ParticleInstance], Vec3) = sort_instances_back_to_front;
 
         let batched: Vec<ParticleBatch> =
