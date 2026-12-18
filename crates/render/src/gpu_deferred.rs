@@ -1827,8 +1827,9 @@ pub struct GpuObject<'a> {
     /// [`MAX_TEXTURE_BONES`]) the bone palette texture. The shadow vertex
     /// program has no bone inputs, so the shadow passes instead draw a
     /// CPU-posed copy of the vertices ([`shadow_posed_vertices`]) that applies
-    /// the same skinning; a posed caster therefore casts its posed shadow.
-    /// Scene bounds are still derived from the bind-pose vertices.
+    /// the same skinning; a posed caster therefore casts its posed shadow, and
+    /// the single-map light volume is fitted to the posed world bounds too
+    /// ([`shadow_posed_objects`]).
     pub bones: Option<&'a [Mat4]>,
     /// Number of valid entries in `bones`; the shader only sees
     /// [`MAX_GPU_BONES`] of them through the uniform array, or
@@ -3598,8 +3599,14 @@ impl GpuDeferred {
             }
             mark = std::time::Instant::now();
         };
+        // The shadow passes draw a skinned object from its CPU-posed copy, so
+        // the single-map light volume is fitted to the posed world bounds as
+        // well - the same union the software fit performs over queued skinned
+        // submits (`DeferredFrame::render_shadows`). With nothing posed the
+        // caller's bounds are used unchanged, bit for bit.
+        let (shadow_posed, shadow_bounds) = shadow_posed_objects(objects, bounds);
         let (light_view_projection, light_texel_world) =
-            light_view_projection(bounds, light_direction, self.shadow_size as u32);
+            light_view_projection(shadow_bounds, light_direction, self.shadow_size as u32);
         // Cascades past the array cap are dropped; one cascade (or none)
         // keeps the legacy single-map path untouched.
         let submitted_cascades = lighting.cascades.len();
@@ -3661,13 +3668,9 @@ impl GpuDeferred {
             }
 
             // -- Directional shadow map(s) --
-            // The shadow vertex program has no bone inputs: pose every skinned
-            // object once here and let all shadow maps below (directional,
-            // spot, cube faces) consume the same copy. The G-buffer keeps the
-            // GPU skinning path.
-            let shadow_posed: Vec<Option<Vec<Vertex>>> = (0..objects.object_count())
-                .map(|index| shadow_posed_vertices(objects.object(index)))
-                .collect();
+            // `shadow_posed` was computed once before the light-volume fit:
+            // every shadow map below (directional, spot, cube faces) consumes
+            // the same copy. The G-buffer keeps the GPU skinning path.
             if cascades_active {
                 self.render_cascade_shadows(
                     objects,
@@ -8377,10 +8380,16 @@ mod tests {
         assert_eq!(brightened, 0, "enabling shadows brightened covered pixels");
     }
 
-    /// End-to-end pin: a posed skinned caster's GPU shadow map is the software
-    /// shadow map. The shadow vertex program has no bone inputs, so the cast
-    /// can only come from the CPU-posed copy; a bind-pose-only draw writes a
-    /// different silhouette and fails the coverage comparison.
+    /// End-to-end pin: the renderer fits the single-map light volume to a
+    /// skinned caster's pose by itself. The caller passes only the bind-pose
+    /// object bounds ([`GpuDeferred::render`]); the shadow map must still
+    /// cover the posed extremity, and a bind-pose-only fit must fail the same
+    /// coverage gate.
+    ///
+    /// The shadow vertex program has no bone inputs, so the cast can only come
+    /// from the CPU-posed copy; a bind-pose-only draw writes a different
+    /// silhouette. The fit is the other half: a pose that leaves the bind-pose
+    /// box is clipped by a light volume fitted from bind-pose vertices.
     #[test]
     #[ignore = "requires a GPU and a desktop session"]
     fn gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser() {
@@ -8398,34 +8407,23 @@ mod tests {
         window.init_gl_context().expect("GL context");
         let gpu = GpuDeferred::new(128, 128).expect("GPU deferred pipeline");
 
-        // A quad whose lower edge follows bone 0 and upper edge bone 1: the
-        // pose bends the silhouette instead of just translating it.
+        // A tall quad whose lower edge follows bone 0 and upper edge bone 1:
+        // the pose bends and lifts the silhouette out of the bind-pose box.
         let palette = [
             Mat4::IDENTITY,
-            Mat4::translation(Vec3::new(0.5, 0.25, 0.0)) * Mat4::rotation_z(0.6),
+            Mat4::translation(Vec3::new(0.5, 5.0, 0.0)) * Mat4::rotation_z(0.6),
         ];
         let mut vertices = [
-            Vertex::new(Vec3::new(-8.0, -4.0, 0.0)),
-            Vertex::new(Vec3::new(8.0, -4.0, 0.0)),
-            Vertex::new(Vec3::new(8.0, 4.0, 0.0)),
-            Vertex::new(Vec3::new(-8.0, 4.0, 0.0)),
+            Vertex::new(Vec3::new(-2.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(2.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(2.0, 4.0, 0.0)),
+            Vertex::new(Vec3::new(-2.0, 4.0, 0.0)),
         ];
         vertices[2].bone_weights = Vec4::new(0.5, 0.5, 0.0, 0.0);
         vertices[2].bone_indices = [0, 1, 0, 0];
-        vertices[3].bone_weights = Vec4::new(0.0, 1.0, 0.0, 0.0);
+        vertices[3].bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
         vertices[3].bone_indices = [1, 0, 0, 0];
         let indices = [0u32, 1, 2, 0, 2, 3];
-
-        // Fit the light volume to the posed bounds: a caller that knows the
-        // pose passes them in because the bind-pose box may not contain it.
-        let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        for vertex in &vertices {
-            let posed = crate::deferred::skin_vertex(vertex, &palette).position;
-            min = Vec3::new(min.x.min(posed.x), min.y.min(posed.y), min.z.min(posed.z));
-            max = Vec3::new(max.x.max(posed.x), max.y.max(posed.y), max.z.max(posed.z));
-        }
-        let bounds = (min, max);
-
         let objects = [GpuObject {
             vertices: &vertices,
             indices: &indices,
@@ -8437,20 +8435,27 @@ mod tests {
         let eye = Vec3::new(0.0, 3.0, 14.0);
         let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
         let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
-        let light_direction = Vec3::new(-0.3, -1.0, -0.2);
+        // Straight down -z: the light's x/y axes are world x/y, so the posed
+        // lift maps one-to-one onto the fitted volume's y extent.
+        let light_direction = Vec3::new(0.0, 0.0, -1.0);
         let lighting = GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO);
-        gpu.render_with_bounds(&objects, &view, &projection, &lighting, bounds);
+
+        // The caller passes nothing special: `render` fits from the bind-pose
+        // object bounds alone.
+        let bind_bounds = object_bounds(&objects);
+        let (_, fit_bounds) = shadow_posed_objects(&objects[..], bind_bounds);
+        gpu.render(&objects, &view, &projection, &lighting);
         gpu.finish();
         let gpu_depth = gpu.read_shadow_depth();
 
-        // The software reference: the rasteriser the software shadow pass uses,
-        // the same fitted light matrix, and the same palette.
+        // Software references: the rasteriser the software shadow pass uses,
+        // the same palette, and each competing light matrix.
         let size = gpu.shadow_size as u32;
-        let (light_vp, _) = light_view_projection(bounds, light_direction, size);
         let mesh = Mesh::new("skinned caster")
             .with_vertices(vertices.to_vec())
             .with_indices(indices.to_vec());
-        let rasterize = |bone_palette: Option<&[Mat4]>| {
+        let rasterize = |bounds: (Vec3, Vec3), bone_palette: Option<&[Mat4]>| {
+            let (light_vp, _) = light_view_projection(bounds, light_direction, size);
             let mut map = ShadowMap::new(size);
             map.light_view_proj = light_vp;
             rasterize_shadow_mesh(
@@ -8465,22 +8470,31 @@ mod tests {
             );
             map
         };
-        let software = rasterize(Some(&palette));
-        let bind = rasterize(None);
+        let software = rasterize(fit_bounds, Some(&palette));
+        // What a bind-pose-only fit would have drawn the same pose through...
+        let bind_fit = rasterize(bind_bounds, Some(&palette));
+        // ...and what a bind-pose-only draw would have cast through the fit.
+        let bind_draw = rasterize(fit_bounds, None);
 
         let covered = |depths: &[f32]| -> Vec<bool> {
             depths.iter().map(|depth| *depth < 1.0).collect()
         };
         let covered_gpu = covered(&gpu_depth);
         let covered_software = covered(&software.depth);
-        let covered_bind = covered(&bind.depth);
+        let covered_bind_fit = covered(&bind_fit.depth);
+        let covered_bind_draw = covered(&bind_draw.depth);
         let intersection_union = |a: &[bool], b: &[bool]| -> (usize, usize) {
             let intersection = a.iter().zip(b).filter(|(a, b)| **a && **b).count();
             let union = a.iter().zip(b).filter(|(a, b)| **a || **b).count();
             (intersection, union)
         };
-        let (intersection, union) = intersection_union(&covered_gpu, &covered_software);
-        let iou = intersection as f64 / union.max(1) as f64;
+        let iou_with = |other: &[bool]| -> f64 {
+            let (intersection, union) = intersection_union(&covered_gpu, other);
+            intersection as f64 / union.max(1) as f64
+        };
+        let iou = iou_with(&covered_software);
+        let bind_fit_iou = iou_with(&covered_bind_fit);
+        let bind_draw_iou = iou_with(&covered_bind_draw);
         let (mut max_diff, mut total_diff, mut compared) = (0f32, 0f64, 0usize);
         for (index, (gpu, software)) in gpu_depth.iter().zip(&software.depth).enumerate() {
             if covered_gpu[index] && covered_software[index] {
@@ -8491,11 +8505,94 @@ mod tests {
             }
         }
         let mean_diff = total_diff / compared.max(1) as f64;
-        let (bind_intersection, bind_union) = intersection_union(&covered_bind, &covered_software);
-        let bind_iou = bind_intersection as f64 / bind_union.max(1) as f64;
+
+        // The posed extremity: the posed vertex that left the bind box the
+        // furthest, and the mesh interior next to it.
+        let posed_positions: Vec<Vec3> = vertices
+            .iter()
+            .map(|vertex| crate::deferred::skin_vertex(vertex, &palette).position)
+            .collect();
+        let outside = |p: Vec3| -> f32 {
+            let beyond =
+                |value: f32, min: f32, max: f32| (min - value).max(value - max).max(0.0);
+            beyond(p.x, bind_bounds.0.x, bind_bounds.1.x)
+                .max(beyond(p.y, bind_bounds.0.y, bind_bounds.1.y))
+                .max(beyond(p.z, bind_bounds.0.z, bind_bounds.1.z))
+        };
+        let (extremity_index, extremity_outside) = posed_positions
+            .iter()
+            .enumerate()
+            .map(|(index, p)| (index, outside(*p)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("the quad has vertices");
+        assert!(
+            extremity_outside > 1.0,
+            "the pose must leave the bind box: {extremity_outside} at vertex {extremity_index}"
+        );
+        let extremity = posed_positions[extremity_index];
+        let centroid = posed_positions
+            .iter()
+            .fold(Vec3::ZERO, |sum, p| sum + *p)
+            * (1.0 / posed_positions.len() as f32);
+
+        let clip = |light_vp: &Mat4, p: Vec3| -> Vec4 {
+            *light_vp * Vec4::new(p.x, p.y, p.z, 1.0)
+        };
+        let clipped = |clip: Vec4| -> bool {
+            if clip.w <= 1.0e-5 {
+                return true;
+            }
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            ndc.x.abs() > 1.0
+                || ndc.y.abs() > 1.0
+                || !(0.0..=1.0).contains(&((ndc.z + 1.0) * 0.5))
+        };
+        let (fit_light_vp, _) = light_view_projection(fit_bounds, light_direction, size);
+        let (bind_light_vp, _) = light_view_projection(bind_bounds, light_direction, size);
+        assert!(
+            clipped(clip(&bind_light_vp, extremity)),
+            "the bind-pose-only fit must clip the posed extremity at {extremity:?}"
+        );
+
+        // Walk from the extremity towards the interior: every sample must be
+        // in the GPU map, and the bind-pose-only fit must lose most of them.
+        let texel_of = |light_vp: &Mat4, point: Vec3| -> Option<(usize, f32)> {
+            let clip = clip(light_vp, point);
+            if clip.w <= 1.0e-5 {
+                return None;
+            }
+            let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+            let depth = (ndc.z + 1.0) * 0.5;
+            if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 || !(0.0..=1.0).contains(&depth) {
+                return None;
+            }
+            let x = (((ndc.x + 1.0) * 0.5) * size as f32) as usize;
+            let y = (((1.0 - ndc.y) * 0.5) * size as f32) as usize;
+            Some((y * size as usize + x, depth))
+        };
+        let covers = |depth_map: &[f32], covered: &[bool], light_vp: &Mat4, point: Vec3| -> bool {
+            texel_of(light_vp, point)
+                .is_some_and(|(texel, depth)| covered[texel] && depth_map[texel] <= depth + 1.0e-4)
+        };
+        let mut lost_samples = 0;
+        let samples = 5;
+        for step in 1..=samples {
+            let t = step as f32 * 0.1;
+            let point = extremity + (centroid - extremity) * t;
+            assert!(
+                covers(&gpu_depth, &covered_gpu, &fit_light_vp, point),
+                "the GPU shadow map misses the posed extremity at t={t}"
+            );
+            if !covers(&bind_fit.depth, &covered_bind_fit, &bind_light_vp, point) {
+                lost_samples += 1;
+            }
+        }
         println!(
-            "[skinned shadow] gpu/software IoU {iou:.4} ({intersection}/{union}), depth max \
-             {max_diff:.6} mean {mean_diff:.8} over {compared} texels; bind-pose IoU {bind_iou:.4}"
+            "[skinned shadow] gpu/software IoU {iou:.4}, depth max {max_diff:.6} mean \
+             {mean_diff:.8} over {compared} texels; bind-pose fit IoU {bind_fit_iou:.4}, \
+             bind-pose draw IoU {bind_draw_iou:.4}; posed extremity {extremity:?} \
+             {extremity_outside:.3} outside the bind box, bind-pose fit loses \
+             {lost_samples}/{samples} extremity samples"
         );
 
         assert!(covered_software.iter().any(|covered| *covered), "software map empty");
@@ -8510,9 +8607,19 @@ mod tests {
             "GPU shadow depth diverges: mean {mean_diff:.8}"
         );
         assert!(
-            bind_iou < 0.95,
+            bind_draw_iou < 0.95,
             "the pin does not discriminate: bind pose would pass the coverage gate at IoU \
-             {bind_iou:.4}"
+             {bind_draw_iou:.4}"
+        );
+        assert!(
+            bind_fit_iou < 0.95,
+            "the pin does not discriminate: the bind-pose-only fit would pass the coverage \
+             gate at IoU {bind_fit_iou:.4}"
+        );
+        assert!(
+            lost_samples >= 4,
+            "the bind-pose-only fit still covers {}/{samples} extremity samples",
+            samples - lost_samples
         );
     }
 
@@ -9828,6 +9935,106 @@ mod tests {
         );
     }
 
+    /// The single-map light volume is fitted from the same posed copy the
+    /// shadow passes draw: a pose that leaves the bind-pose box expands the
+    /// fit, an unposed frame keeps the caller's bounds bit for bit, and the
+    /// object matrix moves the posed box exactly like the shadow draw's
+    /// `u_mvp * u_model`.
+    #[test]
+    fn shadow_fit_bounds_follow_the_posed_copy() {
+        fn object<'a>(
+            vertices: &'a [Vertex],
+            bones: Option<&'a [Mat4]>,
+            bone_count: u32,
+            model: Mat4,
+        ) -> GpuObject<'a> {
+            GpuObject {
+                vertices,
+                indices: &[],
+                model,
+                material: GpuMaterial::flat(0.5, 0.0),
+                bones,
+                bone_count,
+            }
+        }
+
+        let palette = [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(0.5, 5.0, 0.0)) * Mat4::rotation_z(0.6),
+        ];
+        let mut vertices = [
+            Vertex::new(Vec3::new(-2.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(2.0, -4.0, 0.0)),
+            Vertex::new(Vec3::new(2.0, 4.0, 0.0)),
+            Vertex::new(Vec3::new(-2.0, 4.0, 0.0)),
+        ];
+        vertices[2].bone_weights = Vec4::new(0.5, 0.5, 0.0, 0.0);
+        vertices[2].bone_indices = [0, 1, 0, 0];
+        vertices[3].bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        vertices[3].bone_indices = [1, 0, 0, 0];
+        let bounds = (Vec3::new(-2.0, -3.0, -1.0), Vec3::new(1.0, 3.0, 1.0));
+
+        // Nothing posed: the caller's bounds come back unchanged.
+        let plain = [object(&vertices, None, 0, Mat4::IDENTITY)];
+        let (posed, fitted) = shadow_posed_objects(&plain[..], bounds);
+        assert!(posed.iter().all(Option::is_none));
+        assert_eq!(fitted, bounds, "an unposed frame must keep the caller's bounds");
+
+        // A pose expands the fit to its world AABB while keeping the caller's
+        // box: it is a union, not a replacement.
+        let skinned = [object(&vertices, Some(&palette), 2, Mat4::IDENTITY)];
+        let (posed, fitted) = shadow_posed_objects(&skinned[..], bounds);
+        let posed = posed[0].as_deref().expect("a skinned object is posed");
+        assert_eq!(posed.len(), vertices.len());
+        for vertex in posed {
+            let p = vertex.position;
+            assert!(
+                p.x >= fitted.0.x
+                    && p.y >= fitted.0.y
+                    && p.z >= fitted.0.z
+                    && p.x <= fitted.1.x
+                    && p.y <= fitted.1.y
+                    && p.z <= fitted.1.z,
+                "the fit must contain every posed vertex: {p:?} outside {fitted:?}"
+            );
+        }
+        // The pose lifts and bends the quad out of the bind box on +y, -x and
+        // +x, while the untouched z axis keeps the caller's box.
+        assert!(
+            fitted.1.y > bounds.1.y + 3.0,
+            "the posed lift must expand the fit: {} vs {}",
+            fitted.1.y,
+            bounds.1.y
+        );
+        assert!(fitted.0.x < bounds.0.x, "the posed bend must expand -x");
+        assert!(fitted.1.x > bounds.1.x, "the posed bend must expand +x");
+        assert_eq!(fitted.0.z, bounds.0.z);
+        assert_eq!(fitted.1.z, bounds.1.z);
+
+        // The object matrix is applied to the posed box, like the draw.
+        let shifted = [object(
+            &vertices,
+            Some(&palette),
+            2,
+            Mat4::translation(Vec3::new(10.0, 0.0, 0.0)),
+        )];
+        let (_, shifted_fit) = shadow_posed_objects(&shifted[..], bounds);
+        assert!(
+            (shifted_fit.1.x - fitted.1.x - 10.0).abs() < 1.0e-4,
+            "the model transform must move the posed box: {shifted_fit:?} vs {fitted:?}"
+        );
+        assert_eq!(shifted_fit.0.y, fitted.0.y);
+        assert_eq!(shifted_fit.1.y, fitted.1.y);
+
+        // A skinned object with no vertices has no posed box to add.
+        let empty = [object(&[], Some(&palette), 2, Mat4::IDENTITY)];
+        assert_eq!(
+            shadow_posed_objects(&empty[..], bounds).1,
+            bounds,
+            "an empty posed copy must not move the fit"
+        );
+    }
+
     // -- Instanced G-buffer variants ----------------------------------------
 
     /// The instance columns are exactly the locations `InstancedMeshBatch`
@@ -10622,6 +10829,72 @@ fn shadow_posed_vertices(object: &GpuObject) -> Option<Vec<Vertex>> {
             })
             .collect(),
     )
+}
+
+/// The shadow-pass vertex copies and the bounds the single-map light volume
+/// must be fitted to.
+///
+/// `posed` runs parallel to `objects` and holds the CPU-posed vertices of a
+/// skinned object ([`shadow_posed_vertices`]). `bounds` is `scene_bounds`
+/// unioned with the world AABB of every posed copy, because the shadow passes
+/// draw the pose: the same union the software fit performs over queued skinned
+/// submits (`DeferredFrame::render_shadows`). With nothing posed, `bounds` is
+/// `scene_bounds` unchanged, bit for bit.
+///
+/// Each object is posed and bounded once; the per-object AABB goes through the
+/// object matrix exactly like the shadow draw's `u_mvp * u_model`, so the fit
+/// covers what is actually rasterised.
+fn shadow_posed_objects<F: ObjectFrame + ?Sized>(
+    objects: &F,
+    scene_bounds: (Vec3, Vec3),
+) -> (Vec<Option<Vec<Vertex>>>, (Vec3, Vec3)) {
+    let mut posed_objects = Vec::with_capacity(objects.object_count());
+    let (mut min, mut max) = scene_bounds;
+    for index in 0..objects.object_count() {
+        let object = objects.object(index);
+        let posed = shadow_posed_vertices(object);
+        if let Some(vertices) = &posed {
+            if let Some((posed_min, posed_max)) = posed_world_bounds(object.model, vertices) {
+                min = Vec3::new(
+                    min.x.min(posed_min.x),
+                    min.y.min(posed_min.y),
+                    min.z.min(posed_min.z),
+                );
+                max = Vec3::new(
+                    max.x.max(posed_max.x),
+                    max.y.max(posed_max.y),
+                    max.z.max(posed_max.z),
+                );
+            }
+        }
+        posed_objects.push(posed);
+    }
+    (posed_objects, (min, max))
+}
+
+/// World-space axis-aligned bounds of one posed shadow copy, or `None` when it
+/// has no vertices or a non-finite entry.
+///
+/// The same rule as the software fit's `caster_world_bounds` in `deferred`:
+/// the positions the shadow rasteriser writes (already skinned) are transformed
+/// by the object matrix before they are bounded.
+fn posed_world_bounds(model: Mat4, vertices: &[Vertex]) -> Option<(Vec3, Vec3)> {
+    let mut vertices = vertices.iter();
+    let first = model.transform_point(vertices.next()?.position);
+    let mut min = first;
+    let mut max = first;
+    for vertex in vertices {
+        let world = model.transform_point(vertex.position);
+        min = Vec3::new(min.x.min(world.x), min.y.min(world.y), min.z.min(world.z));
+        max = Vec3::new(max.x.max(world.x), max.y.max(world.y), max.z.max(world.z));
+    }
+    (min.x.is_finite()
+        && min.y.is_finite()
+        && min.z.is_finite()
+        && max.x.is_finite()
+        && max.y.is_finite()
+        && max.z.is_finite())
+    .then_some((min, max))
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
