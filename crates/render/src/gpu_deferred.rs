@@ -490,6 +490,29 @@ const INSTANCE_ATTRIB_NAMES: [(u32, &str); 4] = [
     (crate::gpu_mesh::INSTANCE_ATTRIBUTE_BASE + 3, "in_instance_col3"),
 ];
 
+/// Attribute locations of the previous-instance matrix columns.
+///
+/// The current-instance columns occupy 9-12 ([`INSTANCE_ATTRIB_COLUMNS`]);
+/// this layout takes the slots left inside the 16 attributes OpenGL 3.0
+/// guarantees: 6 (unbound by the deferred per-vertex layout, which uses 0-5,
+/// 7 and 8) and 13-15. Columns are listed in attribute order, so
+/// `in_previous_instance_col0` sits at 6 and the rest follow at 13, 14, 15.
+const PREVIOUS_INSTANCE_ATTRIB_COLUMNS: [(u32, i32, usize); 4] = [
+    (6, 4, 0),
+    (13, 4, 16),
+    (14, 4, 32),
+    (15, 4, 48),
+];
+
+/// Attribute names of [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`], bound before
+/// linking the instanced G-buffer variant.
+const PREVIOUS_INSTANCE_ATTRIB_NAMES: [(u32, &str); 4] = [
+    (6, "in_previous_instance_col0"),
+    (13, "in_previous_instance_col1"),
+    (14, "in_previous_instance_col2"),
+    (15, "in_previous_instance_col3"),
+];
+
 /// GLSL declarations that reconstruct one instance matrix from
 /// [`INSTANCE_ATTRIB_NAMES`].
 const INSTANCE_GLSL: &str = "\
@@ -520,10 +543,34 @@ mat3 instance_normal_matrix(mat4 model) {
     return mat3(c0, c1, c2) / determinant;
 }";
 
+/// GLSL declarations of the optional previous-instance matrix.
+///
+/// `u_has_previous_instance` is one only for a batch whose previous-transform
+/// slice covered it exactly: the columns are then bound from the host's
+/// previous-instance buffer and the motion vector reprojects each instance's
+/// actual previous position. Zero (the default, and the only value the
+/// per-object draws ever see) keeps the camera-only vector built from the
+/// current instance matrix.
+const PREVIOUS_INSTANCE_GLSL: &str = "\
+in vec4 in_previous_instance_col0;
+in vec4 in_previous_instance_col1;
+in vec4 in_previous_instance_col2;
+in vec4 in_previous_instance_col3;
+uniform int u_has_previous_instance;
+mat4 previous_instance_matrix() {
+    return mat4(in_previous_instance_col0, in_previous_instance_col1,
+                in_previous_instance_col2, in_previous_instance_col3);
+}";
+
 /// Derives the instanced G-buffer vertex shader from [`GEOMETRY_VERTEX`].
 ///
 /// The per-instance matrix replaces the object transform for instanced draws
 /// and is the identity for ordinary ones, so both submit through one program.
+/// The previous-frame matrix is additive: with no previous-instance slice the
+/// derived shader reproduces the camera-only vector exactly (the current
+/// instance matrix is the previous one), and a supplied slice reprojects each
+/// instance through its own previous transform.
+///
 /// Like the forward instanced variant it is derived by anchor and returns
 /// `None` when an anchor is missing - a shader that silently ignored the
 /// instance columns would stack every instance on the first one.
@@ -548,7 +595,9 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
     Some(
         base.replace(
             BITANGENT,
-            &format!("{BITANGENT}\n{INSTANCE_GLSL}\n{INSTANCE_NORMAL_GLSL}"),
+            &format!(
+                "{BITANGENT}\n{INSTANCE_GLSL}\n{INSTANCE_NORMAL_GLSL}\n{PREVIOUS_INSTANCE_GLSL}"
+            ),
         )
             .replace(
                 WORLD,
@@ -565,7 +614,14 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
             )
             .replace(
                 PREV_CLIP,
-                "v_prev_clip = u_prev_view_proj * instance_model * prev_local;",
+                // The unchecked default is the current matrix, so a batch
+                // without a previous slice keeps the exact camera-only vector
+                // and ordinary objects keep the object-motion vector folded
+                // into `u_prev_view_proj`.
+                "mat4 previous_instance_model = instance_model;\n    \
+                 if (u_has_previous_instance == 1) {\n        \
+                 previous_instance_model = previous_instance_matrix();\n    }\n    \
+                 v_prev_clip = u_prev_view_proj * previous_instance_model * prev_local;",
             ),
     )
 }
@@ -1921,6 +1977,108 @@ pub struct GpuInstancedObject<'a> {
     pub material: GpuMaterial,
 }
 
+/// A [`GpuInstancedObject`] together with each instance's previous-frame
+/// transform.
+///
+/// This is the additive history input for instanced motion vectors: the
+/// instanced API itself ([`GpuInstancedObject`]) keeps its shape, so existing
+/// submissions keep compiling and keep the camera-only vector. A
+/// `previous_instances` of `None` is exactly the plain batch; `Some(slice)`
+/// makes the geometry pass reproject every instance through its own previous
+/// transform.
+///
+/// One policy covers hostile input:
+///
+/// - the slice is used only when it holds exactly one matrix per instance
+///   ([`InstancedMeshBatch::instance_count`]); any other length - including
+///   empty - is ignored as a whole and the batch keeps the camera-only vector,
+///   so a short slice is never partially read;
+/// - a non-finite entry is uploaded like any other matrix; the geometry
+///   fragment's existing validity guard (the previous clip `w` must lie in
+///   `(1e-5, 1e30)`) then marks the vector invalid, and the TAA resolve
+///   rejects an invalid vector.
+pub struct GpuInstancedObjectHistory<'a> {
+    pub instanced: GpuInstancedObject<'a>,
+    pub previous_instances: Option<&'a [Mat4]>,
+}
+
+impl<'a> GpuInstancedObjectHistory<'a> {
+    /// Wraps a batch with no previous transforms (the camera-only vector).
+    pub fn new(instanced: GpuInstancedObject<'a>) -> Self {
+        Self {
+            instanced,
+            previous_instances: None,
+        }
+    }
+
+    /// Builder method: sets the previous-frame transform of every instance,
+    /// indexed like the batch's instance buffer.
+    pub fn with_previous_instances(mut self, previous_instances: &'a [Mat4]) -> Self {
+        self.previous_instances = Some(previous_instances);
+        self
+    }
+
+    /// The previous slice when it covers the batch exactly, else `None`.
+    ///
+    /// This is the one length rule of [`GpuInstancedObjectHistory`], kept here
+    /// so the frame body and the shadow passes read the same answer.
+    fn usable_previous_instances(&self) -> Option<&'a [Mat4]> {
+        self.previous_instances.filter(|previous| {
+            !previous.is_empty()
+                && previous.len() == self.instanced.batch.instance_count() as usize
+        })
+    }
+}
+
+impl<'a> From<GpuInstancedObject<'a>> for GpuInstancedObjectHistory<'a> {
+    fn from(instanced: GpuInstancedObject<'a>) -> Self {
+        Self::new(instanced)
+    }
+}
+
+/// Uniform view of a frame's instanced batch list, the instanced twin of
+/// [`ObjectFrame`].
+///
+/// [`GpuDeferred::render_instanced_for_overlays`] submits plain
+/// [`GpuInstancedObject`]s and
+/// [`GpuDeferred::render_instanced_with_instance_history`] submits
+/// [`GpuInstancedObjectHistory`] pairs; the frame body reads either through
+/// this trait, so there is exactly one draw implementation.
+trait InstancedFrame {
+    fn batch_count(&self) -> usize;
+    fn instanced(&self, index: usize) -> &GpuInstancedObject<'_>;
+    /// Previous instance transforms of `index`, when the caller supplied a
+    /// slice that covers the batch exactly.
+    fn previous_instances(&self, index: usize) -> Option<&[Mat4]> {
+        let _ = index;
+        None
+    }
+}
+
+impl<'a> InstancedFrame for [GpuInstancedObject<'a>] {
+    fn batch_count(&self) -> usize {
+        self.len()
+    }
+
+    fn instanced(&self, index: usize) -> &GpuInstancedObject<'_> {
+        &self[index]
+    }
+}
+
+impl<'a> InstancedFrame for [GpuInstancedObjectHistory<'a>] {
+    fn batch_count(&self) -> usize {
+        self.len()
+    }
+
+    fn instanced(&self, index: usize) -> &GpuInstancedObject<'_> {
+        &self[index].instanced
+    }
+
+    fn previous_instances(&self, index: usize) -> Option<&[Mat4]> {
+        self[index].usable_previous_instances()
+    }
+}
+
 /// Draw counts of the last deferred frame's instanced submissions.
 ///
 /// Filled by [`GpuDeferred::render_instanced_for_overlays`] and read back with
@@ -2010,6 +2168,10 @@ struct GeometryUniforms {
     mvp: UniformLocation,
     model: UniformLocation,
     prev_view_proj: UniformLocation,
+    /// One only for an instanced batch with a matching previous-instance
+    /// slice; the base geometry program does not declare it (location -1, a
+    /// no-op).
+    has_previous_instance: UniformLocation,
     resolution: UniformLocation,
     normal_matrix: UniformLocation,
     is_skinned: UniformLocation,
@@ -2038,6 +2200,7 @@ impl GeometryUniforms {
             mvp: UniformLocation::resolve(program, "u_mvp"),
             model: UniformLocation::resolve(program, "u_model"),
             prev_view_proj: UniformLocation::resolve(program, "u_prev_view_proj"),
+            has_previous_instance: UniformLocation::resolve(program, "u_has_previous_instance"),
             resolution: UniformLocation::resolve(program, "u_resolution"),
             normal_matrix: UniformLocation::resolve(program, "u_normal_matrix"),
             is_skinned: UniformLocation::resolve(program, "u_is_skinned"),
@@ -2702,6 +2865,9 @@ pub struct GpuDeferred {
     /// One-element buffer holding the identity instance matrix, the default
     /// instance source of ordinary objects.
     identity_instance: u32,
+    /// Streamed buffer holding one previous-frame matrix per instance of the
+    /// batch being drawn, refilled before each history draw.
+    previous_instance: u32,
     /// Draw counts of the last frame's instanced submissions.
     instanced_counts: Cell<InstancedDrawCounts>,
     quad: [f32; 8],
@@ -2745,6 +2911,10 @@ impl GpuDeferred {
                 INSTANCE_ATTRIB_NAMES[1],
                 INSTANCE_ATTRIB_NAMES[2],
                 INSTANCE_ATTRIB_NAMES[3],
+                PREVIOUS_INSTANCE_ATTRIB_NAMES[0],
+                PREVIOUS_INSTANCE_ATTRIB_NAMES[1],
+                PREVIOUS_INSTANCE_ATTRIB_NAMES[2],
+                PREVIOUS_INSTANCE_ATTRIB_NAMES[3],
             ];
             compile_optional_program(
                 "instanced G-buffer",
@@ -2839,6 +3009,13 @@ impl GpuDeferred {
             let identity_instance = create_identity_instance_buffer();
             if identity_instance != 0 {
                 resources.buffer(identity_instance);
+            }
+            // Previous-instance transforms are streamed into this buffer
+            // around each history draw; zero disables them (the draw falls
+            // back to the camera-only vector).
+            let previous_instance = create_stream_buffer();
+            if previous_instance != 0 {
+                resources.buffer(previous_instance);
             }
             let bone_texture = create_bone_texture();
             resources.texture(bone_texture);
@@ -3103,6 +3280,7 @@ impl GpuDeferred {
                 point_shadow_instanced,
                 point_shadow_instanced_uniforms,
                 identity_instance,
+                previous_instance,
                 instanced_counts: Cell::new(InstancedDrawCounts::default()),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
@@ -3284,7 +3462,7 @@ impl GpuDeferred {
         lighting: &GpuLighting,
     ) -> Mat4 {
         let bounds = object_bounds_of(objects);
-        self.render_frame(objects, &[], view, projection, lighting, bounds)
+        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds)
     }
 
     /// Renders the scene with explicit bounds and previous transforms.
@@ -3297,7 +3475,7 @@ impl GpuDeferred {
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        self.render_frame(objects, &[], view, projection, lighting, bounds)
+        self.render_frame(objects, &[] as &[GpuInstancedObject], view, projection, lighting, bounds)
     }
 
     /// Renders the scene plus pre-submitted instanced batches, with an object
@@ -3306,12 +3484,38 @@ impl GpuDeferred {
     /// Same as [`Self::render_instanced_for_overlays`], but [`GpuObjectHistory`]
     /// entries may supply a previous model so the geometry pass emits real
     /// object-motion vectors. Instanced batches carry no previous instance
-    /// transforms, so their vectors stay camera-only.
+    /// transforms here, so their vectors stay camera-only;
+    /// [`Self::render_instanced_with_instance_history`] is the variant that
+    /// also reprojects instances.
     #[allow(clippy::too_many_arguments)]
     pub fn render_instanced_for_overlays_with_history(
         &self,
         objects: &[GpuObjectHistory],
         instanced: &[GpuInstancedObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+    }
+
+    /// Renders the scene plus instanced batches that carry their instances'
+    /// previous-frame transforms.
+    ///
+    /// Same as [`Self::render_instanced_for_overlays_with_history`], but each
+    /// [`GpuInstancedObjectHistory`] may supply one previous matrix per
+    /// instance. The geometry pass then reprojects every instance through its
+    /// own previous transform instead of the camera alone, and the TAA resolve
+    /// validates the resulting vector against the previous position buffer
+    /// exactly like an object-motion vector (the same acceptance split reads
+    /// the same attachment). A slice whose length differs from the batch's
+    /// instance count is ignored as a whole, see [`GpuInstancedObjectHistory`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instanced_with_instance_history(
+        &self,
+        objects: &[GpuObjectHistory],
+        instanced: &[GpuInstancedObjectHistory],
         view: &Mat4,
         projection: &Mat4,
         lighting: &GpuLighting,
@@ -3346,18 +3550,20 @@ impl GpuDeferred {
     }
 
     /// The one frame implementation: both the plain and the history object
-    /// lists are read through [`ObjectFrame`], so they share every draw.
+    /// lists are read through [`ObjectFrame`], and both the plain and the
+    /// history instance lists through [`InstancedFrame`], so they share every
+    /// draw.
     #[allow(clippy::too_many_arguments)]
-    fn render_frame<F: ObjectFrame + ?Sized>(
+    fn render_frame<F: ObjectFrame + ?Sized, I: InstancedFrame + ?Sized>(
         &self,
         objects: &F,
-        instanced: &[GpuInstancedObject],
+        instanced: &I,
         view: &Mat4,
         projection: &Mat4,
         lighting: &GpuLighting,
         bounds: (Vec3, Vec3),
     ) -> Mat4 {
-        let instancing = !instanced.is_empty() && self.supports_instancing();
+        let instancing = instanced.batch_count() > 0 && self.supports_instancing();
         self.instanced_counts.set(InstancedDrawCounts::default());
         let light_direction = lighting.direction;
         let light_color = lighting.color;
@@ -3759,6 +3965,9 @@ impl GpuDeferred {
                     }
                 }
                 upload_geometry_material(geometry, object.material);
+                // Ordinary objects never use the previous-instance columns:
+                // their previous pose travels in `u_prev_view_proj` instead.
+                geometry.has_previous_instance.set_1i(0);
                 self.draw_object_arrays(object.vertices, object.indices, instancing);
                 if instancing {
                     self.instanced_counts
@@ -3768,11 +3977,11 @@ impl GpuDeferred {
             if instancing {
                 // The per-instance matrix replaces the object transform; the
                 // view-projection stays in `u_mvp` so the product is formed in
-                // the same order as the per-object draw above. Instances carry
-                // no previous transforms, so the motion vector stays
-                // camera-only: `u_prev_view_proj` is the previous
-                // view-projection alone and the shader applies the instance
-                // matrix itself.
+                // the same order as the per-object draw above. `u_prev_view_proj`
+                // is the previous view-projection alone: the shader applies the
+                // current instance matrix for a camera-only vector, or the
+                // previous-instance matrix (bound per batch below) when the
+                // caller supplied one.
                 geometry.mvp.set_mat4(&view_projection);
                 geometry.model.set_mat4(&Mat4::IDENTITY);
                 geometry.normal_matrix.set_mat4(&Mat4::IDENTITY);
@@ -3781,15 +3990,23 @@ impl GpuDeferred {
                     .set_mat4(&previous_view_projection);
                 geometry.is_skinned.set_1i(0);
                 geometry.use_bone_texture.set_1i(0);
-                for batch in instanced {
+                for index in 0..instanced.batch_count() {
+                    let batch = instanced.instanced(index);
                     if !batch.batch.is_ready() {
                         continue;
                     }
                     upload_geometry_material(geometry, batch.material);
-                    batch.batch.draw();
+                    self.draw_instanced_batch(
+                        batch.batch,
+                        instanced.previous_instances(index),
+                        &geometry.has_previous_instance,
+                    );
                     self.instanced_counts
                         .set(self.instanced_counts.get().with_batch(batch.batch.instance_count()));
                 }
+                // Leave the shared program in its default state for the next
+                // frame's ordinary object draws.
+                geometry.has_previous_instance.set_1i(0);
             }
             disable_vertex_layout();
 
@@ -3867,13 +4084,15 @@ impl GpuDeferred {
             let color_source = if taa_active {
                 // An unchanged camera makes the per-pixel cycle mean an exact
                 // temporal average; any camera motion keeps the reprojected EMA.
-                // Tracked object or bone motion breaks the same premise (the
-                // cycle mean would mix colours from different poses), so a
-                // frame with tracked motion also falls back to the EMA.
+                // Tracked object, bone or instance motion breaks the same
+                // premise (the cycle mean would mix colours from different
+                // poses), so a frame with tracked motion also falls back to
+                // the EMA.
                 let tracked_motion = (0..objects.object_count()).any(|index| {
                     objects.previous_model(index).is_some()
                         || objects.previous_bones(index).is_some()
-                });
+                }) || (0..instanced.batch_count())
+                    .any(|index| instanced.previous_instances(index).is_some());
                 let cycle = self.taa_has_history.get()
                     && !tracked_motion
                     && self.taa_prev_view.get() == *view
@@ -4019,22 +4238,88 @@ impl GpuDeferred {
         }
     }
 
+    /// Draws one ready instanced batch, optionally reprojecting its instances
+    /// through their previous transforms.
+    ///
+    /// `previous` is the usable slice (exactly one matrix per instance and
+    /// non-empty) or `None` for the plain [`InstancedMeshBatch::draw`]. The
+    /// helper also owns `has_previous_instance`: it sets the uniform from the
+    /// same decision that binds the columns, so a history slice that cannot be
+    /// bound (no stream buffer) can never make the shader read unbound
+    /// attributes. When bound, the matrices are streamed into the history
+    /// buffer and bound at [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] for this draw
+    /// only: the batch's VAO is restored (attributes disabled, divisors zero,
+    /// array binding) before returning, so every other user of the batch sees
+    /// it unchanged.
+    ///
+    /// # Safety
+    /// Requires a current GL context and the instanced geometry program bound.
+    unsafe fn draw_instanced_batch(
+        &self,
+        batch: &InstancedMeshBatch,
+        previous: Option<&[Mat4]>,
+        has_previous_instance: &UniformLocation,
+    ) {
+        let previous = previous.filter(|previous| {
+            !previous.is_empty() && self.previous_instance != 0
+        });
+        has_previous_instance.set_1i(i32::from(previous.is_some()));
+        let Some(previous) = previous else {
+            batch.draw();
+            return;
+        };
+        let Some(mesh) = batch.mesh() else {
+            return;
+        };
+        let Ok(index_count) = i32::try_from(mesh.index_count) else {
+            return;
+        };
+        let Some(draw) = draw_elements_instanced_fn() else {
+            return;
+        };
+        if mesh.vao == 0 || index_count == 0 || batch.instance_count() == 0 {
+            return;
+        }
+        let previous_array_buffer = get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+        gl::glBindBuffer(gl::GL_ARRAY_BUFFER, self.previous_instance);
+        gl::glBufferData(
+            gl::GL_ARRAY_BUFFER,
+            std::mem::size_of_val(previous) as isize,
+            previous.as_ptr() as *const _,
+            gl::GL_DYNAMIC_DRAW,
+        );
+        let previous_vao = get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
+        gl::glBindVertexArray(mesh.vao);
+        bind_previous_instance_columns();
+        draw(
+            gl::GL_TRIANGLES,
+            index_count,
+            gl::GL_UNSIGNED_INT,
+            std::ptr::null(),
+            batch.instance_count(),
+        );
+        disable_previous_instance_columns();
+        gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
+        gl::glBindVertexArray(previous_vao);
+    }
+
     /// Draws every caster of one shadow pass: the objects, then each ready
     /// instanced batch.
     ///
     /// `posed` runs parallel to `objects` and holds the CPU-posed vertices of a
     /// skinned object ([`shadow_posed_vertices`]); the shadow vertex program
     /// has no bone inputs, so this copy is what makes a posed caster cast its
-    /// pose. Other objects draw their own vertices.
+    /// pose. Other objects draw their own vertices. Shadows use the current
+    /// transforms only: a batch's previous-instance slice never reaches them.
     ///
     /// The caller binds the matching program (`shadow_instanced` when
     /// `instancing`, the per-object one otherwise) and passes its resolved
     /// uniforms. Depth writes are order-independent, so batches come last.
-    unsafe fn draw_shadow_casters<F: ObjectFrame + ?Sized>(
+    unsafe fn draw_shadow_casters<F: ObjectFrame + ?Sized, I: InstancedFrame + ?Sized>(
         &self,
         objects: &F,
         posed: &[Option<Vec<Vertex>>],
-        instanced: &[GpuInstancedObject],
+        instanced: &I,
         instancing: bool,
         uniforms: &ShadowUniforms,
         light_mvp: &Mat4,
@@ -4058,7 +4343,8 @@ impl GpuDeferred {
         // The instance matrix replaces the object transform; leaving the last
         // object's `u_model` here would transform every instance twice.
         uniforms.model.set_mat4(&Mat4::IDENTITY);
-        for batch in instanced {
+        for index in 0..instanced.batch_count() {
+            let batch = instanced.instanced(index);
             if batch.batch.is_ready() {
                 batch.batch.draw();
             }
@@ -4210,11 +4496,11 @@ impl GpuDeferred {
     /// Rasterises every object once per cascade layer into its depth-array
     /// slice. Each layer's framebuffer has that slice attached, so layers can
     /// never alias each other.
-    unsafe fn render_cascade_shadows<F: ObjectFrame + ?Sized>(
+    unsafe fn render_cascade_shadows<F: ObjectFrame + ?Sized, I: InstancedFrame + ?Sized>(
         &self,
         objects: &F,
         posed: &[Option<Vec<Vertex>>],
-        instanced: &[GpuInstancedObject],
+        instanced: &I,
         instancing: bool,
         cascades: &[GpuCascade],
     ) {
@@ -9618,6 +9904,107 @@ mod tests {
         );
     }
 
+    /// The previous-instance columns take the free slots and stay inside the
+    /// 16 attributes OpenGL 3.0 guarantees, disjoint from every current
+    /// binding.
+    #[test]
+    fn previous_instance_attribute_layout_stays_within_sixteen() {
+        let previous: Vec<u32> = PREVIOUS_INSTANCE_ATTRIB_COLUMNS
+            .iter()
+            .map(|(location, ..)| *location)
+            .collect();
+        assert_eq!(previous, [6, 13, 14, 15]);
+        assert_eq!(
+            PREVIOUS_INSTANCE_ATTRIB_NAMES.map(|(location, _)| location),
+            [6, 13, 14, 15]
+        );
+        assert_eq!(
+            PREVIOUS_INSTANCE_ATTRIB_COLUMNS.map(|(_, components, offset)| (components, offset)),
+            [(4, 0), (4, 16), (4, 32), (4, 48)],
+            "one vec4 column per location at the Mat4 column offsets"
+        );
+        assert!(
+            previous.iter().all(|location| *location < 16),
+            "the history columns must fit the GL 3.0 attribute minimum"
+        );
+        let mut occupied: Vec<u32> = INSTANCE_ATTRIB_COLUMNS
+            .iter()
+            .map(|(location, ..)| *location)
+            .collect();
+        occupied.extend([0, 1, 2, 3, 4, 5, 7, 8]);
+        assert!(
+            previous.iter().all(|location| !occupied.contains(location)),
+            "a previous-instance column collides with a current binding"
+        );
+    }
+
+    /// The derived variant declares the previous-instance inputs and the
+    /// uniform that gates them, and the audited base literal stays free of
+    /// both.
+    #[test]
+    fn instanced_geometry_shader_consumes_previous_instance_columns() {
+        let source = geometry_vertex_instanced().expect("the shipped shader is derivable");
+        for (location, name) in PREVIOUS_INSTANCE_ATTRIB_NAMES {
+            assert!(
+                source.contains(&format!("in vec4 {name};")),
+                "missing previous instance column {location} ({name})"
+            );
+        }
+        assert!(source.contains("uniform int u_has_previous_instance;"));
+        assert!(source.contains(
+            "return mat4(in_previous_instance_col0, in_previous_instance_col1,\n                \
+             in_previous_instance_col2, in_previous_instance_col3);"
+        ));
+        assert!(
+            !GEOMETRY_VERTEX.contains("in_previous_instance_col"),
+            "the audited base literal must not grow previous-instance attributes"
+        );
+        assert!(!GEOMETRY_VERTEX.contains("u_has_previous_instance"));
+        crate::shader::validate_glsl(&source, crate::shader::ShaderStage::Vertex)
+            .expect("the derived G-buffer vertex shader is valid GLSL");
+    }
+
+    /// The previous-instance slice is additive and follows one length rule:
+    /// used only when it covers the batch exactly, ignored as a whole
+    /// otherwise (never partially read).
+    #[test]
+    fn previous_instances_are_additive_and_length_checked() {
+        let batch = InstancedMeshBatch::new();
+        let make = || GpuInstancedObject {
+            batch: &batch,
+            material: GpuMaterial::flat(0.5, 0.0),
+        };
+        let history = GpuInstancedObjectHistory::new(make());
+        assert!(history.previous_instances.is_none());
+        assert!(history.usable_previous_instances().is_none());
+        let converted: GpuInstancedObjectHistory = make().into();
+        assert!(converted.previous_instances.is_none());
+
+        let transforms = [Mat4::IDENTITY; 3];
+        let supplied = GpuInstancedObjectHistory::new(make())
+            .with_previous_instances(&transforms);
+        assert_eq!(supplied.previous_instances, Some(&transforms[..]));
+        // The batch is not submitted, so its instance count is zero: a
+        // non-empty slice cannot cover it and is ignored as a whole.
+        assert!(supplied.usable_previous_instances().is_none());
+        let empty: &[Mat4] = &[];
+        let empty_slice = GpuInstancedObjectHistory::new(make())
+            .with_previous_instances(empty);
+        assert!(
+            empty_slice.usable_previous_instances().is_none(),
+            "an empty slice is no previous transform"
+        );
+        // The trait view is the same answer for both list kinds.
+        let plain_frame = [make()];
+        let plain_frame: &[GpuInstancedObject] = &plain_frame;
+        assert_eq!(plain_frame.batch_count(), 1);
+        assert!(plain_frame.previous_instances(0).is_none());
+        let history_frame = [supplied];
+        let history_frame: &[GpuInstancedObjectHistory] = &history_frame;
+        assert_eq!(history_frame.batch_count(), 1);
+        assert!(history_frame.previous_instances(0).is_none());
+    }
+
     /// The identity instance the ordinary path binds is exactly the identity
     /// matrix: a missing instance buffer must not skew an object.
     #[test]
@@ -9673,8 +10060,14 @@ mod tests {
         assert!(source.contains("gl_Position = u_mvp * u_model * instance_model * local;"));
         // The previous clip position expands by the instance too, so an
         // ordinary object's object-motion vector and an instance's camera-only
-        // one both reproject the vertex actually drawn.
-        assert!(source.contains("v_prev_clip = u_prev_view_proj * instance_model * prev_local;"));
+        // one both reproject the vertex actually drawn. Without a previous
+        // slice the current matrix is the previous one.
+        assert!(source.contains(
+            "mat4 previous_instance_model = instance_model;\n    \
+             if (u_has_previous_instance == 1) {\n        \
+             previous_instance_model = previous_instance_matrix();\n    }\n    \
+             v_prev_clip = u_prev_view_proj * previous_instance_model * prev_local;"
+        ));
         // The normal helper mirrors the CPU inverse transpose.
         assert!(source.contains("vec3 c0 = cross(m[1], m[2]);"));
         assert!(source.contains("float determinant = dot(m[0], c0);"));
@@ -10389,6 +10782,9 @@ impl Drop for GpuDeferred {
             if self.identity_instance != 0 {
                 gl::glDeleteBuffers(1, &self.identity_instance);
             }
+            if self.previous_instance != 0 {
+                gl::glDeleteBuffers(1, &self.previous_instance);
+            }
         }
     }
 }
@@ -11046,10 +11442,68 @@ unsafe fn bind_instance_columns(instance_buffer: u32) {
     gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous);
 }
 
+/// Points [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] at the instance-history buffer
+/// already bound to `GL_ARRAY_BUFFER`, one `vec4` column each with divisor
+/// one.
+///
+/// Writes into the currently bound VAO; [`disable_previous_instance_columns`]
+/// is the matching restore. The shader only reads these columns while
+/// `u_has_previous_instance` is one, so a batch drawn without them keeps the
+/// current-instance matrix.
+///
+/// # Safety
+/// Requires a current OpenGL context, the buffer bound to `GL_ARRAY_BUFFER`
+/// and a VAO bound.
+unsafe fn bind_previous_instance_columns() {
+    let stride = std::mem::size_of::<Mat4>() as i32;
+    for (location, components, offset) in PREVIOUS_INSTANCE_ATTRIB_COLUMNS {
+        gl::glEnableVertexAttribArray(location);
+        gl::glVertexAttribPointer(
+            location,
+            components,
+            gl::GL_FLOAT,
+            false,
+            stride,
+            offset as *const _,
+        );
+        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
+            set_divisor(location, 1);
+        }
+    }
+}
+
+/// Disables [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] and resets their divisors, so
+/// the batch's VAO returns to the state its owner configured.
+///
+/// # Safety
+/// Requires a current OpenGL context and the batch's VAO bound.
+unsafe fn disable_previous_instance_columns() {
+    for (location, ..) in PREVIOUS_INSTANCE_ATTRIB_COLUMNS {
+        gl::glDisableVertexAttribArray(location);
+        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
+            set_divisor(location, 0);
+        }
+    }
+}
+
 unsafe fn disable_vertex_layout() {
     for index in (0..=12).rev() {
         gl::glDisableVertexAttribArray(index);
     }
+}
+
+/// Creates an empty buffer for data streamed around a draw.
+///
+/// The previous-instance matrices are uploaded before each history draw, so
+/// nothing is allocated here beyond the buffer name (zero reports failure and
+/// disables the history attributes).
+///
+/// # Safety
+/// Requires a current OpenGL context.
+unsafe fn create_stream_buffer() -> u32 {
+    let mut buffer = 0u32;
+    gl::glGenBuffers(1, &mut buffer);
+    buffer
 }
 
 /// Creates the one-element buffer holding the identity instance matrix.

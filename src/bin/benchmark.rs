@@ -38,9 +38,11 @@ use ow_render::renderer::{
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
     clamp_history, cycle_accumulate, jittered_projection, motion_vector_between, resolve_cycle,
-    sanitize_color, taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuLighting,
-    GpuMaterial, GpuObject, GpuObjectHistory, GpuPointLight, GpuSpotLight,
+    sanitize_color, taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuInstancedObject,
+    GpuInstancedObjectHistory, GpuLighting, GpuMaterial, GpuObject, GpuObjectHistory,
+    GpuPointLight, GpuSpotLight,
 };
+use ow_render::gpu_mesh::InstancedMeshBatch;
 use ow_platform::gl;
 
 struct PositionIntegrator;
@@ -1290,6 +1292,8 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
     check_object_motion_vectors(&gpu);
     // The same for bone motion: a static model with a moving skinned palette.
     check_bone_motion_vectors(&gpu);
+    // And for instanced batches: per-instance previous transforms.
+    check_instanced_motion_vectors(&gpu);
 
     // -- Cube face depth cross-check (point shadows enabled just for this probe) --
     {
@@ -2734,6 +2738,388 @@ fn check_bone_motion_vectors(gpu: &GpuDeferred) {
     assert_eq!(
         lied_blended, 0,
         "the resolve accepted a bone vector whose previous position disagrees, {lied_blended} px blended"
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(!gpu.taa_enabled(), "TAA must be off again after the pin");
+}
+
+/// GPU pin for instanced motion vectors and the TAA history they unlock.
+///
+/// Four instances of one checkerboard quad share a single instanced batch;
+/// instance 0 stays put while the others move by distinct amounts on every
+/// frame, so a per-instance mix-up is visible:
+/// - with a previous-instance slice covering the batch, every covered pixel's
+///   stored vector must reproject its own instance's previous transform of
+///   its current world point (compared against [`motion_vector_between`]) and
+///   carry that point's previous clip `w` as its depth;
+/// - the plain batch (no previous slice) keeps the camera-only vector, which
+///   is near zero for a static camera;
+/// - the TAA resolve keeps/blends the moving instances' history, while a
+///   previous slice that does not cover the batch (the documented length
+///   rule) and one that lies about the previous pose are both rejected: no
+///   blend and no cycle mean;
+/// - the resolved image is measured against the supersampled software
+///   reference of the final pose.
+fn check_instanced_motion_vectors(gpu: &GpuDeferred) {
+    println!("\n  -- instanced motion vectors --");
+    assert!(
+        gpu.supports_instancing(),
+        "the instanced motion pin needs the instanced G-buffer variants"
+    );
+    // High-frequency checkerboard prototype, shared by every instance.
+    let cells = 4u32;
+    let extent = 2.0f32;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for row in 0..cells {
+        for column in 0..cells {
+            let x0 = -extent + 2.0 * extent * column as f32 / cells as f32;
+            let x1 = -extent + 2.0 * extent * (column + 1) as f32 / cells as f32;
+            let y0 = -extent + 2.0 * extent * row as f32 / cells as f32;
+            let y1 = -extent + 2.0 * extent * (row + 1) as f32 / cells as f32;
+            let shade = if (row + column) % 2 == 0 { 0.85 } else { 0.12 };
+            let color = Vec4::new(shade, shade * 0.4, 1.0 - shade, 1.0);
+            let base = vertices.len() as u32;
+            for (x, y) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+                vertices.push(
+                    Vertex::new(Vec3::new(x, y, 0.0))
+                        .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                        .with_color(color),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let eye = Vec3::new(0.0, 0.0, 14.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let view_projection = projection * view;
+    let light_direction = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let lighting = GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO);
+    let resolution = Vec2::new(PARITY_WIDTH as f32, PARITY_HEIGHT as f32);
+    let bounds = (Vec3::splat(-10.0), Vec3::splat(10.0));
+    let material = GpuMaterial::flat(0.9, 0.0);
+    // Per-instance motion (world units per frame): instance 0 is static, the
+    // rest move by distinct amounts so a swapped instance is visible.
+    let steps = [
+        Vec3::ZERO,
+        Vec3::new(0.15, 0.1, 0.5),
+        Vec3::new(-0.2, 0.12, 0.35),
+        Vec3::new(0.1, -0.18, 0.6),
+    ];
+    let instances = |frame: i32| -> Vec<Mat4> {
+        steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let x = if index % 2 == 0 { -3.5 } else { 3.5 };
+                let y = if index / 2 == 0 { 2.0 } else { -2.0 };
+                Mat4::translation(Vec3::new(x, y, 0.0) + *step * frame.max(0) as f32)
+                    * Mat4::rotation_z(0.1 * index as f32)
+            })
+            .collect()
+    };
+    let mut batch = InstancedMeshBatch::new();
+    let render = |batch: &mut InstancedMeshBatch, frame: i32, previous: Option<&[Mat4]>| {
+        let current = instances(frame);
+        assert!(batch.submit(&vertices, &indices, &current));
+        let plain = GpuInstancedObject {
+            batch: &*batch,
+            material,
+        };
+        match previous {
+            Some(previous) => {
+                let history =
+                    [GpuInstancedObjectHistory::new(plain).with_previous_instances(previous)];
+                gpu.render_instanced_with_instance_history(
+                    &[],
+                    &history,
+                    &view,
+                    &projection,
+                    &lighting,
+                    bounds,
+                );
+            }
+            None => {
+                let batches = [plain];
+                gpu.render_instanced_for_overlays(
+                    &[],
+                    &batches,
+                    &view,
+                    &projection,
+                    &lighting,
+                    bounds,
+                );
+            }
+        }
+        gpu.finish();
+    };
+
+    assert!(
+        !gpu.taa_enabled(),
+        "the instanced motion pin drives TAA itself and starts with it off"
+    );
+
+    // (1) Previous instance transforms: every covered pixel's vector is the
+    // CPU mirror of its own instance's reprojection.
+    let frame = 3i32;
+    render(&mut batch, frame, Some(&instances(frame - 1)));
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let current = instances(frame);
+    let previous = instances(frame - 1);
+    let inverses: Vec<Mat4> = current
+        .iter()
+        .map(|model| model.inverse().expect("the instance transforms are rigid"))
+        .collect();
+    let (mut checked, mut unidentified) = (0usize, 0usize);
+    let mut largest_error = 0.0f32;
+    for (index, (world, motion)) in position.iter().zip(velocity.iter()).enumerate() {
+        if world.w < 0.5 {
+            assert_eq!(
+                (motion.x, motion.y, motion.z, motion.w),
+                (0.0, 0.0, 0.0, 0.0),
+                "background pixel {index} carries a motion vector"
+            );
+            continue;
+        }
+        assert!(
+            motion.w >= 0.5,
+            "covered pixel {index} has no valid motion vector: {motion:?}"
+        );
+        let current_world = Vec3::new(world.x, world.y, world.z);
+        let mut owner = None;
+        for (instance, inverse) in inverses.iter().enumerate() {
+            let local = inverse.transform_point(current_world);
+            if local.x.abs() <= extent + 0.01
+                && local.y.abs() <= extent + 0.01
+                && local.z.abs() <= 0.05
+            {
+                owner = Some((instance, local));
+                break;
+            }
+        }
+        let Some((instance, local)) = owner else {
+            unidentified += 1;
+            continue;
+        };
+        let previous_world = previous[instance].transform_point(local);
+        let (expected, expected_w) = motion_vector_between(
+            &view_projection,
+            &view_projection,
+            previous_world,
+            current_world,
+            resolution,
+        )
+        .expect("the instance is in front of the camera in both frames");
+        assert!(
+            (motion.z - expected_w).abs() <= 1.0e-2 * expected_w.max(1.0),
+            "pixel {index} (instance {instance}) stores previous depth {} instead of {expected_w}",
+            motion.z
+        );
+        let error = Vec2::new(motion.x - expected.x, motion.y - expected.y).length();
+        assert!(
+            error <= 0.25,
+            "pixel {index} (instance {instance}) motion ({}, {}) disagrees with the previous instance transform ({}, {}) by {error} px",
+            motion.x,
+            motion.y,
+            expected.x,
+            expected.y
+        );
+        largest_error = largest_error.max(error);
+        checked += 1;
+    }
+    assert!(checked > 10_000, "only {checked} covered pixels were checked");
+    assert!(
+        unidentified * 100 <= checked + unidentified,
+        "{unidentified} of {} covered pixels could not be attributed to an instance",
+        checked + unidentified
+    );
+    println!(
+        "  [instanced motion] previous transforms: {checked} covered px agree with the CPU reprojection (largest {largest_error:.3} px, {unidentified} unattributed)"
+    );
+
+    // (2) No previous slice: the camera-only vector, near zero for a static
+    // camera, exactly like a plain instance draw before this feature.
+    render(&mut batch, frame, None);
+    let velocity = gpu.read_velocity();
+    let position = gpu.read_position();
+    let mut largest_untracked = 0.0f32;
+    for (index, (world, motion)) in position.iter().zip(velocity.iter()).enumerate() {
+        if world.w < 0.5 {
+            continue;
+        }
+        largest_untracked = largest_untracked.max(Vec2::new(motion.x, motion.y).length());
+        assert!(
+            motion.w >= 0.5,
+            "covered pixel {index} lost its camera-only vector: {motion:?}"
+        );
+    }
+    println!(
+        "  [instanced motion] no previous slice: largest camera-only vector {largest_untracked:.4} px (static camera)"
+    );
+    assert!(
+        largest_untracked <= 0.05,
+        "a static camera with unchanged instances must emit a near-zero vector, got {largest_untracked} px"
+    );
+
+    // (3) TAA keeps the moving instances' history with the correct previous
+    // transforms...
+    gpu.set_taa_enabled(true);
+    assert!(
+        gpu.taa_enabled(),
+        "TAA history targets could not be allocated"
+    );
+    gpu.reset_taa_history();
+    let frames = 8i32;
+    for frame in 0..frames {
+        let previous = instances(frame - 1);
+        render(&mut batch, frame, Some(&previous));
+    }
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let tracked_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let tracked_current = gpu.read_lighting();
+    // Two pixels: a moving instance is at least ten pixels away per frame,
+    // while the static one keeps only the sub-pixel jitter difference (well
+    // under one pixel). The mask must name moving instances only, or the
+    // rejections below would be checked against correctly-kept history.
+    const MOVING_PX: f32 = 2.0;
+    let mask: Vec<usize> = (0..position.len())
+        .filter(|index| {
+            position[*index].w >= 0.5
+                && velocity[*index].w >= 0.5
+                && Vec2::new(velocity[*index].x, velocity[*index].y).length() > MOVING_PX
+        })
+        .collect();
+    assert!(mask.len() > 10_000, "only {} moving-instance pixels", mask.len());
+    let worst_channel = |a: Vec4, b: Vec4| {
+        (a.x - b.x)
+            .abs()
+            .max((a.y - b.y).abs())
+            .max((a.z - b.z).abs())
+    };
+    let blended = |resolved: &[Vec4], current: &[Vec4]| {
+        mask.iter()
+            .filter(|index| worst_channel(resolved[**index], current[**index]) > 1.0e-3)
+            .count()
+    };
+    let tracked_blended = blended(&tracked_resolved, &tracked_current);
+    println!(
+        "  [instanced motion] TAA kept history on {tracked_blended}/{} moving-instance px",
+        mask.len()
+    );
+    assert!(
+        tracked_blended * 50 > mask.len(),
+        "TAA did not keep the moving instances' history: only {tracked_blended}/{} px blended",
+        mask.len()
+    );
+
+    // ...while a slice that does not cover the batch is ignored as a whole
+    // (the documented length rule), so the camera-only vector drops it.
+    gpu.reset_taa_history();
+    for frame in 0..frames {
+        let short = instances(frame - 1);
+        render(&mut batch, frame, Some(&short[..3]));
+    }
+    let mismatched_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let mismatched_current = gpu.read_lighting();
+    let accumulation = gpu.read_taa_accumulation().expect("cycle state");
+    let mismatched_blended = blended(&mismatched_resolved, &mismatched_current);
+    let mismatched_accumulated = mask
+        .iter()
+        .filter(|index| accumulation[**index].w > 0.0)
+        .count();
+    println!(
+        "  [instanced motion] mismatched previous slice: TAA blended {mismatched_blended} of the same px ({mismatched_accumulated} px hold a running mean)"
+    );
+    assert_eq!(
+        mismatched_blended, 0,
+        "camera-only vectors must drop the moving instances' history, {mismatched_blended} px kept it"
+    );
+    assert_eq!(
+        mismatched_accumulated, 0,
+        "camera-only vectors must not accumulate a cycle mean on moving instances, {mismatched_accumulated} px did"
+    );
+
+    // A slice of the right length that lies about the previous pose is
+    // validated against the previous position buffer and rejected too.
+    gpu.reset_taa_history();
+    for frame in 0..frames {
+        let mut lying = instances(frame - 1);
+        for matrix in &mut lying {
+            *matrix = Mat4::translation(Vec3::new(0.0, 0.0, 3.0)) * *matrix;
+        }
+        render(&mut batch, frame, Some(&lying));
+    }
+    let lied_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let lied_current = gpu.read_lighting();
+    let lied_blended = blended(&lied_resolved, &lied_current);
+    println!(
+        "  [instanced motion] claimed previous pose that never happened: {lied_blended} of {} px blended",
+        mask.len()
+    );
+    assert_eq!(
+        lied_blended, 0,
+        "the resolve accepted an instance vector whose previous position disagrees, {lied_blended} px blended"
+    );
+
+    // (4) Against the supersampled reference of the final pose: the resolved
+    // image must not regress past one jittered frame nor past the untracked
+    // run.
+    let reference = parity_reference(eye, view, projection);
+    let mesh_id = reference.register_mesh(
+        DeferredMesh::new("instanced motion")
+            .with_vertices(vertices.clone())
+            .with_indices(indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("instanced motion")
+            .with_base_color(ow_math::Vec4::ONE)
+            .with_roughness(0.9)
+            .with_metallic(0.0),
+    );
+    for instance in instances(frames - 1) {
+        reference.add_object(RenderObject::new(mesh_id, instance).with_material(material_id));
+    }
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_direction)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let cycle = taa_jitter_cycle();
+    let last_phase = (frames as u32 - 1) % cycle;
+    let supersampled = software_lighting_supersampled(
+        &reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        last_phase,
+    );
+    let covered = |index: usize| supersampled.coverage[index] >= 1.0;
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&tracked_resolved, &supersampled.lighting, covered);
+    let (single_error, _) =
+        mean_abs_difference_masked(&tracked_current, &supersampled.lighting, covered);
+    let (untracked_error, _) =
+        mean_abs_difference_masked(&mismatched_resolved, &supersampled.lighting, covered);
+    println!(
+        "  [instanced motion] vs supersampled over {covered_count} px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4} | mismatched-slice TAA MAE {untracked_error:.4}"
+    );
+    assert!(
+        taa_error < 0.01,
+        "instanced-motion TAA MAE {taa_error:.4} is far from the supersampled reference"
+    );
+    assert!(
+        taa_error < single_error * 4.0,
+        "instanced-motion TAA MAE {taa_error:.4} is over 4x one jittered frame ({single_error:.4})"
+    );
+    assert!(
+        taa_error <= untracked_error + 0.005,
+        "instanced-motion TAA MAE {taa_error:.4} regressed past the untracked run ({untracked_error:.4})"
     );
 
     gpu.set_taa_enabled(false);
