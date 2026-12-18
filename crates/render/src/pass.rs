@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use ow_math::{Mat4, Vec3};
 
 use crate::camera::{Camera, CameraType};
@@ -317,17 +315,6 @@ pub struct GeometryPass {
     render_opaque: bool,
     render_transparent: bool,
     render_skybox: bool,
-    /// Whether a previous execution queued the renderer's skinned objects on
-    /// the deferred frame.
-    ///
-    /// The frame's skinned queue is append-only, so a per-frame submitter must
-    /// clear it before re-submitting or a second frame draws the first frame's
-    /// objects again. The first execution leaves a caller's direct
-    /// [`crate::deferred::DeferredFrame::submit_skinned`] draws alone (the
-    /// documented low-level API); once this pass has submitted, it owns the
-    /// queue and rebuilds it from [`Renderer::submit_skinned_objects`] every
-    /// frame.
-    skinned_submitted: AtomicBool,
 }
 
 impl Default for GeometryPass {
@@ -343,7 +330,6 @@ impl GeometryPass {
             render_opaque: true,
             render_transparent: true,
             render_skybox: true,
-            skinned_submitted: AtomicBool::new(false),
         }
     }
 
@@ -381,19 +367,11 @@ impl RenderPass for GeometryPass {
         if !self.enabled {
             return;
         }
-        let frame = renderer.deferred_frame();
-        // One submission per frame, before the geometry pass consumes the
-        // queue. After the first execution the queue belongs to this pass, so
-        // it is rebuilt instead of appended to (a second frame must not draw
-        // the first frame's skinned objects again). The very first execution
-        // keeps direct `submit_skinned` draws a caller queued, which is the
-        // documented low-level API.
-        if self.skinned_submitted.load(Ordering::Relaxed) {
-            frame.clear_skinned();
-        }
-        renderer.submit_skinned_objects(&frame);
-        self.skinned_submitted.store(true, Ordering::Relaxed);
-        frame.render_geometry(renderer);
+        // The skinned queue is rebuilt once per frame by `Renderer::render`,
+        // before every pass, so the shadow pass and this pass consume the same
+        // submissions. Callers that drive the passes by hand can queue draws
+        // with `DeferredFrame::submit_skinned`.
+        renderer.deferred_frame().render_geometry(renderer);
     }
 
     fn is_enabled(&self) -> bool {
@@ -1038,10 +1016,10 @@ mod tests {
     }
 
     /// An object registered through the skinned list reaches the G-buffer
-    /// through the geometry pass with exactly the pixels a direct
-    /// `submit_skinned` produces.
+    /// through [`Renderer::render`] with exactly the pixels a direct
+    /// `submit_skinned` produces through the geometry pass.
     #[test]
-    fn geometry_pass_submits_the_skinned_object_list_like_a_direct_submit() {
+    fn render_submits_the_skinned_object_list_like_a_direct_submit() {
         let (listed, mesh, material) = skinned_scene();
         suppress_mesh_fallback(&listed);
         let mesh_id = listed.register_mesh(mesh.clone());
@@ -1054,7 +1032,8 @@ mod tests {
                 .with_bone_palette(palette.clone()),
         );
 
-        GeometryPass::new().execute(&listed);
+        listed.add_render_pass(Box::new(GeometryPass::new()));
+        listed.render();
         assert_eq!(listed.deferred_frame().skinned_count(), 1);
         let listed_image = gbuffer_snapshot(&listed);
 
@@ -1066,7 +1045,7 @@ mod tests {
                 .with_material(material)
                 .with_bone_palette(palette),
         );
-        frame.render_geometry(&direct);
+        GeometryPass::new().execute(&direct);
         let direct_image = gbuffer_snapshot(&direct);
 
         assert_eq!(
@@ -1080,10 +1059,10 @@ mod tests {
         );
     }
 
-    /// Running the geometry pass twice draws the skinned list once: the
-    /// append-only queue is rebuilt, not appended to.
+    /// Running the full pipeline twice draws the skinned list once per frame:
+    /// [`Renderer::render`] rebuilds the append-only queue before the passes.
     #[test]
-    fn geometry_pass_rebuilds_the_skinned_queue_every_frame() {
+    fn render_rebuilds_the_skinned_queue_every_frame() {
         let (renderer, mesh, material) = skinned_scene();
         suppress_mesh_fallback(&renderer);
         let mesh_id = renderer.register_mesh(mesh);
@@ -1091,14 +1070,14 @@ mod tests {
         renderer.add_skinned_object(
             SkinnedRenderObject::new(mesh_id, Mat4::identity()).with_material(material_id),
         );
+        renderer.add_render_pass(Box::new(GeometryPass::new()));
 
+        renderer.render();
         let frame = renderer.deferred_frame();
-        let pass = GeometryPass::new();
-        pass.execute(&renderer);
         assert_eq!(frame.skinned_count(), 1);
         let first_frame = gbuffer_snapshot(&renderer);
 
-        pass.execute(&renderer);
+        renderer.render();
         assert_eq!(
             frame.skinned_count(),
             1,
@@ -1109,6 +1088,180 @@ mod tests {
             first_frame,
             "the second frame must draw the same pixels, not the object twice"
         );
+    }
+
+    /// The first `render` leaves a caller's direct `submit_skinned` draw
+    /// queued (the documented low-level API, unchanged from the old
+    /// pass-level ownership); every later frame rebuilds the queue from the
+    /// renderer's list instead of appending to it again.
+    #[test]
+    fn first_render_keeps_direct_submits_and_later_frames_rebuild() {
+        let (renderer, mesh, material) = skinned_scene();
+        suppress_mesh_fallback(&renderer);
+        let frame = renderer.deferred_frame();
+        frame.submit_skinned(SkinnedObject::new(mesh, Mat4::identity()).with_material(material));
+        renderer.add_render_pass(Box::new(GeometryPass::new()));
+
+        renderer.render();
+        assert_eq!(
+            frame.skinned_count(),
+            1,
+            "the first frame keeps the caller's direct submit"
+        );
+
+        renderer.render();
+        assert_eq!(
+            frame.skinned_count(),
+            0,
+            "the second frame rebuilds the queue from the renderer's empty list"
+        );
+    }
+
+    /// The documented low-level API is unchanged for callers that never use
+    /// [`Renderer::render`]: a direct `submit_skinned` draw is consumed by the
+    /// geometry pass, which neither clears nor appends to the caller's queue.
+    #[test]
+    fn direct_submit_reaches_the_gbuffer_without_render() {
+        let (renderer, mesh, material) = skinned_scene();
+        suppress_mesh_fallback(&renderer);
+        let frame = renderer.deferred_frame();
+        frame.submit_skinned(SkinnedObject::new(mesh, Mat4::identity()).with_material(material));
+
+        GeometryPass::new().execute(&renderer);
+
+        assert_eq!(
+            frame.skinned_count(),
+            1,
+            "the pass must not touch the caller's queue"
+        );
+        assert!(
+            gbuffer_snapshot(&renderer).4 > 100,
+            "the direct draw must reach the G-buffer"
+        );
+    }
+
+    /// Shadow map contents as exact depth bits plus the number of covered
+    /// texels, over every cascade.
+    fn shadow_snapshot(renderer: &Renderer) -> (Vec<u32>, usize) {
+        let frame = renderer.deferred_frame();
+        let shadow = frame.shadow.read();
+        let mut depths = Vec::new();
+        let mut covered = 0;
+        for map in shadow.maps() {
+            depths.extend(map.depth.iter().map(|depth| depth.to_bits()));
+            covered += map.depth.iter().filter(|depth| **depth < 1.0).count();
+        }
+        (depths, covered)
+    }
+
+    /// A collinear triangle spans the shadow fit's bounds but rasterises no
+    /// texel, so it pins the light volume while a skinned caster moves inside
+    /// it.
+    fn bounds_anchor() -> Mesh {
+        Mesh::new("bounds-anchor").with_vertices(vec![
+            Vertex::new(Vec3::new(-10.0, 0.0, 0.0)),
+            Vertex::new(Vec3::ZERO),
+            Vertex::new(Vec3::new(10.0, 0.0, 0.0)),
+        ])
+    }
+
+    /// Camera at +Z looking at the origin, far enough back that a quad moving
+    /// between x = -4 and x = 4 stays in view.
+    fn shadow_camera() -> Camera {
+        let mut camera = Camera::new_perspective(
+            Vec3::new(0.0, 0.0, 10.0),
+            60f32.to_radians(),
+            0.1,
+            100.0,
+        );
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        camera.view_projection_matrix = camera.projection_matrix * camera.view_matrix;
+        camera
+    }
+
+    /// A scene whose shadow volume is pinned by [`bounds_anchor`] and whose
+    /// pipeline is the production `ShadowPass -> GeometryPass` order. Two
+    /// cascades are configured because the single-map directional path does
+    /// not rasterise skinned casters at all; the cascade path does.
+    fn shadow_scene() -> (Renderer, u32) {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(shadow_camera());
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_shadows(true)
+                .with_direction(Vec3::new(0.4, -1.0, 0.3)),
+        );
+        let anchor = renderer.register_mesh(bounds_anchor());
+        renderer.add_object(RenderObject::new(anchor, Mat4::identity()));
+        let mesh = renderer.register_mesh(influenced_quad());
+        renderer.add_render_pass(Box::new(ShadowPass::new(256, 2)));
+        renderer.add_render_pass(Box::new(GeometryPass::new()));
+        (renderer, mesh)
+    }
+
+    /// A skinned caster that moves between two frames casts its shadow where
+    /// its geometry is drawn in the SAME frame, not one frame later.
+    #[test]
+    fn skinned_shadow_matches_its_geometry_in_the_same_frame() {
+        let at = |x: f32| Mat4::translation(Vec3::new(x, 0.0, 0.0));
+        let moved = at(4.0);
+
+        // Frame 1 at the left, then move right and render frame 2.
+        let (moving, mesh) = shadow_scene();
+        moving.add_skinned_object(SkinnedRenderObject::new(mesh, at(-4.0)));
+        moving.render();
+        moving.remove_skinned_object(0);
+        moving.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
+        moving.render();
+
+        // Reference: the object has been at the target position for both
+        // frames, so its queue never held the old position.
+        let (reference, mesh) = shadow_scene();
+        reference.add_skinned_object(SkinnedRenderObject::new(mesh, moved));
+        reference.render();
+        reference.render();
+
+        let (moving_depths, moving_covered) = shadow_snapshot(&moving);
+        let (reference_depths, reference_covered) = shadow_snapshot(&reference);
+        assert!(
+            reference_covered > 0,
+            "the reference shadow must cover texels"
+        );
+        assert_eq!(moving_depths.len(), reference_depths.len());
+        if let Some(index) = moving_depths
+            .iter()
+            .zip(&reference_depths)
+            .position(|(a, b)| a != b)
+        {
+            panic!(
+                "the second frame's shadow must be the moved object's, not the first \
+                 frame's: texel {index} is {} instead of {}",
+                moving_depths[index], reference_depths[index]
+            );
+        }
+
+        // Probe: the texel under the object's current position is covered.
+        let frame = moving.deferred_frame();
+        let shadow = frame.shadow.read();
+        let mut covered = false;
+        for map in shadow.maps() {
+            let Some((u, v, _)) = map.project(Vec3::new(4.0, 0.0, 0.0)) else {
+                continue;
+            };
+            let texel = map.get((u * map.size as f32) as u32, (v * map.size as f32) as u32);
+            covered |= texel < 1.0;
+        }
+        assert!(
+            covered,
+            "the shadow must cover the object's current position"
+        );
+        assert!(moving_covered > 0, "the moving shadow must cover texels");
     }
 
     /// Without skinned objects the pass renders exactly the unskinned scene

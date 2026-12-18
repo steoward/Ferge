@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use parking_lot::RwLock;
 use ow_math::Mat4;
@@ -87,12 +88,14 @@ impl RenderObject {
 /// Skinned instances live in their own list
 /// ([`Renderer::add_skinned_object`]) because a bone palette cannot fit
 /// [`ObjectInstance`]'s `Copy` batch data. They are drawn by the deferred
-/// skinned queue: call [`Renderer::submit_skinned_objects`] before the
-/// geometry pass and each one is queued through
-/// [`DeferredFrame::submit_skinned`] exactly like a direct [`SkinnedObject`]
-/// submission. [`Renderer::for_each_object`] never visits them, and a plain
-/// [`RenderObject`] never enters the skinned queue, so the unskinned path is
-/// unchanged.
+/// skinned queue: [`Renderer::render`] rebuilds that queue from this list once
+/// per frame, before every pass, so the shadow pass and the geometry pass see
+/// the same submissions. Callers that drive the passes by hand call
+/// [`Renderer::submit_skinned_objects`] before them, and each instance is
+/// queued through [`DeferredFrame::submit_skinned`] exactly like a direct
+/// [`SkinnedObject`] submission. [`Renderer::for_each_object`] never visits
+/// them, and a plain [`RenderObject`] never enters the skinned queue, so the
+/// unskinned path is unchanged.
 ///
 /// # Hostile input
 ///
@@ -436,6 +439,15 @@ pub struct Renderer {
     skinned_objects: RwLock<Vec<SkinnedRenderObject>>,
     render_passes: RwLock<Vec<Box<dyn RenderPass>>>,
     deferred: RwLock<Option<Arc<DeferredFrame>>>,
+    /// Whether a previous [`Renderer::render`] queued the renderer's skinned
+    /// objects on the deferred frame.
+    ///
+    /// The frame's skinned queue is append-only, so the rebuild has to clear
+    /// the previous frame first. The first `render` leaves a caller's direct
+    /// [`DeferredFrame::submit_skinned`] draws alone (the documented low-level
+    /// API); after that the queue belongs to the renderer and is rebuilt from
+    /// [`Renderer::submit_skinned_objects`] every frame.
+    skinned_submitted: AtomicBool,
     stats: RwLock<RenderStats>,
     next_mesh_id: RwLock<u32>,
     next_material_id: RwLock<u32>,
@@ -454,6 +466,7 @@ impl Renderer {
             skinned_objects: RwLock::new(Vec::new()),
             render_passes: RwLock::new(Vec::new()),
             deferred: RwLock::new(None),
+            skinned_submitted: AtomicBool::new(false),
             stats: RwLock::new(RenderStats::default()),
             next_mesh_id: RwLock::new(0),
             next_material_id: RwLock::new(0),
@@ -678,6 +691,16 @@ impl Renderer {
 
     /// Runs every enabled pass in submission order.
     ///
+    /// Before the passes execute, the deferred frame's skinned draw queue is
+    /// rebuilt from the renderer's [`SkinnedRenderObject`] list (see
+    /// [`Renderer::submit_skinned_objects`]). The shadow pass runs before the
+    /// geometry pass and both read that queue, so rebuilding it here is what
+    /// keeps a moving skinned caster's shadow on its current pose instead of
+    /// one frame behind it. After the first call the renderer owns the queue:
+    /// direct [`DeferredFrame::submit_skinned`] draws are for callers that
+    /// drive the passes themselves, and the first `render` still keeps them
+    /// (the documented low-level API) before the queue is rebuilt each frame.
+    ///
     /// The pass list stays read-locked while the passes execute, so a pass
     /// must not add or remove passes (or otherwise take a write lock on the
     /// same list) from [`RenderPass::execute`]: that would deadlock.
@@ -690,6 +713,16 @@ impl Renderer {
             stats.triangles = 0;
             stats.vertices = 0;
         }
+
+        // One rebuild per frame, before any pass can read the queue. The
+        // queue is append-only, so clear the previous frame's submissions
+        // first; the very first call keeps direct submits a caller queued.
+        let frame = self.deferred_frame();
+        if self.skinned_submitted.load(Ordering::Relaxed) {
+            frame.clear_skinned();
+        }
+        self.submit_skinned_objects(&frame);
+        self.skinned_submitted.store(true, Ordering::Relaxed);
 
         let passes = self.render_passes.read();
         for pass in passes.iter() {
@@ -812,8 +845,9 @@ impl Renderer {
     ///
     /// Skinned objects are kept separately from [`Renderer::add_object`]
     /// instances: [`Renderer::object_count`] does not count them and
-    /// [`Renderer::for_each_object`] never visits them. Submit them to a
-    /// deferred frame with [`Renderer::submit_skinned_objects`].
+    /// [`Renderer::for_each_object`] never visits them. [`Renderer::render`]
+    /// queues them for every pass; a manual pass loop uses
+    /// [`Renderer::submit_skinned_objects`].
     pub fn add_skinned_object(&self, object: SkinnedRenderObject) -> usize {
         let mut objects = self.skinned_objects.write();
         objects.push(object);
@@ -886,7 +920,11 @@ impl Renderer {
     /// ids are skipped (and not counted) and dangling material ids become
     /// `None`.
     ///
-    /// The queue is appended to, never rebuilt: call
+    /// [`Renderer::render`] calls this once per frame, after clearing the
+    /// previous frame's queue, so every pass consumes the same submissions.
+    /// (The very first `render` keeps a caller's direct submissions instead of
+    /// clearing them.) When driving the passes by hand the queue is appended
+    /// to, never rebuilt: call
     /// [`DeferredFrame::clear_skinned`] before re-submitting a frame (or when
     /// mixing direct submissions), exactly like the deferred API itself.
     /// Each queued draw owns a clone of its mesh and palette, because
