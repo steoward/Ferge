@@ -37,9 +37,9 @@ use ow_render::renderer::{
 };
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
-    clamp_history, cycle_accumulate, jittered_projection, resolve_cycle, sanitize_color,
-    taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuLighting, GpuMaterial, GpuObject,
-    GpuPointLight, GpuSpotLight,
+    clamp_history, cycle_accumulate, jittered_projection, motion_vector_between, resolve_cycle,
+    sanitize_color, taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuLighting,
+    GpuMaterial, GpuObject, GpuPointLight, GpuSpotLight,
 };
 use ow_platform::gl;
 
@@ -1285,6 +1285,9 @@ fn bench_deferred_gpu(cpu_total_ms: f64, require_gpu: bool) {
         &reference,
         &software,
     );
+    // Object-motion vectors and the TAA history they unlock, on their own
+    // scene; leaves TAA disabled again.
+    check_object_motion_vectors(&gpu);
 
     // -- Cube face depth cross-check (point shadows enabled just for this probe) --
     {
@@ -1433,6 +1436,9 @@ struct SupersampledReference {
     /// Mean of the per-phase lighting buffers (RGB averaged; alpha is the
     /// last phase's, so it keeps agreeing with the depth coverage).
     lighting: Vec<Vec4>,
+    /// Lighting buffer of the last rendered phase, matching the GPU's last
+    /// frame (same jitter phase) for a like-for-like single-frame check.
+    last_lighting: Vec<Vec4>,
     /// Depth buffer of the last rendered phase, matching the GPU G-buffer of
     /// its last frame so the surface probes compare like with like.
     depth: Vec<f32>,
@@ -1481,6 +1487,7 @@ fn software_lighting_supersampled(
     shadow.execute(reference);
     let count = PARITY_WIDTH as usize * PARITY_HEIGHT as usize;
     let mut lighting = vec![Vec4::ZERO; count];
+    let mut last_lighting = vec![Vec4::ZERO; count];
     let mut coverage = vec![0.0f32; count];
     let mut depth = Vec::new();
     let mut previous_positions: Option<Vec<Vec4>> = None;
@@ -1506,6 +1513,9 @@ fn software_lighting_supersampled(
         let frame = reference.deferred_frame();
         {
             let pixels = frame.lighting.read();
+            if step + 1 == cycle {
+                last_lighting.copy_from_slice(&pixels.pixels);
+            }
             for (index, pixel) in pixels.pixels.iter().enumerate() {
                 let sum = &mut lighting[index];
                 sum.x += pixel.x;
@@ -1542,6 +1552,7 @@ fn software_lighting_supersampled(
     }
     SupersampledReference {
         lighting,
+        last_lighting,
         depth,
         coverage,
         position_instability,
@@ -1936,6 +1947,373 @@ fn check_taa_parity(
     );
 }
 
+/// GPU pin for object motion vectors and the TAA history they unlock.
+///
+/// A checkerboard quad moves one step per frame:
+/// - with a previous model supplied, every covered pixel's stored vector must
+///   reproject the object's *actual* previous position (compared against the
+///   CPU mirror [`motion_vector_between`]), and the depth it carries must be
+///   that previous position's clip `w`;
+/// - without one, the vector is the camera-only reprojection, which is exactly
+///   zero for a static camera and equal object transform;
+/// - the TAA resolve keeps the moving object's history when the vector is
+///   correct (resolved differs from the current lighting and stays inside the
+///   current neighbourhood) and rejects it when the previous transform is
+///   missing (resolved equals the current lighting);
+/// - after the object leaves, its old pixels resolve back to the background,
+///   so a kept history cannot turn into a ghost;
+/// - the resolved image is measured against the supersampled software
+///   reference of the final pose.
+fn check_object_motion_vectors(gpu: &GpuDeferred) {
+    println!("\n  -- object motion vectors --");
+    // Checkerboard quad: high-frequency colour so a shifted history texel is
+    // visible instead of averaging into a uniform surface.
+    let cells = 4u32;
+    let extent = 2.0f32;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for row in 0..cells {
+        for column in 0..cells {
+            let x0 = -extent + 2.0 * extent * column as f32 / cells as f32;
+            let x1 = -extent + 2.0 * extent * (column + 1) as f32 / cells as f32;
+            let y0 = -extent + 2.0 * extent * row as f32 / cells as f32;
+            let y1 = -extent + 2.0 * extent * (row + 1) as f32 / cells as f32;
+            let shade = if (row + column) % 2 == 0 { 0.85 } else { 0.12 };
+            let color = Vec4::new(shade, shade * 0.4, 1.0 - shade, 1.0);
+            let base = vertices.len() as u32;
+            for (x, y) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+                vertices.push(
+                    Vertex::new(Vec3::new(x, y, 0.0))
+                        .with_normal(Vec3::new(0.0, 0.0, 1.0))
+                        .with_color(color),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    let eye = Vec3::new(0.0, 0.0, 8.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let view_projection = projection * view;
+    let light_direction = Vec3::new(-0.4, -1.0, -0.3).normalize();
+    let lighting = GpuLighting::new(light_direction, Vec3::ONE, eye, Vec3::ZERO);
+    // Depth motion: the surface point under a pixel really moves, so the
+    // world-position rejection sees object motion (a purely lateral move of a
+    // quad inside its own plane leaves every world position identical).
+    let step = Vec3::new(0.0, 0.0, 0.2);
+    let model = |frame: i32| Mat4::translation(step * frame as f32);
+    let resolution = Vec2::new(PARITY_WIDTH as f32, PARITY_HEIGHT as f32);
+    let object = |frame: i32| GpuObject {
+        vertices: &vertices,
+        indices: &indices,
+        model: model(frame),
+        material: GpuMaterial::flat(0.9, 0.0),
+        bones: None,
+        bone_count: 0,
+    };
+    let submit = |frame: i32, track: bool| {
+        if track {
+            let history = [object(frame).with_previous_model(model(frame - 1))];
+            gpu.render_with_history(&history, &view, &projection, &lighting);
+        } else {
+            let objects = [object(frame)];
+            gpu.render(&objects, &view, &projection, &lighting);
+        }
+        gpu.finish();
+    };
+
+    assert!(
+        !gpu.taa_enabled(),
+        "the object-motion pin drives TAA itself and starts with it off"
+    );
+
+    // (1) Previous transform: the vector is the object's own reprojection.
+    submit(3, true);
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let inverse_current = model(3).inverse().expect("a translation is invertible");
+    let mut checked = 0usize;
+    let mut largest_error = 0.0f32;
+    for (index, (world, motion)) in position.iter().zip(velocity.iter()).enumerate() {
+        if world.w < 0.5 {
+            assert_eq!(
+                (motion.x, motion.y, motion.z, motion.w),
+                (0.0, 0.0, 0.0, 0.0),
+                "background pixel {index} carries a motion vector"
+            );
+            continue;
+        }
+        assert!(
+            motion.w >= 0.5,
+            "covered pixel {index} has no valid motion vector: {motion:?}"
+        );
+        let current_world = Vec3::new(world.x, world.y, world.z);
+        let previous_world =
+            model(2).transform_point(inverse_current.transform_point(current_world));
+        let (expected, expected_w) = motion_vector_between(
+            &view_projection,
+            &view_projection,
+            previous_world,
+            current_world,
+            resolution,
+        )
+        .expect("the moving object is in front of the camera in both frames");
+        assert!(
+            (motion.z - expected_w).abs() <= 1.0e-2 * expected_w.max(1.0),
+            "pixel {index} stores previous depth {} instead of {expected_w}",
+            motion.z
+        );
+        let error = Vec2::new(motion.x - expected.x, motion.y - expected.y).length();
+        assert!(
+            error <= 0.2,
+            "pixel {index} motion ({}, {}) disagrees with the object reprojection ({}, {}) by {error} px",
+            motion.x,
+            motion.y,
+            expected.x,
+            expected.y
+        );
+        largest_error = largest_error.max(error);
+        checked += 1;
+    }
+    assert!(checked > 10_000, "only {checked} covered pixels were checked");
+    println!(
+        "  [object motion] previous transform: {checked} covered px agree with the CPU reprojection (largest {largest_error:.3} px)"
+    );
+
+    // (2) No previous transform: the old camera-only form (zero up to the
+    // sub-pixel rasterisation offset for a static camera and unchanged model).
+    submit(3, false);
+    let velocity = gpu.read_velocity();
+    let position = gpu.read_position();
+    let mut largest_untracked = 0.0f32;
+    for (index, (world, motion)) in position.iter().zip(velocity.iter()).enumerate() {
+        if world.w < 0.5 {
+            continue;
+        }
+        largest_untracked = largest_untracked.max(Vec2::new(motion.x, motion.y).length());
+        assert!(
+            motion.w >= 0.5,
+            "covered pixel {index} lost its camera-only vector: {motion:?}"
+        );
+    }
+    println!(
+        "  [object motion] no previous transform: largest camera-only vector {largest_untracked:.4} px (static camera)"
+    );
+    // Not bit-exact zero: the vector compares the interpolated previous clip
+    // position with the rasterised fragment centre, so a static surface keeps
+    // only the sub-pixel rasterisation offset (well under a tenth of a pixel),
+    // while real object motion is several pixels.
+    assert!(
+        largest_untracked <= 0.05,
+        "a static camera with an unchanged object must emit a near-zero vector, got {largest_untracked} px"
+    );
+
+    // (3) TAA keeps the moving object's history when the vector is correct.
+    gpu.set_taa_enabled(true);
+    assert!(
+        gpu.taa_enabled(),
+        "TAA history targets could not be allocated"
+    );
+    gpu.reset_taa_history();
+    let frames = 16i32;
+    for frame in 0..frames {
+        submit(frame, true);
+    }
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let tracked_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let tracked_current = gpu.read_lighting();
+    let width = PARITY_WIDTH as usize;
+    let height = PARITY_HEIGHT as usize;
+    let mask: Vec<usize> = (0..position.len())
+        .filter(|index| {
+            position[*index].w >= 0.5
+                && velocity[*index].w >= 0.5
+                && Vec2::new(velocity[*index].x, velocity[*index].y).length() > 0.5
+        })
+        .collect();
+    assert!(mask.len() > 10_000, "only {} moving-object pixels", mask.len());
+    let mut blended = 0usize;
+    let mut worst_escape = 0.0f32;
+    for &index in &mask {
+        let pixel = tracked_resolved[index];
+        let now = tracked_current[index];
+        let diff = (pixel.x - now.x)
+            .abs()
+            .max((pixel.y - now.y).abs())
+            .max((pixel.z - now.z).abs());
+        if diff > 1.0e-3 {
+            blended += 1;
+        }
+        let x = index % width;
+        let y = index / width;
+        let mut lo = now;
+        let mut hi = now;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as usize;
+                let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as usize;
+                let neighbour = tracked_current[ny * width + nx];
+                lo = Vec4::new(
+                    lo.x.min(neighbour.x),
+                    lo.y.min(neighbour.y),
+                    lo.z.min(neighbour.z),
+                    lo.w,
+                );
+                hi = Vec4::new(
+                    hi.x.max(neighbour.x),
+                    hi.y.max(neighbour.y),
+                    hi.z.max(neighbour.z),
+                    hi.w,
+                );
+            }
+        }
+        worst_escape = worst_escape.max(
+            (lo.x - pixel.x)
+                .max(pixel.x - hi.x)
+                .max((lo.y - pixel.y).max(pixel.y - hi.y))
+                .max((lo.z - pixel.z).max(pixel.z - hi.z))
+                .max(0.0),
+        );
+    }
+    println!(
+        "  [object motion] TAA kept history on {blended}/{} moving-object px (worst clamp escape {worst_escape:.5})",
+        mask.len()
+    );
+    // Most interior pixels have history equal to the current shading (the
+    // reprojection is exact), so only the jitter-sensitive edges move: a
+    // resolve that rejected the object would blend exactly zero.
+    assert!(
+        blended * 50 > mask.len(),
+        "TAA did not keep the moving object's history: only {blended}/{} px blended",
+        mask.len()
+    );
+    assert!(
+        worst_escape <= 1.0e-4,
+        "resolved object pixels left the current neighbourhood by {worst_escape}"
+    );
+
+    // The same motion without a previous transform is rejected: the strict
+    // world-position test drops the stale history and the pixel resolves to the
+    // current image.
+    gpu.reset_taa_history();
+    for frame in 0..frames {
+        submit(frame, false);
+    }
+    let position = gpu.read_position();
+    let resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let accumulation = gpu.read_taa_accumulation().expect("cycle state");
+    let current = gpu.read_lighting();
+    let mut untracked_blended = 0usize;
+    let mut untracked_accumulated = 0usize;
+    for &index in &mask {
+        if position[index].w < 0.5 {
+            continue;
+        }
+        if accumulation[index].w > 0.0 {
+            untracked_accumulated += 1;
+        }
+        let pixel = resolved[index];
+        let now = current[index];
+        let diff = (pixel.x - now.x)
+            .abs()
+            .max((pixel.y - now.y).abs())
+            .max((pixel.z - now.z).abs());
+        if diff > 1.0e-3 {
+            untracked_blended += 1;
+        }
+    }
+    println!(
+        "  [object motion] without the previous transform TAA blended {untracked_blended} of the same px ({untracked_accumulated} px hold a running mean)"
+    );
+    assert_eq!(
+        untracked_blended, 0,
+        "camera-only vectors must drop the moving object's history, {untracked_blended} px kept it"
+    );
+
+    // The object leaves: its old pixels must resolve to the background, i.e.
+    // the kept history never becomes a ghost.
+    let empty: [GpuObject; 0] = [];
+    gpu.render(&empty, &view, &projection, &lighting);
+    gpu.finish();
+    let resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let current = gpu.read_lighting();
+    let mut ghosted = 0usize;
+    let mut worst_ghost = 0.0f32;
+    for &index in &mask {
+        let pixel = resolved[index];
+        let now = current[index];
+        let diff = (pixel.x - now.x)
+            .abs()
+            .max((pixel.y - now.y).abs())
+            .max((pixel.z - now.z).abs());
+        if diff > 1.0e-3 {
+            ghosted += 1;
+            worst_ghost = worst_ghost.max(diff);
+        }
+    }
+    println!(
+        "  [object motion] after the object leaves: {ghosted}/{} ghosted px (worst {worst_ghost:.5})",
+        mask.len()
+    );
+    assert_eq!(ghosted, 0, "the moving object left a ghost in {ghosted} px");
+
+    // (4) Against the supersampled reference of the final pose: the resolved
+    // image must not be worse than one jittered frame by more than the history
+    // lag of a moving object can explain.
+    let reference = parity_reference(eye, view, projection);
+    let mesh = DeferredMesh::new("object motion")
+        .with_vertices(vertices.clone())
+        .with_indices(indices.clone());
+    let mesh_id = reference.register_mesh(mesh);
+    let material_id = reference.register_material(
+        DeferredMaterial::new("object motion")
+            .with_base_color(ow_math::Vec4::ONE)
+            .with_roughness(0.9)
+            .with_metallic(0.0),
+    );
+    reference.add_object(RenderObject::new(mesh_id, model(frames - 1)).with_material(material_id));
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_direction)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let cycle = taa_jitter_cycle();
+    let last_phase = (frames as u32 - 1) % cycle;
+    let supersampled = software_lighting_supersampled(
+        &reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        last_phase,
+    );
+    let covered = |index: usize| supersampled.coverage[index] >= 1.0;
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&tracked_resolved, &supersampled.lighting, covered);
+    let (single_error, _) = mean_abs_difference_masked(&tracked_current, &supersampled.lighting, covered);
+    let (phase_error, _) =
+        mean_abs_difference_masked(&tracked_current, &supersampled.last_lighting, covered);
+    println!(
+        "  [object motion] vs supersampled over {covered_count} px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4} | same-phase single MAE {phase_error:.4}"
+    );
+    // A moving object's history is one pose behind the reference, so TAA can
+    // trail a single frame slightly; it must stay close in absolute terms and
+    // never blow up into a ghost.
+    assert!(
+        taa_error < 0.005,
+        "moving-object TAA MAE {taa_error:.4} is far from the supersampled reference"
+    );
+    assert!(
+        taa_error < single_error * 4.0,
+        "moving-object TAA MAE {taa_error:.4} is over 4x one jittered frame ({single_error:.4})"
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(!gpu.taa_enabled(), "TAA must be off again after the pin");
+}
+
 /// One CPU replay of the TAA resolve with a combination of mechanisms.
 ///
 /// The history is RGB only: the position history is the previous frame's
@@ -2318,10 +2696,13 @@ fn taa_resolve_diagnostic(
                     let mut candidate = None;
                     if variant.velocity {
                         if let Some((u, v)) = velocity_uv {
-                            // The shader's velocity/depth agreement tests: the
-                            // stored vector must name the camera-reprojected
-                            // pixel to within one pixel, and carry the same
-                            // previous view depth.
+                            // The shader's camera-only velocity/depth agreement
+                            // tests: the stored vector must name the
+                            // camera-reprojected pixel to within one pixel,
+                            // and carry the same previous view depth. The
+                            // shader's object-motion acceptance path
+                            // (GpuObjectHistory) has no samples in this scene,
+                            // so the replay mirrors the camera-only branch.
                             let agrees = match camera_reprojection {
                                 Some((expected_u, expected_v, clip_w)) => {
                                     let error_px = ((u - expected_u) * width as f32)

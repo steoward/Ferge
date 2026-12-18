@@ -266,10 +266,14 @@ void main() {
     // per-instance matrix into the same place) computes the identical
     // floating-point result.
     gl_Position = u_mvp * u_model * local;
-    // Camera reprojection for the motion vector. The frame carries no previous
-    // object transform, so object motion is camera-only for now (see the
-    // module docs): this is exact for static geometry under any camera move.
-    v_prev_clip = u_prev_view_proj * u_model * local;
+    // Previous-frame clip position for the motion vector. The host folds the
+    // object's transform into `u_prev_view_proj`: previous view-projection
+    // times previous model when the object supplied one (GpuObjectHistory),
+    // and previous view-projection times the current model otherwise. Static
+    // geometry therefore keeps the exact camera reprojection, while a moving
+    // object reprojects its actual previous position. Bone motion needs a
+    // previous bone palette, which is not tracked here (see GpuObjectHistory).
+    v_prev_clip = u_prev_view_proj * local;
 }
 "#;
 
@@ -497,7 +501,7 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
     const WORLD: &str = "vec4 world = u_model * local;";
     const NORMAL: &str = "mat3 normal_matrix = mat3(u_normal_matrix);";
     const CLIP: &str = "gl_Position = u_mvp * u_model * local;";
-    const PREV_CLIP: &str = "v_prev_clip = u_prev_view_proj * u_model * local;";
+    const PREV_CLIP: &str = "v_prev_clip = u_prev_view_proj * local;";
     if !base.contains(BITANGENT)
         || !base.contains(WORLD)
         || !base.contains(NORMAL)
@@ -526,7 +530,7 @@ fn geometry_vertex_instanced_from(base: &str) -> Option<String> {
             )
             .replace(
                 PREV_CLIP,
-                "v_prev_clip = u_prev_view_proj * u_model * instance_model * local;",
+                "v_prev_clip = u_prev_view_proj * instance_model * local;",
             ),
     )
 }
@@ -1146,9 +1150,8 @@ void main() {
 "#;
 
 /// Temporal resolve: reprojects last frame's colour with the per-pixel motion
-/// vector, rejects history whose previous world position no longer matches
-/// (moving objects, disocclusions) or whose vector disagrees with the camera
-/// reprojection of the same point, and clamps the rest to the current 3x3
+/// vector, rejects history that no longer belongs to the same surface
+/// (disocclusions, untracked motion) and clamps the rest to the current 3x3
 /// neighbourhood so it cannot ghost. Non-finite colours are sanitised so one
 /// NaN can never enter the history. Runs only when TAA is enabled; the parity
 /// harness has a dedicated TAA-enabled variant.
@@ -1164,13 +1167,23 @@ void main() {
 /// The geometry pass writes attachment 3 (`read_velocity`):
 /// `xy` = previous UV minus current UV in pixels, `z` = the previous-frame
 /// clip `w` (view depth), `w` = validity. For static geometry this is the
-/// exact camera reprojection from the previous view-projection; the frame
-/// carries no previous object transform, so object motion is camera-only for
-/// now and a moved object's vector points where the camera would have put it -
-/// the disagreement tests below are what drop its stale history. The
-/// documented tolerances are one pixel for the vector-vs-reprojection
+/// exact camera reprojection from the previous view-projection. A
+/// [`GpuObjectHistory`] that supplies a previous model gets its actual
+/// previous position reprojected instead (`u_prev_view_proj` carries
+/// previous view-projection times previous model), so object motion is
+/// tracked for the object matrix; bone motion still needs a previous palette.
+/// The documented tolerances are one pixel for the vector-vs-reprojection
 /// agreement and `max(0.05, 0.02 * clip.w)` world units for the depth and
 /// position agreement (one texel footprint at that depth, floored).
+///
+/// History acceptance follows the same split: a vector that agrees with the
+/// camera reprojection must pass the original strict depth and world-position
+/// tests (static surfaces), while a vector that disagrees can only come from a
+/// supplied previous transform and is validated against the surface stored at
+/// its previous pixel (the previous position buffer's own clip `w` must equal
+/// the depth the vector carried). A disoccluded pixel reads a different
+/// surface there and is still rejected, so a moved object keeps its own
+/// history without ghosting its old position.
 ///
 /// Measured on the parity scene (RX 580) against the supersampled reference
 /// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
@@ -1233,9 +1246,10 @@ void main() {
 /// the whole ring is one RGBA16F texel per pixel (layer 1 of [`TaaTargets`])
 /// instead of 16 stored frames. Moving cameras keep the EMA path unchanged:
 /// the cycle state is invalidated (written zero) and the resolve falls back to
-/// the reprojected single history. Both paths keep the same velocity/depth/
-/// world-position rejection and finish with the 3x3 clamp, so a disoccluded or
-/// moved surface restarts from its current colour instead of ghosting.
+/// the reprojected single history. The same fallback applies to a frame with
+/// tracked object motion, which breaks the static-image premise the cycle mean
+/// relies on. Both paths finish with the 3x3 clamp, so a disoccluded surface
+/// restarts from its current colour instead of ghosting.
 ///
 /// The mode travels in the sign of `u_history_weight` (a negative value
 /// selects the cycle path and its magnitude is the cycle length): that
@@ -1308,39 +1322,55 @@ void main() {
         // Motion-vector reprojection: the attachment holds previous-minus-
         // current UV in pixels, so scaling it back to UV gives the pixel this
         // surface covered last frame. For static geometry this is the exact
-        // camera reprojection; object motion is camera-only for now (the
-        // frame carries no previous object transform), so a moved object's
-        // vector points where the camera would have put it, and the
-        // disagreement tests below are what drops its stale history.
+        // camera reprojection; a moving object that supplied its previous
+        // transform is reprojected to its own previous position instead (see
+        // the acceptance tests below).
         vec2 prev_uv = v_uv + motion.xy * u_inv_resolution;
         bool motion_valid = motion.w >= 0.5
             && all(equal(motion.xy, motion.xy))
             && all(lessThan(abs(motion.xy), vec2(1.0e30)));
         vec4 clip = u_prev_view_proj * vec4(position.xyz, 1.0);
-        if (clip.w > 0.0 && motion_valid) {
+        if (motion_valid) {
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
-                // Velocity agreement: the stored vector and the camera
-                // reprojection of the same world point must name the same
-                // previous pixel to within one pixel. They diverge when the
-                // object moved independently of the camera or the attachment
-                // is stale - exactly when sampling history would be wrong.
-                vec2 expected = clip.xy / clip.w * 0.5 + 0.5;
-                float velocity_error_px = length((prev_uv - expected) / u_inv_resolution);
-                // Depth-relative tolerance shared by the depth and position
-                // tests: one texel footprint of world position at this depth,
-                // floored so very near surfaces still clear interpolation.
-                float tolerance = max(0.05, 0.02 * clip.w);
-                // Depth agreement: the previous-frame view depth carried by
-                // the motion vector must match the depth the reprojection
-                // implies (a surface behind the previous camera or a
-                // mismatched vector fails here).
-                float depth_error = abs(motion.z - clip.w);
                 vec4 previous = texture(u_prev_position, prev_uv);
-                if (velocity_error_px <= 1.0
-                    && depth_error <= tolerance
-                    && previous.a >= 0.5
-                    && finite3(previous.xyz)
-                    && distance(previous.xyz, position.xyz) <= tolerance) {
+                bool previous_valid = previous.a >= 0.5 && finite3(previous.xyz);
+                bool accept = false;
+                if (clip.w > 0.0) {
+                    // Velocity agreement: the stored vector and the camera
+                    // reprojection of the same world point must name the same
+                    // previous pixel to within one pixel. They always agree
+                    // for a static object; a disagreement means the object
+                    // supplied its own previous transform, so the vector
+                    // follows the surface instead of the camera.
+                    vec2 expected = clip.xy / clip.w * 0.5 + 0.5;
+                    float velocity_error_px = length((prev_uv - expected) / u_inv_resolution);
+                    if (velocity_error_px <= 1.0) {
+                        // Camera-only vector: the original strict tests.
+                        // Depth-relative tolerance shared by the depth and
+                        // position tests: one texel footprint of world
+                        // position at this depth, floored so very near
+                        // surfaces still clear interpolation. The previous
+                        // surface must be this same point, so object motion
+                        // and disocclusions are rejected.
+                        float tolerance = max(0.05, 0.02 * clip.w);
+                        accept = abs(motion.z - clip.w) <= tolerance
+                            && previous_valid
+                            && distance(previous.xyz, position.xyz) <= tolerance;
+                    } else if (previous_valid) {
+                        // Object motion: the vector names a different pixel
+                        // than the camera reprojection, and that pixel must
+                        // hold the surface this fragment came from. Its own
+                        // clip w is the view depth the vector carried, so a
+                        // correct object vector agrees exactly, while a
+                        // pixel the object just uncovered reads the
+                        // background there and fails by its depth gap.
+                        vec4 previous_clip = u_prev_view_proj * vec4(previous.xyz, 1.0);
+                        float tolerance = max(0.05, 0.02 * abs(previous_clip.w));
+                        accept = previous_clip.w > 0.0
+                            && abs(motion.z - previous_clip.w) <= tolerance;
+                    }
+                }
+                if (accept) {
                     vec3 history = sanitize3(
                         texture(u_history, vec3(prev_uv, 0.0)).rgb, current);
                     if (cycle) {
@@ -1712,6 +1742,108 @@ pub struct GpuObject<'a> {
     /// [`MAX_TEXTURE_BONES`] through the bone texture. Ignored when `bones`
     /// is `None`.
     pub bone_count: u32,
+}
+
+impl<'a> GpuObject<'a> {
+    /// Pairs this object with the transform it had in the previous frame.
+    ///
+    /// The geometry pass then emits the object's true motion vector instead of
+    /// the camera-only reprojection: `v_prev_clip` becomes
+    /// `previous_view_projection * previous_model * local`. Submit the result
+    /// through [`GpuDeferred::render_with_history`] or
+    /// [`GpuDeferred::render_for_overlays_with_history`]; the plain object
+    /// methods keep the old camera-only behaviour.
+    ///
+    /// The previous transform covers the object matrix only. Bone motion
+    /// still needs a previous bone palette (`previous_bones` reusing the same
+    /// weighted sum in the vertex shader); [`GpuObjectHistory`] does not carry
+    /// one, so a skinned object with animated bones gets a partially correct
+    /// vector (object motion tracked, bone motion not).
+    pub fn with_previous_model(self, previous_model: Mat4) -> GpuObjectHistory<'a> {
+        GpuObjectHistory {
+            object: self,
+            previous_model: Some(previous_model),
+        }
+    }
+}
+
+/// A [`GpuObject`] together with its previous-frame model transform.
+///
+/// This is the additive object input for motion vectors: the object API
+/// itself ([`GpuObject`]) keeps its fields unchanged, so existing submissions
+/// keep compiling and keep the camera-only vector. A `previous_model` of
+/// `None` is exactly the plain object; `Some(matrix)` makes the geometry pass
+/// reproject the object's actual previous position.
+///
+/// Bone motion is not tracked: the vertex shader skins with the current
+/// palette, so a previous bone palette (`previous_bones`) would be needed to
+/// emit a bone-correct previous clip position. It is not implemented here.
+pub struct GpuObjectHistory<'a> {
+    pub object: GpuObject<'a>,
+    pub previous_model: Option<Mat4>,
+}
+
+impl<'a> GpuObjectHistory<'a> {
+    /// Wraps an object with no previous transform (the camera-only vector).
+    pub fn new(object: GpuObject<'a>) -> Self {
+        Self {
+            object,
+            previous_model: None,
+        }
+    }
+
+    /// Builder method: sets the previous-frame model transform.
+    pub fn with_previous_model(mut self, previous_model: Mat4) -> Self {
+        self.previous_model = Some(previous_model);
+        self
+    }
+}
+
+impl<'a> From<GpuObject<'a>> for GpuObjectHistory<'a> {
+    fn from(object: GpuObject<'a>) -> Self {
+        Self::new(object)
+    }
+}
+
+/// Uniform view of a frame's object list for the deferred draw path.
+///
+/// [`GpuDeferred::render_instanced_for_overlays`] submits plain [`GpuObject`]s
+/// and [`GpuDeferred::render_instanced_for_overlays_with_history`] submits
+/// [`GpuObjectHistory`] pairs; the frame body reads either through this trait,
+/// so there is exactly one draw implementation and no per-frame conversion
+/// allocation.
+trait ObjectFrame {
+    fn object_count(&self) -> usize;
+    fn object(&self, index: usize) -> &GpuObject<'_>;
+    /// Previous-frame model transform of `index`, when the caller supplied one.
+    fn previous_model(&self, index: usize) -> Option<Mat4> {
+        let _ = index;
+        None
+    }
+}
+
+impl<'a> ObjectFrame for [GpuObject<'a>] {
+    fn object_count(&self) -> usize {
+        self.len()
+    }
+
+    fn object(&self, index: usize) -> &GpuObject<'_> {
+        &self[index]
+    }
+}
+
+impl<'a> ObjectFrame for [GpuObjectHistory<'a>] {
+    fn object_count(&self) -> usize {
+        self.len()
+    }
+
+    fn object(&self, index: usize) -> &GpuObject<'_> {
+        &self[index].object
+    }
+
+    fn previous_model(&self, index: usize) -> Option<Mat4> {
+        self[index].previous_model
+    }
 }
 
 /// One pre-submitted instanced batch for the deferred geometry and shadow
@@ -3075,6 +3207,57 @@ impl GpuDeferred {
         self.render_instanced_for_overlays(objects, &[], view, projection, lighting, bounds)
     }
 
+    /// Renders the scene with explicit bounds and previous transforms, returning
+    /// the exact projection used for this frame's depth buffer.
+    ///
+    /// Same as [`Self::render_for_overlays`], but each object carries an
+    /// optional previous-frame model transform ([`GpuObjectHistory`]) that the
+    /// geometry pass turns into the object's true motion vector. Bounds are
+    /// derived from the current transforms.
+    pub fn render_with_history(
+        &self,
+        objects: &[GpuObjectHistory],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+    ) -> Mat4 {
+        let bounds = object_bounds_of(objects);
+        self.render_frame(objects, &[], view, projection, lighting, bounds)
+    }
+
+    /// Renders the scene with explicit bounds and previous transforms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_for_overlays_with_history(
+        &self,
+        objects: &[GpuObjectHistory],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        self.render_frame(objects, &[], view, projection, lighting, bounds)
+    }
+
+    /// Renders the scene plus pre-submitted instanced batches, with an object
+    /// list that carries previous-frame transforms.
+    ///
+    /// Same as [`Self::render_instanced_for_overlays`], but [`GpuObjectHistory`]
+    /// entries may supply a previous model so the geometry pass emits real
+    /// object-motion vectors. Instanced batches carry no previous instance
+    /// transforms, so their vectors stay camera-only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_instanced_for_overlays_with_history(
+        &self,
+        objects: &[GpuObjectHistory],
+        instanced: &[GpuInstancedObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+    }
+
     /// Renders the scene plus pre-submitted instanced batches.
     ///
     /// When at least one batch is given and [`Self::supports_instancing`] is
@@ -3091,6 +3274,21 @@ impl GpuDeferred {
     pub fn render_instanced_for_overlays(
         &self,
         objects: &[GpuObject],
+        instanced: &[GpuInstancedObject],
+        view: &Mat4,
+        projection: &Mat4,
+        lighting: &GpuLighting,
+        bounds: (Vec3, Vec3),
+    ) -> Mat4 {
+        self.render_frame(objects, instanced, view, projection, lighting, bounds)
+    }
+
+    /// The one frame implementation: both the plain and the history object
+    /// lists are read through [`ObjectFrame`], so they share every draw.
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame<F: ObjectFrame + ?Sized>(
+        &self,
+        objects: &F,
         instanced: &[GpuInstancedObject],
         view: &Mat4,
         projection: &Mat4,
@@ -3209,8 +3407,9 @@ impl GpuDeferred {
             // object once here and let all shadow maps below (directional,
             // spot, cube faces) consume the same copy. The G-buffer keeps the
             // GPU skinning path.
-            let shadow_posed: Vec<Option<Vec<Vertex>>> =
-                objects.iter().map(shadow_posed_vertices).collect();
+            let shadow_posed: Vec<Option<Vec<Vertex>>> = (0..objects.object_count())
+                .map(|index| shadow_posed_vertices(objects.object(index)))
+                .collect();
             if cascades_active {
                 self.render_cascade_shadows(
                     objects,
@@ -3387,25 +3586,24 @@ impl GpuDeferred {
             geometry.detail_map.set_1i(DETAIL_TEXTURE_UNIT as i32);
             geometry.wrinkle_map.set_1i(WRINKLE_TEXTURE_UNIT as i32);
             geometry.bone_texture.set_1i(BONE_TEXTURE_UNIT as i32);
-            // The motion vector is the camera reprojection of each vertex: the
-            // previous frame's view-projection (or the current one when there
-            // is no previous TAA frame, so the vector is a valid zero rather
-            // than a reprojection through the identity) and the G-buffer size
-            // in pixels.
+            // The motion vector reprojects each vertex through the previous
+            // frame's view-projection (or the current one when there is no
+            // previous TAA frame, so the vector is a valid zero rather than a
+            // reprojection through the identity). The object's transform is
+            // folded in per object below: its previous model when the caller
+            // supplied one, the current model otherwise (camera-only vector).
             let previous_view_projection = if taa_active && self.taa_has_history.get() {
                 self.taa_prev_view_projection.get()
             } else {
                 view_projection
             };
             geometry
-                .prev_view_proj
-                .set_mat4(&previous_view_projection);
-            geometry
                 .resolution
                 .set_2f(self.width as f32, self.height as f32);
             bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
-            for object in objects {
+            for index in 0..objects.object_count() {
+                let object = objects.object(index);
                 if object.vertices.is_empty() || object.indices.is_empty() {
                     continue;
                 }
@@ -3415,6 +3613,16 @@ impl GpuDeferred {
                 geometry.mvp.set_mat4(&view_projection);
                 geometry.model.set_mat4(&object.model);
                 geometry.normal_matrix.set_mat4(&normal_matrix(&object.model));
+                // `u_prev_view_proj` carries the whole previous transform of
+                // this vertex: previous view-projection times the object's
+                // previous model, or its current model when no previous pose
+                // is known. The shader then emits `v_prev_clip = u_prev_view_proj
+                // * local`, so a moving object reprojects its actual previous
+                // position and a static one keeps the exact camera reprojection.
+                let previous_model = objects.previous_model(index).unwrap_or(object.model);
+                geometry
+                    .prev_view_proj
+                    .set_mat4(&(previous_view_projection * previous_model));
                 let bone_count = match object.bones {
                     Some(bones) if object.bone_count > 0 => {
                         (object.bone_count as usize).min(bones.len())
@@ -3466,10 +3674,17 @@ impl GpuDeferred {
             if instancing {
                 // The per-instance matrix replaces the object transform; the
                 // view-projection stays in `u_mvp` so the product is formed in
-                // the same order as the per-object draw above.
+                // the same order as the per-object draw above. Instances carry
+                // no previous transforms, so the motion vector stays
+                // camera-only: `u_prev_view_proj` is the previous
+                // view-projection alone and the shader applies the instance
+                // matrix itself.
                 geometry.mvp.set_mat4(&view_projection);
                 geometry.model.set_mat4(&Mat4::IDENTITY);
                 geometry.normal_matrix.set_mat4(&Mat4::IDENTITY);
+                geometry
+                    .prev_view_proj
+                    .set_mat4(&previous_view_projection);
                 geometry.is_skinned.set_1i(0);
                 geometry.use_bone_texture.set_1i(0);
                 for batch in instanced {
@@ -3558,7 +3773,13 @@ impl GpuDeferred {
             let color_source = if taa_active {
                 // An unchanged camera makes the per-pixel cycle mean an exact
                 // temporal average; any camera motion keeps the reprojected EMA.
+                // Object motion breaks the same premise (the cycle mean would
+                // mix colours from different object positions), so a frame with
+                // tracked objects also falls back to the EMA.
+                let object_motion = (0..objects.object_count())
+                    .any(|index| objects.previous_model(index).is_some());
                 let cycle = self.taa_has_history.get()
+                    && !object_motion
                     && self.taa_prev_view.get() == *view
                     && self.taa_prev_projection.get() == *projection;
                 let resolved = self.resolve_taa(&view_projection, cycle);
@@ -3713,9 +3934,9 @@ impl GpuDeferred {
     /// The caller binds the matching program (`shadow_instanced` when
     /// `instancing`, the per-object one otherwise) and passes its resolved
     /// uniforms. Depth writes are order-independent, so batches come last.
-    unsafe fn draw_shadow_casters(
+    unsafe fn draw_shadow_casters<F: ObjectFrame + ?Sized>(
         &self,
-        objects: &[GpuObject],
+        objects: &F,
         posed: &[Option<Vec<Vertex>>],
         instanced: &[GpuInstancedObject],
         instancing: bool,
@@ -3723,7 +3944,8 @@ impl GpuDeferred {
         light_mvp: &Mat4,
     ) {
         uniforms.light_mvp.set_mat4(light_mvp);
-        for (index, object) in objects.iter().enumerate() {
+        for index in 0..objects.object_count() {
+            let object = objects.object(index);
             let vertices = posed
                 .get(index)
                 .and_then(|posed| posed.as_deref())
@@ -3892,9 +4114,9 @@ impl GpuDeferred {
     /// Rasterises every object once per cascade layer into its depth-array
     /// slice. Each layer's framebuffer has that slice attached, so layers can
     /// never alias each other.
-    unsafe fn render_cascade_shadows(
+    unsafe fn render_cascade_shadows<F: ObjectFrame + ?Sized>(
         &self,
-        objects: &[GpuObject],
+        objects: &F,
         posed: &[Option<Vec<Vertex>>],
         instanced: &[GpuInstancedObject],
         instancing: bool,
@@ -5136,9 +5358,35 @@ pub fn motion_vector(
     world: Vec3,
     resolution: Vec2,
 ) -> Option<(Vec2, f32)> {
-    let point = Vec4::new(world.x, world.y, world.z, 1.0);
-    let previous = *prev_view_projection * point;
-    let current = *current_view_projection * point;
+    motion_vector_between(
+        prev_view_projection,
+        current_view_projection,
+        world,
+        world,
+        resolution,
+    )
+}
+
+/// CPU mirror of the motion-vector attachment for a surface point that moved
+/// between frames: `previous_world` is its previous-frame position (previous
+/// model applied) and `current_world` its current one.
+///
+/// It is the same expression the geometry pass evaluates per vertex
+/// (`v_prev_clip` from the previous transform, `gl_Position` from the current
+/// one), so a [`GpuObjectHistory`] pin can compare the stored vector against
+/// it. [`motion_vector`] is the special case of one point for both frames.
+/// Returns `None` when either projection puts its point behind the camera.
+pub fn motion_vector_between(
+    prev_view_projection: &Mat4,
+    current_view_projection: &Mat4,
+    previous_world: Vec3,
+    current_world: Vec3,
+    resolution: Vec2,
+) -> Option<(Vec2, f32)> {
+    let previous =
+        *prev_view_projection * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+    let current =
+        *current_view_projection * Vec4::new(current_world.x, current_world.y, current_world.z, 1.0);
     if previous.w <= 1.0e-5 || current.w <= 1.0e-5 {
         return None;
     }
@@ -9327,6 +9575,10 @@ mod tests {
             "mat3 normal_matrix = mat3(u_normal_matrix) * instance_normal_matrix(instance_model);"
         ));
         assert!(source.contains("gl_Position = u_mvp * u_model * instance_model * local;"));
+        // The previous clip position expands by the instance too, so an
+        // ordinary object's object-motion vector and an instance's camera-only
+        // one both reproject the vertex actually drawn.
+        assert!(source.contains("v_prev_clip = u_prev_view_proj * instance_model * local;"));
         // The normal helper mirrors the CPU inverse transpose.
         assert!(source.contains("vec3 c0 = cross(m[1], m[2]);"));
         assert!(source.contains("float determinant = dot(m[0], c0);"));
@@ -9363,6 +9615,7 @@ mod tests {
             "vec4 world = u_model * local;",
             "mat3 normal_matrix = mat3(u_normal_matrix);",
             "gl_Position = u_mvp * u_model * local;",
+            "v_prev_clip = u_prev_view_proj * local;",
         ] {
             let broken = GEOMETRY_VERTEX.replace(anchor, "");
             assert!(
@@ -9370,6 +9623,42 @@ mod tests {
                 "anchor {anchor:?} removal must disable the variant"
             );
         }
+    }
+
+    /// The previous-transform input is additive (plain objects are unchanged)
+    /// and the TAA resolve keeps the strict static-surface tests beside the
+    /// object-motion acceptance.
+    #[test]
+    fn object_history_is_additive_and_taa_accepts_tracked_motion() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let make = || GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::translation(Vec3::new(1.0, 0.0, 0.0)),
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let previous = Mat4::translation(Vec3::new(-0.5, 0.25, 0.0));
+        let plain = GpuObjectHistory::new(make());
+        assert!(plain.previous_model.is_none());
+        let converted: GpuObjectHistory = make().into();
+        assert!(converted.previous_model.is_none());
+        let tracked = make().with_previous_model(previous);
+        assert_eq!(tracked.previous_model, Some(previous));
+        let rebuilt = plain.with_previous_model(previous);
+        assert_eq!(rebuilt.previous_model, Some(previous));
+        // The geometry pass folds the previous model into the existing
+        // `u_prev_view_proj` upload, so the audited uniform list does not grow.
+        assert!(GEOMETRY_VERTEX.contains("v_prev_clip = u_prev_view_proj * local;"));
+        // TAA: a disagreeing vector is validated against the surface stored at
+        // its previous pixel, while the camera-only branch keeps every strict
+        // test that made moving objects drop history before.
+        assert!(TAA_FRAGMENT
+            .contains("vec4 previous_clip = u_prev_view_proj * vec4(previous.xyz, 1.0);"));
+        assert!(TAA_FRAGMENT.contains("abs(motion.z - previous_clip.w) <= tolerance"));
+        assert!(TAA_FRAGMENT.contains("distance(previous.xyz, position.xyz) <= tolerance"));
     }
 
     /// The draw counter reports one batch draw for a thousand instances and
@@ -9833,10 +10122,17 @@ fn shadow_posed_vertices(object: &GpuObject) -> Option<Vec<Vertex>> {
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
 fn object_bounds(objects: &[GpuObject]) -> (Vec3, Vec3) {
+    object_bounds_of(objects)
+}
+
+/// [`object_bounds`] over any object list, including one carrying previous
+/// transforms (which do not affect the current-frame bounds).
+fn object_bounds_of<F: ObjectFrame + ?Sized>(objects: &F) -> (Vec3, Vec3) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut seen: Vec<(*const Vertex, usize, Mat4)> = Vec::new();
-    for object in objects {
+    for index in 0..objects.object_count() {
+        let object = objects.object(index);
         let key = (object.vertices.as_ptr(), object.vertices.len(), object.model);
         if seen.contains(&key) {
             continue;
