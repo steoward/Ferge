@@ -20,8 +20,9 @@ industry authors effects in, and there is no cross-compilation story if this
 engine ever grows a second graphics backend.
 
 HLSL is added **alongside**, never instead. Every Rust constant stays compiled
-in: on a driver at or above the version floor the ground-shadow pass selects the
-derived pair (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23), below it the Rust
+in: on a driver at or above the version floor two passes select their derived
+pair - ground shadow (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23) and the bloom
+downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25) - below it the Rust
 constant is what runs, and every other pass still runs its Rust constant.
 Nothing may break on a machine with no shader toolchain installed — unless
 `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which exists so CI can turn a silent skip
@@ -174,6 +175,14 @@ This is pixel equivalence for this pass on this driver, and still not a claim
 about other drivers: below the version floor the Rust constant runs, and
 `FERGE_REQUIRE_SHADER_TOOLCHAIN=1` still turns a missing toolchain into a
 failure rather than a skip.
+
+Wave 25 took the second switch, for the bloom downsample (quad vertex +
+downsample fragment: one `vec2` and one sampler, unconditional and
+branch-free). The oracle `hlsl_downsample_arm_matches_the_rust_constant`
+measured MAE 0.000000 with 0 differing pixels of 1024, and the negative control
+with the block unbound measured MAE 43.830078 with 1024/1024 differing - so the
+uniform-block upload, not luck, is what made parity. It remains one pass per
+wave, each with its own oracle.
 
 ## Anti-drift
 
