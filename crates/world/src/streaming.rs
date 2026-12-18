@@ -1525,4 +1525,1023 @@ mod tests {
         m.unregister_chunk(SectorId::new(1, 0));
         assert_eq!(m.budget.current_memory_bytes, 0);
     }
+
+    // ------------------------------------------------------------------
+    // streaming-fuzz: deterministic model check of the streaming manager.
+    //
+    // A fixed-seed LCG drives a bounded operation sequence (register,
+    // unregister, manual unload, camera move, budget change, hostile config
+    // write, LOD query) against an independent reference model: a `HashMap`
+    // of registered chunks with their payload sizes, plus the load queue,
+    // camera and lifetime counters the manager must agree with. After every
+    // step the resident set, the charged bytes, the emitted requests and the
+    // counters are cross-checked against the model. The corpus is a pure
+    // function of the seed, so a failure reproduces exactly.
+    //
+    // Chunk bounds are hostile (NaN, inverted, infinite, huge, tiny). The
+    // camera itself is always finite (non-finite components keep the last
+    // finite value), and `f32::min` discards a NaN focus distance, so the
+    // effective distance the priority comparator sees is never NaN: the
+    // order is total and `HashMap` iteration order cannot leak into it.
+    // ------------------------------------------------------------------
+
+    /// LOD tiers of the model check. Distinct radii make camera moves
+    /// actually change a chunk's tier.
+    const MODEL_HIGH_RADIUS: f32 = 80.0;
+    const MODEL_MEDIUM_RADIUS: f32 = 140.0;
+    const MODEL_LOW_RADIUS: f32 = 200.0;
+    const MODEL_MAX_RADIUS: f32 = 260.0;
+
+    /// Fixed-seed LCG: no dependency, identical corpus on every run.
+    struct ModelRng(u64);
+
+    impl ModelRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u32() as usize) % n
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn chance(&mut self, percent: u32) -> bool {
+            self.next_u32() % 100 < percent
+        }
+    }
+
+    /// A float from the hostile end of what public fields can hold.
+    fn hostile_float(rng: &mut ModelRng) -> f32 {
+        match rng.below(10) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => 3.0e38,
+            4 => -3.0e38,
+            5 => f32::MIN_POSITIVE,
+            6 => -f32::MIN_POSITIVE,
+            7 => -1.0,
+            8 => 0.0,
+            _ => rng.range(-500.0, 500.0),
+        }
+    }
+
+    /// `clamp` that tolerates inverted or non-finite ranges, written out
+    /// independently of the manager helper.
+    fn model_clamp(value: f32, a: f32, b: f32) -> f32 {
+        let lo = a.min(b);
+        let hi = a.max(b);
+        if lo.is_nan() || hi.is_nan() {
+            value
+        } else {
+            value.clamp(lo, hi)
+        }
+    }
+
+    /// Shortest distance from `point` to an AABB (zero when inside).
+    fn model_distance(bounds: &AABB, point: Vec3) -> f32 {
+        let closest = Vec3::new(
+            model_clamp(point.x, bounds.min.x, bounds.max.x),
+            model_clamp(point.y, bounds.min.y, bounds.max.y),
+            model_clamp(point.z, bounds.min.z, bounds.max.z),
+        );
+        (point - closest).length()
+    }
+
+    /// Whether `point` lies inside the XZ footprint of `bounds`.
+    fn model_contains_xz(bounds: &AABB, point: Vec3) -> bool {
+        point.x >= bounds.min.x.min(bounds.max.x)
+            && point.x <= bounds.min.x.max(bounds.max.x)
+            && point.z >= bounds.min.z.min(bounds.max.z)
+            && point.z <= bounds.min.z.max(bounds.max.z)
+    }
+
+    /// The documented distance ladder, evaluated from a config snapshot.
+    fn model_lod(config: &StreamingConfig, distance: f32) -> Option<ChunkLod> {
+        if !distance.is_finite() {
+            return None;
+        }
+        let distance = distance.max(0.0);
+        if distance <= config.high_lod_radius {
+            Some(ChunkLod::High)
+        } else if distance <= config.medium_lod_radius {
+            Some(ChunkLod::Medium)
+        } else if distance <= config.low_lod_radius {
+            Some(ChunkLod::Low)
+        } else if distance <= config.max_streaming_radius {
+            Some(ChunkLod::Impostor)
+        } else {
+            None
+        }
+    }
+
+    /// `value` when finite, `fallback` otherwise.
+    fn finite_component(value: f32, fallback: f32) -> f32 {
+        if value.is_finite() {
+            value
+        } else {
+            fallback
+        }
+    }
+
+    /// Bitwise bounds equality: `NaN != NaN` under `PartialEq`, but a stored
+    /// bound must come back exactly as it went in.
+    fn same_bounds(a: &AABB, b: &AABB) -> bool {
+        a.min.x.to_bits() == b.min.x.to_bits()
+            && a.min.y.to_bits() == b.min.y.to_bits()
+            && a.min.z.to_bits() == b.min.z.to_bits()
+            && a.max.x.to_bits() == b.max.x.to_bits()
+            && a.max.y.to_bits() == b.max.y.to_bits()
+            && a.max.z.to_bits() == b.max.z.to_bits()
+    }
+
+    /// One registered chunk in the reference model.
+    #[derive(Clone)]
+    struct ModelChunk {
+        memory: usize,
+        payload: usize,
+        bounds: AABB,
+        state: ChunkState,
+        current_lod: ChunkLod,
+        target_lod: ChunkLod,
+        last_accessed: u64,
+    }
+
+    impl ModelChunk {
+        fn is_resident(&self) -> bool {
+            matches!(self.state, ChunkState::Loaded | ChunkState::Active)
+        }
+    }
+
+    /// Definition fields the manager keeps verbatim when registering.
+    struct ModelChunkInit {
+        memory: usize,
+        payload: usize,
+        bounds: AABB,
+        target_lod: ChunkLod,
+        last_accessed: u64,
+    }
+
+    /// The reference model: registered chunks, load queue, camera and the
+    /// counters the manager must reproduce. It is written independently of
+    /// `StreamingManager`: it knows the documented policy (distance ladder,
+    /// FIFO queue, per-frame load limit, eviction priority) but shares no
+    /// state machine code with it.
+    struct StreamModel {
+        config: StreamingConfig,
+        max_memory: usize,
+        max_loading: usize,
+        chunks: HashMap<SectorId, ModelChunk>,
+        queue: VecDeque<SectorId>,
+        camera: Vec3,
+        focus: Vec3,
+        desired: HashSet<SectorId>,
+        requests: Vec<StreamRequest>,
+        loads: u64,
+        unloads: u64,
+        evictions: u64,
+        lod_changes: u64,
+    }
+
+    impl StreamModel {
+        fn new(config: StreamingConfig, budget: &StreamingBudget) -> Self {
+            Self {
+                config,
+                max_memory: budget.max_memory_bytes,
+                max_loading: budget.max_loading_per_frame,
+                chunks: HashMap::new(),
+                queue: VecDeque::new(),
+                camera: Vec3::ZERO,
+                focus: Vec3::ZERO,
+                desired: HashSet::new(),
+                requests: Vec::new(),
+                loads: 0,
+                unloads: 0,
+                evictions: 0,
+                lod_changes: 0,
+            }
+        }
+
+        fn resident(&self) -> HashSet<SectorId> {
+            self.chunks
+                .iter()
+                .filter(|(_, chunk)| chunk.is_resident())
+                .map(|(&id, _)| id)
+                .collect()
+        }
+
+        fn resident_bytes(&self) -> usize {
+            self.chunks
+                .values()
+                .filter(|chunk| chunk.is_resident())
+                .fold(0usize, |total, chunk| total.saturating_add(chunk.memory))
+        }
+
+        fn resident_payload_bytes(&self) -> usize {
+            self.chunks
+                .values()
+                .filter(|chunk| chunk.is_resident())
+                .fold(0usize, |total, chunk| {
+                    total.saturating_add(chunk.payload)
+                })
+        }
+
+        /// Registered ids in a stable order: `HashMap` iteration is
+        /// randomized per process, so the corpus must never index it.
+        fn sorted_ids(&self) -> Vec<SectorId> {
+            let mut ids: Vec<SectorId> = self.chunks.keys().copied().collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        /// Mirrors `unload_chunk`: cancel queued loads, release residency and
+        /// emit exactly one `Unload` for a chunk that was resident.
+        fn unload(&mut self, id: SectorId) {
+            self.queue.retain(|queued| *queued != id);
+            if let Some(chunk) = self.chunks.get_mut(&id) {
+                let was_resident = chunk.is_resident();
+                chunk.state = ChunkState::Unloaded;
+                chunk.current_lod = ChunkLod::Impostor;
+                if was_resident {
+                    self.requests.push(StreamRequest::Unload { id });
+                    self.unloads = self.unloads.saturating_add(1);
+                }
+            }
+        }
+
+        /// Mirrors `register_chunk`: a duplicate releases the old residency
+        /// first, and the manager owns residency (the definition is reset).
+        fn register(&mut self, id: SectorId, init: ModelChunkInit) {
+            if self.chunks.contains_key(&id) {
+                self.unload(id);
+            }
+            self.chunks.insert(
+                id,
+                ModelChunk {
+                    memory: init.memory,
+                    payload: init.payload,
+                    bounds: init.bounds,
+                    state: ChunkState::Unloaded,
+                    current_lod: ChunkLod::Impostor,
+                    target_lod: init.target_lod,
+                    last_accessed: init.last_accessed,
+                },
+            );
+        }
+
+        /// Mirrors `unregister_chunk`: typed no-op for an unknown id.
+        fn unregister(&mut self, id: SectorId) -> bool {
+            if !self.chunks.contains_key(&id) {
+                return false;
+            }
+            self.unload(id);
+            self.chunks.remove(&id);
+            true
+        }
+
+        /// The manager keeps the last finite camera component.
+        fn sanitize(&self, camera: Vec3) -> Vec3 {
+            Vec3::new(
+                finite_component(camera.x, self.camera.x),
+                finite_component(camera.y, self.camera.y),
+                finite_component(camera.z, self.camera.z),
+            )
+        }
+
+        fn select_lod(&self, id: SectorId, camera: Vec3) -> Option<ChunkLod> {
+            let chunk = self.chunks.get(&id)?;
+            let camera = self.sanitize(camera);
+            model_lod(&self.config, model_distance(&chunk.bounds, camera))
+        }
+
+        /// Mirrors `update`: LOD selection, transitions, stale cancellation,
+        /// FIFO loading under the per-frame limit, then eviction.
+        fn update(&mut self, camera: Vec3, velocity: Vec3, frame: u64) {
+            let camera = self.sanitize(camera);
+            self.camera = camera;
+            let velocity = Vec3::new(
+                finite_component(velocity.x, 0.0),
+                finite_component(velocity.y, 0.0),
+                finite_component(velocity.z, 0.0),
+            );
+            let anticipation =
+                finite_component(self.config.velocity_anticipation_seconds, 0.0);
+            let focus = camera + velocity * anticipation;
+            self.focus = focus;
+
+            let mut desired: HashMap<SectorId, (ChunkLod, f32)> = HashMap::new();
+            for (&id, chunk) in &self.chunks {
+                let dist_camera = model_distance(&chunk.bounds, camera);
+                let dist_focus = model_distance(&chunk.bounds, focus);
+                let effective = dist_camera.min(dist_focus);
+                if let Some(lod) = model_lod(&self.config, effective) {
+                    desired.insert(id, (lod, effective));
+                }
+            }
+            self.desired = desired.keys().copied().collect();
+
+            let mut sorted: Vec<(SectorId, ChunkLod, f32)> = desired
+                .iter()
+                .map(|(&id, &(lod, dist))| (id, lod, dist))
+                .collect();
+            sorted.sort_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+
+            for (id, lod, _) in sorted {
+                let chunk = self.chunks.get_mut(&id).expect("desired is registered");
+                chunk.target_lod = lod;
+                chunk.last_accessed = frame;
+                match chunk.state {
+                    ChunkState::Unloaded => {
+                        chunk.state = ChunkState::Queued;
+                        self.queue.push_back(id);
+                    }
+                    ChunkState::Loaded => {
+                        chunk.state = ChunkState::Active;
+                        if chunk.current_lod != lod {
+                            chunk.current_lod = lod;
+                            self.requests.push(StreamRequest::SetLod { id, lod });
+                            self.lod_changes = self.lod_changes.saturating_add(1);
+                        }
+                    }
+                    ChunkState::Active if chunk.current_lod != lod => {
+                        chunk.current_lod = lod;
+                        self.requests.push(StreamRequest::SetLod { id, lod });
+                        self.lod_changes = self.lod_changes.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut stale: Vec<SectorId> = self
+                .chunks
+                .iter()
+                .filter(|(&id, chunk)| {
+                    chunk.state != ChunkState::Unloaded && !desired.contains_key(&id)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            stale.sort_unstable();
+            for id in stale {
+                self.unload(id);
+            }
+
+            let mut loaded = 0usize;
+            while loaded < self.max_loading {
+                let Some(id) = self.queue.pop_front() else {
+                    break;
+                };
+                if !desired.contains_key(&id) {
+                    if let Some(chunk) = self.chunks.get_mut(&id) {
+                        if chunk.state == ChunkState::Queued {
+                            chunk.state = ChunkState::Unloaded;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(chunk) = self.chunks.get_mut(&id) {
+                    if chunk.state == ChunkState::Queued {
+                        chunk.state = ChunkState::Loaded;
+                        chunk.current_lod = chunk.target_lod;
+                        let lod = chunk.current_lod;
+                        self.requests.push(StreamRequest::Load { id, lod });
+                        self.loads = self.loads.saturating_add(1);
+                        loaded += 1;
+                    }
+                }
+            }
+
+            while self.resident_bytes() > self.max_memory {
+                let resident = self.resident();
+                let mut candidates: Vec<(SectorId, u64, f32, u8)> = resident
+                    .iter()
+                    .map(|&id| {
+                        let chunk = &self.chunks[&id];
+                        let protection = if model_contains_xz(&chunk.bounds, self.camera) {
+                            2
+                        } else if model_contains_xz(&chunk.bounds, self.focus) {
+                            1
+                        } else {
+                            0
+                        };
+                        (
+                            id,
+                            chunk.last_accessed,
+                            model_distance(&chunk.bounds, self.camera),
+                            protection,
+                        )
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    a.3.cmp(&b.3)
+                        .then(a.1.cmp(&b.1))
+                        .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(a.0.cmp(&b.0))
+                });
+                let Some(&(id, _, _, _)) = candidates.first() else {
+                    break;
+                };
+                self.unload(id);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+    }
+
+    /// Canonical request identity for order-insensitive comparison: the
+    /// manager may emit several categories per update, and unload order
+    /// within one category is not part of the contract.
+    fn request_key(request: &StreamRequest) -> (u8, i32, i32, u8) {
+        match *request {
+            StreamRequest::Load { id, lod } => (0, id.x, id.z, lod as u8),
+            StreamRequest::Unload { id } => (1, id.x, id.z, 0),
+            StreamRequest::SetLod { id, lod } => (2, id.x, id.z, lod as u8),
+        }
+    }
+
+    fn sorted_request_keys(requests: &mut [StreamRequest]) -> Vec<(u8, i32, i32, u8)> {
+        requests.sort_by_key(request_key);
+        requests.iter().map(request_key).collect()
+    }
+
+    /// Everything the manager must agree with after one operation.
+    fn check_stream_model(m: &StreamingManager, model: &StreamModel, step: usize) {
+        let registered: HashSet<SectorId> = m.chunks.keys().copied().collect();
+        let model_registered: HashSet<SectorId> = model.chunks.keys().copied().collect();
+        assert_eq!(registered, model_registered, "step {step}: registered set");
+
+        for (&id, expected) in &model.chunks {
+            let chunk = m
+                .get_chunk(id)
+                .unwrap_or_else(|| panic!("step {step}: {id:?} is not registered"));
+            assert_eq!(chunk.state, expected.state, "step {step}: state of {id:?}");
+            assert_eq!(
+                chunk.current_lod, expected.current_lod,
+                "step {step}: current lod of {id:?}"
+            );
+            assert_eq!(
+                chunk.target_lod, expected.target_lod,
+                "step {step}: target lod of {id:?}"
+            );
+            assert_eq!(
+                chunk.memory_size_bytes, expected.memory,
+                "step {step}: memory of {id:?}"
+            );
+            assert_eq!(
+                chunk.last_accessed_frame, expected.last_accessed,
+                "step {step}: last access of {id:?}"
+            );
+            assert_eq!(
+                chunk.payload_bytes(),
+                expected.payload,
+                "step {step}: payload of {id:?}"
+            );
+            assert!(
+                same_bounds(&chunk.bounds, &expected.bounds),
+                "step {step}: bounds of {id:?}: {:?} != {:?}",
+                chunk.bounds,
+                expected.bounds
+            );
+        }
+
+        let resident: HashSet<SectorId> = m
+            .chunks
+            .values()
+            .filter(|chunk| chunk.is_resident())
+            .map(|chunk| chunk.id)
+            .collect();
+        let model_resident = model.resident();
+        assert_eq!(resident, model_resident, "step {step}: resident set");
+        assert_eq!(
+            m.active_sectors, model_resident,
+            "step {step}: active set"
+        );
+        assert_eq!(
+            m.active_chunk_count(),
+            model_resident.len(),
+            "step {step}: active count"
+        );
+
+        let queued: Vec<SectorId> = m.load_queue.iter().copied().collect();
+        let model_queued: Vec<SectorId> = model.queue.iter().copied().collect();
+        assert_eq!(queued, model_queued, "step {step}: load queue");
+
+        let charged = model.resident_bytes();
+        assert_eq!(
+            m.budget.current_memory_bytes, charged,
+            "step {step}: charged bytes"
+        );
+        assert_eq!(
+            m.budget.max_memory_bytes, model.max_memory,
+            "step {step}: budget limit"
+        );
+        assert_eq!(
+            m.budget.max_loading_per_frame, model.max_loading,
+            "step {step}: load limit"
+        );
+
+        let stats = m.stats();
+        assert_eq!(
+            stats.resident_chunks,
+            model_resident.len(),
+            "step {step}: stats resident chunks"
+        );
+        assert_eq!(
+            stats.resident_bytes, charged,
+            "step {step}: stats resident bytes"
+        );
+        assert_eq!(
+            stats.resident_payload_bytes,
+            model.resident_payload_bytes(),
+            "step {step}: stats payload bytes"
+        );
+        assert_eq!(
+            stats.queued_chunks,
+            model_queued.len(),
+            "step {step}: stats queued"
+        );
+        assert_eq!(stats.loads, model.loads, "step {step}: loads");
+        assert_eq!(stats.unloads, model.unloads, "step {step}: unloads");
+        assert_eq!(stats.evictions, model.evictions, "step {step}: evictions");
+        assert_eq!(
+            stats.lod_changes, model.lod_changes,
+            "step {step}: lod changes"
+        );
+        assert_eq!(
+            stats.pending_requests,
+            m.pending_requests(),
+            "step {step}: pending requests"
+        );
+    }
+
+    /// Cross-check, then drain and compare the requests the operation emitted.
+    fn check_and_drain(m: &mut StreamingManager, model: &mut StreamModel, step: usize) {
+        check_stream_model(m, model, step);
+        let mut actual = m.drain_requests();
+        let mut expected = std::mem::take(&mut model.requests);
+        assert_eq!(
+            sorted_request_keys(&mut actual),
+            sorted_request_keys(&mut expected),
+            "step {step}: emitted requests"
+        );
+        assert!(
+            m.drain_requests().is_empty(),
+            "step {step}: a second drain must be empty"
+        );
+    }
+
+    /// A random chunk definition plus the payload bytes it carries.
+    fn random_world_chunk(rng: &mut ModelRng, id: SectorId) -> (WorldChunk, usize) {
+        // Finite bounds only (see the section comment): NaN, inverted,
+        // negative and huge are fair game.
+        let sector_size = [
+            100.0f32,
+            100.0,
+            100.0,
+            50.0,
+            250.0,
+            0.0,
+            -100.0,
+            1.0e37,
+            -1.0e37,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ][rng.below(12)];
+        let min_y = [
+            -10.0f32,
+            0.0,
+            -1.0e37,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ][rng.below(5)];
+        let max_y = [10.0f32, 0.0, 1.0e37, f32::INFINITY, f32::NAN][rng.below(5)];
+        let memory = [
+            0usize,
+            1,
+            7,
+            50,
+            100,
+            100,
+            150,
+            1_000,
+            100_000,
+            usize::MAX / 3,
+            usize::MAX,
+        ][rng.below(11)];
+        let mut chunk = WorldChunk::new(id, sector_size, min_y, max_y, memory);
+        let bounds = chunk.bounds;
+        let mut payload = 0usize;
+        if rng.chance(70) {
+            let len = rng.below(40);
+            chunk.add_geometry(GeometryPayload::new(rng.next_u32(), bounds, vec![0xAB; len]));
+            payload = payload.saturating_add(len);
+        }
+        if rng.chance(50) {
+            let len = rng.below(30);
+            chunk.add_collider(ColliderPayload::new(rng.next_u32(), bounds, vec![0xCD; len]));
+            payload = payload.saturating_add(len);
+        }
+        // Residency is owned by the manager: a definition may claim any
+        // state, and the register pin must reset it.
+        if rng.chance(25) {
+            chunk.state = [
+                ChunkState::Loaded,
+                ChunkState::Active,
+                ChunkState::Queued,
+                ChunkState::Loading,
+                ChunkState::Unloading,
+            ][rng.below(5)];
+            chunk.current_lod =
+                [ChunkLod::High, ChunkLod::Medium, ChunkLod::Low, ChunkLod::Impostor]
+                    [rng.below(4)];
+            chunk.target_lod = [ChunkLod::High, ChunkLod::Impostor][rng.below(2)];
+            chunk.last_accessed_frame = rng.next_u32() as u64;
+        }
+        (chunk, payload)
+    }
+
+    fn random_stream_camera(rng: &mut ModelRng) -> Vec3 {
+        match rng.below(10) {
+            0 => Vec3::new(f32::NAN, rng.range(-10.0, 10.0), rng.range(-40.0, 200.0)),
+            1 => Vec3::new(f32::INFINITY, 0.0, f32::NEG_INFINITY),
+            2 => Vec3::new(1.0e38, -1.0e38, 1.0e38),
+            3 => Vec3::new(-1.0e38, 0.0, -1.0e38),
+            _ => Vec3::new(
+                rng.range(-100.0, 400.0),
+                rng.range(-50.0, 50.0),
+                rng.range(-100.0, 400.0),
+            ),
+        }
+    }
+
+    fn random_stream_velocity(rng: &mut ModelRng) -> Vec3 {
+        match rng.below(10) {
+            0 => Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY),
+            1 => Vec3::new(3.0e38, -3.0e38, 3.0e38),
+            2 => Vec3::new(-1.0e38, 1.0e38, -1.0e38),
+            _ => Vec3::new(
+                rng.range(-50.0, 50.0),
+                rng.range(-10.0, 10.0),
+                rng.range(-50.0, 50.0),
+            ),
+        }
+    }
+
+    fn random_budget(rng: &mut ModelRng) -> usize {
+        match rng.below(10) {
+            0 => 0,
+            1 => 1,
+            2 => 50,
+            3 => 100,
+            4 => 150,
+            5 => 250,
+            6 => 1_000,
+            7 => usize::MAX / 2,
+            8 => usize::MAX,
+            _ => rng.below(500),
+        }
+    }
+
+    fn random_loading_limit(rng: &mut ModelRng) -> usize {
+        [0usize, 1, 2, 3, 8, 64, usize::MAX][rng.below(7)]
+    }
+
+    #[derive(Default)]
+    struct StreamCounts {
+        registers: usize,
+        replacements: usize,
+        resident_unregisters: usize,
+        queued_unregisters: usize,
+        unknown_unregisters: usize,
+        updates: usize,
+        hostile_cameras: usize,
+        budget_changes: usize,
+        zero_budget: usize,
+        tiny_budget: usize,
+        huge_budget: usize,
+        config_writes: usize,
+        lod_queries: usize,
+        manual_unloads: usize,
+        empty_drains: usize,
+    }
+
+    #[test]
+    fn streaming_manager_matches_reference_model() {
+        const STEPS: usize = 600;
+
+        let mut rng = ModelRng::new(0x5EED_5EED_1234_ABCD);
+        let sectors = [
+            SectorId::new(0, 0),
+            SectorId::new(0, 1),
+            SectorId::new(1, 0),
+            SectorId::new(1, 2),
+            SectorId::new(2, 1),
+            SectorId::new(3, 0),
+        ];
+        let config = StreamingConfig {
+            sector_size: 100.0,
+            high_lod_radius: MODEL_HIGH_RADIUS,
+            medium_lod_radius: MODEL_MEDIUM_RADIUS,
+            low_lod_radius: MODEL_LOW_RADIUS,
+            max_streaming_radius: MODEL_MAX_RADIUS,
+            velocity_anticipation_seconds: 0.0,
+        };
+        let budget = StreamingBudget {
+            max_memory_bytes: 1_000,
+            current_memory_bytes: 0,
+            max_loading_per_frame: 8,
+        };
+        let mut m = StreamingManager::new(config.clone(), budget.clone());
+        let mut model = StreamModel::new(config, &budget);
+        let mut counts = StreamCounts::default();
+        let mut frame = 0u64;
+
+        for step in 0..STEPS {
+            let mut updated = false;
+            match rng.below(100) {
+                0..=17 => {
+                    // Bias towards an existing id so replacement (with a
+                    // different payload and memory size) is common.
+                    let id = if !model.chunks.is_empty() && rng.chance(35) {
+                        let ids = model.sorted_ids();
+                        ids[rng.below(ids.len())]
+                    } else {
+                        sectors[rng.below(sectors.len())]
+                    };
+                    let (chunk, payload) = random_world_chunk(&mut rng, id);
+                    let init = ModelChunkInit {
+                        memory: chunk.memory_size_bytes,
+                        payload,
+                        bounds: chunk.bounds,
+                        target_lod: chunk.target_lod,
+                        last_accessed: chunk.last_accessed_frame,
+                    };
+                    let replaced = model.chunks.contains_key(&id);
+                    m.register_chunk(chunk);
+                    model.register(id, init);
+                    counts.registers += 1;
+                    if replaced {
+                        counts.replacements += 1;
+                    }
+                }
+                18..=26 => {
+                    if model.chunks.is_empty() || rng.chance(20) {
+                        let unknown = SectorId::new(9, 9);
+                        assert!(m.unregister_chunk(unknown).is_none());
+                        assert!(!model.unregister(unknown));
+                        counts.unknown_unregisters += 1;
+                    } else {
+                        let ids = model.sorted_ids();
+                        let id = ids[rng.below(ids.len())];
+                        let was_resident = model.resident().contains(&id);
+                        let was_queued = model.queue.contains(&id);
+                        assert!(m.unregister_chunk(id).is_some(), "registered {id:?}");
+                        assert!(model.unregister(id), "model knew {id:?}");
+                        assert!(m.get_chunk(id).is_none());
+                        if was_resident {
+                            counts.resident_unregisters += 1;
+                        }
+                        if was_queued {
+                            counts.queued_unregisters += 1;
+                        }
+                        // Releases exactly once: a second unregister is a
+                        // typed no-op that neither requests nor charges.
+                        let requests = m.pending_requests();
+                        let bytes = m.budget.current_memory_bytes;
+                        assert!(m.unregister_chunk(id).is_none());
+                        assert_eq!(m.pending_requests(), requests);
+                        assert_eq!(m.budget.current_memory_bytes, bytes);
+                    }
+                }
+                27..=49 => {
+                    // Half the moves aim at a registered chunk at a tier
+                    // boundary, so resident chunks actually change LOD; the
+                    // rest are hostile or far teleports.
+                    let camera = if rng.chance(45) && !model.chunks.is_empty() {
+                        let ids = model.sorted_ids();
+                        let chunk = &model.chunks[&ids[rng.below(ids.len())]];
+                        let center = (chunk.bounds.min + chunk.bounds.max) * 0.5;
+                        let offset = [
+                            0.0f32,
+                            MODEL_HIGH_RADIUS + 10.0,
+                            MODEL_MEDIUM_RADIUS + 10.0,
+                            MODEL_LOW_RADIUS + 10.0,
+                            MODEL_MAX_RADIUS + 10.0,
+                        ][rng.below(5)];
+                        Vec3::new(center.x + offset, rng.range(-10.0, 10.0), center.z)
+                    } else {
+                        random_stream_camera(&mut rng)
+                    };
+                    let velocity = random_stream_velocity(&mut rng);
+                    if !camera.x.is_finite()
+                        || !camera.y.is_finite()
+                        || !camera.z.is_finite()
+                    {
+                        counts.hostile_cameras += 1;
+                    }
+                    m.update(camera, velocity, frame);
+                    model.update(camera, velocity, frame);
+                    frame += 1;
+                    counts.updates += 1;
+                    updated = true;
+                }
+                50..=59 => {
+                    // Budget change, then an update so the new limit is
+                    // enforced (a caller lowering it must update).
+                    let limit = random_budget(&mut rng);
+                    let loading = random_loading_limit(&mut rng);
+                    m.budget.max_memory_bytes = limit;
+                    m.budget.max_loading_per_frame = loading;
+                    model.max_memory = limit;
+                    model.max_loading = loading;
+                    if limit == 0 {
+                        counts.zero_budget += 1;
+                    } else if limit < 100 {
+                        counts.tiny_budget += 1;
+                    } else if limit == usize::MAX {
+                        counts.huge_budget += 1;
+                    }
+                    let camera = model.camera;
+                    m.update(camera, Vec3::ZERO, frame);
+                    model.update(camera, Vec3::ZERO, frame);
+                    frame += 1;
+                    counts.budget_changes += 1;
+                    updated = true;
+                }
+                60..=69 => {
+                    // Hostile public-field config writes, with occasional
+                    // restores to the sane ladder so LOD selection keeps
+                    // producing tiers.
+                    let value = if rng.chance(40) {
+                        [
+                            MODEL_HIGH_RADIUS,
+                            MODEL_MEDIUM_RADIUS,
+                            MODEL_LOW_RADIUS,
+                            MODEL_MAX_RADIUS,
+                        ][rng.below(4)]
+                    } else {
+                        hostile_float(&mut rng)
+                    };
+                    match rng.below(6) {
+                        0 => {
+                            m.config.high_lod_radius = value;
+                            model.config.high_lod_radius = value;
+                        }
+                        1 => {
+                            m.config.medium_lod_radius = value;
+                            model.config.medium_lod_radius = value;
+                        }
+                        2 => {
+                            m.config.low_lod_radius = value;
+                            model.config.low_lod_radius = value;
+                        }
+                        3 => {
+                            m.config.max_streaming_radius = value;
+                            model.config.max_streaming_radius = value;
+                        }
+                        4 => {
+                            m.config.sector_size = value;
+                            model.config.sector_size = value;
+                        }
+                        _ => {
+                            m.config.velocity_anticipation_seconds = value;
+                            model.config.velocity_anticipation_seconds = value;
+                        }
+                    }
+                    counts.config_writes += 1;
+                }
+                70..=79 => {
+                    // LOD queries: camera-only selection and the bare ladder.
+                    let id = if model.chunks.is_empty() {
+                        SectorId::new(0, 0)
+                    } else {
+                        let ids = model.sorted_ids();
+                        ids[rng.below(ids.len())]
+                    };
+                    let camera = random_stream_camera(&mut rng);
+                    assert_eq!(
+                        m.select_lod(id, camera),
+                        model.select_lod(id, camera),
+                        "step {step}: select_lod"
+                    );
+                    let distance = hostile_float(&mut rng);
+                    assert_eq!(
+                        m.determine_lod(distance),
+                        model_lod(&model.config, distance),
+                        "step {step}: determine_lod({distance})"
+                    );
+                    counts.lod_queries += 1;
+                }
+                80..=88 => {
+                    if !model.chunks.is_empty() {
+                        let ids = model.sorted_ids();
+                        let id = ids[rng.below(ids.len())];
+                        m.unload_chunk(id);
+                        model.unload(id);
+                        counts.manual_unloads += 1;
+                    }
+                }
+                _ => {
+                    // The request queue was drained after the last step.
+                    assert!(m.drain_requests().is_empty());
+                    counts.empty_drains += 1;
+                }
+            }
+
+            if updated {
+                assert!(
+                    m.budget.current_memory_bytes <= m.budget.max_memory_bytes,
+                    "step {step}: the budget is exceeded after update"
+                );
+                let resident = model.resident();
+                assert!(
+                    resident.is_subset(&model.desired),
+                    "step {step}: resident chunk outside the desired set"
+                );
+                let desired_bytes = model.desired.iter().fold(0usize, |total, id| {
+                    total.saturating_add(model.chunks[id].memory)
+                });
+                if desired_bytes <= model.max_memory && model.max_loading >= model.chunks.len()
+                {
+                    assert_eq!(
+                        resident, model.desired,
+                        "step {step}: the budget fits every desired chunk"
+                    );
+                }
+            }
+
+            check_and_drain(&mut m, &mut model, step);
+        }
+
+        assert!(counts.registers > 0);
+        assert!(
+            counts.replacements > 0,
+            "the corpus must re-register an existing id"
+        );
+        assert!(counts.resident_unregisters > 0);
+        assert!(counts.queued_unregisters > 0);
+        assert!(counts.unknown_unregisters > 0);
+        assert!(counts.updates > 0);
+        assert!(counts.hostile_cameras > 0);
+        assert!(counts.budget_changes > 0);
+        assert!(counts.zero_budget > 0);
+        assert!(counts.tiny_budget > 0);
+        assert!(counts.huge_budget > 0);
+        assert!(counts.config_writes > 0);
+        assert!(counts.lod_queries > 0);
+        assert!(counts.manual_unloads > 0);
+        assert!(counts.empty_drains > 0);
+        assert!(model.loads > 0, "the corpus must load chunks");
+        assert!(model.unloads > 0, "the corpus must unload chunks");
+        assert!(model.evictions > 0, "the corpus must force evictions");
+        assert!(model.lod_changes > 0, "the corpus must change LODs");
+
+        println!(
+            "streaming model check: {STEPS} steps, {} registers ({} replacements), \
+             {} unregisters ({} resident / {} queued / {} unknown), {} updates \
+             ({} hostile cameras), {} budget changes ({} zero / {} tiny / {} huge), \
+             {} config writes, {} LOD queries, {} manual unloads, {} empty drains; \
+             loads={} unloads={} evictions={} lod_changes={}",
+            counts.registers,
+            counts.replacements,
+            counts.resident_unregisters
+                + counts.queued_unregisters
+                + counts.unknown_unregisters,
+            counts.resident_unregisters,
+            counts.queued_unregisters,
+            counts.unknown_unregisters,
+            counts.updates,
+            counts.hostile_cameras,
+            counts.budget_changes,
+            counts.zero_budget,
+            counts.tiny_budget,
+            counts.huge_budget,
+            counts.config_writes,
+            counts.lod_queries,
+            counts.manual_unloads,
+            counts.empty_drains,
+            model.loads,
+            model.unloads,
+            model.evictions,
+            model.lod_changes,
+        );
+    }
 }
