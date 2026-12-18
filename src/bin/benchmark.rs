@@ -1852,6 +1852,17 @@ fn check_taa_parity(
         taa_error < 0.014,
         "TAA-resolved MAE {taa_error:.4} regressed past the measured 0.0124 residual (bound 0.014)"
     );
+    // The motion-vector resolve does not beat one sample on this scene (the
+    // vector is the camera reprojection for static geometry, and the residual
+    // is the single-history EMA plus clamp), so the gap is bounded honestly
+    // instead of asserted away: TAA must stay within 1.5x of the best single
+    // jittered frame (measured 1.43x). A resolve that regressed to no
+    // accumulation at all would sit at 1.0x of the *current* frame but far
+    // from the supersampled reference, which the absolute bound above catches.
+    assert!(
+        taa_error < single_error * 1.5,
+        "TAA-resolved MAE {taa_error:.4} fell behind 1.5x one jittered frame ({single_error:.4})"
+    );
 
     // Regression guard for the signed history position (dd03b5f). The old HDR
     // clamp folded every negative world coordinate to zero, so the history
@@ -2077,15 +2088,17 @@ fn sample_history_catmull_rom(
 ///
 /// Re-renders the same 32-frame static sequence the parity comparison ends on
 /// (history reset, then `TAA_CONVERGENCE_FRAMES` frames) and reads back, every
-/// frame, the lighting buffer, the world-position attachment, the resolved
-/// history colour and the history position. Six replay variants then re-run
-/// the resolve on the CPU with one mechanism toggled each: pure EMA (no
-/// clamp, no rejection), the same with half-float history storage, the full
-/// resolve in f32, the full resolve with half-float history (which must
-/// reproduce the GPU), rejection without the neighbourhood clamp, and the
-/// clamp without rejection. Each is scored against the supersampled software
-/// reference over the same covered pixels, so the printout decomposes the
-/// TAA-vs-single-frame gap instead of guessing at it.
+/// frame, the lighting buffer, the world-position and motion-vector
+/// attachments, the resolved history colour and the history position. Six
+/// replay variants then re-run the resolve on the CPU with different
+/// mechanisms: the current GPU resolve (motion-vector reprojection, velocity/
+/// depth and position rejection, clamp), the pre-motion-vector resolve
+/// (position reprojection, position rejection, clamp), the clamp without
+/// rejection, pure EMA (no clamp, no rejection), motion-vector reprojection
+/// with only the clamp, and the current resolve with a Catmull-Rom history
+/// fetch. Each is scored against the supersampled software reference over the
+/// same covered pixels, so the printout decomposes the TAA-vs-single-frame gap
+/// instead of guessing at it.
 #[allow(clippy::too_many_arguments)]
 fn taa_resolve_diagnostic(
     gpu: &GpuDeferred,

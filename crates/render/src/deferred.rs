@@ -41,11 +41,13 @@
 //! directional, spot, point cube) rasterises skinned casters through the same
 //! palette, so a posed caster casts its posed shadow.
 //!
-//! The GPU shadow program has no bone inputs: the GPU stays bind-pose by
-//! design. The software shadow path therefore leads the GPU one; bringing the
-//! GPU to parity (bone attribute uploads or a skinned depth prepass) is a
-//! tracked follow-up, not something this path pretends is already fixed. The
-//! geometry pass is the parity reference both paths share.
+//! The GPU shadow vertex program has no bone inputs, so the GPU shadow passes
+//! are fed CPU-posed copies of the skinned vertices: `gpu_deferred` poses each
+//! skinned object once per frame with [`skinned_position`] (the same linear
+//! blend skinning and hostile-input rule as above) before rasterising any
+//! shadow map, while the G-buffer keeps the GPU skinning path. Both paths
+//! therefore cast the current pose, and the geometry pass remains the parity
+//! reference they share.
 //!
 //! # Limitations
 //!
@@ -189,6 +191,13 @@ impl DepthTarget {
 }
 
 /// Geometry buffer: albedo+roughness, normal+metallic, world position, depth.
+///
+/// This is the software reference G-buffer. The GPU G-buffer
+/// ([`crate::gpu_deferred`]) carries one extra colour attachment the software
+/// path does not: per-pixel motion vectors (previous-minus-current UV, the
+/// previous view depth and a validity flag) consumed by the GPU-only TAA
+/// resolve. The parity harness compares attachments 0-2, which both paths
+/// share.
 #[derive(Debug, Clone)]
 pub struct GBuffer {
     pub width: u32,
@@ -2918,7 +2927,7 @@ fn skin_matrix(bone_palette: &[Mat4], bone_indices: [u32; 4], bone_weights: Vec4
 /// bind position bit for bit, and a vertex whose influences are all unusable
 /// (see [`skin_matrix`]) falls back to it too.
 #[inline]
-fn skinned_position(vertex: &Vertex, bone_palette: &[Mat4]) -> Vec3 {
+pub(crate) fn skinned_position(vertex: &Vertex, bone_palette: &[Mat4]) -> Vec3 {
     if is_identity_palette(bone_palette) {
         return vertex.position;
     }
@@ -3271,7 +3280,7 @@ fn raster_triangle(
 /// `depth_buffer` starts at `first_row` and holds `depth_buffer.len() / size`
 /// rows; each band owns disjoint rows, so bands can run concurrently.
 #[allow(clippy::too_many_arguments)]
-fn rasterize_shadow_mesh(
+pub(crate) fn rasterize_shadow_mesh(
     depth_buffer: &mut [f32],
     size: usize,
     first_row: usize,

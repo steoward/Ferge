@@ -1145,18 +1145,32 @@ void main() {
 }
 "#;
 
-/// Temporal resolve: reprojects last frame's colour through the previous
-/// view-projection, rejects history whose previous world position no longer
-/// matches (moving objects, disocclusions), and clamps the rest to the
-/// current 3x3 neighbourhood so it cannot ghost. Non-finite colours are
-/// sanitised so one NaN can never enter the history. Runs only when TAA is
-/// enabled; the parity harness has a dedicated TAA-enabled variant.
+/// Temporal resolve: reprojects last frame's colour with the per-pixel motion
+/// vector, rejects history whose previous world position no longer matches
+/// (moving objects, disocclusions) or whose vector disagrees with the camera
+/// reprojection of the same point, and clamps the rest to the current 3x3
+/// neighbourhood so it cannot ghost. Non-finite colours are sanitised so one
+/// NaN can never enter the history. Runs only when TAA is enabled; the parity
+/// harness has a dedicated TAA-enabled variant.
 ///
 /// The clamp also bounds what the resolve can produce: `lo..hi` contains the
 /// current texel by construction, history is clamped into the same box and
 /// the mix of two in-box values stays inside it, so a resolved pixel can
 /// never differ from the current image by more than that pixel's local 3x3
 /// shading contrast - stale history cannot leak a distant colour through.
+///
+/// # Motion vectors
+///
+/// The geometry pass writes attachment 3 (`read_velocity`):
+/// `xy` = previous UV minus current UV in pixels, `z` = the previous-frame
+/// clip `w` (view depth), `w` = validity. For static geometry this is the
+/// exact camera reprojection from the previous view-projection; the frame
+/// carries no previous object transform, so object motion is camera-only for
+/// now and a moved object's vector points where the camera would have put it -
+/// the disagreement tests below are what drop its stale history. The
+/// documented tolerances are one pixel for the vector-vs-reprojection
+/// agreement and `max(0.05, 0.02 * clip.w)` world units for the depth and
+/// position agreement (one texel footprint at that depth, floored).
 ///
 /// Measured on the parity scene (RX 580) against the supersampled reference
 /// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
@@ -1179,7 +1193,14 @@ void main() {
 ///   <= 0.05) one frame is at 0.0010 while this resolve is at 0.0075;
 /// - rejection cannot replace it: reprojected world-position distances are
 ///   p50 0.016 m, p90 0.045 m, p99 0.474 m, and tightening the tolerance from
-///   0.02*w to 0.004*w moves MAE only 0.0124 -> 0.0120.
+///   0.02*w to 0.004*w moves MAE only 0.0124 -> 0.0120;
+/// - motion vectors do not close the gap either: the vector resolve measures
+///   the same 0.0124 as the position resolve it replaced, its agreement and
+///   depth tests rejected 0.0% of samples (the vector is the camera
+///   reprojection for static geometry, so it can only diverge for object
+///   motion), and a Catmull-Rom history fetch was worse (0.0230, with 80% of
+///   samples clamped: the sharper kernel leaves the neighbourhood box more
+///   often than bilinear).
 ///
 /// The best replayed configuration was the clamp without rejection (0.0118),
 /// still behind one frame, and no tested change to the resolve beats a single
@@ -1614,9 +1635,11 @@ pub struct GpuObject<'a> {
     /// present, the G-buffer vertex shader skins the vertex with the weighted
     /// sum of the referenced matrices (linear blend skinning): palettes up to
     /// [`MAX_GPU_BONES`] use the uniform array, larger ones (up to
-    /// [`MAX_TEXTURE_BONES`]) the bone palette texture. The shadow passes
-    /// ignore the palette and draw the bind pose, and scene bounds are still
-    /// derived from the bind-pose vertices.
+    /// [`MAX_TEXTURE_BONES`]) the bone palette texture. The shadow vertex
+    /// program has no bone inputs, so the shadow passes instead draw a
+    /// CPU-posed copy of the vertices ([`shadow_posed_vertices`]) that applies
+    /// the same skinning; a posed caster therefore casts its posed shadow.
+    /// Scene bounds are still derived from the bind-pose vertices.
     pub bones: Option<&'a [Mat4]>,
     /// Number of valid entries in `bones`; the shader only sees
     /// [`MAX_GPU_BONES`] of them through the uniform array, or
@@ -3108,8 +3131,20 @@ impl GpuDeferred {
             }
 
             // -- Directional shadow map(s) --
+            // The shadow vertex program has no bone inputs: pose every skinned
+            // object once here and let all shadow maps below (directional,
+            // spot, cube faces) consume the same copy. The G-buffer keeps the
+            // GPU skinning path.
+            let shadow_posed: Vec<Option<Vec<Vertex>>> =
+                objects.iter().map(shadow_posed_vertices).collect();
             if cascades_active {
-                self.render_cascade_shadows(objects, instanced, instancing, lighting.cascades);
+                self.render_cascade_shadows(
+                    objects,
+                    &shadow_posed,
+                    instanced,
+                    instancing,
+                    lighting.cascades,
+                );
             } else {
                 gl::glBindFramebuffer(GL_FRAMEBUFFER, self.shadow_framebuffer);
                 gl::glViewport(0, 0, self.shadow_size, self.shadow_size);
@@ -3273,12 +3308,18 @@ impl GpuDeferred {
             geometry.wrinkle_map.set_1i(WRINKLE_TEXTURE_UNIT as i32);
             geometry.bone_texture.set_1i(BONE_TEXTURE_UNIT as i32);
             // The motion vector is the camera reprojection of each vertex: the
-            // previous frame's view-projection (identity until TAA has run
-            // once, in which case the attachment is unused because the first
-            // resolve has weight zero) and the G-buffer size in pixels.
+            // previous frame's view-projection (or the current one when there
+            // is no previous TAA frame, so the vector is a valid zero rather
+            // than a reprojection through the identity) and the G-buffer size
+            // in pixels.
+            let previous_view_projection = if taa_active && self.taa_has_history.get() {
+                self.taa_prev_view_projection.get()
+            } else {
+                view_projection
+            };
             geometry
                 .prev_view_proj
-                .set_mat4(&self.taa_prev_view_projection.get());
+                .set_mat4(&previous_view_projection);
             geometry
                 .resolution
                 .set_2f(self.width as f32, self.height as f32);
@@ -9286,6 +9327,44 @@ mod tests {
             }
         }
     }
+}
+
+/// The shadow-pass vertex source for one object, or `None` when it draws its
+/// own vertices unchanged.
+///
+/// The shadow vertex program has no bone inputs, so a skinned object is posed
+/// on the CPU here with [`crate::deferred::skinned_position`] - the same linear
+/// blend skinning (and hostile-input rule) the software shadow rasteriser
+/// applies - before any shadow map is drawn. The palette is capped exactly
+/// like the G-buffer uploads: [`MAX_GPU_BONES`] for the uniform array, or
+/// [`MAX_TEXTURE_BONES`] once the object goes through the bone texture. Only
+/// the position changes: shadow rasterisation ignores every other attribute.
+fn shadow_posed_vertices(object: &GpuObject) -> Option<Vec<Vertex>> {
+    let bones = object.bones?;
+    if object.bone_count == 0 {
+        return None;
+    }
+    let bone_count = (object.bone_count as usize).min(bones.len());
+    if bone_count == 0 {
+        return None;
+    }
+    let limit = if bone_count > MAX_GPU_BONES {
+        MAX_TEXTURE_BONES
+    } else {
+        MAX_GPU_BONES
+    };
+    let palette = &bones[..bone_count.min(limit)];
+    Some(
+        object
+            .vertices
+            .iter()
+            .map(|vertex| {
+                let mut posed = *vertex;
+                posed.position = crate::deferred::skinned_position(vertex, palette);
+                posed
+            })
+            .collect(),
+    )
 }
 
 /// World bounds of the submitted objects, deduplicating shared vertex arrays.
