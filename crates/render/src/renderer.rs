@@ -167,17 +167,29 @@ impl From<RenderObject> for SkinnedRenderObject {
 #[derive(Debug, Clone)]
 pub struct MeshLod {
     pub mesh: Mesh,
-    /// Exclusive upper bound of the range this level serves, in the group's
-    /// metric units (world units for [`LodMetric::Distance`], pixels for
+    /// Bound of the range this level serves, in the group's metric units
+    /// (world units for [`LodMetric::Distance`], pixels for
     /// [`LodMetric::ScreenRadius`]).
     ///
-    /// Ranges are half-open: a metric exactly equal to a bound belongs to the
-    /// *next* level, so a value crossing one threshold changes the level
-    /// exactly once. The bound of the last level is ignored - it serves
-    /// everything above the previous bound. Registration sanitises bounds
-    /// (non-finite becomes [`f32::INFINITY`], negative becomes `0.0`) and
-    /// stably sorts the levels ascending; a level whose bound equals the one
-    /// before it spans an empty range and is never selected.
+    /// Levels are ordered highest detail first (level 0). For
+    /// [`LodMetric::Distance`] the metric grows with distance, so this is the
+    /// exclusive upper bound: level `i` serves `[max(i-1), max(i))`, a metric
+    /// exactly equal to a bound belongs to the *next* (cheaper) level, and the
+    /// bound of the last level is ignored - it serves everything above the
+    /// previous bound.
+    ///
+    /// For [`LodMetric::ScreenRadius`] the metric *shrinks* with distance, so
+    /// the chain is read from the far end: level `i` serves
+    /// `[max(n-2-i), max(n-1-i))`, with level 0 open above and the last level
+    /// open below. Author the meshes highest detail first with the smallest
+    /// bound on the highest-detail mesh; the largest bound is the sentinel
+    /// above level 0. A radius exactly equal to a bound stays at the
+    /// higher-detail level.
+    ///
+    /// Registration sanitises bounds (non-finite becomes [`f32::INFINITY`],
+    /// negative becomes `0.0`) and stably sorts the levels ascending; a level
+    /// whose bound equals the one before it spans an empty range and is never
+    /// selected.
     pub max: f32,
 }
 
@@ -258,11 +270,20 @@ pub struct ObjectDrawBatch {
 
 /// Selects a LOD index from a sanitised, ascending level list.
 ///
-/// A metric of exactly a level's bound selects the next level (half-open
-/// ranges). A NaN metric is treated as `0.0`, which selects the highest-detail
-/// level; an infinite metric selects the last level. Without a camera the
-/// highest-detail level is kept, so a scene rendered before a camera is
-/// registered never loses geometry to LOD.
+/// `levels` is ordered highest detail first. The metric is compared against the
+/// bounds in ascending order, and the resulting position is read from the
+/// cheap end for [`LodMetric::ScreenRadius`]: the projected radius shrinks as
+/// an object gets farther away, so a larger radius must be a *lower* index
+/// (level 0 is the highest detail). A metric exactly on a bound belongs to the
+/// next level of the sorted list, which is the lower-detail neighbour for
+/// `Distance` and the higher-detail neighbour for `ScreenRadius`.
+///
+/// A NaN metric (non-finite radius or scale) keeps the highest-detail level,
+/// so a poisoned object is never simplified away. An infinite metric is "past
+/// every bound": the cheapest level for `Distance`, the highest-detail level
+/// for `ScreenRadius` (an object at the camera fills the screen). Without a
+/// camera the highest-detail level is kept, so a scene rendered before a
+/// camera is registered never loses geometry to LOD.
 fn select_lod(
     levels: &[MeshLod],
     metric: LodMetric,
@@ -283,21 +304,25 @@ fn select_lod(
             projected_sphere_radius(radius, transform, camera, world_center)
         }
     };
-    // One hostile-input policy: a NaN metric keeps full detail, +infinity
-    // selects the cheapest level. The comparison below does exactly that once
-    // NaN is folded to 0.
-    let value = if value.is_nan() { 0.0 } else { value };
-    levels
+    if value.is_nan() {
+        return 0;
+    }
+    let position = levels
         .iter()
         .position(|level| value < level.max)
-        .unwrap_or(levels.len() - 1)
+        .unwrap_or(levels.len() - 1);
+    match metric {
+        LodMetric::Distance => position,
+        LodMetric::ScreenRadius => levels.len() - 1 - position,
+    }
 }
 
 /// Projected radius, in pixels, of a bounding sphere drawn with `transform`.
 ///
-/// Returns NaN for a non-finite radius/scale (folded to the highest-detail
-/// level by [`select_lod`]) and +infinity for an unusable projection (nearest
-/// level). A zero-height viewport legitimately projects to zero pixels.
+/// Returns NaN for a non-finite radius/scale (kept at the highest-detail level
+/// by [`select_lod`]) and +infinity for an unusable projection (an object at
+/// the camera, which keeps the highest detail too). A zero-height viewport
+/// legitimately projects to zero pixels.
 fn projected_sphere_radius(
     radius: f32,
     transform: &Mat4,
@@ -369,6 +394,13 @@ fn projected_sphere_radius(
 /// - Tracking the same id twice in one frame keeps the first answer, so
 ///   several material ranges of one actor all share their actor's previous
 ///   transform instead of chaining into each other.
+/// - An id whose transform is bitwise identical to the previous frame's is
+///   answered `None`, exactly like a first frame: an idle object has no
+///   motion, so pairing it with a "previous" transform would break the
+///   exact-cycle TAA accumulation for nothing. The comparison is bitwise and
+///   NaN is never equal, so `+0.0`/`-0.0` count as motion and a poisoned
+///   transform can never look static. The transform is still recorded: the
+///   next frame compares against it.
 #[derive(Debug, Default, Clone)]
 pub struct ObjectHistory {
     /// Previous-frame transform per id. Read-only during a frame except that
@@ -388,10 +420,12 @@ impl ObjectHistory {
     }
 
     /// Records `current` under `id` and returns the transform `id` had on the
-    /// previous frame.
+    /// previous frame, when it differs from `current`.
     ///
-    /// Returns `None` for a new (or forgotten, or poisoned) id. See the type
-    /// docs for the full policy.
+    /// Returns `None` for a new (or forgotten, or poisoned) id, and for an id
+    /// that did not move: an unchanged transform is no object motion, so the
+    /// caller can keep the exact-cycle TAA accumulation. See the type docs
+    /// for the full policy.
     pub fn track(&mut self, id: u64, current: Mat4) -> Option<Mat4> {
         if !current.m.iter().all(|value| value.is_finite()) {
             // Poisoned push: never stored, never answered. Clearing the id -
@@ -404,11 +438,16 @@ impl ObjectHistory {
             return None;
         }
         if !self.seen.insert(id) {
-            // Already tracked this frame: one answer per id per frame.
-            return self.previous.get(&id).copied();
+            // Already tracked this frame: one answer per id per frame, from
+            // the frame's first transform (a later range must not chain into
+            // an earlier one).
+            let first = self.current.get(&id).copied()?;
+            let previous = self.previous.get(&id).copied()?;
+            return transform_moved(&previous, &first).then_some(previous);
         }
         self.current.insert(id, current);
-        self.previous.get(&id).copied()
+        let previous = self.previous.get(&id).copied()?;
+        transform_moved(&previous, &current).then_some(previous)
     }
 
     /// Retires `id` now: the next [`Self::track`] of it returns `None`.
@@ -449,6 +488,21 @@ impl ObjectHistory {
     pub fn is_empty(&self) -> bool {
         self.previous.is_empty()
     }
+}
+
+/// Whether two transforms differ, under the history comparison policy.
+///
+/// Bitwise: any different bit is motion (so `+0.0` and `-0.0`, which compare
+/// numerically equal, are motion), and a NaN is never equal - not even to the
+/// identical NaN bit pattern - because a poisoned transform must never look
+/// static and re-enable the TAA cycle accumulation. This mirrors
+/// `bone_palette_changed` for bone poses.
+fn transform_moved(previous: &Mat4, current: &Mat4) -> bool {
+    previous
+        .m
+        .iter()
+        .zip(current.m.iter())
+        .any(|(a, b)| a.is_nan() || b.is_nan() || a.to_bits() != b.to_bits())
 }
 
 /// Reusable storage for one frame's [`GpuObject`] draw list.
@@ -545,13 +599,13 @@ impl<'b> ObjectFrame<'b> {
     }
 
     /// Adds one object and pairs it with the transform `id` had on the
-    /// previous frame.
+    /// previous frame, when it differs from `object.model`.
     ///
     /// `id` must name the same object across frames. Its first frame (or one
-    /// after [`Self::forget`]) submits no previous transform, which is exactly
-    /// the plain camera-only path; later frames reproject the object's real
-    /// motion. See [`ObjectHistory`] for the id, removal and non-finite
-    /// policy.
+    /// after [`Self::forget`], or one where it did not move) submits no
+    /// previous transform, which is exactly the plain camera-only path; later
+    /// frames reproject the object's real motion. See [`ObjectHistory`] for
+    /// the id, removal, unchanged and non-finite policy.
     pub fn push_tracked<'a: 'b>(&mut self, id: u64, object: GpuObject<'a>) {
         let previous = self.previous.track(id, object.model);
         self.push_entry(object, previous);
@@ -635,13 +689,16 @@ pub struct Renderer {
     render_passes: RwLock<Vec<Box<dyn RenderPass>>>,
     deferred: RwLock<Option<Arc<DeferredFrame>>>,
     /// Whether a previous [`Renderer::render`] queued the renderer's skinned
-    /// objects on the deferred frame.
+    /// objects on the deferred frame this renderer currently owns.
     ///
     /// The frame's skinned queue is append-only, so the rebuild has to clear
-    /// the previous frame first. The first `render` leaves a caller's direct
-    /// [`DeferredFrame::submit_skinned`] draws alone (the documented low-level
-    /// API); after that the queue belongs to the renderer and is rebuilt from
-    /// [`Renderer::submit_skinned_objects`] every frame.
+    /// the previous frame first. The first `render` on a frame leaves a
+    /// caller's direct [`DeferredFrame::submit_skinned`] draws alone (the
+    /// documented low-level API); after that the queue belongs to the
+    /// renderer and is rebuilt from [`Renderer::submit_skinned_objects`] every
+    /// frame. [`Renderer::deferred_frame`] resets this when it recreates the
+    /// target set: a new frame carries none of the old submissions, so its
+    /// first render is a first render again.
     skinned_submitted: AtomicBool,
     stats: RwLock<RenderStats>,
     next_mesh_id: RwLock<u32>,
@@ -895,6 +952,9 @@ impl Renderer {
     /// direct [`DeferredFrame::submit_skinned`] draws are for callers that
     /// drive the passes themselves, and the first `render` still keeps them
     /// (the documented low-level API) before the queue is rebuilt each frame.
+    /// A frame recreated by [`Renderer::deferred_frame`] after a resolution
+    /// change starts over with an empty queue, so its first `render` keeps
+    /// direct draws again.
     ///
     /// The pass list stays read-locked while the passes execute, so a pass
     /// must not add or remove passes (or otherwise take a write lock on the
@@ -1147,14 +1207,15 @@ impl Renderer {
 
     /// Groups the scene's objects into instanced batches, in stable order.
     ///
-    /// Each object is LOD-resolved against `camera` exactly like
-    /// [`Renderer::for_each_object`] resolves against camera 0, then grouped by
+    /// Each object is LOD-resolved against `camera`, or against camera 0 when
+    /// `None` - exactly like [`Renderer::for_each_object`] and
+    /// [`Renderer::for_each_object_batch`] - then grouped by
     /// `(mesh id, LOD level, resolved material id)`. Batches are sorted by
     /// [`ObjectBatchKey`] and instances keep their insertion order inside a
     /// batch, so the same object set always submits in the same order. With no
     /// objects the same fallback set as `for_each_object` is emitted (one
-    /// identity instance per registered mesh, highest-detail LOD). Passing
-    /// `None` selects the highest-detail LOD level for every object.
+    /// identity instance per registered mesh, highest-detail LOD). Without a
+    /// registered camera every object keeps its highest-detail LOD level.
     ///
     /// Hostile input follows one policy:
     ///
@@ -1168,7 +1229,15 @@ impl Renderer {
     ///   is what saturates at `u32::MAX`, see
     ///   [`crate::gpu_mesh::InstancedMeshBatch`]).
     pub fn object_batches(&self, camera: Option<&Camera>) -> Vec<ObjectDrawBatch> {
-        let mut items = self.resolved_objects(camera);
+        // `None` is camera 0, the renderer's default camera - the same rule
+        // `for_each_object` and `for_each_skinned_object` use. Only when no
+        // camera is registered does resolution fall back to the
+        // highest-detail level (see `select_lod`).
+        let camera = match camera {
+            Some(camera) => Some(camera.clone()),
+            None => self.cameras.read().first().cloned(),
+        };
+        let mut items = self.resolved_objects(camera.as_ref());
         // Stable sort: equal keys keep insertion order for their instances.
         items.sort_by_key(|(key, _)| *key);
         let mut batches: Vec<ObjectDrawBatch> = Vec::new();
@@ -1196,11 +1265,7 @@ impl Renderer {
     where
         F: FnMut(&Mesh, Option<&Material>, &ObjectDrawBatch),
     {
-        let camera = match camera {
-            Some(camera) => Some(camera.clone()),
-            None => self.cameras.read().first().cloned(),
-        };
-        let batches = self.object_batches(camera.as_ref());
+        let batches = self.object_batches(camera);
         if batches.is_empty() {
             return;
         }
@@ -1297,6 +1362,10 @@ impl Renderer {
         }
         let frame = Arc::new(DeferredFrame::new(width, height, shadow_size));
         *slot = Some(Arc::clone(&frame));
+        // A recreated target set carries none of the renderer's skinned
+        // submissions: the next render is this frame's first and must keep
+        // direct submissions instead of clearing a queue it never filled.
+        self.skinned_submitted.store(false, Ordering::Relaxed);
         frame
     }
 }
@@ -1852,6 +1921,40 @@ mod tests {
         assert_eq!(history[1].previous_model, Some(first));
     }
 
+    /// An unchanged transform reports no previous model, so an idle tracked
+    /// actor keeps exact-cycle TAA accumulation; the comparison is bitwise
+    /// with NaN never equal, and duplicate pushes keep the first answer.
+    #[test]
+    fn an_unchanged_transform_reports_no_previous_model() {
+        let mut history = ObjectHistory::new();
+        let pose = Mat4::translation(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(history.track(7, pose), None, "first frame");
+        history.end_frame();
+        assert_eq!(history.track(7, pose), None, "an idle object has no motion");
+        history.end_frame();
+
+        let moved = Mat4::translation(Vec3::new(1.0, 2.0, 4.0));
+        assert_eq!(history.track(7, moved), Some(pose), "a moved object reprojects");
+        history.end_frame();
+
+        // Duplicate pushes keep the first answer, even when the later push
+        // carries a different transform.
+        assert_eq!(history.track(7, pose), Some(moved));
+        assert_eq!(history.track(7, pose), Some(moved));
+        history.end_frame();
+
+        // Bitwise: signed zero is motion although it compares numerically equal.
+        let zero = Mat4 { m: [0.0; 16] };
+        let negative_zero = Mat4 { m: [-0.0; 16] };
+        assert_eq!(history.track(8, zero), None);
+        history.end_frame();
+        assert_eq!(history.track(8, negative_zero), Some(zero));
+
+        // A poisoned transform is never stored and never equal to anything.
+        assert_eq!(history.track(9, Mat4 { m: [f32::NAN; 16] }), None);
+        assert_eq!(history.track(9, Mat4 { m: [f32::NAN; 16] }), None);
+    }
+
     /// The submitted history reprojects the object to its real previous
     /// position, which the documented TAA acceptance rule keeps; the same
     /// moving object without history gets the camera-only vector, which the
@@ -2053,15 +2156,19 @@ mod tests {
     }
 
     /// Screen-size LOD is resolution independent: the same projected radius
-    /// selects the same level whatever the distance, and the projection is
-    /// exactly `radius * (height / 2) / tan(fov / 2) / distance`.
+    /// selects the same level whatever the distance, the projection is exactly
+    /// `radius * (height / 2) / tan(fov / 2) / distance`, and a larger radius
+    /// (a closer object) never selects a cheaper level - level 0 is the
+    /// highest detail.
     #[test]
     fn lod_screen_radius_uses_the_projection() {
         let renderer = Renderer::new(RenderConfig::default());
+        // Authored highest detail first: the smallest bound belongs to the
+        // highest-detail level and the largest is the sentinel above level 0.
         let group = MeshLodGroup::new(LodMetric::ScreenRadius)
-            .with_level(unit_sphere_mesh("small"), 4.0)
+            .with_level(unit_sphere_mesh("full"), 4.0)
             .with_level(unit_sphere_mesh("medium"), 8.0)
-            .with_level(unit_sphere_mesh("large"), f32::INFINITY);
+            .with_level(unit_sphere_mesh("cheap"), f32::INFINITY);
         let id = renderer.register_mesh_lod(group).unwrap();
         // fov 90 degrees, 100 px tall: focal = 100 / (2 * tan(45)) = 50, so a
         // unit sphere at distance d covers 50 / d pixels.
@@ -2070,9 +2177,44 @@ mod tests {
         let selected = |distance: f32| {
             object_mesh_names(&renderer, id, Mat4::translation(Vec3::new(distance, 0.0, 0.0)))
         };
-        assert_eq!(selected(25.0), vec!["small"], "2 px");
+        assert_eq!(selected(25.0), vec!["cheap"], "2 px");
         assert_eq!(selected(10.0), vec!["medium"], "5 px");
-        assert_eq!(selected(5.0), vec!["large"], "10 px");
+        assert_eq!(selected(5.0), vec!["full"], "10 px");
+
+        // A radius exactly on a bound stays at the higher-detail level (the
+        // bound is its lower edge); just past it drops one level.
+        assert_eq!(selected(50.0 / 8.0), vec!["full"], "exactly 8 px");
+        assert_eq!(selected(50.0 / 8.0 + 0.01), vec!["medium"], "just under 8 px");
+        assert_eq!(selected(50.0 / 4.0), vec!["medium"], "exactly 4 px");
+        assert_eq!(selected(50.0 / 4.0 + 0.01), vec!["cheap"], "just under 4 px");
+
+        // An object at the camera projects an infinite radius and keeps full
+        // detail; a NaN transform (non-finite scale) does too.
+        assert_eq!(selected(0.0), vec!["full"], "infinite radius");
+        assert_eq!(
+            object_mesh_names(&renderer, id, Mat4 { m: [f32::NAN; 16] }),
+            vec!["full"],
+            "a NaN metric keeps full detail"
+        );
+
+        // Monotonicity: receding can only make the level cheaper, never
+        // oscillate, so the index never decreases as the radius shrinks.
+        renderer.clear_objects();
+        renderer.add_object(RenderObject::new(id, Mat4::identity()));
+        let camera = renderer.get_camera(0).unwrap();
+        let mut previous = 0u32;
+        for i in 0..=200 {
+            let distance = 1.0 + i as f32 * 0.5;
+            renderer.objects.write()[0].transform =
+                Mat4::translation(Vec3::new(distance, 0.0, 0.0));
+            let lod = renderer.object_batches(Some(&camera))[0].key.lod;
+            assert!(
+                lod >= previous,
+                "level fell from {previous} to {lod} at {distance} m"
+            );
+            previous = lod;
+        }
+        assert_eq!(previous, 2, "a far object ends at the cheapest level");
 
         // Orthographic: the pixel radius is the world radius over the box
         // height, independent of distance.
@@ -2082,15 +2224,15 @@ mod tests {
         let renderer = Renderer::new(RenderConfig::default());
         let id = renderer.register_mesh_lod(
             MeshLodGroup::new(LodMetric::ScreenRadius)
-                .with_level(unit_sphere_mesh("small"), 8.0)
-                .with_level(unit_sphere_mesh("large"), f32::INFINITY),
+                .with_level(unit_sphere_mesh("full"), 8.0)
+                .with_level(unit_sphere_mesh("cheap"), f32::INFINITY),
         ).unwrap();
         renderer.add_camera(ortho);
         // 1 world unit over a 10-unit box on 100 px is 10 px.
-        assert_eq!(object_mesh_names(&renderer, id, Mat4::identity()), vec!["large"]);
+        assert_eq!(object_mesh_names(&renderer, id, Mat4::identity()), vec!["full"]);
         assert_eq!(
             object_mesh_names(&renderer, id, Mat4::translation(Vec3::new(100.0, 0.0, 0.0))),
-            vec!["large"],
+            vec!["full"],
             "orthographic size does not depend on distance"
         );
     }
@@ -2317,6 +2459,42 @@ mod tests {
         let mut submitted = 0;
         empty.for_each_object_batch(None, |_, _, _| submitted += 1);
         assert_eq!(submitted, 0);
+    }
+
+    /// `None` is camera 0 for both batch APIs, exactly like `for_each_object`:
+    /// the LOD resolved without an explicit camera is the one camera 0 picks,
+    /// not the highest-detail level.
+    #[test]
+    fn object_batches_none_resolves_against_camera_zero() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let id = renderer.register_mesh_lod(three_level_distance_group()).unwrap();
+        renderer.add_camera(camera_at(Vec3::ZERO, 60f32.to_radians(), 720));
+        renderer.add_object(RenderObject::new(
+            id,
+            Mat4::translation(Vec3::new(50.0, 0.0, 0.0)),
+        ));
+
+        let camera = renderer.get_camera(0).unwrap();
+        let explicit = renderer.object_batches(Some(&camera));
+        assert_eq!(explicit[0].key.lod, 2, "50 m is past both bounds");
+        assert_eq!(
+            renderer.object_batches(None),
+            explicit,
+            "None must resolve exactly like camera 0"
+        );
+
+        let mut none_lods = Vec::new();
+        renderer.for_each_object_batch(None, |_, _, batch| none_lods.push(batch.key.lod));
+        assert_eq!(none_lods, vec![2], "the iterator agrees with the list");
+
+        // Without a camera there is nothing to resolve against: highest detail.
+        let bare = Renderer::new(RenderConfig::default());
+        let id = bare.register_mesh_lod(three_level_distance_group()).unwrap();
+        bare.add_object(RenderObject::new(
+            id,
+            Mat4::translation(Vec3::new(50.0, 0.0, 0.0)),
+        ));
+        assert_eq!(bare.object_batches(None)[0].key.lod, 0);
     }
 
     /// One policy for hostile objects: non-finite transforms and dangling
@@ -2669,5 +2847,46 @@ mod tests {
         renderer.clear_skinned_objects();
         assert_eq!(renderer.skinned_object_count(), 0);
         assert_eq!(renderer.object_count(), ordinary, "the ordinary list is untouched");
+    }
+
+    /// A deferred frame recreated by a resolution change starts the renderer's
+    /// queue ownership over: the new frame carries none of the old
+    /// submissions, so its first render keeps a direct submission instead of
+    /// clearing a queue the renderer never filled; later renders rebuild it.
+    #[test]
+    fn a_recreated_deferred_frame_starts_the_skinned_queue_over() {
+        let mut renderer = Renderer::new(deferred_test_config());
+        renderer.add_camera(deferred_test_camera());
+        suppress_mesh_fallback(&renderer);
+        let mesh = renderer.register_mesh(weighted_quad());
+        renderer.add_skinned_object(SkinnedRenderObject::new(mesh, Mat4::identity()));
+
+        // The first render keeps direct submissions, then owns the queue.
+        renderer.render();
+        let first = renderer.deferred_frame();
+        assert_eq!(first.skinned_count(), 1);
+        first.submit_skinned(SkinnedObject::new(weighted_quad(), Mat4::identity()));
+        renderer.render();
+        assert_eq!(first.skinned_count(), 1, "a later render rebuilds the queue");
+
+        // A resolution change recreates the target set. The new frame has
+        // never been submitted to by the renderer, so its first render must
+        // keep a direct submission.
+        renderer.set_config(RenderConfig {
+            width: deferred_test_config().width + 1,
+            ..deferred_test_config()
+        });
+        let second = renderer.deferred_frame();
+        assert!(!Arc::ptr_eq(&first, &second), "the target set was recreated");
+        second.submit_skinned(SkinnedObject::new(weighted_quad(), Mat4::identity()));
+        assert_eq!(second.skinned_count(), 1);
+        renderer.render();
+        assert_eq!(
+            second.skinned_count(),
+            2,
+            "the first render on a recreated frame keeps direct submissions"
+        );
+        renderer.render();
+        assert_eq!(second.skinned_count(), 1, "after that the renderer owns it");
     }
 }
