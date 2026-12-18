@@ -997,6 +997,64 @@ struct ResponseUnit {
     id: u64,
 }
 
+// ---------------------------------------------------------------------------
+// Wanted response staging
+// ---------------------------------------------------------------------------
+
+/// One wanted wave unit staged on a level police marker.
+///
+/// The wanted module decides *what* a wave asks for ([`SpawnSlot`]); staging
+/// decides *where* it stands. The heist ([`Mission::spawn_slot`]) and the
+/// free-roam host (`app.rs`) share this one assignment, so in either mode a
+/// marker hosts at most one unit and the roster is bounded by what the level
+/// authored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StagedUnit {
+    /// The wave slot that requested the unit.
+    pub slot: SpawnSlot,
+    /// Index within the kind's marker list (`police_car_N` or `cop_N`).
+    pub marker: usize,
+    /// Staging marker position.
+    pub pos: Vec3,
+    /// Staging marker facing.
+    pub yaw: f32,
+}
+
+/// The level's police staging markers for one unit kind, in level order:
+/// `police_car_N` for cruisers, `cop_N` for foot cops.
+pub fn response_markers<'a>(
+    level: &'a Level,
+    kind: UnitKind,
+) -> impl Iterator<Item = &'a Marker> + 'a {
+    level
+        .markers_of(MarkerKind::CopSpawn)
+        .filter(move |m| m.name.starts_with("police_car") == (kind == UnitKind::Cruiser))
+}
+
+/// Stages `slot` on the first free staging marker of its kind.
+///
+/// `used` holds the marker indices already occupied by units of the same kind,
+/// in spawn order; the first free index wins, which is the deterministic order
+/// [`Wanted::pending_spawns`] documents. Returns `None` when every marker is
+/// taken - the level's staging is the cap on the line - or the marker position
+/// is hostile (a non-finite spawn is never materialised).
+pub fn stage_unit(level: &Level, slot: SpawnSlot, used: &[usize]) -> Option<StagedUnit> {
+    let markers: Vec<&Marker> = response_markers(level, slot.kind).collect();
+    let marker = (0..markers.len()).find(|index| !used.contains(index))?;
+    let m = markers[marker];
+    vec3_finite(m.pos).then_some(StagedUnit {
+        slot,
+        marker,
+        pos: m.pos,
+        yaw: m.yaw,
+    })
+}
+
+/// Every component finite.
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
 /// Stable render ids of the mission's free-standing actors.
 ///
 /// The mission is the source of actor identity - it owns every actor list - so
@@ -2865,10 +2923,7 @@ impl Mission {
     /// `police_car_N` for cruisers, `cop_N` for foot cops - and a marker hosts
     /// at most one unit, so the line never outgrows what the level authored.
     fn reconcile_police_response(&mut self, level: &Level) {
-        let cop_markers = level
-            .markers_of(MarkerKind::CopSpawn)
-            .filter(|m| !m.name.starts_with("police_car"))
-            .count();
+        let cop_markers = response_markers(level, UnitKind::FootCop).count();
         self.cops_required = 6.min(cop_markers as u32);
         if self.cops_required == 0 && self.wanted.level() > 0 {
             eprintln!(
@@ -2917,23 +2972,18 @@ impl Mission {
         if self.response.iter().any(|unit| unit.slot == slot) {
             return;
         }
-        let markers: Vec<&Marker> = level
-            .markers_of(MarkerKind::CopSpawn)
-            .filter(|m| m.name.starts_with("police_car") == (slot.kind == UnitKind::Cruiser))
-            .collect();
         let used: Vec<usize> = self
             .response
             .iter()
             .filter(|unit| unit.slot.kind == slot.kind)
             .map(|unit| unit.marker)
             .collect();
-        let Some(marker) = (0..markers.len()).find(|index| !used.contains(index)) else {
+        let Some(staged) = stage_unit(level, slot, &used) else {
             return;
         };
-        let m = markers[marker];
         match slot.kind {
             UnitKind::Cruiser => {
-                let mut car = Car::suv(m.pos, m.yaw);
+                let mut car = Car::suv(staged.pos, staged.yaw);
                 car.model = if slot.slot.is_multiple_of(2) {
                     "policeold1"
                 } else {
@@ -2943,18 +2993,18 @@ impl Mission {
                 self.police_cars.push(car);
                 self.response.push(ResponseUnit {
                     slot,
-                    marker,
+                    marker: staged.marker,
                     entity,
                     id: next_entity_id(),
                 });
             }
             UnitKind::FootCop => {
-                if let Some(cop) = spawn_foot_cop(level, m, slot.slot as usize) {
+                if let Some(cop) = spawn_foot_cop(level, staged.pos, slot.slot as usize) {
                     let entity = self.cops.len();
                     self.cops.push(cop);
                     self.response.push(ResponseUnit {
                         slot,
-                        marker,
+                        marker: staged.marker,
                         entity,
                         id: next_entity_id(),
                     });
@@ -3565,13 +3615,13 @@ fn open_vault(level: &mut Level) {
 /// The response already knows where the player is, so the cop starts alerted.
 /// A hostile marker or an unresolved placement returns `None`: no inert cop is
 /// ever spawned.
-fn spawn_foot_cop(level: &Level, marker: &Marker, index: usize) -> Option<Cop> {
+fn spawn_foot_cop(level: &Level, marker_pos: Vec3, index: usize) -> Option<Cop> {
     let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if !finite(marker.pos) {
+    if !finite(marker_pos) {
         return None;
     }
-    let yaw = actors::angle_to(marker.pos, Vec3::ZERO);
-    let mut cop = Cop::new(marker.pos + Vec3::new(0.0, 0.02, 0.0), yaw, marker.pos);
+    let yaw = actors::angle_to(marker_pos, Vec3::ZERO);
+    let mut cop = Cop::new(marker_pos + Vec3::new(0.0, 0.02, 0.0), yaw, marker_pos);
     // Slight per-cop jitter so the line is not perfectly regular (same shape
     // as `spawn_cops`, indexed by the response slot).
     cop.actor.feet.x += ((index as f32) * 1.7).sin() * 0.35;
@@ -3962,6 +4012,36 @@ mod tests {
         full.tick_wanted(DT, &level);
         assert!(full.police_cars.is_empty(), "cruisers survived the clear");
         assert!(full.cops.is_empty(), "foot cops survived the clear");
+    }
+
+    /// The shared staging (used by the heist and free roam alike) walks the
+    /// level's markers first-free, never shares one, and stops at the cap.
+    #[test]
+    fn staging_assigns_the_first_free_marker_and_stops_at_the_staging_cap() {
+        let level = Level::procedural();
+        let cop_markers = response_markers(&level, UnitKind::FootCop).count();
+        let slot = |slot: u32| SpawnSlot {
+            wave: 0,
+            kind: UnitKind::FootCop,
+            slot,
+        };
+        let mut used = Vec::new();
+        for index in 0..cop_markers {
+            let staged = stage_unit(&level, slot(index as u32), &used).expect("a free marker");
+            assert_eq!(staged.marker, index, "the first free marker wins");
+            assert_eq!(staged.slot, slot(index as u32));
+            used.push(staged.marker);
+        }
+        assert_eq!(
+            stage_unit(&level, slot(99), &used),
+            None,
+            "the level's staging is the cap on the line"
+        );
+        // Releasing one marker makes exactly it available again.
+        assert_eq!(
+            stage_unit(&level, slot(99), &used[1..]).map(|staged| staged.marker),
+            Some(0)
+        );
     }
 
     /// A wanted wave's render ids belong to its entities, not to their list
@@ -6420,7 +6500,16 @@ mod tests {
         assert_eq!(submit(&mut objects, id, first), None);
         assert_eq!(submit(&mut objects, id, second), Some(first));
         assert_eq!(submit(&mut objects, hostage_id, hostage), None);
-        assert_eq!(submit(&mut objects, hostage_id, hostage), Some(hostage));
+        // An unchanged transform is no motion: the history answers `None`
+        // (the exact-cycle TAA accumulation keeps its old model) but still
+        // records the transform for the next comparison.
+        assert_eq!(submit(&mut objects, hostage_id, hostage), None);
+        let hostage_moved = Mat4::translation(Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(
+            submit(&mut objects, hostage_id, hostage_moved),
+            Some(hostage),
+            "a moved transform still reports the previous frame"
+        );
 
         // Despawn: the emptied hostage list stops submitting the id...
         mission.hostages.clear();

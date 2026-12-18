@@ -29,28 +29,31 @@ use crate::{
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicState, Sound},
     camera::{CameraMode, CameraRig},
+    collision,
     free_roam::{
         FreeRoam, FreeRoamConfig, FreeRoamSaveError, MissionMarker, WorldMode, MAX_WAYPOINTS,
     },
     fx::Fx,
-    geom::MeshBuf,
+    geom::{self, MeshBuf},
     hud::{self, AmmoGauge, HudExtras, HudState},
     input::{InputState, PlayerInput, Rumble},
     interiors::{DoorUpdate, InteriorError, InteriorSession, InteriorSet, PortalTransition},
     level::{District, Level, CASH_REQUIRED},
     menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
     mission::{
-        Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent, SavedMissionPosition,
-        Stage, WeaponSnapshot,
+        stage_unit, Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent,
+        SavedMissionPosition, Stage, WeaponSnapshot,
     },
+    navigator::{FollowStatus, NavAgent, Navigator, Path as NavPath, PathCursor},
     missions::{Status, CHASE_MISSION_ID, STEALTH_MISSION_ID},
-    navigator::Navigator,
     netplay::{
         NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
     },
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
+    vehicles::Car,
+    wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent},
     weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
     world_stream::WorldStream,
     FIXED_DT,
@@ -505,6 +508,11 @@ pub struct App {
     /// vehicle catalog, map waypoints, activities and the mission markers a
     /// run starts from. It owns the street's ambient life in every mode.
     free_roam: FreeRoam,
+    /// The free-roam police response: the world `Wanted`'s waves materialised
+    /// as actors (foot cops) and vehicle spawns (cruisers) on the level's
+    /// staging markers. Idle while the heist or a world mission owns the
+    /// scripted response.
+    free_roam_police: FreeRoamPolice,
     /// Hosts the mission behind a started free-roam activity.
     side_activities: SideActivities,
     /// Scratch mission the running activity drives; the heist keeps its own.
@@ -1018,6 +1026,299 @@ fn restart_mission(
     events
 }
 
+// ---------------------------------------------------------------------------
+// Free-roam police response
+// ---------------------------------------------------------------------------
+
+/// Seconds between path replans for a free-roam foot cop whose goal is still.
+const RESPONSE_REPATH_INTERVAL: f32 = 0.75;
+
+/// How far the goal may drift before a foot cop's plan is rebuilt (m).
+const RESPONSE_GOAL_SLOP: f32 = 2.0;
+
+/// One foot cop of the free-roam police response: a navigation agent.
+///
+/// Foot cops are agents, not vehicles: the shared [`Navigator`] steers them
+/// along a baked path toward the player, the same model the district
+/// integration session drives its roster with. `slot` is the unit's identity
+/// across reconciles and `marker` is the `cop_N` staging index it occupies, so
+/// the level's authored staging stays the cap on the line.
+struct ResponseCop {
+    /// Wave slot that requested the unit.
+    slot: SpawnSlot,
+    /// Marker index within the level's `cop_N` list.
+    marker: usize,
+    /// Stable render id for the body's draw history.
+    id: u64,
+    /// Kinematic state the navigator steers.
+    agent: NavAgent,
+    /// Progress along `path`.
+    cursor: PathCursor,
+    /// Plan toward the player, rebuilt when stale or when the goal moves.
+    path: Option<NavPath>,
+    /// Goal the current plan was made for.
+    goal: Vec3,
+    /// Seconds until the next replan.
+    repath: f32,
+}
+
+/// One cruiser of the free-roam response: a vehicle spawn, not an actor.
+struct ResponseCruiser {
+    /// Wave slot that requested the unit.
+    slot: SpawnSlot,
+    /// Marker index within the level's `police_car_N` list.
+    marker: usize,
+    /// The spawned vehicle.
+    car: Car,
+}
+
+/// The free-roam half of the police response contract.
+///
+/// The world [`Wanted`] is the authority for *what* the response is; this host
+/// materialises it into real actors: foot cops as navigation agents and
+/// cruisers as vehicles, each on one of the level's staging markers. It drains
+/// the authority's wave events and then reconciles against the live roster, so
+/// a dropped event (the module's backlog is bounded), a restore or a level swap
+/// cannot leave a unit or a marker behind. The heist [`Mission`] keeps its own
+/// response for the scripted run; exactly one of the two hosts is active.
+#[derive(Default)]
+struct FreeRoamPolice {
+    cops: Vec<ResponseCop>,
+    cruisers: Vec<ResponseCruiser>,
+    /// Scratch buffer for one step's events (reused, so a steady frame does
+    /// not allocate).
+    events: Vec<WantedEvent>,
+    /// Next render id handed to a spawned cop; ids are never reused.
+    next_id: u64,
+}
+
+/// Whether the free-roam police host owns the response this step.
+///
+/// The heist is the boot run and keeps its own wanted authority and response
+/// until it ends; free roam owns the world's only after it has passed. A
+/// world-started mission ([`WorldMode::Mission`]) also keeps its scripted
+/// response, so the host is idle there too.
+fn free_roam_police_active(mode: WorldMode, heist_stage: Stage) -> bool {
+    mode == WorldMode::FreeRoam && heist_stage == Stage::Passed
+}
+
+/// Every component finite.
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Resolves a staged foot cop onto the ground like the heist's cop spawn.
+fn ground_response_cop(level: &Level, pos: Vec3) -> Vec3 {
+    if !vec3_finite(pos) {
+        return pos;
+    }
+    let mut feet = collision::resolve_spawn(level, pos + Vec3::new(0.0, 0.02, 0.0));
+    if let Some(ground) = level
+        .terrain_height(feet.x, feet.z)
+        .filter(|h| h.is_finite())
+    {
+        feet.y = ground;
+        feet = collision::resolve_spawn(level, feet);
+    }
+    feet
+}
+
+impl FreeRoamPolice {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cops(&self) -> &[ResponseCop] {
+        &self.cops
+    }
+
+    fn cruisers(&self) -> &[ResponseCruiser] {
+        &self.cruisers
+    }
+
+    /// Materialised units (foot cops plus cruisers).
+    fn len(&self) -> usize {
+        self.cops.len() + self.cruisers.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cops.is_empty() && self.cruisers.is_empty()
+    }
+
+    /// Applies one step of the world response and steers the foot cops.
+    ///
+    /// The wave events are the primary spawn/despawn stream; the reconcile
+    /// afterwards is the safety net for the bounded backlog and for restores.
+    fn tick(
+        &mut self,
+        wanted: &mut Wanted,
+        level: &Level,
+        nav: &mut Navigator,
+        player: Vec3,
+        dt: f32,
+    ) {
+        let mut events = std::mem::take(&mut self.events);
+        events.clear();
+        events.extend(wanted.drain_events());
+        for event in events.drain(..) {
+            match event {
+                WantedEvent::WaveSpawned { index, .. } => {
+                    self.spawn_wave(wanted, level, player, index)
+                }
+                WantedEvent::WaveDespawned { index } => self.despawn_wave(index),
+                WantedEvent::Cleared { .. } => self.clear(),
+                _ => {}
+            }
+        }
+        self.events = events;
+        self.reconcile(wanted, level, player);
+        self.steer(level, nav, player, dt);
+    }
+
+    /// Brings the roster in line with the authority's live waves.
+    fn reconcile(&mut self, wanted: &Wanted, level: &Level, player: Vec3) {
+        let live: Vec<u32> = wanted.waves().iter().map(|wave| wave.index).collect();
+        let mut stale: Vec<u32> = self
+            .cops
+            .iter()
+            .map(|unit| unit.slot.wave)
+            .chain(self.cruisers.iter().map(|unit| unit.slot.wave))
+            .filter(|wave| !live.contains(wave))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        // Newest wave first, matching the authority's own despawn order.
+        for wave in stale.into_iter().rev() {
+            self.despawn_wave(wave);
+        }
+        for slot in wanted.pending_spawns() {
+            self.spawn_slot(level, player, slot);
+        }
+    }
+
+    /// Spawns the units of one wave, cruisers before foot cops and each by
+    /// slot (the order [`Wanted::pending_spawns`] documents).
+    fn spawn_wave(&mut self, wanted: &Wanted, level: &Level, player: Vec3, index: u32) {
+        let Some(wave) = wanted.wave(index) else {
+            return;
+        };
+        let slots: Vec<SpawnSlot> = wave.slots().to_vec();
+        for slot in slots {
+            self.spawn_slot(level, player, slot);
+        }
+    }
+
+    /// Spawns one slot on the first free staging marker of its kind.
+    ///
+    /// Idempotent for a slot already live, and a no-op once every marker of
+    /// the kind is taken: the level's staging is the cap on the line.
+    fn spawn_slot(&mut self, level: &Level, player: Vec3, slot: SpawnSlot) {
+        if self.has_slot(slot) {
+            return;
+        }
+        let used: Vec<usize> = match slot.kind {
+            UnitKind::Cruiser => self.cruisers.iter().map(|unit| unit.marker).collect(),
+            UnitKind::FootCop => self.cops.iter().map(|unit| unit.marker).collect(),
+        };
+        let Some(staged) = stage_unit(level, slot, &used) else {
+            return;
+        };
+        match slot.kind {
+            UnitKind::Cruiser => {
+                let mut car = Car::suv(staged.pos, staged.yaw);
+                car.model = if slot.slot.is_multiple_of(2) {
+                    "policeold1"
+                } else {
+                    "policeold2"
+                };
+                self.cruisers.push(ResponseCruiser {
+                    slot,
+                    marker: staged.marker,
+                    car,
+                });
+            }
+            UnitKind::FootCop => {
+                let feet = ground_response_cop(level, staged.pos);
+                if !vec3_finite(feet) {
+                    return;
+                }
+                let agent = NavAgent::cop(feet, crate::actors::angle_to(feet, player));
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1);
+                self.cops.push(ResponseCop {
+                    slot,
+                    marker: staged.marker,
+                    id,
+                    agent,
+                    cursor: PathCursor::new(),
+                    path: None,
+                    goal: player,
+                    repath: 0.0,
+                });
+            }
+        }
+    }
+
+    fn has_slot(&self, slot: SpawnSlot) -> bool {
+        self.cops.iter().any(|unit| unit.slot == slot)
+            || self.cruisers.iter().any(|unit| unit.slot == slot)
+    }
+
+    /// Removes exactly the units one wave owns; their markers become free for
+    /// the next wave.
+    fn despawn_wave(&mut self, index: u32) {
+        self.cops.retain(|unit| unit.slot.wave != index);
+        self.cruisers.retain(|unit| unit.slot.wave != index);
+    }
+
+    /// Releases every unit (the authority cleared the level).
+    fn clear(&mut self) {
+        self.cops.clear();
+        self.cruisers.clear();
+    }
+
+    /// Steers every foot cop along its plan toward the player.
+    ///
+    /// A cop replans when it has no usable path, when the goal moved, when the
+    /// bake changed (the old path is stale) or every
+    /// [`RESPONSE_REPATH_INTERVAL`]. An unreachable goal leaves it standing: an
+    /// agent never walks through a wall to fake pursuit.
+    fn steer(&mut self, level: &Level, nav: &mut Navigator, player: Vec3, dt: f32) {
+        if !vec3_finite(player) {
+            return;
+        }
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        nav.sync(level);
+        for cop in &mut self.cops {
+            if cop
+                .path
+                .as_ref()
+                .is_some_and(|path| !nav.path_is_current(path))
+            {
+                cop.path = None;
+            }
+            cop.repath = (cop.repath - dt).max(0.0);
+            let goal_moved = collision::dist_xz(cop.goal, player) > RESPONSE_GOAL_SLOP;
+            if cop.path.is_none() || goal_moved || cop.repath <= 0.0 {
+                cop.path = nav.find_path(cop.agent.position, player);
+                cop.cursor.reset();
+                cop.goal = player;
+                cop.repath = RESPONSE_REPATH_INTERVAL;
+            }
+            let Some(path) = cop.path.as_ref() else {
+                continue;
+            };
+            match nav.follow(path, &mut cop.cursor, &mut cop.agent, dt) {
+                FollowStatus::Moving => {}
+                FollowStatus::Arrived | FollowStatus::Idle | FollowStatus::Stale => {
+                    cop.path = None;
+                    cop.repath = 0.0;
+                }
+            }
+        }
+    }
+}
+
 impl App {
     pub fn new(opts: &Options) -> Result<Self, String> {
         let w = if opts.width == 0 { 1280 } else { opts.width };
@@ -1188,6 +1489,7 @@ impl App {
             world_stream,
             stream_queue: StreamQueue::default(),
             free_roam,
+            free_roam_police: FreeRoamPolice::new(),
             side_activities,
             activity_host: None,
             interiors,
@@ -1526,6 +1828,21 @@ impl App {
         // authority is only ever fed the world's own state.
         let hidden = false;
         self.free_roam.update(dt, player, forward, hidden);
+        // Materialise the world's police response into free-roam actors. The
+        // heist (and a world-started mission) keeps its own scripted response,
+        // so the host runs only once free roam owns the street.
+        let actors_on = self.systems.enabled(SystemId::Actors);
+        if actors_on && free_roam_police_active(self.free_roam.mode(), self.mission.stage) {
+            if let Some(wanted) = self.free_roam.wanted_mut() {
+                self.free_roam_police.tick(
+                    wanted,
+                    &self.level,
+                    self.mission.navigator_mut(),
+                    player,
+                    dt,
+                );
+            }
+        }
     }
 
     /// Re-syncs the mission's shared navigator with the live level.
@@ -2016,6 +2333,18 @@ impl App {
             for cop in &self.mission.cops {
                 cast(&cop.actor);
             }
+            // Free-roam foot cops are nav agents, so their shadow comes from
+            // the agent pose; a zero velocity lets the grounded test decide
+            // from the position alone.
+            for cop in self.free_roam_police.cops() {
+                casters.push(ShadowCaster {
+                    pos: cop.agent.position,
+                    yaw: cop.agent.yaw,
+                    scale: ShadowKind::Character.footprint(),
+                    kind: ShadowKind::Character,
+                    grounded: render::actor_is_grounded(cop.agent.position, Vec3::ZERO),
+                });
+            }
         }
         {
             let mut cast = |car: &crate::vehicles::Car| {
@@ -2038,6 +2367,9 @@ impl App {
             }
             for pursuit in &self.mission.pursuits {
                 cast(&pursuit.car);
+            }
+            for cruiser in self.free_roam_police.cruisers() {
+                cast(&cruiser.car);
             }
         }
         // Replicated bodies are part of the scene too: the join draws them, so
@@ -2067,6 +2399,31 @@ impl App {
         }
         if let Some(ambient) = self.free_roam.ambient() {
             ambient.draw(&mut self.renderer.dyn_actors);
+        }
+        // Free-roam foot cops are nav agents with no model of their own: draw
+        // the fallback humanoid in police colours, one stable run per agent so
+        // its history follows the cop instead of its list slot.
+        if self.systems.enabled(SystemId::Actors) && !self.free_roam_police.cops().is_empty() {
+            let body = geom::build_fallback_humanoid([
+                Vec4::new(0.11, 0.15, 0.32, 1.0),
+                Vec4::new(0.08, 0.09, 0.12, 1.0),
+                Vec4::new(0.72, 0.55, 0.43, 1.0),
+                Vec4::new(0.09, 0.07, 0.06, 1.0),
+            ]);
+            for cop in self.free_roam_police.cops() {
+                let model = geom::trs(cop.agent.position, cop.agent.yaw, Vec3::ONE);
+                let start = self.renderer.dyn_actors.indices.len();
+                self.renderer
+                    .dyn_actors
+                    .append_transformed(&body, &model, Vec4::ONE);
+                record_actor_run(
+                    &self.renderer.dyn_actors,
+                    &mut self.renderer.dyn_actor_runs,
+                    cop.id,
+                    model,
+                    start,
+                );
+            }
         }
         // One run per vehicle: local-space geometry plus its own model, so a
         // driving car keeps its history. Skid marks are road-space trails and
@@ -2099,6 +2456,22 @@ impl App {
                 start,
             );
             c.skids.append_to(&mut self.renderer.dyn_actors);
+        }
+        // Free-roam cruisers are vehicle spawns, drawn exactly like the
+        // heist's police cars (one run per vehicle, skids outside it).
+        for cruiser in self.free_roam_police.cruisers() {
+            let start = self.renderer.dyn_actors.indices.len();
+            let model = cruiser
+                .car
+                .build_local(&mut self.renderer.dyn_actors, Some(assets));
+            record_actor_run(
+                &self.renderer.dyn_actors,
+                &mut self.renderer.dyn_actor_runs,
+                cruiser.car.render_id,
+                model,
+                start,
+            );
+            cruiser.car.skids.append_to(&mut self.renderer.dyn_actors);
         }
         for p in &self.mission.pursuits {
             let start = self.renderer.dyn_actors.indices.len();
@@ -3958,7 +4331,7 @@ mod tests {
         BoxCollider, CameraKey, CameraPath, ColliderTag, Level, Portal, Sector, StaticBatch,
         TextureSlot, SUV_SPAWN,
     };
-    use crate::mission::HEIST_MISSION_ID;
+    use crate::mission::{response_markers, HEIST_MISSION_ID};
     use crate::missions::{CHASE_MISSION_ID, STEALTH_MISSION_ID};
     use crate::navigator::NavSync;
     use crate::render::SectorBatches;
@@ -6783,6 +7156,240 @@ mod tests {
             ),
             None
         );
+    }
+
+    // -- Free-roam police response ----------------------------------------
+
+    /// Short police timers, so a response test stays fast.
+    fn response_rules() -> crate::wanted::WantedRules {
+        crate::wanted::WantedRules {
+            evasion_delay: 2.0,
+            escape_delay: 1.0,
+            decay_per_second: 0.1,
+            wave_interval: 0.5,
+            ..crate::wanted::WantedRules::default()
+        }
+    }
+
+    fn response_world(level: &Level) -> FreeRoam {
+        FreeRoam::new(
+            level,
+            FreeRoamConfig {
+                ambient: false,
+                wanted_rules: response_rules(),
+                ..FreeRoamConfig::default()
+            },
+        )
+    }
+
+    /// One frame of world plus host, exactly like `App::step_world` wires them.
+    fn step_response(
+        world: &mut FreeRoam,
+        host: &mut FreeRoamPolice,
+        level: &Level,
+        nav: &mut Navigator,
+        player: Vec3,
+        hidden: bool,
+    ) {
+        world.update(FIXED_DT, player, Vec3::FORWARD, hidden);
+        let player = world.player_position();
+        host.tick(
+            world.wanted_mut().expect("wanted is live"),
+            level,
+            nav,
+            player,
+            FIXED_DT,
+        );
+    }
+
+    fn response_bits(v: Vec3) -> [u32; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    /// What a response session is compared on: slots, markers and poses.
+    #[derive(Debug, PartialEq)]
+    struct ResponseDigest {
+        cops: Vec<(u32, u32, usize, [u32; 3])>,
+        cruisers: Vec<(u32, u32, usize, [u32; 3])>,
+    }
+
+    fn response_digest(host: &FreeRoamPolice) -> ResponseDigest {
+        ResponseDigest {
+            cops: host
+                .cops()
+                .iter()
+                .map(|cop| {
+                    (
+                        cop.slot.wave,
+                        cop.slot.slot,
+                        cop.marker,
+                        response_bits(cop.agent.position),
+                    )
+                })
+                .collect(),
+            cruisers: host
+                .cruisers()
+                .iter()
+                .map(|cruiser| {
+                    (
+                        cruiser.slot.wave,
+                        cruiser.slot.slot,
+                        cruiser.marker,
+                        response_bits(cruiser.car.pos()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// One crime, one pursuit, one escape; the busiest roster is the digest.
+    fn response_session() -> ResponseDigest {
+        let level = Level::procedural();
+        let mut world = response_world(&level);
+        let mut nav = Navigator::new(&level, NavBakeConfig::default());
+        let mut host = FreeRoamPolice::new();
+        let player = Vec3::ZERO;
+        step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        world.commit_crime(Crime::Gunfire).expect("wanted is live");
+        for _ in 0..90 {
+            step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        }
+        let digest = response_digest(&host);
+        let away = Vec3::new(0.0, 0.0, -200.0);
+        for _ in 0..300 {
+            step_response(&mut world, &mut host, &level, &mut nav, away, true);
+            if world.wanted().expect("wanted is live").level() == 0 {
+                break;
+            }
+        }
+        assert!(host.is_empty(), "escaping must despawn every unit");
+        digest
+    }
+
+    #[test]
+    fn free_roam_crime_spawns_police_and_escaping_despawns_it() {
+        let level = Level::procedural();
+        let cop_markers = response_markers(&level, UnitKind::FootCop).count();
+        let car_markers = response_markers(&level, UnitKind::Cruiser).count();
+        assert!(
+            cop_markers > 0 && car_markers > 0,
+            "the fixture must stage police"
+        );
+
+        let mut world = response_world(&level);
+        let mut nav = Navigator::new(&level, NavBakeConfig::default());
+        let mut host = FreeRoamPolice::new();
+        let player = Vec3::ZERO;
+        step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        assert!(host.is_empty(), "a calm world has no response");
+        world.commit_crime(Crime::Gunfire).expect("wanted is live");
+
+        // The first wave materialises within a couple of pursuit ticks.
+        for _ in 0..30 {
+            step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        }
+        assert!(!host.cops().is_empty(), "the wave spawned no foot cop");
+        assert!(!host.cruisers().is_empty(), "the wave spawned no cruiser");
+        assert!(host.cops().len() <= cop_markers);
+        assert!(host.cruisers().len() <= car_markers);
+        let mut slots: Vec<(u32, u32, u8)> = host
+            .cops()
+            .iter()
+            .map(|cop| (cop.slot.wave, cop.slot.slot, 1))
+            .chain(
+                host.cruisers()
+                    .iter()
+                    .map(|cruiser| (cruiser.slot.wave, cruiser.slot.slot, 0)),
+            )
+            .collect();
+        let count = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), count, "a slot materialised twice");
+        for cop in host.cops() {
+            assert!(vec3_finite(cop.agent.position), "cop pose is hostile");
+        }
+
+        // Escape despawns every unit and releases their markers.
+        let away = Vec3::new(0.0, 0.0, -200.0);
+        for _ in 0..300 {
+            step_response(&mut world, &mut host, &level, &mut nav, away, true);
+            if world.wanted().expect("wanted is live").level() == 0 {
+                break;
+            }
+        }
+        assert_eq!(world.wanted().expect("wanted is live").level(), 0);
+        assert!(host.is_empty(), "escape left units behind");
+
+        // Back in the open, the freed markers are handed out in the same
+        // order: repeating the crime reproduces the first wave's staging.
+        step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        world.commit_crime(Crime::Gunfire).expect("wanted is live");
+        for _ in 0..30 {
+            step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        }
+        assert_eq!(
+            host.cops().first().map(|cop| cop.marker),
+            Some(0),
+            "the first freed cop marker is reused"
+        );
+
+        // Repeating the whole crime is deterministic, unit for unit.
+        assert_eq!(response_session(), response_session());
+    }
+
+    #[test]
+    fn the_free_roam_response_is_capped_by_the_level_staging_and_the_wave_limit() {
+        let level = Level::procedural();
+        let cop_markers = response_markers(&level, UnitKind::FootCop).count();
+        let car_markers = response_markers(&level, UnitKind::Cruiser).count();
+        let mut world = response_world(&level);
+        let mut nav = Navigator::new(&level, NavBakeConfig::default());
+        let mut host = FreeRoamPolice::new();
+        let player = Vec3::ZERO;
+        step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        world
+            .wanted_mut()
+            .expect("wanted is live")
+            .force_level(5);
+        // Many reinforcement intervals: the wanted cap and the staging cap
+        // must both hold.
+        for _ in 0..1200 {
+            step_response(&mut world, &mut host, &level, &mut nav, player, false);
+        }
+        let wanted = world.wanted().expect("wanted is live");
+        assert!(wanted.waves().len() <= wanted.rules().max_waves);
+        assert_eq!(host.cops().len(), cop_markers, "every cop marker is used");
+        assert_eq!(
+            host.cruisers().len(),
+            car_markers,
+            "every police car marker is used"
+        );
+        assert_eq!(host.len(), cop_markers + car_markers);
+        let mut cop_used: Vec<usize> = host.cops().iter().map(|cop| cop.marker).collect();
+        cop_used.sort_unstable();
+        cop_used.dedup();
+        assert_eq!(cop_used.len(), host.cops().len(), "a cop marker is shared");
+        let mut car_used: Vec<usize> = host.cruisers().iter().map(|car| car.marker).collect();
+        car_used.sort_unstable();
+        car_used.dedup();
+        assert_eq!(
+            car_used.len(),
+            host.cruisers().len(),
+            "a cruiser marker is shared"
+        );
+        assert!(host.len() <= crate::wanted::MAX_WAVES * 9);
+    }
+
+    #[test]
+    fn the_free_roam_response_yields_to_the_heist_and_world_missions() {
+        assert!(free_roam_police_active(WorldMode::FreeRoam, Stage::Passed));
+        assert!(!free_roam_police_active(
+            WorldMode::FreeRoam,
+            Stage::PoliceArrival
+        ));
+        assert!(!free_roam_police_active(WorldMode::FreeRoam, Stage::Failed));
+        assert!(!free_roam_police_active(WorldMode::Mission, Stage::Passed));
     }
 
     #[test]
