@@ -1065,6 +1065,11 @@ impl Weapon {
 
     /// Queues the event for a resolved [`Hit`], so the same stream carries
     /// muzzle flashes and impacts. A clean miss (`None`) queues nothing.
+    ///
+    /// This is the production path for a player shot: the mission resolves the
+    /// ray, applies damage and hands the [`Hit`] back here, so [`Hit::event`]
+    /// is converted in exactly one place and the hit leaves through the same
+    /// drain as the trigger events.
     pub fn record_hit(&mut self, hit: Option<Hit>) {
         if let Some(hit) = hit {
             self.push_event(hit.event());
@@ -3540,6 +3545,37 @@ mod tests {
             Some(WeaponEvent::ActorHit { actor: 39, .. })
         ));
         assert!(w.take_events().is_empty());
+    }
+
+    #[test]
+    fn record_hit_is_the_one_hit_to_event_conversion() {
+        let mut w = Weapon::new(WeaponKind::Rifle);
+        w.record_hit(None);
+        assert!(w.events().is_empty(), "a clean miss queues nothing");
+
+        let actor_hit = Hit {
+            actor: Some(2),
+            point: Vec3::new(1.0, 2.0, 3.0),
+            normal: Vec3::UP,
+            distance: 4.0,
+            headshot: true,
+            damage: 7.0,
+        };
+        let wall_hit = Hit {
+            actor: None,
+            point: Vec3::new(0.0, 1.0, 5.0),
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            distance: 5.0,
+            headshot: false,
+            damage: 0.0,
+        };
+        w.record_hit(Some(actor_hit));
+        w.record_hit(Some(wall_hit));
+        assert_eq!(
+            w.take_events(),
+            vec![actor_hit.event(), wall_hit.event()],
+            "the queue carries exactly the converted hits, in order"
+        );
     }
 
     #[test]

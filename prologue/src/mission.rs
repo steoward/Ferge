@@ -2587,6 +2587,11 @@ impl Mission {
     /// returns the spread it sampled, so the mission's cone is exactly the
     /// weapon's. [`hitscan`] resolves the level and every live cop at once and
     /// returns only the nearest hit, so damage is applied exactly once.
+    ///
+    /// The resolved hit is handed back to the weapon with
+    /// [`Weapon::record_hit`] instead of being converted here: the weapon's
+    /// event stream is the one place a `Hit` becomes a [`WeaponEvent`], and the
+    /// same drain that maps muzzle flashes then maps the hit.
     fn try_player_shot(
         &mut self,
         aiming: bool,
@@ -2638,8 +2643,12 @@ impl Mission {
                 }
             }
             // `hit` is already the nearest target, so this FX (and the damage
-            // above) belongs to exactly one actor or wall.
-            self.push_weapon_event(hit.event(), origin, dir, events);
+            // above) belongs to exactly one actor or wall. The hit joins the
+            // weapon's own event stream: `record_hit` converts it once and the
+            // drain maps it exactly like the trigger events above, so the
+            // mission never builds a `WeaponEvent` from a `Hit` itself.
+            self.inventory.current_mut().record_hit(Some(hit));
+            self.drain_weapon_events(origin, dir, events);
         }
     }
 
