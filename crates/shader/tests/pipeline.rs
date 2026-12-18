@@ -100,6 +100,7 @@ fn goldens_regenerate_byte_for_byte() {
             "PbrFragment",
             "PbrSimpleVertex",
             "PbrVertex",
+            "PointShadowFragment",
             "PostFragment",
             "QuadVertex",
             "ShadowFragment",
@@ -322,6 +323,13 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "normalize(u_cam_pos - world_pos.xyz * 0.5)",
     ),
     ("PbrVertex", "min(x, 127.0) : 0.0);", "min(x, 126.0) : 0.0);"),
+    // PointShadowFragment's one literal is the alpha; editing it must still
+    // change the generated GLSL, so the pin proves the body is really ported.
+    (
+        "PointShadowFragment",
+        "float4(input.position.z, input.position.z, input.position.z, 1.0)",
+        "float4(input.position.z, input.position.z, input.position.z, 0.5)",
+    ),
     (
         "PostFragment",
         "color / (color + float3(1.0, 1.0, 1.0))",
@@ -876,6 +884,13 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "ShadowFragment",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "SHADOW_FRAGMENT",
+    },
+    PortPin {
+        // The point (cube) shadow fragment: one SV_Target and the builtin
+        // SV_Position (gl_FragCoord), which is not a varying.
+        name: "PointShadowFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "POINT_SHADOW_FRAGMENT",
     },
     PortPin {
         // The base literal; `shadow_vertex_instanced()` assembles the
