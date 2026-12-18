@@ -89,7 +89,16 @@ fn keys_duration<T>(keys: &[Keyframe<T>]) -> f32 {
 /// key wins, both in [`with_keys`](ScalarTrack::with_keys) input order and in
 /// [`add`](ScalarTrack::add) call order.
 fn sort_and_dedup<T>(keys: &mut Vec<Keyframe<T>>) {
-    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    // `-0.0` and `+0.0` are the same timestamp under `==` but distinct under
+    // `total_cmp`; treating them as equal keeps the sort stable for them, so
+    // input order (and therefore "last authored wins") survives.
+    keys.sort_by(|a, b| {
+        if a.time == b.time {
+            std::cmp::Ordering::Equal
+        } else {
+            a.time.total_cmp(&b.time)
+        }
+    });
     keys.dedup_by(|later, earlier| {
         if later.time == earlier.time {
             // `dedup_by` drops `later`; move its value into the kept slot so
@@ -167,7 +176,23 @@ fn normalize_parameter<T>(time: f32, keys: &[Keyframe<T>], i: usize) -> Option<f
     }
     let a = keys[i].time;
     let b = keys[i + 1].time;
-    Some(if b > a { ((time - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 })
+    let span = b - a;
+    if span.is_nan() || span <= 0.0 {
+        // Duplicate, unsorted or NaN bounds: there is no segment to walk.
+        return Some(0.0);
+    }
+    if time <= a {
+        return Some(0.0);
+    }
+    if time >= b {
+        return Some(1.0);
+    }
+    if !span.is_finite() {
+        // An infinite bound leaves no finite parameter (`inf / inf` is NaN);
+        // hold the segment start, matching the cubic finite-span fallback.
+        return Some(0.0);
+    }
+    Some(((time - a) / span).clamp(0.0, 1.0))
 }
 
 /// Scalar keyframe track.
@@ -650,6 +675,21 @@ mod tests {
         assert_eq!(signed.keys.len(), 2);
         assert_eq!(signed.sample(0.0), 20.0);
         assert_eq!(signed.sample(-0.0), 20.0);
+
+        // The opposite authoring order must still keep the last key: -0.0 and
+        // +0.0 compare equal, so a stable sort has to preserve input order
+        // instead of total_cmp's -0 < +0 ordering.
+        let reversed = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 20.0),
+            Keyframe::new(-0.0, 10.0),
+            Keyframe::new(1.0, 30.0),
+        ]);
+        assert_eq!(reversed.keys.len(), 2);
+        assert_eq!(
+            reversed.sample(0.0),
+            10.0,
+            "the later-authored -0.0 key must win"
+        );
     }
 
     #[test]
@@ -716,6 +756,54 @@ mod tests {
             "overflowing span produced {}",
             wide.sample(1e38)
         );
+    }
+
+    #[test]
+    fn tracks_stay_finite_when_a_key_time_is_infinite() {
+        // `keys` is public input: an infinite bound turns the parameter
+        // `(time - a) / (b - a)` into `inf / inf = NaN` for every sample
+        // inside the segment.
+        let scalar = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, 3.0),
+            Keyframe::new(0.0, 10.0),
+        ]);
+        assert_eq!(scalar.sample(-1.0), 3.0);
+        assert_eq!(scalar.sample(f32::NEG_INFINITY), 3.0);
+
+        let vector = VectorTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, Vec3::ONE),
+            Keyframe::new(0.0, Vec3::splat(10.0)),
+        ]);
+        assert_eq!(vector.sample(-1.0), Vec3::ONE);
+
+        let quaternion = QuaternionTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, Quat::IDENTITY),
+            Keyframe::new(0.0, Quat::from_axis_angle(Vec3::UP, 1.0)),
+        ]);
+        let rotation = quaternion.sample(-1.0);
+        assert!(
+            rotation.x.is_finite()
+                && rotation.y.is_finite()
+                && rotation.z.is_finite()
+                && rotation.w.is_finite(),
+            "infinite key time produced {rotation:?}"
+        );
+
+        let morph = MorphTrack::new("FACIAL_X", Interpolation::Linear).with_keys(vec![
+            Keyframe::new(f32::NEG_INFINITY, 0.25),
+            Keyframe::new(0.0, 0.75),
+        ]);
+        assert_eq!(morph.sample(-1.0), 0.25);
+
+        // An infinite upper bound has no finite parameter either: finite
+        // samples hold the segment start, and an exact +inf sample lands on
+        // the last key through `find_segment`.
+        let open_end = ScalarTrack::new(Interpolation::Linear).with_keys(vec![
+            Keyframe::new(0.0, 4.0),
+            Keyframe::new(f32::INFINITY, 9.0),
+        ]);
+        assert_eq!(open_end.sample(1.0), 4.0);
+        assert_eq!(open_end.sample(f32::INFINITY), 9.0);
     }
 
     #[test]

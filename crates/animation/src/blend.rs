@@ -386,6 +386,13 @@ impl BlendMask {
             if w >= 1.0 {
                 continue;
             }
+            if w == 0.0 {
+                // Exact copy: `lerp` weights the pose by zero and `NaN * 0`
+                // is NaN, so a poisoned masked-out pose would leak through
+                // the documented "weight 0 leaves the bone at reference".
+                pose.locals[i] = reference.locals[i];
+                continue;
+            }
             pose.locals[i] = reference.locals[i].lerp(&pose.locals[i], w);
         }
         pose.morphs
@@ -760,6 +767,25 @@ mod tests {
         mask.apply(&mut pose, &Pose::identity(1));
         assert_eq!(pose.locals, before);
         assert_eq!(pose.morphs.get("FACIAL_X"), 0.5);
+    }
+
+    #[test]
+    fn blend_mask_weight_zero_is_exactly_the_reference() {
+        // "A weight of 0 leaves the bone exactly at reference": `lerp` weights
+        // the pose by zero, and `NaN * 0` is NaN, so a NaN in the masked-out
+        // pose must not leak through.
+        let mut pose = Pose::identity(1);
+        pose.locals[0].position = Vec3::new(f32::NAN, 1.0, 1.0);
+        pose.locals[0].rotation = Quat::new(f32::NAN, 0.0, 0.0, 0.0);
+        pose.locals[0].scale = Vec3::new(1.0, f32::NAN, 1.0);
+        let mut reference = Pose::identity(1);
+        reference.locals[0].position = Vec3::new(3.0, 4.0, 5.0);
+        reference.locals[0].rotation = Quat::from_axis_angle(Vec3::UP, 0.7);
+        reference.locals[0].scale = Vec3::new(2.0, 2.0, 2.0);
+
+        BlendMask::filled(1, 0.0).apply(&mut pose, &reference);
+
+        assert_eq!(pose.locals, reference.locals);
     }
 
     #[test]
