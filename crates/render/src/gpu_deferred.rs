@@ -1278,6 +1278,20 @@ void main() {
 /// reads a different surface there and is still rejected, so a moved object
 /// keeps its own history without ghosting its old position.
 ///
+/// # Orthographic projections
+///
+/// Under an orthographic projection `clip.w` is a constant 1, so a `w`-only
+/// guard degenerates: `abs(motion.z - clip.w)` and `previous_clip.w > 0.0`
+/// accept any surface, and a point behind the camera has `w = 1`. The resolve
+/// therefore tests the whole clip volume (`clip_in_view`: `w > 0` and
+/// `abs(z) <= w`, which rejects behind-camera and past-far points on `z`), and
+/// where a depth agreement was expressed on `w` it uses the view depth
+/// recovered from `clip.z` through the projection's depth column instead. The
+/// projection kind is read from the previous view-projection's last row
+/// (`(0, 0, -1, 0)` perspective, `(0, 0, 0, 1)` ortho), never from `w` alone.
+/// A projection-kind change is a [`camera_cut`], so a frame never resolves
+/// across a switch.
+///
 /// Measured on the parity scene (RX 580) against the supersampled reference
 /// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
 /// mean matches that reference at MAE 0.0001, so the reference is exact. One
@@ -1368,6 +1382,35 @@ uniform vec2 u_inv_resolution;
 // magnitude is the jitter cycle length.
 uniform float u_history_weight;
 
+// Whether a clip-space position is inside the view volume: in front of the
+// camera (w > 0) and between the near and far planes (-w <= z <= w). Under a
+// perspective projection w is the view depth, so the sign test is the
+// behind-camera test; under an orthographic projection w is a constant 1 and
+// only the z bounds reject a point behind the camera.
+bool clip_in_view(vec4 clip) {
+    return clip.w > 0.0 && abs(clip.z) <= clip.w;
+}
+
+// Whether the previous view-projection is orthographic. Its last row is
+// (0, 0, -1, 0) for a perspective projection and (0, 0, 0, 1) for an
+// orthographic one: the row's xyz part is a unit vector in the first case and
+// exactly zero in the second. Testing the w entry alone would not work - on
+// a perspective view-projection it is the eye's z, not 0.
+bool orthographic_projection() {
+    return length(u_prev_view_proj[3].xyz) < 0.5;
+}
+
+// View depth of a clip position, the quantity the tolerances below are
+// relative to: clip.w under a perspective projection, and under an
+// orthographic one (constant w) recovered from clip.z through the
+// projection's depth column. Positive in front of the camera.
+float view_depth(vec4 clip, bool orthographic) {
+    if (!orthographic) {
+        return clip.w;
+    }
+    return -(clip.z - u_prev_view_proj[3].z) / u_prev_view_proj[2].z;
+}
+
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
 // far below the half-float ceiling.
 bool finite3(vec3 c) {
@@ -1422,13 +1465,19 @@ void main() {
         bool motion_valid = motion.w >= 0.5
             && all(equal(motion.xy, motion.xy))
             && all(lessThan(abs(motion.xy), vec2(1.0e30)));
+        bool orthographic = orthographic_projection();
         vec4 clip = u_prev_view_proj * vec4(position.xyz, 1.0);
         if (motion_valid) {
             if (prev_uv.x >= 0.0 && prev_uv.x <= 1.0 && prev_uv.y >= 0.0 && prev_uv.y <= 1.0) {
                 vec4 previous = texture(u_prev_position, prev_uv);
                 bool previous_valid = previous.a >= 0.5 && finite3(previous.xyz);
+                vec4 previous_clip = u_prev_view_proj * vec4(previous.xyz, 1.0);
                 bool accept = false;
-                if (clip.w > 0.0) {
+                // The clip-volume test replaces the bare w sign: under an
+                // orthographic projection w never rejects (it is a constant),
+                // the z bounds do - and they also reject a point past the far
+                // plane, which has no history either.
+                if (clip_in_view(clip)) {
                     // Velocity agreement: the stored vector and the camera
                     // reprojection of the same world point must name the same
                     // previous pixel to within one pixel. They always agree
@@ -1444,9 +1493,15 @@ void main() {
                         // position at this depth, floored so very near
                         // surfaces still clear interpolation. The previous
                         // surface must be this same point, so object motion
-                        // and disocclusions are rejected.
-                        float tolerance = max(0.05, 0.02 * clip.w);
-                        accept = abs(motion.z - clip.w) <= tolerance
+                        // and disocclusions are rejected. Under ortho w is
+                        // constant, so the depth agreement is the stored
+                        // surface's view depth against this fragment's.
+                        float tolerance = max(0.05, 0.02 * view_depth(clip, orthographic));
+                        bool depth_agrees = orthographic
+                            ? (abs(view_depth(previous_clip, orthographic)
+                                - view_depth(clip, orthographic)) <= tolerance)
+                            : (abs(motion.z - clip.w) <= tolerance);
+                        accept = depth_agrees
                             && previous_valid
                             && distance(previous.xyz, position.xyz) <= tolerance;
                     } else if (previous_valid) {
@@ -1457,10 +1512,15 @@ void main() {
                         // correct object vector agrees exactly, while a
                         // pixel the object just uncovered reads the
                         // background there and fails by its depth gap.
-                        vec4 previous_clip = u_prev_view_proj * vec4(previous.xyz, 1.0);
-                        float tolerance = max(0.05, 0.02 * abs(previous_clip.w));
-                        accept = previous_clip.w > 0.0
-                            && abs(motion.z - previous_clip.w) <= tolerance;
+                        // Ortho: w is constant, so the depth agreement is
+                        // the stored surface's view depth against this
+                        // fragment's under the previous camera.
+                        float tolerance = max(0.05, 0.02 * abs(view_depth(previous_clip, orthographic)));
+                        bool depth_agrees = orthographic
+                            ? (abs(view_depth(previous_clip, orthographic)
+                                - view_depth(clip, orthographic)) <= tolerance)
+                            : (abs(motion.z - previous_clip.w) <= tolerance);
+                        accept = clip_in_view(previous_clip) && depth_agrees;
                     }
                 }
                 if (accept) {
@@ -1999,6 +2059,12 @@ pub struct GpuInstancedObject<'a> {
 ///   fragment's existing validity guard (the previous clip `w` must lie in
 ///   `(1e-5, 1e30)`) then marks the vector invalid, and the TAA resolve
 ///   rejects an invalid vector.
+///
+/// The batch keeps its current instance matrices only in its GPU buffer, with
+/// no CPU copy to read back, so a supplied previous slice is conservatively
+/// taken as motion by the TAA cycle decision even when every transform is
+/// unchanged (see [`frame_has_tracked_motion`]); object and bone transforms
+/// are compared bitwise and do keep the exact cycle.
 pub struct GpuInstancedObjectHistory<'a> {
     pub instanced: GpuInstancedObject<'a>,
     pub previous_instances: Option<&'a [Mat4]>,
@@ -2084,23 +2150,30 @@ impl<'a> InstancedFrame for [GpuInstancedObjectHistory<'a>] {
 /// Whether this frame carries a previous pose that *differs* from the current
 /// one, the condition that breaks exact-cycle TAA accumulation.
 ///
-/// A previous model or instance transform counts as motion when it is
-/// supplied (their callers only pair an object with a previous transform they
-/// actually had). A previous bone palette is compared against the current
-/// palette first: an unchanged pose is a static image and must keep the cycle
-/// mean (see [`bone_palette_changed`] for the comparison policy).
+/// A previous model is compared against the current one bitwise, like the bone
+/// palette: an unchanged transform is a static image and must keep the cycle
+/// mean (see [`matrix_changed`] for the comparison policy). A previous bone
+/// palette is compared the same way (see [`bone_palette_changed`]).
+///
+/// Instance transforms are still presence-based: an [`InstancedMeshBatch`]
+/// keeps only the current instance matrices in its GPU buffer and exposes no
+/// CPU copy, so a supplied previous slice cannot be compared against them and
+/// is conservatively taken as motion. Making that half bitwise needs an
+/// accessor on the batch (see [`GpuInstancedObjectHistory`]).
 fn frame_has_tracked_motion(
     objects: &(impl ObjectFrame + ?Sized),
     instanced: &(impl InstancedFrame + ?Sized),
 ) -> bool {
     let objects_moved = (0..objects.object_count()).any(|index| {
-        if objects.previous_model(index).is_some() {
-            return true;
+        let object = objects.object(index);
+        if let Some(previous) = objects.previous_model(index) {
+            if matrix_changed(&object.model, &previous) {
+                return true;
+            }
         }
         let Some(previous) = objects.previous_bones(index) else {
             return false;
         };
-        let object = objects.object(index);
         bone_palette_changed(
             object.bones.unwrap_or(&[]),
             previous,
@@ -2109,6 +2182,22 @@ fn frame_has_tracked_motion(
     });
     objects_moved
         || (0..instanced.batch_count()).any(|index| instanced.previous_instances(index).is_some())
+}
+
+/// Whether the exact-cycle TAA accumulation may run this frame: there is a
+/// history to read, nothing tracked actually moved, and the camera (view and
+/// projection, jitter excluded) is unchanged. An unchanged camera makes the
+/// per-pixel cycle mean an exact temporal average; any camera or tracked
+/// motion keeps the reprojected EMA instead.
+fn taa_cycle_allowed(
+    has_history: bool,
+    tracked_motion: bool,
+    previous_view: &Mat4,
+    view: &Mat4,
+    previous_projection: &Mat4,
+    projection: &Mat4,
+) -> bool {
+    has_history && !tracked_motion && previous_view == view && previous_projection == projection
 }
 
 /// Draw counts of the last deferred frame's instanced submissions.
@@ -4102,12 +4191,15 @@ impl GpuDeferred {
                 // poses), so a frame whose previous pose actually differs also
                 // falls back to the EMA. A previous pose that equals the
                 // current one is a static image and keeps the cycle: the mere
-                // presence of a previous palette is not motion.
-                let tracked_motion = frame_has_tracked_motion(objects, instanced);
-                let cycle = self.taa_has_history.get()
-                    && !tracked_motion
-                    && self.taa_prev_view.get() == *view
-                    && self.taa_prev_projection.get() == *projection;
+                // presence of a previous transform is not motion.
+                let cycle = taa_cycle_allowed(
+                    self.taa_has_history.get(),
+                    frame_has_tracked_motion(objects, instanced),
+                    &self.taa_prev_view.get(),
+                    view,
+                    &self.taa_prev_projection.get(),
+                    projection,
+                );
                 let resolved = self.resolve_taa(&view_projection, cycle);
                 stage("taa");
                 resolved
@@ -5730,11 +5822,57 @@ pub fn jittered_projection(projection: &Mat4, jitter: Vec2, width: i32, height: 
     out
 }
 
+/// Whether a previous-frame clip position is inside the view volume: in
+/// front of the camera (`w > 0`) and between the near and far planes
+/// (`-w <= z <= w`), the CPU mirror of the resolve's `clip_in_view`.
+///
+/// Under a perspective projection `w` is the view depth, so the sign test is
+/// the behind-camera test. Under an orthographic projection `w` is a constant
+/// 1, so only the `z` bounds reject a point behind the camera.
+pub fn clip_in_view(clip: Vec4) -> bool {
+    clip.w > 0.0 && clip.z.abs() <= clip.w
+}
+
+/// Whether a view-projection matrix describes an orthographic projection,
+/// the CPU mirror of the resolve's `orthographic_projection`.
+///
+/// The matrix's last row is `(0, 0, -1, 0)` for a perspective projection and
+/// `(0, 0, 0, 1)` for an orthographic one, so the row's xyz part is a unit
+/// vector in the first case and exactly zero in the second. The `w` entry
+/// alone does not distinguish them: on a perspective view-projection it is
+/// the eye's z, not 0.
+pub fn orthographic_projection(view_projection: &Mat4) -> bool {
+    Vec3::new(
+        view_projection.m[3],
+        view_projection.m[7],
+        view_projection.m[11],
+    )
+    .length()
+        < 0.5
+}
+
+/// View depth of a clip position, the CPU mirror of the resolve's
+/// `view_depth`: `clip.w` under a perspective projection, and under an
+/// orthographic one (constant `w`) recovered from `clip.z` through the
+/// projection's depth column. Positive in front of the camera.
+pub fn view_depth(view_projection: &Mat4, clip: Vec4) -> f32 {
+    if orthographic_projection(view_projection) {
+        -(clip.z - view_projection.m[14]) / view_projection.m[10]
+    } else {
+        clip.w
+    }
+}
+
 /// Projects a world point into the previous frame's UV space, mirroring the
-/// TAA resolve shader. Returns `None` behind the camera or outside the view.
+/// TAA resolve shader. Returns `None` outside the clip volume (behind the
+/// camera or past the near/far range) or outside the view.
 pub fn reproject_previous(prev_view_projection: &Mat4, world: Vec3) -> Option<Vec2> {
     let clip = *prev_view_projection * Vec4::new(world.x, world.y, world.z, 1.0);
-    if clip.w <= 0.0 {
+    // The clip-volume test, not just `w > 0`: under an orthographic
+    // projection `w` is a constant 1, so a point behind the camera has a
+    // positive `w` and a mirrored UV that may still land on screen - its clip
+    // `z` is what rejects it.
+    if !clip_in_view(clip) {
         return None;
     }
     let uv = Vec2::new(
@@ -5817,6 +5955,69 @@ pub fn reproject_with_velocity(uv: Vec2, velocity_px: Vec2, inv_resolution: Vec2
     Some(previous)
 }
 
+/// CPU mirror of the TAA resolve's motion-history acceptance (`accept` in
+/// [`TAA_FRAGMENT`]) for one pixel.
+///
+/// `prev_view_projection` is the previous view-projection the resolve binds
+/// (camera only, no model), `current` the world position of this fragment,
+/// `previous` the world position stored at `prev_uv` (`None` when that pixel
+/// holds no finite surface), `motion_w` the clip `w` the motion vector carried
+/// (`motion.z`) and `prev_uv` the pixel the vector names.
+///
+/// The two branches are the shader's: a vector that agrees with the camera
+/// reprojection of `current` within one pixel is validated as a static
+/// surface (depth and world-position agreement), and a disagreeing vector is
+/// validated as a tracked surface by the depth of the surface stored at
+/// `prev_uv`. Under an orthographic projection `clip.w` is constant, so both
+/// depth tests compare view depths recovered from `clip.z` instead.
+pub fn motion_history_accepts(
+    prev_view_projection: &Mat4,
+    current: Vec3,
+    previous: Option<Vec3>,
+    motion_w: f32,
+    prev_uv: Vec2,
+    inv_resolution: Vec2,
+) -> bool {
+    if !(0.0..=1.0).contains(&prev_uv.x) || !(0.0..=1.0).contains(&prev_uv.y) {
+        return false;
+    }
+    let clip = *prev_view_projection * Vec4::new(current.x, current.y, current.z, 1.0);
+    if !clip_in_view(clip) {
+        return false;
+    }
+    let Some(previous) = previous else {
+        return false;
+    };
+    let previous_clip =
+        *prev_view_projection * Vec4::new(previous.x, previous.y, previous.z, 1.0);
+    let orthographic = orthographic_projection(prev_view_projection);
+    let expected = Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
+    let velocity_error_px = Vec2::new(
+        (prev_uv.x - expected.x) / inv_resolution.x,
+        (prev_uv.y - expected.y) / inv_resolution.y,
+    )
+    .length();
+    if velocity_error_px <= 1.0 {
+        let depth = view_depth(prev_view_projection, clip);
+        let tolerance = 0.05f32.max(0.02 * depth);
+        let depth_agrees = if orthographic {
+            (view_depth(prev_view_projection, previous_clip) - depth).abs() <= tolerance
+        } else {
+            (motion_w - clip.w).abs() <= tolerance
+        };
+        depth_agrees && (previous - current).length() <= tolerance
+    } else {
+        let previous_depth = view_depth(prev_view_projection, previous_clip);
+        let tolerance = 0.05f32.max(0.02 * previous_depth.abs());
+        let depth_agrees = if orthographic {
+            (previous_depth - view_depth(prev_view_projection, clip)).abs() <= tolerance
+        } else {
+            (motion_w - previous_depth).abs() <= tolerance
+        };
+        clip_in_view(previous_clip) && depth_agrees
+    }
+}
+
 /// Clamps a history colour to the current frame's neighbourhood box.
 pub fn clamp_history(history: Vec3, minimum: Vec3, maximum: Vec3) -> Vec3 {
     Vec3::new(
@@ -5885,8 +6086,9 @@ pub fn resolve_cycle(previous_mean: Vec3, running: Vec3, count: f32, cycle: u32)
 }
 
 /// Whether the camera jumped enough to invalidate TAA history: a translation
-/// over [`TAA_CUT_TRANSLATION`], a turn over [`TAA_CUT_ROTATION_COSINE`] or a
-/// focal-length change over [`TAA_CUT_FOCAL_CHANGE`].
+/// over [`TAA_CUT_TRANSLATION`], a turn over [`TAA_CUT_ROTATION_COSINE`], a
+/// focal-length change over [`TAA_CUT_FOCAL_CHANGE`] or a change of the
+/// projection's kind row (perspective to orthographic and back).
 ///
 /// Reprojection is exact for visible static geometry under any camera motion,
 /// so a cut is not about a wrong reprojection: after a jump this large almost
@@ -5933,7 +6135,15 @@ pub fn camera_cut(
     };
     let zoomed = focal_changed(projection.m[0], previous_projection.m[0])
         || focal_changed(projection.m[5], previous_projection.m[5]);
-    moved || turned || zoomed
+    // The projection kind lives in the matrix's last row: `(0, 0, -1, 0)` for
+    // a perspective projection, `(0, 0, 0, 1)` for an orthographic one. A
+    // switch between the two (or any edit of that row) flips what `clip.w`
+    // means - depth versus a constant - so it is a cut even when the focal
+    // entries happen to match, and the resolve's depth tests depend on it.
+    let kind_changed = [3usize, 7, 11, 15]
+        .iter()
+        .any(|&index| projection.m[index] != previous_projection.m[index]);
+    moved || turned || zoomed || kind_changed
 }
 
 /// FXAA is skipped when TAA already accumulated the image.
@@ -6548,9 +6758,10 @@ mod tests {
         let moved_bones = [Mat4::IDENTITY, Mat4::rotation_z(0.5)];
         let moved = [history(&vertices, &indices, &bones, Some(&moved_bones))];
         assert!(frame_has_tracked_motion(&moved[..], none));
-        // A previous model keeps its existing meaning: presence is motion.
+        // A previous model that differs is motion (an equal one is not: see
+        // `stationary_tracked_object_keeps_the_cycle_mean`).
         let mut with_model = history(&vertices, &indices, &bones, Some(&bones));
-        with_model.previous_model = Some(Mat4::IDENTITY);
+        with_model.previous_model = Some(Mat4::translation(Vec3::new(0.5, 0.0, 0.0)));
         let with_model = [with_model];
         assert!(frame_has_tracked_motion(&with_model[..], none));
         // A previous palette for an object with no current palette is never
@@ -6569,6 +6780,200 @@ mod tests {
         let nan = [Mat4 { m: [f32::NAN; 16] }];
         let poisoned = [history(&vertices, &indices, &nan, Some(&nan))];
         assert!(frame_has_tracked_motion(&poisoned[..], none));
+    }
+
+    /// A tracked object whose previous model equals its current one did not
+    /// move: it is a static image, so the exact-cycle accumulation must stay
+    /// enabled. Before the bitwise model comparison the mere presence of a
+    /// previous model forced the EMA path and lost the exact cycle mean.
+    #[test]
+    fn stationary_tracked_object_keeps_the_cycle_mean() {
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let indices = [0u32];
+        let model = Mat4::translation(Vec3::new(1.0, 2.0, 3.0));
+        let object = |model: Mat4| GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        };
+        let mut stationary = GpuObjectHistory::new(object(model));
+        stationary.previous_model = Some(model);
+        let stationary = [stationary];
+        let none: &[GpuInstancedObject] = &[];
+        assert!(
+            !frame_has_tracked_motion(&stationary[..], none),
+            "a stationary tracked object must keep the cycle mean"
+        );
+        // A moved model is motion and takes the EMA path instead.
+        let mut moved = GpuObjectHistory::new(object(Mat4::translation(Vec3::new(1.0, 2.0, 3.5))));
+        moved.previous_model = Some(model);
+        assert!(frame_has_tracked_motion(&[moved][..], none));
+        // The same bitwise policy as the bone palette: signed zero differs
+        // numerically-equal bits, and a NaN is always motion.
+        let zero = Mat4 { m: [0.0; 16] };
+        let negative_zero = Mat4 { m: [-0.0; 16] };
+        assert_eq!(zero, negative_zero);
+        let mut signed_zero = GpuObjectHistory::new(object(zero));
+        signed_zero.previous_model = Some(negative_zero);
+        assert!(frame_has_tracked_motion(&[signed_zero][..], none));
+        let nan = Mat4 { m: [f32::NAN; 16] };
+        let mut poisoned = GpuObjectHistory::new(object(nan));
+        poisoned.previous_model = Some(nan);
+        assert!(frame_has_tracked_motion(&[poisoned][..], none));
+
+        // The gate the cycle path hangs on: a stationary tracked object keeps
+        // it, any tracked motion (or a camera change) drops it.
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        assert!(taa_cycle_allowed(true, false, &view, &view, &projection, &projection));
+        assert!(!taa_cycle_allowed(true, true, &view, &view, &projection, &projection));
+        assert!(!taa_cycle_allowed(false, false, &view, &view, &projection, &projection));
+        assert!(!taa_cycle_allowed(
+            true,
+            false,
+            &view,
+            &view,
+            &projection,
+            &Mat4::orthographic(-5.0, 5.0, -5.0, 5.0, 0.1, 100.0)
+        ));
+
+        // And the mean it keeps is exact: one full cycle of distinct phase
+        // colours accumulates to their uniform mean.
+        let phases: Vec<Vec3> = (0..TAA_JITTER_FRAMES)
+            .map(|phase| {
+                Vec3::new(
+                    phase as f32 * 0.1,
+                    1.0 - phase as f32 * 0.05,
+                    (phase % 3) as f32,
+                )
+            })
+            .collect();
+        let (mut running, mut count) = (Vec3::ZERO, 0.0f32);
+        for phase in &phases {
+            (running, count) = cycle_accumulate(running, count, *phase, TAA_JITTER_FRAMES);
+        }
+        let mean = phases
+            .iter()
+            .fold(Vec3::ZERO, |sum, phase| sum + *phase)
+            / phases.len() as f32;
+        assert!(
+            (running - mean).length() < 1.0e-5,
+            "the cycle mean drifted: {running:?} vs {mean:?}"
+        );
+        assert_eq!(cycle_weight(count, TAA_JITTER_FRAMES), 1.0);
+        let resolved = resolve_cycle(Vec3::splat(9.0), running, count, TAA_JITTER_FRAMES);
+        assert!(
+            (resolved - mean).length() < 1.0e-5,
+            "the last phase must resolve to the cycle mean: {resolved:?} vs {mean:?}"
+        );
+    }
+
+    /// Under an orthographic projection `clip.w` is a constant 1, so the
+    /// w-only guards accept a point behind the camera; the clip volume test
+    /// on `clip.z` is what rejects it.
+    #[test]
+    fn ortho_motion_validation_rejects_a_behind_camera_point() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::orthographic(-5.0, 5.0, -5.0, 5.0, 0.1, 100.0);
+        let previous = projection * view;
+        // 12 units behind the camera, but inside the orthographic x/y box.
+        let behind = Vec3::new(0.0, 0.0, 20.0);
+        let clip = previous * Vec4::new(behind.x, behind.y, behind.z, 1.0);
+        assert!(
+            (clip.w - 1.0).abs() < 1.0e-6,
+            "an orthographic projection keeps w constant: {clip:?}"
+        );
+        assert!(
+            clip.z.abs() > clip.w,
+            "the point is outside the clip volume: {clip:?}"
+        );
+        assert!(
+            reproject_previous(&previous, behind).is_none(),
+            "a behind-camera point must not reproject under an orthographic projection"
+        );
+        // The same point is already rejected under a perspective projection,
+        // by the sign of w: the fix must not change that path.
+        let perspective = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0) * view;
+        assert!(reproject_previous(&perspective, behind).is_none());
+        // The projection kind is read from the last row, exactly: a point in
+        // front has a unit xyz row under perspective and a zero one under
+        // ortho (the w entry alone would misclassify the perspective case,
+        // whose m[15] is the eye's z).
+        assert!(orthographic_projection(&previous));
+        assert!(!orthographic_projection(&perspective));
+
+        // The resolve's whole acceptance, not just reprojection. Under ortho
+        // a fragment behind the camera has w = 1 and a finite previous
+        // position, so the w-only rule accepted it.
+        let inv_resolution = Vec2::new(1.0 / 320.0, 1.0 / 240.0);
+        // Document the defect: the old rule's inputs all passed - positive w
+        // and a mirrored UV inside the screen.
+        let old_uv = Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
+        assert!(clip.w > 0.0);
+        assert!((0.0..=1.0).contains(&old_uv.x) && (0.0..=1.0).contains(&old_uv.y));
+        assert!(
+            !motion_history_accepts(
+                &previous,
+                behind,
+                Some(behind),
+                clip.w,
+                old_uv,
+                inv_resolution
+            ),
+            "a behind-camera fragment must not accept history"
+        );
+
+        // Object-motion branch: the fragment is in front, the surface stored
+        // at the pixel its vector names is behind the camera. The w-only rule
+        // accepts it (both w are 1); the clip volume does not.
+        let front = Vec3::new(0.0, 0.0, 0.0);
+        let front_clip = previous * Vec4::new(front.x, front.y, front.z, 1.0);
+        let expected = Vec2::new(
+            front_clip.x / front_clip.w * 0.5 + 0.5,
+            front_clip.y / front_clip.w * 0.5 + 0.5,
+        );
+        // Three pixels away from the camera reprojection: the vector is an
+        // object vector, not the camera-only one.
+        let object_uv = Vec2::new(expected.x + 3.0 * inv_resolution.x, expected.y);
+        let behind_clip = previous * Vec4::new(behind.x, behind.y, behind.z, 1.0);
+        assert!(behind_clip.w > 0.0 && (behind_clip.w - front_clip.w).abs() <= 0.05);
+        assert!(
+            !motion_history_accepts(
+                &previous,
+                front,
+                Some(behind),
+                front_clip.w,
+                object_uv,
+                inv_resolution
+            ),
+            "a surface behind the camera must not validate an object vector"
+        );
+        // ...while the same pixel holding the same surface still accepts.
+        assert!(motion_history_accepts(
+            &previous,
+            front,
+            Some(Vec3::new(0.5, 0.0, 0.0)),
+            front_clip.w,
+            object_uv,
+            inv_resolution
+        ));
+
+        // The shader really carries the tested expressions.
+        for line in [
+            "return clip.w > 0.0 && abs(clip.z) <= clip.w;",
+            "return length(u_prev_view_proj[3].xyz) < 0.5;",
+            "if (clip_in_view(clip)) {",
+            "accept = clip_in_view(previous_clip) && depth_agrees;",
+        ] {
+            assert!(
+                TAA_FRAGMENT.contains(line),
+                "the resolve no longer contains `{line}`"
+            );
+        }
     }
 
     #[test]
@@ -7178,6 +7583,24 @@ mod tests {
         // A small FOV nudge is ordinary motion.
         let nudged = Mat4::perspective(55f32.to_radians(), 1.5, 0.1, 100.0);
         assert!(!camera_cut(&view, &projection, &view, &nudged));
+        // A switch to an orthographic projection is a cut even when the focal
+        // entries match exactly: clip.w stops meaning view depth, which the
+        // resolve's depth tests depend on. The extents are picked from the
+        // perspective entries so the focal test alone cannot see it.
+        let ortho = Mat4::orthographic(
+            -1.0 / projection.m[0],
+            1.0 / projection.m[0],
+            -1.0 / projection.m[5],
+            1.0 / projection.m[5],
+            0.1,
+            100.0,
+        );
+        assert!((ortho.m[0] - projection.m[0]).abs() < 1.0e-6);
+        assert!((ortho.m[5] - projection.m[5]).abs() < 1.0e-6);
+        assert!(camera_cut(&view, &projection, &view, &ortho));
+        assert!(camera_cut(&view, &ortho, &view, &projection));
+        // The same orthographic projection is not a cut against itself.
+        assert!(!camera_cut(&view, &ortho, &view, &ortho));
     }
 
     #[test]
@@ -11853,6 +12276,27 @@ fn effective_bone_count(object: &GpuObject<'_>) -> usize {
     })
 }
 
+/// Whether two matrices differ by any bit, the shared policy of the model and
+/// bone motion comparisons (the instance transforms have no CPU copy to
+/// compare against yet, see [`frame_has_tracked_motion`]).
+///
+/// - identical bits mean the same matrix: no motion;
+/// - any different bit means motion. This is conservative: a transform
+///   recomputed to a slightly different value takes the motion path, never
+///   the static one;
+/// - a NaN entry is *always* motion, even against the identical NaN bit
+///   pattern - `NaN != NaN`, and a poisoned transform must never re-enable the
+///   cycle accumulation, which assumes a static image;
+/// - `+0.0` and `-0.0` have different bits and count as motion although they
+///   compare numerically equal: the cycle is only kept on an exact match.
+fn matrix_changed(current: &Mat4, previous: &Mat4) -> bool {
+    current
+        .m
+        .iter()
+        .zip(previous.m.iter())
+        .any(|(a, b)| a.is_nan() || b.is_nan() || a.to_bits() != b.to_bits())
+}
+
 /// Whether a skinned object's pose differs from its previous one.
 ///
 /// Only the entries the draw reads are compared (`0..bone_count`, the range
@@ -11864,27 +12308,15 @@ fn effective_bone_count(object: &GpuObject<'_>) -> usize {
 ///
 /// # Comparison policy
 ///
-/// The comparison is bitwise over every `f32` of the two matrices:
-///
-/// - identical bits mean the same matrix: the pose is unchanged and the
-///   exact-cycle TAA accumulation may continue;
-/// - any different bit means motion. This is conservative: a palette
-///   recomputed to a slightly different value takes the motion path, never
-///   the static one;
-/// - a NaN entry is *always* motion, even against the identical NaN bit
-///   pattern - `NaN != NaN`, and a poisoned palette must never re-enable the
-///   cycle accumulation, which assumes a static image;
-/// - `+0.0` and `-0.0` have different bits and count as motion although they
-///   compare numerically equal: the cycle is only kept on an exact match.
+/// Each compared pair goes through [`matrix_changed`]: bitwise equality is an
+/// unchanged pose (the exact-cycle TAA accumulation may continue), any
+/// different bit - including a NaN against itself and `+0.0` against `-0.0` -
+/// is motion.
 fn bone_palette_changed(current: &[Mat4], previous: &[Mat4], bone_count: usize) -> bool {
     (0..bone_count).any(|index| {
         let current = current.get(index).copied().unwrap_or(Mat4::IDENTITY);
         let previous = previous.get(index).copied().unwrap_or(Mat4::IDENTITY);
-        current
-            .m
-            .iter()
-            .zip(previous.m.iter())
-            .any(|(a, b)| a.is_nan() || b.is_nan() || a.to_bits() != b.to_bits())
+        matrix_changed(&current, &previous)
     })
 }
 
