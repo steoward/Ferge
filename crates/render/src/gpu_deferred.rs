@@ -1055,6 +1055,38 @@ void main() {
 }
 "#;
 
+/// The bloom-downsample GLSL pair for one arm.
+///
+/// Both stages must come from the same arm: a `#version 450` vertex linked
+/// with a `#version 130` fragment does not compile. The derived pair is the
+/// two embedded goldens the port pipeline already pins; the Rust pair is this
+/// file's constants.
+fn downsample_sources(kind: crate::shader::ShaderSourceKind) -> (&'static str, &'static str) {
+    match kind {
+        crate::shader::ShaderSourceKind::RustConstant => (QUAD_VERTEX, DOWNSAMPLE_FRAGMENT),
+        crate::shader::ShaderSourceKind::HlslDerived => (
+            ow_shader::shipped::QUAD_VERTEX_GLSL,
+            ow_shader::shipped::DOWNSAMPLE_FRAGMENT_GLSL,
+        ),
+    }
+}
+
+/// The sampler name each downsample arm declares.
+///
+/// The Rust constant names its sampler `u_source`; spirv-cross splits the HLSL
+/// `Texture2D`/`SamplerState` pair and recombines it under
+/// `SPIRV_Cross_Combined<texture><sampler>`, so the engine has to bind the
+/// renamed one on the derived arm. `downsample_sampler_names_match_the_sources`
+/// pins both against the actual shader text.
+fn downsample_sampler_name(kind: crate::shader::ShaderSourceKind) -> &'static str {
+    match kind {
+        crate::shader::ShaderSourceKind::RustConstant => "u_source",
+        crate::shader::ShaderSourceKind::HlslDerived => {
+            "SPIRV_Cross_Combinedu_sourceu_source_sampler"
+        }
+    }
+}
+
 const FXAA_FRAGMENT: &str = r#"#version 130
 in vec2 v_uv;
 uniform sampler2D u_source;
@@ -2236,7 +2268,8 @@ pub struct GpuDeferred {
     shadow_program: GlProgram,
     lighting_program: GlProgram,
     bright_program: GlProgram,
-    downsample_program: GlProgram,
+    /// Bloom downsample, one arm chosen at creation from the driver gate.
+    downsample: DownsamplePass,
     post: GlProgram,
     fxaa_program: GlProgram,
     taa_program: GlProgram,
@@ -2256,8 +2289,6 @@ pub struct GpuDeferred {
     cascade_warnings: Cell<u32>,
     taa_uniforms: TaaUniforms,
     bright_source: UniformLocation,
-    downsample_source: UniformLocation,
-    downsample_texel: UniformLocation,
     post_hdr: UniformLocation,
     post_bloom_half: UniformLocation,
     post_bloom_quarter: UniformLocation,
@@ -2390,12 +2421,6 @@ impl GpuDeferred {
             &[(0, "in_position")],
         )
         .map_err(|e| format!("bright: {e}"))?;
-        let downsample_program = GlProgram::from_source_with_attribs(
-            QUAD_VERTEX,
-            DOWNSAMPLE_FRAGMENT,
-            &[(0, "in_position")],
-        )
-        .map_err(|e| format!("downsample: {e}"))?;
         let post = GlProgram::from_source_with_attribs(QUAD_VERTEX, POST_FRAGMENT, &[(0, "in_position")])
             .map_err(|e| format!("post: {e}"))?;
         let fxaa_program =
@@ -2418,9 +2443,15 @@ impl GpuDeferred {
             .map(ShadowUniforms::resolve);
         let lighting_uniforms = LightingUniforms::resolve(&lighting_program);
         let taa_uniforms = TaaUniforms::resolve(&taa_program);
+        // The bloom downsample is the second pass with an HLSL arm: the gate is
+        // the driver's reported version, and below the floor the Rust pair is
+        // what compiles.
+        let driver_version = gl::get_driver_string(gl::GL_VERSION);
+        let downsample_kind = crate::shader::select_downsample_program(&driver_version);
+        // SAFETY: a GL context is current (the programs above just compiled on
+        // it); on the derived arm this also binds the std140 block.
+        let downsample = unsafe { DownsamplePass::new(downsample_kind) }?;
         let bright_source = UniformLocation::resolve(&bright_program, "u_source");
-        let downsample_source = UniformLocation::resolve(&downsample_program, "u_source");
-        let downsample_texel = UniformLocation::resolve(&downsample_program, "u_texel");
         let post_hdr = UniformLocation::resolve(&post, "u_hdr");
         let post_bloom_half = UniformLocation::resolve(&post, "u_bloom_half");
         let post_bloom_quarter = UniformLocation::resolve(&post, "u_bloom_quarter");
@@ -2660,7 +2691,7 @@ impl GpuDeferred {
                 shadow_program,
                 lighting_program,
                 bright_program,
-                downsample_program,
+                downsample,
                 post,
                 fxaa_program,
                 taa_program,
@@ -2674,8 +2705,6 @@ impl GpuDeferred {
                 cascade_warnings: Cell::new(0),
                 taa_uniforms,
                 bright_source,
-                downsample_source,
-                downsample_texel,
                 post_hdr,
                 post_bloom_half,
                 post_bloom_quarter,
@@ -3331,14 +3360,11 @@ impl GpuDeferred {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, self.bloom_quarter_framebuffer);
             gl::glViewport(0, 0, self.width / 4, self.height / 4);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT);
-            self.downsample_program.bind();
-            bind_unit(0, self.bloom_half);
-            self.downsample_source.set_1i(0);
-            self.downsample_texel.set_2f(
-                2.0 / self.width as f32,
-                2.0 / self.height as f32,
+            self.downsample.draw(
+                &self.quad,
+                self.bloom_half,
+                (2.0 / self.width as f32, 2.0 / self.height as f32),
             );
-            draw_quad(&self.quad);
             stage("bloom");
 
             // -- Tone map into the LDR target --
@@ -4202,7 +4228,7 @@ impl UniformBlock {
     /// Requires a current OpenGL context with `program` linked.
     pub unsafe fn new(
         program: &GlProgram,
-        block: &crate::shader::GroundShadowBlock,
+        block: &crate::shader::UniformBlockLayout,
     ) -> Result<Self, String> {
         if !uniform_buffer_supported() {
             return Err("the driver does not expose uniform buffer objects".to_string());
@@ -4397,6 +4423,108 @@ pub fn ground_shadow_params_bytes(
     bytes[GROUND_SHADOW_TYPE_OFFSET..GROUND_SHADOW_TYPE_OFFSET + 4]
         .copy_from_slice(&kind.to_ne_bytes());
     bytes
+}
+
+/// The uniform block of the HLSL-derived bloom-downsample program.
+///
+/// Constructing it binds the UBO at the golden's binding point, so from then on
+/// the program reads `u_texel` from the buffer: upload through
+/// [`DownsampleBlock::upload`] or the pass draws with the block's defaults
+/// (zero), which collapses all four taps onto one texel.
+pub struct DownsampleBlock {
+    params: UniformBlock,
+}
+
+impl DownsampleBlock {
+    /// Binds the block of the linked downsample program.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context with `program` linked.
+    pub unsafe fn new(program: &GlProgram) -> Result<Self, String> {
+        Ok(Self {
+            params: UniformBlock::new(program, &crate::shader::DOWNSAMPLE_PARAMS_BLOCK)?,
+        })
+    }
+
+    /// Uploads the source texel size.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    pub unsafe fn upload(&self, texel_x: f32, texel_y: f32) -> Result<(), String> {
+        self.params.upload(&downsample_params_bytes(texel_x, texel_y))
+    }
+}
+
+/// Packs the `DownsampleParams` std140 block.
+///
+/// `u_texel` is a `vec2` at offset 0; the pad member is left zero, which is
+/// what the golden's unused `_downsample_pad0` expects.
+pub fn downsample_params_bytes(
+    texel_x: f32,
+    texel_y: f32,
+) -> [u8; crate::shader::DOWNSAMPLE_PARAMS_SIZE] {
+    let mut bytes = [0u8; crate::shader::DOWNSAMPLE_PARAMS_SIZE];
+    write_f32(&mut bytes, crate::shader::DOWNSAMPLE_TEXEL_OFFSET, texel_x);
+    write_f32(&mut bytes, crate::shader::DOWNSAMPLE_TEXEL_OFFSET + 4, texel_y);
+    bytes
+}
+
+/// The bloom-downsample program with everything needed to feed it.
+///
+/// One instance per arm. The sampler is a loose uniform in both arms but under
+/// a different name, and `u_texel` is a plain uniform on the Rust arm and a
+/// std140 block member on the derived one, so both are resolved once here
+/// instead of per draw.
+struct DownsamplePass {
+    program: GlProgram,
+    source: UniformLocation,
+    /// `u_texel`'s location on the Rust arm; `-1` on the derived arm, where the
+    /// member is written through [`DownsamplePass::block`] instead.
+    texel: UniformLocation,
+    block: Option<DownsampleBlock>,
+}
+
+impl DownsamplePass {
+    /// Compiles one arm and resolves its upload state.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    unsafe fn new(kind: crate::shader::ShaderSourceKind) -> Result<Self, String> {
+        let (vertex, fragment) = downsample_sources(kind);
+        let program = GlProgram::from_source_with_attribs(vertex, fragment, &[(0, "in_position")])
+            .map_err(|e| format!("downsample: {e}"))?;
+        let source = UniformLocation::resolve(&program, downsample_sampler_name(kind));
+        let texel = UniformLocation::resolve(&program, "u_texel");
+        let block = match kind {
+            crate::shader::ShaderSourceKind::HlslDerived => Some(DownsampleBlock::new(&program)?),
+            crate::shader::ShaderSourceKind::RustConstant => None,
+        };
+        Ok(Self {
+            program,
+            source,
+            texel,
+            block,
+        })
+    }
+
+    /// Binds `source` to unit 0, uploads the texel size and draws the quad.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    unsafe fn draw(&self, quad: &[f32; 8], source: u32, texel: (f32, f32)) {
+        self.program.bind();
+        bind_unit(0, source);
+        self.source.set_1i(0);
+        match &self.block {
+            Some(block) => {
+                if let Err(e) = block.upload(texel.0, texel.1) {
+                    eprintln!("[GPU] downsample block upload failed: {e}");
+                }
+            }
+            None => self.texel.set_2f(texel.0, texel.1),
+        }
+        draw_quad(quad);
+    }
 }
 
 /// Whether the default framebuffer can receive the forward-overlay depth
@@ -6266,6 +6394,293 @@ mod tests {
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
             gl::glDeleteFramebuffers(1, &framebuffer);
             gl::glDeleteTextures(1, &color);
+        }
+    }
+
+    // -- HLSL bloom-downsample arm through the uniform-block upload path -----
+
+    /// Edge of the source texture the downsample probe samples, in pixels.
+    const DOWNSAMPLE_PROBE_SOURCE: i32 = 64;
+    /// Edge of the probe's render target: half the source, mirroring bloom
+    /// half-resolution -> quarter-resolution.
+    const DOWNSAMPLE_PROBE_TARGET: i32 = 32;
+
+    /// A deterministic, high-frequency RGBA8 source: every texel differs
+    /// enough that a 2x2 box average cannot coincide with any single tap.
+    fn downsample_probe_pixels(size: i32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                pixels.push(((x * 37 + y * 11) & 0xff) as u8);
+                pixels.push(((x * 5 + y * 73 + 17) & 0xff) as u8);
+                pixels.push(((x * 19 + y * 29 + 91) & 0xff) as u8);
+                pixels.push(255);
+            }
+        }
+        pixels
+    }
+
+    /// The std140 packing is the downsample upload's byte contract: `u_texel`
+    /// at offset 0 as two native floats, the D3D-packing pad zeroed, no tail.
+    #[test]
+    fn downsample_block_packing_matches_the_std140_layout() {
+        assert_eq!(crate::shader::DOWNSAMPLE_TEXEL_OFFSET, 0);
+        let bytes = downsample_params_bytes(0.0125, 0.025);
+        assert_eq!(bytes.len(), crate::shader::DOWNSAMPLE_PARAMS_SIZE);
+        assert_eq!(f32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 0.0125);
+        assert_eq!(f32::from_ne_bytes(bytes[4..8].try_into().unwrap()), 0.025);
+        assert!(
+            bytes[8..].iter().all(|byte| *byte == 0),
+            "the pad member must stay zero: {:?}",
+            &bytes[8..]
+        );
+        // The table is two vec2: the used texel and the pad. Dropping the pad
+        // from the golden would shrink the block and fail here.
+        assert_eq!(
+            crate::shader::DOWNSAMPLE_PARAMS_BLOCK.members.len() * 8,
+            crate::shader::DOWNSAMPLE_PARAMS_SIZE
+        );
+    }
+
+    /// Both arms' sampler names are pinned to their actual shader text: the
+    /// Rust constant's `u_source`, and the combined-sampler name spirv-cross
+    /// emitted for the golden. A regenerated golden that renames the texture
+    /// renames the sampler with it, and the pass would bind nothing.
+    #[test]
+    fn downsample_sampler_names_match_the_sources() {
+        use crate::shader::{validate_glsl, ShaderSourceKind, ShaderStage};
+        let rust = validate_glsl(DOWNSAMPLE_FRAGMENT, ShaderStage::Fragment)
+            .expect("the Rust downsample fragment validates");
+        assert!(
+            rust.uniforms.contains(
+                &downsample_sampler_name(ShaderSourceKind::RustConstant).to_string()
+            ),
+            "the Rust arm declares {}: {:?}",
+            downsample_sampler_name(ShaderSourceKind::RustConstant),
+            rust.uniforms
+        );
+        // On the Rust arm the texel is a loose uniform too; on the derived arm
+        // it is a block member, which is exactly why the upload path differs.
+        assert!(rust.uniforms.iter().any(|name| name == "u_texel"));
+        let derived = validate_glsl(
+            ow_shader::shipped::DOWNSAMPLE_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the derived downsample fragment validates");
+        assert_eq!(
+            derived.uniforms,
+            vec![downsample_sampler_name(ShaderSourceKind::HlslDerived).to_string()],
+            "the derived arm's only loose uniform is its recombined sampler"
+        );
+        assert_ne!(
+            downsample_sampler_name(ShaderSourceKind::RustConstant),
+            downsample_sampler_name(ShaderSourceKind::HlslDerived),
+            "the two arms cannot share a sampler name: spirv-cross renames it"
+        );
+    }
+
+    /// Desktop-GL oracle for the HLSL bloom-downsample arm.
+    ///
+    /// Draws the pass's real quad through the same [`DownsamplePass`] the frame
+    /// uses, once per arm, into an offscreen target sampling a deterministic
+    /// source: the Rust `#version 130` pair with `u_texel` by name, and the
+    /// `#version 450` goldens with `u_texel` through the std140 block. The
+    /// derived image must equal the Rust image exactly - the port is a pure
+    /// transcription of the same four-tap sum in the same order. The negative
+    /// control unbinds the block: the texel reads zero, the taps collapse onto
+    /// one texel and the image must move measurably.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn hlsl_downsample_arm_matches_the_rust_constant() {
+        use crate::shader::ShaderSourceKind;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render downsample parity probe".to_string(),
+            width: DOWNSAMPLE_PROBE_TARGET as u32,
+            height: DOWNSAMPLE_PROBE_TARGET as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        println!("  GL version: {}", gl::get_driver_string(gl::GL_VERSION));
+
+        unsafe {
+            // The probe source: NEAREST so every tap is an exact texel and the
+            // comparison is about the program, not the filter.
+            let mut source = 0u32;
+            gl::glGenTextures(1, &mut source);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, source);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_S, gl::GL_CLAMP_TO_EDGE as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_WRAP_T, gl::GL_CLAMP_TO_EDGE as i32);
+            let pixels = downsample_probe_pixels(DOWNSAMPLE_PROBE_SOURCE);
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                DOWNSAMPLE_PROBE_SOURCE,
+                DOWNSAMPLE_PROBE_SOURCE,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                pixels.as_ptr() as *const _,
+            );
+
+            let mut framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut framebuffer);
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            let color = create_color_texture(
+                DOWNSAMPLE_PROBE_TARGET,
+                DOWNSAMPLE_PROBE_TARGET,
+                gl::GL_RGBA as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+            );
+            gl::glFramebufferTexture2D(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                color,
+                0,
+            );
+            assert_eq!(
+                gl::glCheckFramebufferStatus(GL_FRAMEBUFFER),
+                GL_FRAMEBUFFER_COMPLETE,
+                "the probe target must be complete"
+            );
+            gl::glViewport(0, 0, DOWNSAMPLE_PROBE_TARGET, DOWNSAMPLE_PROBE_TARGET);
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+
+            let quad: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+            // One source texel in UV: exactly the pass's `2.0 / width` when the
+            // source is half the frame.
+            let texel = (
+                1.0 / DOWNSAMPLE_PROBE_SOURCE as f32,
+                1.0 / DOWNSAMPLE_PROBE_SOURCE as f32,
+            );
+
+            let rust = DownsamplePass::new(ShaderSourceKind::RustConstant)
+                .expect("the Rust downsample pair compiles");
+            let derived = DownsamplePass::new(ShaderSourceKind::HlslDerived)
+                .expect("the HLSL-derived downsample pair compiles");
+            assert!(rust.block.is_none(), "the Rust arm has no uniform block");
+            assert_eq!(
+                derived
+                    .block
+                    .as_ref()
+                    .expect("the derived arm binds its block")
+                    .params
+                    .binding(),
+                crate::shader::DOWNSAMPLE_PARAMS_BLOCK.binding,
+                "DownsampleParams is bound at the golden's point"
+            );
+
+            let probe = |pass: &DownsamplePass| -> Vec<[u8; 4]> {
+                gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+                gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+                pass.draw(&quad, source, texel);
+                gl::glFinish();
+                let width = DOWNSAMPLE_PROBE_TARGET as usize;
+                let mut raw = vec![0u8; width * width * 4];
+                gl::glReadPixels(
+                    0,
+                    0,
+                    DOWNSAMPLE_PROBE_TARGET,
+                    DOWNSAMPLE_PROBE_TARGET,
+                    gl::GL_RGBA,
+                    gl::GL_UNSIGNED_BYTE,
+                    raw.as_mut_ptr() as *mut _,
+                );
+                let mut out = vec![[0u8; 4]; width * width];
+                for y in 0..width {
+                    for x in 0..width {
+                        let at = ((width - 1 - y) * width + x) * 4;
+                        out[y * width + x] = [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]];
+                    }
+                }
+                out
+            };
+
+            let reference = probe(&rust);
+            let candidate = probe(&derived);
+
+            let mut differing_pixels = 0usize;
+            let mut worst_channel = 0i32;
+            let mut sum = 0f64;
+            for (reference, candidate) in reference.iter().zip(&candidate) {
+                let mut pixel_differs = false;
+                for channel in 0..3 {
+                    let difference =
+                        (reference[channel] as i32 - candidate[channel] as i32).abs();
+                    pixel_differs |= difference != 0;
+                    worst_channel = worst_channel.max(difference);
+                    sum += difference as f64;
+                }
+                if pixel_differs {
+                    differing_pixels += 1;
+                }
+            }
+            let mae = sum / (reference.len() * 3) as f64;
+            println!(
+                "  downsample parity (derived UBO vs Rust glUniform): MAE {mae:.6} | worst channel delta {worst_channel} | differing pixels {differing_pixels} / {}",
+                reference.len()
+            );
+            assert_eq!(
+                worst_channel, 0,
+                "the derived program must reproduce the Rust image exactly"
+            );
+            assert_eq!(differing_pixels, 0);
+            // The target is not trivially uniform, so equality is a real result.
+            assert!(
+                reference.iter().any(|pixel| *pixel != reference[0]),
+                "the probe image must vary or exact equality proves nothing"
+            );
+
+            // Negative control: the same derived program with its block
+            // unbound. `u_texel` then reads zero, all four taps collapse onto
+            // one texel and the image must move measurably.
+            gl_bind_buffer_base(
+                GL_UNIFORM_BUFFER,
+                crate::shader::DOWNSAMPLE_PARAMS_BLOCK.binding,
+                0,
+            );
+            let unbound = probe(&derived);
+            let mut moved = 0f64;
+            let mut moved_pixels = 0usize;
+            for (reference, unbound) in reference.iter().zip(&unbound) {
+                let mut pixel_differs = false;
+                for channel in 0..3 {
+                    let difference =
+                        (reference[channel] as i32 - unbound[channel] as i32).abs();
+                    pixel_differs |= difference != 0;
+                    moved += difference as f64;
+                }
+                if pixel_differs {
+                    moved_pixels += 1;
+                }
+            }
+            let moved_mae = moved / (reference.len() * 3) as f64;
+            println!(
+                "  [blocks unbound] downsample vs Rust: MAE {moved_mae:.6} | differing pixels {moved_pixels} / {}",
+                reference.len()
+            );
+            assert!(
+                moved_mae > 5.0,
+                "unbinding the block changed almost nothing (MAE {moved_mae:.6}): \
+                 the upload path is not what the shader reads"
+            );
+
+            let error = take_gl_error();
+            assert_eq!(error, 0, "GL error {} ({})", error, gl_error_name(error));
+
+            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &color);
+            gl::glDeleteTextures(1, &source);
         }
     }
 

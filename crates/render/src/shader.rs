@@ -907,14 +907,14 @@ pub const GROUND_SHADOW_FRAME_SIZE: usize = 192;
 /// base alignment is 4, so the block is 8 bytes (the driver agrees).
 pub const GROUND_SHADOW_PARAMS_SIZE: usize = 8;
 
-/// One std140 uniform block the HLSL-derived ground-shadow program declares.
+/// One std140 uniform block a ported program declares.
 ///
 /// The HLSL `cbuffer` name becomes both the GLSL block type (`type_<name>`) and
 /// the instance members are qualified with, and `register(bN)` becomes
 /// `layout(binding = N)`. A block's binding point is program-global, so the two
 /// stages linked into one program must claim different points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroundShadowBlock {
+pub struct UniformBlockLayout {
     /// Block type name as `glGetUniformBlockIndex` sees it.
     pub block_name: &'static str,
     /// Instance name the members are qualified with.
@@ -927,13 +927,17 @@ pub struct GroundShadowBlock {
     pub members: &'static [&'static str],
 }
 
+/// The ground-shadow arm's name for [`UniformBlockLayout`], kept because the
+/// wave-23 table and its pins were written against it.
+pub type GroundShadowBlock = UniformBlockLayout;
+
 /// `cbuffer GroundShadowFrame : register(b0)` in `GroundShadowVertex.hlsl`.
 ///
 /// The three matrices sit at std140 offsets 0, 64 and 128 and are uploaded as
 /// column-major floats, exactly the bytes `glUniformMatrix4fv(..., GL_FALSE, ...)`
 /// reads on the Rust arm: the golden fetches them through `layout(row_major)`,
 /// which is what turns that same upload into the original matrix product.
-pub const GROUND_SHADOW_FRAME_BLOCK: GroundShadowBlock = GroundShadowBlock {
+pub const GROUND_SHADOW_FRAME_BLOCK: GroundShadowBlock = UniformBlockLayout {
     block_name: "type_GroundShadowFrame",
     instance: "GroundShadowFrame",
     binding: 0,
@@ -945,7 +949,7 @@ pub const GROUND_SHADOW_FRAME_BLOCK: GroundShadowBlock = GroundShadowBlock {
 ///
 /// `u_shadow_intensity` is a `float` at offset 0 and `u_shadow_type` an `int` at
 /// offset 4; std140's base alignment here is 4, so the block is 8 bytes.
-pub const GROUND_SHADOW_PARAMS_BLOCK: GroundShadowBlock = GroundShadowBlock {
+pub const GROUND_SHADOW_PARAMS_BLOCK: GroundShadowBlock = UniformBlockLayout {
     block_name: "type_GroundShadowParams",
     instance: "GroundShadowParams",
     binding: 1,
@@ -1002,6 +1006,75 @@ pub fn ground_shadow_sources() -> (&'static str, &'static str) {
 pub fn ground_shadow_uniforms() -> &'static GroundShadowUniforms {
     ground_shadow_uniforms_for(ground_shadow_source())
 }
+
+// =============================================================================
+// Bloom-downsample port: the second shipped pass on the HLSL arm
+//
+// The downsample is the smallest complete pass a real Prologue draw path uses:
+// `QUAD_VERTEX` + `DOWNSAMPLE_FRAGMENT`, one `vec2` uniform and one sampler,
+// drawn unconditionally into the bloom-quarter target of every deferred frame.
+// Its HLSL pair is `QuadVertex.hlsl` + `DownsampleFragment.hlsl`, both already
+// ported and pinned, and its draw is a branch-free four-tap average, so a
+// derived-vs-Rust comparison has one expected answer: identical pixels.
+// =============================================================================
+
+/// Whether the HLSL-derived bloom-downsample arm may be selected at runtime.
+///
+/// `true` since 2026-12-18, when the GPU oracle in `gpu_deferred::tests`
+/// (`hlsl_downsample_arm_matches_the_rust_constant`) measured the derived pair
+/// against the Rust constant through the pass's own draw path on a Radeon
+/// RX 580 (GL 4.6.0 Compatibility Profile Context 26.1.1.251211, driver
+/// 31.0.21924.61): with a 64x64 deterministic source drawn into a 32x32 target
+/// the derived pair, uploaded through its std140 block, reproduced the Rust
+/// image exactly - MAE 0.000000, worst channel delta 0, 0/1024 differing
+/// pixels - and the negative control with the block unbound moved the image by
+/// MAE 43.830078 over 1024/1024 pixels. The pin
+/// `shipped_downsample_selection_follows_the_gate_once_the_arm_is_enabled`
+/// holds the shipped selector to this constant, so flipping it back without
+/// rewriting that pin fails the suite.
+pub const HLSL_DOWNSAMPLE_ARM_ENABLED: bool = true;
+
+/// The gate: which downsample source the driver version would justify.
+///
+/// Same predicate and floor as [`ground_shadow_gate`]: the derived pair is
+/// `#version 450` with a std140 block, so it needs [`HLSL_DERIVED_MIN_GL`].
+/// Garbage version strings fall back, never panic.
+pub fn downsample_gate(driver_version: &str) -> ShaderSourceKind {
+    match parse_gl_version(driver_version) {
+        Some(version) if version >= HLSL_DERIVED_MIN_GL => ShaderSourceKind::HlslDerived,
+        _ => ShaderSourceKind::RustConstant,
+    }
+}
+
+/// The downsample source the shipped binary selects for this driver version.
+///
+/// Applies [`HLSL_DOWNSAMPLE_ARM_ENABLED`] to [`downsample_gate`], so a driver
+/// below the floor keeps the Rust constant whatever the enable constant says.
+pub fn select_downsample_program(driver_version: &str) -> ShaderSourceKind {
+    if !HLSL_DOWNSAMPLE_ARM_ENABLED {
+        return ShaderSourceKind::RustConstant;
+    }
+    downsample_gate(driver_version)
+}
+
+/// std140 size of [`DOWNSAMPLE_PARAMS_BLOCK`]: two `vec2` (the used texel size
+/// and the D3D-packing pad), 8-byte aligned, so 16 bytes.
+pub const DOWNSAMPLE_PARAMS_SIZE: usize = 16;
+/// std140 byte offset of `u_texel` in [`DOWNSAMPLE_PARAMS_BLOCK`].
+pub const DOWNSAMPLE_TEXEL_OFFSET: usize = 0;
+
+/// `cbuffer DownsampleParams : register(b0)` in `DownsampleFragment.hlsl`.
+///
+/// `u_texel` is a `vec2` at offset 0; `_downsample_pad0` is a second `vec2` at
+/// offset 8 that keeps the block a 16-byte multiple for D3D packing. The block
+/// is the only block of its program, so binding 0 is free.
+pub const DOWNSAMPLE_PARAMS_BLOCK: UniformBlockLayout = UniformBlockLayout {
+    block_name: "type_DownsampleParams",
+    instance: "DownsampleParams",
+    binding: 0,
+    size: DOWNSAMPLE_PARAMS_SIZE,
+    members: &["u_texel", "_downsample_pad0"],
+};
 
 // =============================================================================
 // GLSL interface validation
@@ -4313,6 +4386,124 @@ void main() {
         }
         set_ground_shadow_source(ShaderSourceKind::RustConstant);
     }
+    // -- bloom-downsample arm ----------------------------------------------
+
+    #[test]
+    fn downsample_selection_is_gated_on_the_reported_driver_version() {
+        // Real `GL_VERSION` strings, the same table as ground shadow: the
+        // floor is the driver's, not the pass's.
+        assert_eq!(
+            downsample_gate("4.6.0 NVIDIA 566.36"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            downsample_gate("4.5.13447 Compatibility Profile Context"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            downsample_gate("3.3.0 - Build 10.18.10.5161"),
+            ShaderSourceKind::RustConstant
+        );
+        assert_eq!(downsample_gate("4.4.0 ATI"), ShaderSourceKind::RustConstant);
+        // A string that is not a version must fall back, never panic.
+        assert_eq!(downsample_gate(""), ShaderSourceKind::RustConstant);
+        assert_eq!(downsample_gate("not a version"), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            downsample_gate("OpenGL ES 3.2 NVIDIA 566.36"),
+            ShaderSourceKind::RustConstant
+        );
+    }
+
+    #[test]
+    fn shipped_downsample_selection_follows_the_gate_once_the_arm_is_enabled() {
+        // Enabling the derived arm was a deliberate act, justified by a UBO
+        // upload path in the pass and a GPU-compared image (recorded on
+        // `HLSL_DOWNSAMPLE_ARM_ENABLED`). This pin holds the shipped selector
+        // to the gate: a driver that can run the arm must really select it, and
+        // one that cannot must still fall back.
+        // `black_box` because the flag is a compile-time constant: without it
+        // the assertion folds to `assert!(true)`.
+        let arm_enabled = std::hint::black_box(HLSL_DOWNSAMPLE_ARM_ENABLED);
+        assert!(
+            arm_enabled,
+            "the HLSL downsample arm is disabled: the Rust constant is then the shipped \
+             source, and this pin must be rewritten back to the disabled behaviour"
+        );
+        for version in ["4.6.0 NVIDIA 566.36", "4.5.13447 Compatibility Profile Context"] {
+            assert_eq!(
+                select_downsample_program(version),
+                ShaderSourceKind::HlslDerived,
+                "{version:?} can compile the derived pair, so the shipped selector must use it"
+            );
+        }
+        // The derived source is GLSL 450 with a std140 block: a driver below
+        // that floor must never see it, whatever the enable constant says.
+        for version in [
+            "4.4.0 ATI",
+            "3.3.0 - Build 10.18.10.5161",
+            "",
+            "not a version",
+        ] {
+            assert_eq!(
+                select_downsample_program(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} cannot compile the derived pair and must keep the Rust constant"
+            );
+            assert_eq!(downsample_gate(version), ShaderSourceKind::RustConstant);
+        }
+    }
+
+    /// The Rust-side block table is pinned to the shipped golden: block type,
+    /// instance, binding point and member order are what the std140 packer and
+    /// `glGetUniformBlockIndex` address.
+    #[test]
+    fn downsample_block_table_matches_the_golden() {
+        let interface = validate_glsl(
+            ow_shader::shipped::DOWNSAMPLE_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the downsample golden validates");
+        let declared = interface
+            .uniform_blocks
+            .iter()
+            .find(|declared| declared.instance == DOWNSAMPLE_PARAMS_BLOCK.instance)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} is not declared in the golden",
+                    DOWNSAMPLE_PARAMS_BLOCK.instance
+                )
+            });
+        assert_eq!(declared.block_name, DOWNSAMPLE_PARAMS_BLOCK.block_name);
+        assert_eq!(
+            declared.binding,
+            Some(DOWNSAMPLE_PARAMS_BLOCK.binding),
+            "the upload binds its buffer at the golden's layout(binding = N)"
+        );
+        assert_eq!(
+            declared
+                .members
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            DOWNSAMPLE_PARAMS_BLOCK.members,
+            "member order is the std140 byte layout"
+        );
+        // The texel is addressable only through the block instance; the one
+        // loose uniform is the sampler spirv-cross recombined and renamed.
+        assert_eq!(
+            interface.uniforms,
+            vec!["SPIRV_Cross_Combinedu_sourceu_source_sampler".to_string()],
+            "the golden's only loose uniform is its combined sampler"
+        );
+        assert!(
+            !interface
+                .uniform_location_names()
+                .iter()
+                .any(|name| name == "u_texel"),
+            "u_texel must not appear as a glUniform location"
+        );
+    }
+
     #[test]
     fn hlsl_derived_sources_are_the_embedded_goldens() {
         assert_eq!(
