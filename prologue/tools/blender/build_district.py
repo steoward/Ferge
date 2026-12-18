@@ -23,8 +23,16 @@ What the script does
    ``kit_barrier``); every kit placement is a v2 static object with a
    ``transform``, so the manifest exercises translation, ``rotation_y`` and
    non-uniform scale.
-4. Writes a revision-2 ``level.json`` with sector metadata, spawn points,
-   interior portals and the road/sidewalk graphs.  The engine reads it with
+4. Authors three enterable interiors - a corner shop, a police station and a
+   safehouse - as separate sectors in an annex butted against the district's
+   east edge (the shared face is a touching envelope, which the loader's
+   disjointness rule allows).  Each room has floor/ceiling/walls, furniture
+   with colliders, a front-door collider tagged ``door`` and a two-way portal
+   pair linking it to the street.  The manifest declares them in its
+   ``interiors`` block, so ``load_district_with_interiors_from_json`` returns a
+   populated ``InteriorSet`` (``prologue/src/interiors.rs``).
+5. Writes a revision-2 ``level.json`` with sector metadata, spawn points,
+   portals, interiors and the road/sidewalk graphs.  The engine reads it with
    ``load_district_from_json`` (``prologue/src/level_data.rs``).
 
 The output is an alternate Prologue assets root::
@@ -91,6 +99,57 @@ BUILDING_WIDTH = 10.0
 BUILDING_DEPTH = 8.0
 BUILDING_HEIGHT = 8.0
 
+#: Enterable interiors live in an annex butted against the district's east
+#: edge.  The room floor starts exactly at the ground slab's edge (x = 130),
+#: so the two sector envelopes share a face but never overlap - the loader
+#: allows touching partitions and rejects strict overlap.
+INTERIOR_X0 = DISTRICT_HALF_WIDTH
+#: Room footprint and height.
+INTERIOR_ROOM_WIDTH = 20.0
+INTERIOR_ROOM_DEPTH = 12.0
+INTERIOR_HEIGHT = 4.0
+#: Wall thickness and the half width of the front-door gap.
+INTERIOR_WALL = 0.3
+INTERIOR_DOOR_HALF = 1.1
+#: Door leaf height (the collider is this tall).
+INTERIOR_DOOR_HEIGHT = 2.4
+
+#: One enterable interior per spec.  ``street`` names the district sector the
+#: inbound portal lives in; ``z`` is the room centre and the portal line.
+INTERIOR_SPECS = (
+    {
+        "id": "shop",
+        "name": "Corner Shop",
+        "sector": "interior_shop",
+        "street": "district_gate",
+        "z": -475.0,
+        "door_id": 11,
+    },
+    {
+        "id": "police",
+        "name": "Police Station",
+        "sector": "interior_police",
+        "street": "district_market",
+        "z": -580.0,
+        "door_id": 12,
+    },
+    {
+        "id": "safehouse",
+        "name": "Safehouse",
+        "sector": "interior_safehouse",
+        "street": "district_yard",
+        "z": -660.0,
+        "door_id": 13,
+    },
+)
+
+#: Facade sign colours, one per interior.
+INTERIOR_SIGNS = {
+    "shop": street.SIGN_FACE,
+    "police": (0.18, 0.30, 0.55, 1.0),
+    "safehouse": (0.24, 0.42, 0.26, 1.0),
+}
+
 
 # ---------------------------------------------------------------------------
 # Manifest helpers
@@ -134,6 +193,11 @@ class SectorPlan:
         self.markers: list = []
         self.spawns: list = []
         self.portals: list = []
+        #: Material of this sector's own GLB batch (the loader's texture slot).
+        self.texture = "snow"
+        self.metallic = 0.05
+        self.roughness = 0.85
+        self.env_mode = 1
 
     def mid(self) -> float:
         return (self.z0 + self.z1) * 0.5
@@ -526,6 +590,180 @@ def plan_metadata(bank_portals: list, plans: list) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Enterable interiors
+# ---------------------------------------------------------------------------
+
+
+class InteriorPlan(SectorPlan):
+    """One enterable room: a sector with a front door and two-way portals."""
+
+    def __init__(self, spec: dict) -> None:
+        half = INTERIOR_ROOM_DEPTH * 0.5
+        super().__init__(spec["sector"], spec["z"] + half, spec["z"] - half)
+        self.interior_id = spec["id"]
+        self.interior_name = spec["name"]
+        self.street_sector = spec["street"]
+        self.door_id = spec["door_id"]
+        #: Manifest door entries; each ``collider`` is local to this sector.
+        self.doors: list = []
+        # Interiors use the bank texture slot: warm plaster, not snow.
+        self.texture = "bank"
+        self.metallic = 0.15
+        self.roughness = 0.65
+        self.env_mode = 2
+
+
+def _box_with_collider(plan, center, half, colour, tag="solid", **extra) -> None:
+    """Draws a box and records the matching collider (same centre/extents)."""
+    plan.block.box(center, half, colour)
+    collider = {
+        "center": [float(center[0]), float(center[1]), float(center[2])],
+        "half_extents": [float(half[0]), float(half[1]), float(half[2])],
+        "tag": tag,
+    }
+    collider.update(extra)
+    plan.colliders.append(collider)
+
+
+def furnish_shop(plan: InteriorPlan, xc: float, zc: float, hd: float) -> None:
+    """A sales counter and a stocked shelf wall."""
+    m = plan.block
+    _box_with_collider(plan, (xc + 2.0, 0.55, zc + 2.0), (3.5, 0.55, 0.5), street.COUNTER)
+    m.box((xc + 2.0, 1.13, zc + 2.0), (3.6, 0.06, 0.6), street.COUNTER_TOP)
+    m.box((xc + 2.0, 0.7, zc + 2.0), (0.5, 0.2, 0.52), street.GLASS)  # till window
+    _box_with_collider(
+        plan, (INTERIOR_X0 + INTERIOR_ROOM_WIDTH - 1.2, 1.0, zc),
+        (0.5, 1.0, hd - 1.5), street.TRIM,
+    )
+    for row in range(2):
+        y = 0.45 + row * 0.85
+        for col in range(-2, 3):
+            colour = street.PARKED_CARS[(row + col) % len(street.PARKED_CARS)]
+            m.box((INTERIOR_X0 + INTERIOR_ROOM_WIDTH - 1.65, y, zc + col * 1.5),
+                  (0.28, 0.16, 0.45), colour)
+
+
+def furnish_police(plan: InteriorPlan, xc: float, zc: float, hd: float) -> None:
+    """A duty desk, a filing wall and a holding bench."""
+    m = plan.block
+    _box_with_collider(plan, (xc - 1.0, 0.5, zc + 2.5), (2.5, 0.5, 1.0), street.COUNTER)
+    m.box((xc - 1.0, 1.03, zc + 2.5), (2.6, 0.05, 1.1), street.COUNTER_TOP)
+    _box_with_collider(
+        plan, (INTERIOR_X0 + INTERIOR_ROOM_WIDTH - 1.0, 1.1, zc - 2.0),
+        (0.4, 1.1, 2.2), street.DARK_STEEL,
+    )
+    for row in range(3):
+        m.box((INTERIOR_X0 + INTERIOR_ROOM_WIDTH - 1.45, 0.5 + row * 0.65, zc - 2.0),
+              (0.06, 0.22, 1.9), street.STEEL)
+    _box_with_collider(plan, (xc + 1.0, 0.4, zc - 4.0), (3.0, 0.4, 0.5), street.SLEEPER)
+    m.box((xc + 1.0, 0.85, zc - 4.0), (3.1, 0.05, 0.6), street.STONE)
+
+
+def furnish_safehouse(plan: InteriorPlan, xc: float, zc: float, hd: float) -> None:
+    """A bed, a table and a rug."""
+    m = plan.block
+    _box_with_collider(plan, (xc + 3.0, 0.35, zc - 3.5), (2.0, 0.35, 1.2), street.SLEEPER)
+    m.box((xc + 3.0, 0.75, zc - 3.5), (1.9, 0.08, 1.1), street.SNOW_BRIGHT)  # mattress
+    _box_with_collider(plan, (xc - 2.0, 0.45, zc + 3.0), (1.2, 0.45, 0.8), street.COUNTER)
+    m.box((xc - 2.0, 0.93, zc + 3.0), (1.3, 0.05, 0.9), street.COUNTER_TOP)
+    m.plane(
+        (xc - 4.0, 0.02, zc - 1.0),
+        (xc + 2.0, 0.02, zc - 1.0),
+        (xc + 2.0, 0.02, zc + 1.0),
+        (xc - 4.0, 0.02, zc + 1.0),
+        UP,
+        (0.42, 0.20, 0.18, 1.0),
+    )
+
+
+FURNISHERS = {
+    "shop": furnish_shop,
+    "police": furnish_police,
+    "safehouse": furnish_safehouse,
+}
+
+
+def build_interior(plan: InteriorPlan) -> None:
+    """Floor, ceiling, walls around a front door, the door collider, furniture."""
+    m = plan.block
+    zc = plan.mid()
+    x0 = INTERIOR_X0
+    x1 = x0 + INTERIOR_ROOM_WIDTH
+    xc = (x0 + x1) * 0.5
+    hw = INTERIOR_ROOM_WIDTH * 0.5
+    hd = INTERIOR_ROOM_DEPTH * 0.5
+    h = INTERIOR_HEIGHT
+    wall = INTERIOR_WALL
+
+    # Floor top at y = 0, the street's walking surface.  It butt-joins the
+    # district ground slab at x = 130: touching envelopes, no overlap.
+    _box_with_collider(plan, (xc, -0.25, zc), (hw, 0.25, hd), street.BANK_FLOOR, tag="floor")
+    _box_with_collider(plan, (xc, h + 0.15, zc), (hw, 0.15, hd), street.BANK_CEILING)
+
+    # East, north and south walls.
+    _box_with_collider(plan, (x1 - wall * 0.5, h * 0.5, zc), (wall * 0.5, h * 0.5, hd), street.BANK_WALL)
+    _box_with_collider(plan, (xc, h * 0.5, zc + hd - wall * 0.5), (hw, h * 0.5, wall * 0.5), street.BANK_WALL)
+    _box_with_collider(plan, (xc, h * 0.5, zc - hd + wall * 0.5), (hw, h * 0.5, wall * 0.5), street.BANK_WALL)
+
+    # West facade, split around the front-door gap.
+    segment = (hd - INTERIOR_DOOR_HALF) * 0.5
+    for sign in (-1.0, 1.0):
+        z = zc + sign * (INTERIOR_DOOR_HALF + segment)
+        _box_with_collider(plan, (x0 + wall * 0.5, h * 0.5, z), (wall * 0.5, h * 0.5, segment), street.BANK_WALL)
+
+    # The front door: a `door` collider the interior runtime opens by name.
+    # Its index is recorded now, before furniture, so the manifest entry is
+    # local to this sector's colliders array.
+    plan.doors.append({"name": "front", "sector": plan.name, "collider": len(plan.colliders)})
+    _box_with_collider(
+        plan,
+        (x0 + wall * 0.5, INTERIOR_DOOR_HEIGHT * 0.5, zc),
+        (wall * 0.5, INTERIOR_DOOR_HEIGHT * 0.5, INTERIOR_DOOR_HALF),
+        street.TRIM,
+        tag="door",
+        id=plan.door_id,
+    )
+
+    # Sign on the back wall (kept off the shared x = 130 face: any vertex west
+    # of it would strictly overlap the district sector's envelope).
+    m.box((x1 - wall - 0.06, h - 0.8, zc), (0.06, 0.4, INTERIOR_DOOR_HALF + 0.5),
+          INTERIOR_SIGNS[plan.interior_id])
+
+    FURNISHERS[plan.interior_id](plan, xc, zc, hd)
+
+
+def plan_interior_portals(street_plans: dict, interior_plans: list) -> None:
+    """Two-way portal pairs between each street sector and its interior.
+
+    The arrival point is the exit portal's ``from``, so the arrival portal is
+    latched on arrival and cannot bounce the player straight back out.
+    """
+    for plan in interior_plans:
+        street_plan = street_plans[plan.street_sector]
+        zc = plan.mid()
+        outside = [INTERIOR_X0 - 2.0, 0.0, zc]
+        inside = [INTERIOR_X0 + 4.0, 0.0, zc]
+        street_plan.portals.append(
+            {
+                "name": f"portal_street_to_{plan.interior_id}",
+                "from": outside,
+                "to": inside,
+                "target": plan.name,
+                "radius": 2.5,
+            }
+        )
+        plan.portals.append(
+            {
+                "name": f"portal_{plan.interior_id}_to_street",
+                "from": inside,
+                "to": outside,
+                "target": street_plan.name,
+                "radius": 2.5,
+            }
+        )
+
+
+# ---------------------------------------------------------------------------
 # Road and sidewalk graphs
 # ---------------------------------------------------------------------------
 
@@ -623,8 +861,14 @@ def main() -> int:
         place_props(plan)
     build_gate_arch(plans[0])
 
+    # ---- enterable interiors ---------------------------------------------
+    interiors = [InteriorPlan(spec) for spec in INTERIOR_SPECS]
+    for plan in interiors:
+        build_interior(plan)
+
     bank_portals: list = []
     plan_metadata(bank_portals, plans)
+    plan_interior_portals({plan.name: plan for plan in plans}, interiors)
 
     # ---- manifest --------------------------------------------------------
     sectors = [
@@ -637,14 +881,21 @@ def main() -> int:
             "portals": bank_portals,
         }
     ]
-    for plan in plans:
+    for plan in plans + interiors:
         name = plan.name
         street.export_group(name, plan.block, out_dir, exporter)
         sectors.append(
             {
                 "name": name,
                 "static_objects": [
-                    static_object(f"{name}_ground", f"{name}.glb")
+                    static_object(
+                        f"{name}_ground",
+                        f"{name}.glb",
+                        texture=plan.texture,
+                        metallic=plan.metallic,
+                        roughness=plan.roughness,
+                        env_mode=plan.env_mode,
+                    )
                 ] + plan.objects,
                 "colliders": plan.colliders,
                 "markers": plan.markers,
@@ -653,11 +904,22 @@ def main() -> int:
             }
         )
 
+    interior_entries = [
+        {
+            "id": plan.interior_id,
+            "name": plan.interior_name,
+            "sectors": [plan.name],
+            "doors": plan.doors,
+        }
+        for plan in interiors
+    ]
+
     manifest = {
         "version": 2,
         "generator": "ferge prologue build_district.py",
         "units": "metres",
         "sectors": sectors,
+        "interiors": interior_entries,
         "road_graph": road_graph(),
         "sidewalk_graph": sidewalk_graph(),
     }
@@ -666,9 +928,13 @@ def main() -> int:
 
     total_objects = sum(len(sector["static_objects"]) for sector in sectors)
     total_colliders = sum(len(sector["colliders"]) for sector in sectors)
+    total_portals = sum(len(sector["portals"]) for sector in sectors)
+    total_doors = sum(len(entry["doors"]) for entry in interior_entries)
     print(
         f"[district] {len(sectors)} sectors, {total_objects} static objects, "
-        f"{total_colliders} colliders, {len(manifest['road_graph']['nodes'])} road nodes, "
+        f"{total_colliders} colliders, {total_portals} portals, "
+        f"{len(interior_entries)} interiors, {total_doors} doors, "
+        f"{len(manifest['road_graph']['nodes'])} road nodes, "
         f"{len(manifest['sidewalk_graph']['nodes'])} sidewalk nodes"
     )
     print(f"[district] wrote {path}")

@@ -107,7 +107,7 @@ Blender 5.2, headless, from the repository root:
 Both scripts never write outside `--out`, and a failed export leaves the
 previous artefacts untouched. The export is deterministic: running
 `build_district.py` twice produces byte-identical GLBs and manifest (verified by
-hashing all 18 output files of two runs).
+hashing all 21 output files of two runs).
 
 `build_district.py` imports `build_level.py` as a module and calls its builders,
 so the bank street sector is the exact geometry of the shipped level (same
@@ -196,20 +196,53 @@ The `interiors` block is declared beside the sectors:
 `collider` counts inside that sector's own `colliders` array; the loader
 resolves it to a global index in the flattened level.
 
+### The authored interiors
+
+`build_district.py` authors three enterable interiors in an annex attached to
+the district's east edge (all at `x = 130 … 150`, floor top `y = 0`):
+
+| Interior id | Name | Sector | Street sector | Room centre (x, z) | Portal pair |
+| --- | --- | --- | --- | --- | --- |
+| `shop` | Corner Shop | `interior_shop` | `district_gate` | 140, -475 | `portal_street_to_shop` / `portal_shop_to_street` |
+| `police` | Police Station | `interior_police` | `district_market` | 140, -580 | `portal_street_to_police` / `portal_police_to_street` |
+| `safehouse` | Safehouse | `interior_safehouse` | `district_yard` | 140, -660 | `portal_street_to_safehouse` / `portal_safehouse_to_street` |
+
+Each room is its own sector and GLB batch with floor, ceiling, walls split
+around a front door, furniture colliders and one `front` door entry (local
+collider 7, tag `door`, ids 11-13). The outbound portal's `from` is the inbound
+portal's `to`, so the arrival portal is latched on arrival and cannot bounce the
+player straight back out.
+
+Pipeline rules the annex pins:
+
+- The room floor butts against the district ground slab at `x = 130`. The two
+  sector envelopes share that face - touching is allowed, strict overlap
+  rejects the whole manifest.
+- Every interior vertex and collider must stay at `x >= 130`. A facade sign
+  protruding 0.1 m west of the shared face made `district_gate` and
+  `interior_shop` overlap; signs now sit on the room's back wall.
+- Interior sectors are ordinary streaming chunks: the arrival point is a
+  different 100 m streaming sector from the street, so a crossing swaps
+  residency like the `interiors.rs` fixtures.
+
 Revision 1 keeps its historical leniency (unknown fields ignored, duplicate
 marker names kept, procedural fallback for missing pieces) because old
 manifests must keep loading unchanged. **A revision-2 district is strict.**
 
 ## 6. The shipped district
 
-`build_district.py` authors four sectors:
+`build_district.py` authors seven sectors: the four street/district sectors and
+three enterable interior rooms.
 
 | Sector | z range | Content |
 | --- | --- | --- |
 | `bank_street` | -450 … 54 | the shipped bank, street, town, train crossing, cash, vault door; connector road from `z = -390` to `-450` |
-| `district_gate` | -555 … -450 | avenue, sidewalks, cross street at `z = -510`, entrance arch, buildings, lamps, cars, trees |
-| `district_market` | -635 … -555 | same, cross street at `z = -590` |
-| `district_yard` | -690 … -635 | same, cross street at `z = -670` |
+| `district_gate` | -555 … -450 | avenue, sidewalks, cross street at `z = -510`, entrance arch, buildings, lamps, cars, trees; portal to the shop |
+| `district_market` | -635 … -555 | same, cross street at `z = -590`; portal to the police station |
+| `district_yard` | -690 … -635 | same, cross street at `z = -670`; portal to the safehouse |
+| `interior_shop` | -481 … -469 | shop room at `x = 130 … 150`: floor/ceiling/walls, front door, counter, stocked shelves |
+| `interior_police` | -586 … -574 | police room: front door, duty desk, filing wall, holding bench |
+| `interior_safehouse` | -666 … -654 | safehouse room: front door, bed, table, rug |
 
 - The avenue is the street's road continued: 24 m wide (`x = ±12`), sidewalks
   to `x = ±18`, kerb floor colliders at `x = ±14`, snow banks at `x = ±21.5`.
@@ -217,7 +250,10 @@ manifests must keep loading unchanged. **A revision-2 district is strict.**
   (non-uniform scale for width/height/depth) at `x = ±46` and `±92`; each
   placement also authors a matching `solid` collider box.
 - Portals chain `bank_street ↔ district_gate ↔ district_market ↔
-  district_yard`; spawn points cover player, vehicle, police and companion.
+  district_yard`, and each district sector has a two-way portal into its
+  interior room; spawn points cover player, vehicle, police and companion.
+- Interiors are separate sectors in the annex east of the district
+  (`x = 130 … 150`), declared in the manifest's `interiors` block; see §5.
 - `road_graph` follows the avenue in 20 m nodes with cross-street arms;
   `sidewalk_graph` follows both sidewalks.
 
@@ -233,6 +269,11 @@ manifests must keep loading unchanged. **A revision-2 district is strict.**
 4. Add markers/spawns/portals with district-unique names.
 5. Export, then verify (§8).
 
+Interior rooms (§5) are the exception to the z-slice rule: they are separate
+sectors outside the district's z slices, kept disjoint by x instead. Butt them
+against a district sector's face (touching envelopes) or leave a gap, but never
+let a vertex or collider cross into the district's envelope.
+
 ## 8. Verification
 
 Schema check (Python with `jsonschema`):
@@ -247,16 +288,32 @@ it points at the shipped root and has no district fixture or v2 district test.
 The permanent pin for this fixture belongs there (a file W24-23 does not own):
 
 - `district_fixture_loads_through_the_loader` — `load_district_from_json` on
-  `prologue/assets/generated/district`, asserting the four sector names,
+  `prologue/assets/generated/district`, asserting the seven sector names,
   portal targets, spawn points and both graphs;
+- `district_fixture_interiors_load` — `load_district_with_interiors_from_json`
+  on the same root, asserting the three interior ids (`shop`, `police`,
+  `safehouse`), one `front` door each resolving to a `door` collider, and every
+  interior's sector reachable through a portal;
 - `bank_to_district_is_walkable` — sample the polyline bank hall → bank door →
   street → connector → district avenue every 0.25 m and assert
   `ground_height(p, 0.6)` is `Some` and `point_in_solid` is false at body
   heights 0.3/0.9/1.6 m.
 
-A throwaway copy of exactly those two tests was run during authoring:
+A throwaway copy of the first two tests was run during authoring:
 `cargo test -p ferge-prologue --test tmp_w24_23_district -j 2 -- --nocapture`
 → **2 passed** (2,807 walk samples from the bank to `z = -685`).
+
+Until that pin lands, the fixture can be loaded end-to-end with the existing
+binary (one frame, exits immediately):
+
+```powershell
+cargo run -p ferge-prologue -j 2 -- --assets prologue/assets/generated/district --no-audio --frames 1
+# [LEVEL] Loaded Blender-authored level from prologue/assets/generated/district
+```
+
+The loader is strict, so "Loaded" also proves the `interiors` block parsed:
+a bad door index, an unknown sector or an interior with no inbound portal
+would print `level.json rejected (...)` and fall back to the procedural level.
 
 The loader's own revision-2 unit tests:
 
