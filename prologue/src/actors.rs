@@ -327,6 +327,14 @@ impl Actor {
     /// no clip/model is available, in which case the caller should fall back
     /// to [`Self::build_body`]. Down/dead actors always fall back because the
     /// clips have no death pose.
+    ///
+    /// Every successfully appended draw records its entity in the batch it was
+    /// handed: the plain-mesh paths as a local-space run (see
+    /// [`record_local_actor_run`]), the textured CPU-skinned path by stamping
+    /// [`crate::render::RangeSkin::model`]. The world picture is unchanged -
+    /// the recorded model re-applies exactly the transform taken out - but the
+    /// render history can now follow the actor across a frame instead of
+    /// treating its vertices as static.
     pub fn try_build_animated(
         &self,
         out: &mut MeshBuf,
@@ -346,6 +354,8 @@ impl Actor {
             }
             let base = self.anim.weights();
             // Prefer the real GTA ped mesh, driven by the retargeted clips.
+            let first_vertex = textured.verts.len();
+            let first_range = textured.ranges.len();
             if library.retarget_actor(
                 textured,
                 self.feet,
@@ -354,6 +364,7 @@ impl Actor {
                 self.anim_clock,
                 &base,
             ) {
+                localize_cpu_actor_ranges(textured, first_vertex, first_range, self.model());
                 return true;
             }
             if let Some(model) = library.skinned_character_mut() {
@@ -373,6 +384,8 @@ impl Actor {
                     upper_weight: 0.0,
                     additive,
                 };
+                let first_vertex = out.verts.len();
+                let first_index = out.indices.len();
                 if model.append_layered(
                     out,
                     self.feet,
@@ -381,12 +394,30 @@ impl Actor {
                     self.anim_clock,
                     &pose,
                 ) {
+                    record_local_actor_run(
+                        out,
+                        textured,
+                        first_vertex,
+                        first_index,
+                        self.model(),
+                    );
                     return true;
                 }
             }
         }
         let _ = model_bounds_height;
         false
+    }
+
+    /// Model transform of the actor's local frame: feet and facing.
+    ///
+    /// The append paths bake exactly this transform into their world-space
+    /// vertices, so removing it and submitting it as the entity model is
+    /// lossless.
+    fn model(&self) -> ow_math::Mat4 {
+        ow_math::Mat4::IDENTITY
+            .translate(self.feet)
+            .rotate(Quat::from_axis_angle(Vec3::UP, self.yaw))
     }
 
     /// Appends the shipped player ped from the layered [`PedAnimator`].
@@ -438,6 +469,8 @@ impl Actor {
             .skinned_character_mut()?
             .clips
             .insert(PED_MACHINE_CLIP.to_string(), clip);
+        let first_vertex = textured.verts.len();
+        let first_range = textured.ranges.len();
         let retargeted = library.retarget_actor(
             textured,
             self.feet,
@@ -446,6 +479,9 @@ impl Actor {
             0.0,
             &[(PED_MACHINE_CLIP, 1.0)],
         );
+        if retargeted {
+            localize_cpu_actor_ranges(textured, first_vertex, first_range, self.model());
+        }
         if let Some(model) = library.skinned_character_mut() {
             model.clips.remove(PED_MACHINE_CLIP);
         }
@@ -453,11 +489,15 @@ impl Actor {
             return Some(true);
         }
         // No GTA ped available: draw the source model with the same pose.
-        Some(
-            library
-                .skinned_character_mut()
-                .is_some_and(|model| model.append_pose(out, self.feet, self.yaw, self.tint, &pose)),
-        )
+        let first_vertex = out.verts.len();
+        let first_index = out.indices.len();
+        let appended = library
+            .skinned_character_mut()
+            .is_some_and(|model| model.append_pose(out, self.feet, self.yaw, self.tint, &pose));
+        if appended {
+            record_local_actor_run(out, textured, first_vertex, first_index, self.model());
+        }
+        Some(appended)
     }
 
     /// Procedural humanoid pose built from the capsule + phase.
@@ -1915,6 +1955,81 @@ impl Gangster {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Re-expresses world-space actor vertices in their entity frame and records
+/// the run for the merged dynamic buffer.
+///
+/// The plain-mesh skinned paths pose in world space - feet and yaw are baked
+/// into every vertex - and the mission's build loop only hands them the shared
+/// mesh buffer and this batch, so the localization happens after the append.
+/// The picture is unchanged (the recorded model re-applies exactly the removed
+/// transform) but the render history gets a per-entity transform to reproject.
+/// An anonymous batch (no entity id) or a non-invertible model leaves the
+/// geometry world-baked and records nothing, which keeps the old merged draw.
+fn record_local_actor_run(
+    out: &mut MeshBuf,
+    textured: &mut TexturedBatch,
+    first_vertex: usize,
+    first_index: usize,
+    model: ow_math::Mat4,
+) {
+    let index_end = out.indices.len();
+    if index_end == first_index {
+        return;
+    }
+    let Some(entity_id) = textured.entity_id else {
+        return;
+    };
+    let Some(inverse) = model.inverse() else {
+        return;
+    };
+    for vertex in &mut out.verts[first_vertex..] {
+        vertex.position = inverse.transform_point(vertex.position);
+        vertex.normal = inverse.transform_vector(vertex.normal).normalize();
+        vertex.tangent = inverse.transform_vector(vertex.tangent).normalize();
+        vertex.bitangent = inverse.transform_vector(vertex.bitangent).normalize();
+    }
+    textured.actor_runs.push(crate::render::ActorRun {
+        entity_id,
+        index_start: first_index as u32,
+        index_count: (index_end - first_index) as u32,
+        model,
+    });
+}
+
+/// Stamps the entity model on CPU-skinned textured ranges appended since
+/// `first_range` and localises their vertices.
+///
+/// The GPU-skinned path already records a world model and a bone palette; only
+/// the CPU-deformed path bakes feet/yaw into the vertices and leaves the model
+/// at identity. A range with bones, or a batch with no entity id, is left
+/// untouched.
+fn localize_cpu_actor_ranges(
+    textured: &mut TexturedBatch,
+    first_vertex: usize,
+    first_range: usize,
+    model: ow_math::Mat4,
+) {
+    if textured.entity_id.is_none() {
+        return;
+    }
+    let Some(inverse) = model.inverse() else {
+        return;
+    };
+    let ranges = &mut textured.range_skins[first_range..];
+    if ranges.is_empty() || ranges.iter().any(|skin| skin.bone_count > 0) {
+        return;
+    }
+    for vertex in &mut textured.verts[first_vertex..] {
+        vertex.position = inverse.transform_point(vertex.position);
+        vertex.normal = inverse.transform_vector(vertex.normal).normalize();
+        vertex.tangent = inverse.transform_vector(vertex.tangent).normalize();
+        vertex.bitangent = inverse.transform_vector(vertex.bitangent).normalize();
+    }
+    for skin in ranges {
+        skin.model = model;
+    }
+}
+
 /// Clamps a frame timestep for the actor simulation: non-finite or negative
 /// steps become zero and absurd steps are capped, mirroring the camera's
 /// [`crate::camera`] handling. One hostile frame must not poison the
@@ -2104,6 +2219,47 @@ mod tests {
             terrain: None,
             terrain_revision: 0,
         }
+    }
+
+    /// The CPU-skinned textured path is localized under the actor model and
+    /// stamped with it, while a GPU-skinned range (already in world space with
+    /// a palette) is left alone.
+    #[test]
+    fn cpu_skinned_ranges_are_localized_under_the_actor_model() {
+        let model = ow_math::Mat4::IDENTITY
+            .translate(Vec3::new(3.0, 0.0, 2.0))
+            .rotate(Quat::from_axis_angle(Vec3::UP, 0.7));
+        let world = model.transform_point(Vec3::new(0.5, 1.0, -0.2));
+        let entity = crate::render::next_entity_id();
+        let mut batch = TexturedBatch {
+            entity_id: Some(entity),
+            ..TexturedBatch::default()
+        };
+        batch.verts.push(ow_render::mesh::Vertex::new(world));
+        batch
+            .range_skins
+            .push(crate::render::RangeSkin { entity_id: Some(entity), ..Default::default() });
+
+        localize_cpu_actor_ranges(&mut batch, 0, 0, model);
+
+        assert_eq!(batch.range_skins[0].model, model, "the entity model is stamped");
+        let placed = model.transform_point(batch.verts[0].position);
+        assert!(
+            (placed - world).length() < 1e-4,
+            "the model must re-apply exactly the transform taken out"
+        );
+
+        // A bone-carrying range already carries its own world model.
+        let mut gpu = TexturedBatch {
+            entity_id: Some(crate::render::next_entity_id()),
+            ..TexturedBatch::default()
+        };
+        gpu.verts.push(ow_render::mesh::Vertex::new(world));
+        gpu.range_skins
+            .push(crate::render::RangeSkin { bone_count: 2, ..Default::default() });
+        localize_cpu_actor_ranges(&mut gpu, 0, 0, model);
+        assert_eq!(gpu.verts[0].position, world);
+        assert_eq!(gpu.range_skins[0].model, ow_math::Mat4::IDENTITY);
     }
 
     #[test]

@@ -27,6 +27,25 @@ fn fallback_suv_body() -> &'static MeshBuf {
     BODY.get_or_init(|| crate::geom::build_fallback_suv(Vec4::new(0.16, 0.20, 0.26, 1.0)))
 }
 
+/// Re-expresses already-appended world-space vertices in the frame `model`.
+///
+/// Positions go through the inverse transform; normals, tangents and
+/// bitangents through its linear part (the models used here are rigid, so no
+/// inverse-transpose is needed) and are renormalised. A non-invertible model
+/// leaves the vertices untouched: the caller still draws them with that
+/// (identity-fallback) model, so the picture is never lost.
+fn localize_into_frame(verts: &mut [Vertex], model: ow_math::Mat4) {
+    let Some(inverse) = model.inverse() else {
+        return;
+    };
+    for v in verts {
+        v.position = inverse.transform_point(v.position);
+        v.normal = inverse.transform_vector(v.normal).normalize();
+        v.tangent = inverse.transform_vector(v.tangent).normalize();
+        v.bitangent = inverse.transform_vector(v.bitangent).normalize();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SUV
 // ---------------------------------------------------------------------------
@@ -411,6 +430,12 @@ pub struct Car {
     /// Ground height under the car from the last [`Car::drive`], so overlays
     /// (the headlight pool) sit on the road instead of a fixed plane.
     pub ground_y: f32,
+    /// Stable render id of this car, from [`crate::render::next_entity_id`].
+    ///
+    /// The renderer keys a car's temporal history on it: it survives the
+    /// police/pursuit list reordering around a despawn and is never reused, so
+    /// a recycled slot starts without the previous occupant's transform.
+    pub render_id: u64,
 }
 
 impl Car {
@@ -531,7 +556,23 @@ impl Car {
             brake_light: 0.0,
             headlights_on: true,
             ground_y: 0.0,
+            render_id: crate::render::next_entity_id(),
         }
+    }
+
+    /// Ground anchor of the drawn body: the physics centre at the last road
+    /// height, which is the origin every overlay is placed around.
+    fn anchor(&self) -> Vec3 {
+        let p = self.pos();
+        Vec3::new(p.x, self.ground_y, p.z)
+    }
+
+    /// Model transform of the car's local frame:
+    /// `translate(anchor) * rotate(yaw)`.
+    fn model(&self) -> ow_math::Mat4 {
+        ow_math::Mat4::IDENTITY
+            .translate(self.anchor())
+            .rotate(Quat::from_axis_angle(Vec3::UP, self.yaw))
     }
 
     /// Builds a drivable car from the catalog, or `None` for the train prop.
@@ -889,21 +930,58 @@ impl Car {
     /// Appends this car's body, overlays and skids to the merged actor buffer.
     ///
     /// The car's world transform (position, ground anchor, yaw) is baked into
-    /// the vertices, not carried as a model matrix. The renderer's history
-    /// therefore cannot follow a car as an entity: the merged buffer is one
-    /// identity-transform draw (see the submission comment in
-    /// `crate::render`). A per-entity vehicle draw would need this method to
-    /// emit local-space geometry plus the model, and its call site (in the app)
-    /// to record one run per car.
+    /// the vertices. That keeps this entry point byte-compatible for callers
+    /// that only want a mesh; the app draws cars through [`Self::build_local`]
+    /// instead, so the renderer's history can follow a car as an entity.
     pub fn build(&self, out: &mut MeshBuf, assets: Option<&crate::assets::AssetLibrary>) {
-        let p = self.pos();
+        self.append_body_and_overlays(out, assets);
+        self.append_skids(out);
+    }
+
+    /// Appends this car's body and overlays in the car's local frame and
+    /// returns the model transform that places them in the world.
+    ///
+    /// The vertices are exactly [`Self::build`]'s body/overlay output
+    /// re-expressed in the frame `translate(anchor) * rotate(yaw)`, so
+    /// transforming them by the returned model reproduces the baked picture
+    /// (up to float rounding). Splitting the transform out is what lets the
+    /// renderer reproject a driving car with its own previous model instead of
+    /// a camera-only vector.
+    ///
+    /// Skid marks are road-space trails, not part of the car, so they stay out
+    /// of the local run: the caller appends them with [`SkidMarks::append_to`].
+    /// A non-finite pose keeps the baked geometry and returns the identity, so
+    /// a poisoned public field renders exactly as before instead of feeding
+    /// NaN into a model matrix.
+    pub fn build_local(
+        &self,
+        out: &mut MeshBuf,
+        assets: Option<&crate::assets::AssetLibrary>,
+    ) -> ow_math::Mat4 {
+        let model = self.model();
+        if !model.m.iter().all(|value| value.is_finite()) {
+            self.append_body_and_overlays(out, assets);
+            return ow_math::Mat4::IDENTITY;
+        }
+        let first = out.verts.len();
+        self.append_body_and_overlays(out, assets);
+        localize_into_frame(&mut out.verts[first..], model);
+        model
+    }
+
+    /// Body, damage overlays, lamps and wheels in world space.
+    fn append_body_and_overlays(
+        &self,
+        out: &mut MeshBuf,
+        assets: Option<&crate::assets::AssetLibrary>,
+    ) {
         let damage = self.damage_state();
         let tint = damage.body_tint();
         // The physics position is the chassis centre; the mesh origin is at the
         // wheel contact plane, so anchor it on the ground the car last drove
         // on. `ground_y` is 0 on the flat escape road, but a raised or lowered
         // surface must carry the body, wheels and overlays with it.
-        let anchor = Vec3::new(p.x, self.ground_y, p.z);
+        let anchor = self.anchor();
         let first = out.verts.len();
         let procedural = self.is_procedural(assets);
         if let Some(lib) = assets {
@@ -924,7 +1002,6 @@ impl Car {
         }
         self.apply_dents(&mut out.verts[first..], anchor);
         self.append_overlays(out, anchor, procedural);
-        self.append_skids(out);
     }
 
     /// Damage, lamps and wheels that the procedural silhouette needs.
@@ -1574,6 +1651,30 @@ impl PursuitCar {
         self.append_siren(out, assets);
     }
 
+    /// Local-space variant of [`Self::build`] for the tracked dynamic draw.
+    ///
+    /// The body and the siren are re-expressed in the car's frame and the
+    /// model that places them is returned, so the renderer can reproject the
+    /// cruiser with its own previous transform. Skid marks stay world-space
+    /// and are appended by the caller.
+    pub fn build_local(
+        &self,
+        out: &mut MeshBuf,
+        assets: Option<&crate::assets::AssetLibrary>,
+    ) -> ow_math::Mat4 {
+        let model = self.car.model();
+        if !model.m.iter().all(|value| value.is_finite()) {
+            self.car.append_body_and_overlays(out, assets);
+            self.append_siren(out, assets);
+            return ow_math::Mat4::IDENTITY;
+        }
+        let first = out.verts.len();
+        self.car.append_body_and_overlays(out, assets);
+        self.append_siren(out, assets);
+        localize_into_frame(&mut out.verts[first..], model);
+        model
+    }
+
     /// The pulsing light bar. The procedural police silhouette bakes a static
     /// red/blue bar, so the dynamic one sits just above it; real models carry
     /// their own bar and are left alone.
@@ -1626,6 +1727,8 @@ pub struct Train {
     /// Distance travelled since spawn.
     pub travelled: f32,
     pub horn_played: bool,
+    /// Stable render id from [`crate::render::next_entity_id`].
+    pub render_id: u64,
     mesh: MeshBuf,
 }
 
@@ -1638,6 +1741,7 @@ impl Train {
             speed: 0.0,
             travelled: 0.0,
             horn_played: false,
+            render_id: crate::render::next_entity_id(),
             mesh: build_train_mesh(),
         }
     }
@@ -1667,6 +1771,20 @@ impl Train {
             .translate(self.pos)
             .rotate(Quat::from_axis_angle(Vec3::UP, self.yaw));
         out.append_transformed(&self.mesh, &mat, Vec4::ONE);
+    }
+
+    /// Local-space variant of [`Self::build`] for the tracked dynamic draw:
+    /// the same mesh at the origin plus the model that places it.
+    pub fn build_local(&self, out: &mut MeshBuf) -> ow_math::Mat4 {
+        let model = ow_math::Mat4::IDENTITY
+            .translate(self.pos)
+            .rotate(Quat::from_axis_angle(Vec3::UP, self.yaw));
+        if !model.m.iter().all(|value| value.is_finite()) {
+            self.build(out);
+            return ow_math::Mat4::IDENTITY;
+        }
+        out.append_transformed(&self.mesh, &ow_math::Mat4::IDENTITY, Vec4::ONE);
+        model
     }
 }
 
@@ -3073,6 +3191,45 @@ mod tests {
             out.verts.iter().any(|v| !pristine.contains(&v.position)),
             "the damaged car must still be dented"
         );
+    }
+
+    /// The local build is the same picture as the baked one: applying the
+    /// returned model to every local vertex reproduces the world vertex, and
+    /// road-space skid marks are not part of the car's run.
+    #[test]
+    fn local_build_reproduces_the_baked_car_under_its_model() {
+        let mut car = Car::suv(Vec3::new(3.0, 0.0, -2.0), 0.9);
+        car.ground_y = 0.4;
+        car.skids.push(SkidSegment::new(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            0.8,
+        ));
+
+        let mut baked = MeshBuf::new();
+        car.build(&mut baked, None);
+        let mut local = MeshBuf::new();
+        let model = car.build_local(&mut local, None);
+
+        assert_eq!(
+            baked.verts.len() - local.verts.len(),
+            4,
+            "only the skid quad stays out of the local run"
+        );
+        for (l, w) in local.verts.iter().zip(&baked.verts) {
+            let placed = model.transform_point(l.position);
+            assert!(
+                (placed - w.position).length() < 1e-4,
+                "local {placed:?} does not reproduce baked {:?}",
+                w.position
+            );
+            let normal = model.transform_vector(l.normal).normalize();
+            assert!(
+                (normal - w.normal).length() < 1e-4,
+                "local normal {normal:?} does not reproduce {:?}",
+                w.normal
+            );
+        }
     }
 
     #[test]

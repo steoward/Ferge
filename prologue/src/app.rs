@@ -973,6 +973,28 @@ impl TaaHistory {
     }
 }
 
+/// Records the index range `start..` of `out` as one entity's dynamic run.
+///
+/// A build that emitted nothing records no run, so the entity simply has no
+/// draw (and its history is retired by absence at the next frame).
+fn record_actor_run(
+    out: &MeshBuf,
+    runs: &mut Vec<render::ActorRun>,
+    entity_id: u64,
+    model: Mat4,
+    start: usize,
+) {
+    let index_count = out.indices.len().saturating_sub(start);
+    if index_count > 0 {
+        runs.push(render::ActorRun {
+            entity_id,
+            index_start: start as u32,
+            index_count: index_count as u32,
+            model,
+        });
+    }
+}
+
 /// Restarts the mission from its checkpoint and drops the temporal history
 /// the restart makes stale.
 ///
@@ -2036,22 +2058,70 @@ impl App {
                 viewer,
                 4,
             );
+            // The skinned append paths record their plain-buffer runs on the
+            // batch (they only see the batch, not the renderer); take them
+            // before anything else appends.
+            self.renderer
+                .dyn_actor_runs
+                .append(&mut self.renderer.dyn_textured.actor_runs);
         }
         if let Some(ambient) = self.free_roam.ambient() {
             ambient.draw(&mut self.renderer.dyn_actors);
         }
+        // One run per vehicle: local-space geometry plus its own model, so a
+        // driving car keeps its history. Skid marks are road-space trails and
+        // stay outside the run as plain geometry.
         let assets = &self.assets;
+        let start = self.renderer.dyn_actors.indices.len();
+        let model = self
+            .mission
+            .car
+            .build_local(&mut self.renderer.dyn_actors, Some(assets));
+        record_actor_run(
+            &self.renderer.dyn_actors,
+            &mut self.renderer.dyn_actor_runs,
+            self.mission.car.render_id,
+            model,
+            start,
+        );
         self.mission
             .car
-            .build(&mut self.renderer.dyn_actors, Some(assets));
+            .skids
+            .append_to(&mut self.renderer.dyn_actors);
         for c in &self.mission.police_cars {
-            c.build(&mut self.renderer.dyn_actors, Some(assets));
+            let start = self.renderer.dyn_actors.indices.len();
+            let model = c.build_local(&mut self.renderer.dyn_actors, Some(assets));
+            record_actor_run(
+                &self.renderer.dyn_actors,
+                &mut self.renderer.dyn_actor_runs,
+                c.render_id,
+                model,
+                start,
+            );
+            c.skids.append_to(&mut self.renderer.dyn_actors);
         }
         for p in &self.mission.pursuits {
-            p.build(&mut self.renderer.dyn_actors, Some(assets));
+            let start = self.renderer.dyn_actors.indices.len();
+            let model = p.build_local(&mut self.renderer.dyn_actors, Some(assets));
+            record_actor_run(
+                &self.renderer.dyn_actors,
+                &mut self.renderer.dyn_actor_runs,
+                p.car.render_id,
+                model,
+                start,
+            );
+            p.car.skids.append_to(&mut self.renderer.dyn_actors);
         }
         if matches!(self.mission.stage, Stage::TrainCrossing | Stage::Passed) {
-            self.mission.train.build(&mut self.renderer.dyn_actors);
+            let start = self.renderer.dyn_actors.indices.len();
+            let model = self.mission.train.build_local(&mut self.renderer.dyn_actors);
+            record_actor_run(
+                &self.renderer.dyn_actors,
+                &mut self.renderer.dyn_actor_runs,
+                self.mission.train.render_id,
+                model,
+                start,
+            );
         }
         if self.mission.c4_planted && !self.mission.vault_open {
             let p = self.mission.c4_pos;

@@ -17,7 +17,8 @@ use ow_platform::{gl, GlProgram};
 use ow_render::mesh::{Mesh, Vertex};
 use ow_render::gpu_deferred::{
     ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred,
-    GpuInstancedObject, GpuLighting, GpuMaterial, GpuObject, GroundShadowBlocks,
+    GpuInstancedObject, GpuLighting, GpuMaterial, GpuObject, GpuObjectHistory,
+    GroundShadowBlocks,
 };
 use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
@@ -1934,6 +1935,19 @@ pub struct Renderer {
     object_batch: ObjectBatch,
     /// Stable ids of the textured dynamic actor draws across frames.
     textured_history: TexturedRunHistory,
+    /// Per-entity index runs recorded in [`Self::dyn_actors`] this frame.
+    ///
+    /// Append order, so the draw splits the index buffer into runs and plain
+    /// gaps with one forward cursor. Cleared with the buffer.
+    pub dyn_actor_runs: Vec<ActorRun>,
+    /// Entity id of every object in the history list, parallel to
+    /// [`ObjectBatch`]'s entries (`None` for static geometry).
+    history_entities: Vec<Option<u64>>,
+    /// Reusable allocation for the history-paired object list.
+    history_batch: HistoryBatch,
+    /// Previous bone palette per dynamic entity, for the geometry pass's
+    /// previous-pose reprojection.
+    bone_history: BoneHistory,
     /// Frames started by [`Self::begin_frame`]. A remembered textured layout
     /// is only the previous one when frame numbers are consecutive.
     frame_index: u64,
@@ -2315,6 +2329,10 @@ impl Renderer {
             // capacity only grows on the widest frame and is reused after.
             object_batch: ObjectBatch::with_capacity(16),
             textured_history: TexturedRunHistory::default(),
+            dyn_actor_runs: Vec::new(),
+            history_entities: Vec::new(),
+            history_batch: HistoryBatch::default(),
+            bone_history: BoneHistory::default(),
             frame_index: 0,
             use_gpu_deferred: false,
             use_gpu_skinning: false,
@@ -2675,6 +2693,11 @@ impl Renderer {
         // preceding frame.
         self.frame_index = self.frame_index.wrapping_add(1);
         self.dyn_actors.clear();
+        self.dyn_actor_runs.clear();
+        // Drop last frame's history entries before their source palettes are
+        // rotated away, then advance the entity pose history.
+        self.history_batch.begin();
+        self.bone_history.begin(self.frame_index);
         self.dyn_textured.clear();
         // GPU skinning only makes sense when the deferred pipeline consumes
         // the batch; the forward path expects CPU-deformed vertices.
@@ -2776,10 +2799,12 @@ impl Renderer {
             }
             if let Some(gpu) = self.gpu_deferred.as_ref() {
                 let overlay_proj = {
-                    let identity = Mat4::IDENTITY;
                     // The batch owns the list's allocation across frames; this
                     // frame starts cleared and only refills it.
                     let mut objects = self.object_batch.begin();
+                    // Entity id of every submitted object, parallel to the
+                    // batch: static geometry has none and stays camera-only.
+                    self.history_entities.clear();
                     // Static groups: one object per resident run, so a batch
                     // streamed out stops drawing here too. With nothing
                     // streamed out this is exactly one object per group.
@@ -2820,38 +2845,46 @@ impl Renderer {
                             group,
                             material,
                         );
+                        self.history_entities.resize(objects.len(), None);
                     }
-                    // The merged actor/vehicle buffer stays one draw with an
-                    // identity object transform. It cannot carry per-entity
-                    // history as it stands:
-                    // - its producers bake the world transform into the
-                    //   vertices (`Car::build` anchors the body at the car's
-                    //   position and yaw, the CPU-skinned actor paths pose in
-                    //   world space, remote bodies are placed boxes), so there
-                    //   is no per-entity model matrix left to reproject;
-                    // - the buffer records no per-entity vertex/index ranges;
-                    //   the builds happen in `app` (`Car::build`, ambient,
-                    //   `push_remote_entities`), and only the remote call is
-                    //   owned by this file, so recording runs would be a
-                    //   cross-scope change;
-                    // - a CPU-skinned actor would additionally need its
-                    //   previous bone palette (`GpuObjectHistory` supports it,
-                    //   but this frame only supplies previous models).
-                    // Parity cost: the object gets a camera-only motion vector,
-                    // so a moving car, CPU actor or remote body either has its
-                    // history rejected by the TAA surface test (losing temporal
-                    // accumulation: aliasing/shimmer at the silhouette) or, for
-                    // sub-tolerance motion, is reprojected as if static (a
-                    // faint smear). The textured actor path above does not have
-                    // that cost.
-                    objects.push(GpuObject {
-                        vertices: &self.dyn_actors.verts,
-                        indices: &self.dyn_actors.indices,
-                        model: identity,
-                        bones: None,
-                        bone_count: 0,
-                        material: GpuMaterial { albedo: snow_tex, ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC) },
-                    });
+                    // The merged actor/vehicle buffer is split by the
+                    // per-entity runs recorded while it was built: a run draws
+                    // its own index slice with the entity's model and keeps
+                    // that entity's history, while the remaining world-baked
+                    // geometry (ambient props, the train, skid marks, ...)
+                    // stays an identity-model draw per gap. A run's geometry
+                    // is local space, so without its model it would not even
+                    // be in the right place - the two always travel together.
+                    let actor_material = GpuMaterial {
+                        albedo: snow_tex,
+                        ..GpuMaterial::flat(ACTOR_ROUGHNESS, ACTOR_METALLIC)
+                    };
+                    for_each_dyn_segment(
+                        &self.dyn_actor_runs,
+                        self.dyn_actors.indices.len(),
+                        |run, start, count| {
+                            let indices = &self.dyn_actors.indices
+                                [start as usize..(start + count) as usize];
+                            let object = GpuObject {
+                                vertices: &self.dyn_actors.verts,
+                                indices,
+                                model: run.map_or(Mat4::IDENTITY, |run| run.model),
+                                bones: None,
+                                bone_count: 0,
+                                material: actor_material,
+                            };
+                            match run {
+                                Some(run) => {
+                                    objects.push_tracked(run.entity_id, object);
+                                    self.history_entities.push(Some(run.entity_id));
+                                }
+                                None => {
+                                    objects.push(object);
+                                    self.history_entities.push(None);
+                                }
+                            }
+                        },
+                    );
                     // Stable id per textured range: an entity id stamped by
                     // the actor's owner when there is one, the layout-derived
                     // id otherwise. A moving actor is reprojected from its own
@@ -2881,6 +2914,12 @@ impl Renderer {
                                 None
                             };
                             let id = range_ids.get(range_index).copied().unwrap_or_default();
+                            // The current pose feeds next frame's previous-pose
+                            // reprojection; only entity-stamped skinned ranges
+                            // have both an identity and a palette.
+                            if let (Some(entity), Some(palette)) = (skin.entity_id, bones) {
+                                self.bone_history.record(entity, palette);
+                            }
                             objects.push_tracked(id, GpuObject {
                                 vertices: &self.dyn_textured.verts,
                                 indices: &self.dyn_textured.indices[start..end],
@@ -2889,6 +2928,7 @@ impl Renderer {
                                 bone_count: bones.map_or(0, |bones| bones.len() as u32),
                                 bones,
                             });
+                            self.history_entities.push(skin.entity_id);
                         }
                     }
                     // District props: the plan already culled, LOD-selected
@@ -2940,6 +2980,9 @@ impl Renderer {
                             }
                         }
                     }
+                    // Expanded district instances are plain objects: no
+                    // entity identity, no previous transform.
+                    self.history_entities.resize(objects.len(), None);
                     let instanced: Vec<GpuInstancedObject<'_>> = instanced_slots
                         .iter()
                         .map(|(slot, material)| GpuInstancedObject {
@@ -2962,10 +3005,46 @@ impl Renderer {
                     .with_cascades(&shadow_cascades);
                     // Forward overlays depth-test against this frame's G-buffer.
                     // Keep its exact projection even after a TAA reset or camera cut.
-                    // The history list carries a previous model only for the
+                    // The history list carries a previous pose only for the
                     // tracked dynamic draws; static objects stay camera-only.
+                    {
+                        let entries = self.history_batch.begin();
+                        for (entry, entity) in
+                            objects.as_history().iter().zip(self.history_entities.iter())
+                        {
+                            let previous_bones = match (entity, entry.object.bone_count) {
+                                (Some(id), count) if count > 0 => {
+                                    self.bone_history.previous(*id)
+                                }
+                                _ => None,
+                            };
+                            let history = GpuObjectHistory {
+                                object: GpuObject {
+                                    vertices: entry.object.vertices,
+                                    indices: entry.object.indices,
+                                    model: entry.object.model,
+                                    material: entry.object.material,
+                                    bones: entry.object.bones,
+                                    bone_count: entry.object.bone_count,
+                                },
+                                previous_model: entry.previous_model,
+                                previous_bones,
+                            };
+                            // SAFETY: `history` borrows this renderer's mesh
+                            // and palette data, which outlive the frame. The
+                            // entry is cleared by `HistoryBatch::begin` before
+                            // any later frame can read it, and it is only
+                            // handed back out with a lifetime shortened to the
+                            // current frame borrow (`as_slice`). Neither
+                            // `GpuObject` nor `GpuObjectHistory` has drop glue
+                            // that could touch the references.
+                            let entry: GpuObjectHistory<'static> =
+                                unsafe { std::mem::transmute(history) };
+                            entries.push(entry);
+                        }
+                    }
                     let projection = gpu.render_instanced_for_overlays_with_history(
-                        objects.as_history(),
+                        self.history_batch.as_slice(),
                         &instanced,
                         &view,
                         &proj,
@@ -3079,11 +3158,25 @@ impl Renderer {
             self.pbr.set_uniform_1f("u_metallic", ACTOR_METALLIC);
             self.pbr.set_uniform_1f("u_roughness", ACTOR_ROUGHNESS);
             bind_texture(snow_tex);
-            let (verts, indices) = (&self.dyn_actors.verts, &self.dyn_actors.indices);
-            if !indices.is_empty() {
-                draw_mesh(verts, indices);
-                self.draw_calls += 1;
-                self.triangles += indices.len() as u32 / 3;
+            if !self.dyn_actors.indices.is_empty() {
+                // Same runs as the deferred path: each entity draws its slice
+                // under its own model, the gaps stay identity.
+                for_each_dyn_segment(
+                    &self.dyn_actor_runs,
+                    self.dyn_actors.indices.len(),
+                    |run, start, count| {
+                        let indices = &self.dyn_actors.indices
+                            [start as usize..(start + count) as usize];
+                        self.pbr.set_uniform_mat4(
+                            "u_model",
+                            &run.map_or(Mat4::IDENTITY, |run| run.model),
+                        );
+                        draw_mesh(&self.dyn_actors.verts, indices);
+                        self.draw_calls += 1;
+                        self.triangles += count / 3;
+                    },
+                );
+                self.pbr.set_uniform_mat4("u_model", &Mat4::IDENTITY);
             }
             if !self.dyn_textured.indices.is_empty() {
                 draw_textured(&self.dyn_textured, &self.pbr);
@@ -3365,14 +3458,12 @@ impl Renderer {
     /// Returns how many entities were drawn. Presentation only: nothing here
     /// touches the local simulation, so a remote body is never controllable.
     ///
-    /// The bodies are baked into the merged dynamic buffer (position, heading
-    /// and size become vertices), which the deferred path submits as one
-    /// identity-transform draw: there is no per-entity model left to reproject,
-    /// so a remote body has no history of its own (see the submission comment
-    /// in [`Self::render`]). [`NetplayEntity::id`] is the stable source id a
-    /// per-entity submission would use.
+    /// Each body is emitted in local space with its own run, keyed by
+    /// [`NetplayEntity::id`] and placed by the entity's model, so a remote body
+    /// is reprojected from its own previous transform instead of a camera-only
+    /// vector.
     pub fn build_remote_entities(&mut self, entities: &[NetplayEntity]) -> usize {
-        push_remote_entities(&mut self.dyn_actors, entities)
+        push_remote_entity_runs(&mut self.dyn_actors, &mut self.dyn_actor_runs, entities)
     }
 
 
@@ -3649,6 +3740,40 @@ pub fn push_remote_entities(out: &mut MeshBuf, entities: &[NetplayEntity]) -> us
     for draw in &draws {
         let rot = Quat::from_axis_angle(Vec3::UP, draw.heading);
         out.oriented_box(draw.center(), draw.half_extents(), rot, draw.color(), 1.0);
+    }
+    draws.len()
+}
+
+/// Appends one local-space body per replicated entity and records its
+/// per-entity run; returns how many.
+///
+/// Each body is the same box [`push_remote_entities`] bakes, but emitted at the
+/// origin and placed by [`RemoteEntityDraw::transform`], so the run carries the
+/// entity's model and the render history can follow it across the join.
+pub fn push_remote_entity_runs(
+    out: &mut MeshBuf,
+    runs: &mut Vec<ActorRun>,
+    entities: &[NetplayEntity],
+) -> usize {
+    let draws = remote_entity_draws(entities);
+    for draw in &draws {
+        let index_start = out.indices.len() as u32;
+        out.oriented_box(
+            Vec3::ZERO,
+            draw.half_extents(),
+            Quat::IDENTITY,
+            draw.color(),
+            1.0,
+        );
+        let index_count = out.indices.len() as u32 - index_start;
+        if index_count > 0 {
+            runs.push(ActorRun {
+                entity_id: remote_entity_id(draw.id),
+                index_start,
+                index_count,
+                model: draw.transform(),
+            });
+        }
     }
     draws.len()
 }
@@ -3973,6 +4098,26 @@ fn gpu_material_for_textured_range(material: &MaterialTextures) -> GpuMaterial {
     }
 }
 
+/// One entity's index range in the merged dynamic actor buffer.
+///
+/// [`Renderer::dyn_actors`] is a flat vertex/index buffer shared by every
+/// dynamic body, so without a run record a moving entity cannot be told apart
+/// from its neighbours. A run names the entity, the slice it appended and the
+/// model transform that places its local-space vertices, which is exactly what
+/// the render history needs to reproject it with its own previous transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActorRun {
+    /// Stable entity id: from [`next_entity_id`] for local entities, or
+    /// [`remote_entity_id`] for a replicated body's source id.
+    pub entity_id: u64,
+    /// First index of the run in the merged index buffer.
+    pub index_start: u32,
+    /// Number of indices the run owns.
+    pub index_count: u32,
+    /// Model transform of the run's local-space vertices.
+    pub model: Mat4,
+}
+
 /// GPU skinning metadata for one textured range.
 #[derive(Clone, Copy)]
 pub struct RangeSkin {
@@ -4032,6 +4177,15 @@ pub struct TexturedBatch {
     /// `None` (the default) leaves the ranges anonymous and keeps the
     /// layout-derived history.
     pub entity_id: Option<u64>,
+    /// Runs appended to the merged dynamic actor buffer while this batch was
+    /// the draw target.
+    ///
+    /// The skinned append paths that fall back to the plain actor buffer (the
+    /// CPU-deformed mesh of [`crate::actors::Actor::try_build_animated`])
+    /// record their local-space range and model here, because the batch is the
+    /// only per-entity channel the mission's build loop hands them. The app
+    /// drains this into `Renderer::dyn_actor_runs` after building actors.
+    pub actor_runs: Vec<ActorRun>,
 }
 
 impl TexturedBatch {
@@ -4043,6 +4197,7 @@ impl TexturedBatch {
         self.bone_palettes.clear();
         self.gpu_skinning = false;
         self.entity_id = None;
+        self.actor_runs.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -4068,6 +4223,19 @@ struct RangeLayout {
 /// meet until the layout tracker has allocated 2^63 ids, which no run can
 /// reach.
 const ENTITY_ID_TAG: u64 = 1 << 63;
+
+/// Sub-space of the entity id space reserved for replicated entities.
+///
+/// A remote entity's source id is a `u32` from the join, not a value from
+/// [`next_entity_id`], so it is mapped into its own tagged sub-space before it
+/// reaches the shared object history: it can neither collide with a local
+/// entity nor with a layout-derived id from [`TexturedRunHistory`].
+const REMOTE_ENTITY_TAG: u64 = ENTITY_ID_TAG | (1 << 62);
+
+/// Object-history id of a replicated entity.
+pub fn remote_entity_id(id: u32) -> u64 {
+    REMOTE_ENTITY_TAG | u64::from(id)
+}
 
 /// Allocates an id for one dynamic render entity.
 ///
@@ -4216,6 +4384,115 @@ impl TexturedRunHistory {
     }
 }
 
+/// Visits the index ranges of the merged dynamic actor buffer in order.
+///
+/// Recorded [`ActorRun`]s are in append order, so one forward cursor splits the
+/// index buffer into runs and the plain gaps between them. A run that overlaps
+/// the cursor or claims past the buffer is trimmed instead of drawing an index
+/// twice, so every visited `(start, count)` is a valid slice. Gaps are visited
+/// with no run: they draw with an identity model, exactly like the old single
+/// merged draw.
+fn for_each_dyn_segment(
+    runs: &[ActorRun],
+    index_len: usize,
+    mut visit: impl FnMut(Option<&ActorRun>, u32, u32),
+) {
+    let mut cursor = 0usize;
+    for run in runs {
+        let start = (run.index_start as usize).max(cursor);
+        let end = (run.index_start as usize)
+            .saturating_add(run.index_count as usize)
+            .min(index_len);
+        if end <= start {
+            continue;
+        }
+        if start > cursor {
+            visit(None, cursor as u32, (start - cursor) as u32);
+        }
+        visit(Some(run), start as u32, (end - start) as u32);
+        cursor = end;
+    }
+    if cursor < index_len {
+        visit(None, cursor as u32, (index_len - cursor) as u32);
+    }
+}
+
+/// Previous-frame bone palette per dynamic entity.
+///
+/// The palette a GPU-skinned range submits is the current pose; the geometry
+/// pass reprojects bone motion only when it also gets that entity's previous
+/// pose. Like [`TexturedRunHistory`], this only hands a palette over when the
+/// frames are consecutive: an entity absent for a frame is retired, and a
+/// skipped frame is not a previous one.
+#[derive(Default)]
+struct BoneHistory {
+    frame: Option<u64>,
+    /// Palettes submitted on the previous frame.
+    previous: std::collections::HashMap<u64, Vec<Mat4>>,
+    /// Palettes submitted so far this frame.
+    current: std::collections::HashMap<u64, Vec<Mat4>>,
+}
+
+impl BoneHistory {
+    /// Advances to `frame`: the last frame's palettes become the previous
+    /// ones, or are dropped when a frame was skipped.
+    fn begin(&mut self, frame: u64) {
+        if self.frame.and_then(|last| last.checked_add(1)) == Some(frame) {
+            self.previous = std::mem::take(&mut self.current);
+        } else {
+            self.previous.clear();
+            self.current.clear();
+        }
+        self.frame = Some(frame);
+    }
+
+    /// The palette `entity` submitted on the previous frame, if any.
+    fn previous(&self, entity: u64) -> Option<&[Mat4]> {
+        self.previous.get(&entity).map(Vec::as_slice)
+    }
+
+    /// Records this frame's palette for `entity`.
+    fn record(&mut self, entity: u64, palette: &[Mat4]) {
+        if palette.is_empty() {
+            return;
+        }
+        match self.current.get_mut(&entity) {
+            Some(stored) => {
+                stored.clear();
+                stored.extend_from_slice(palette);
+            }
+            None => {
+                self.current.insert(entity, palette.to_vec());
+            }
+        }
+    }
+}
+
+/// Reusable allocation for one frame's history-paired object list.
+///
+/// [`GpuObjectHistory`] borrows this renderer's mesh and palette data, so a
+/// list that survives across frames cannot store it directly. Exactly like
+/// [`ObjectBatch`], this keeps only the allocation and refills it every frame;
+/// entries are cleared before any later frame can read them, and they are only
+/// handed out with a lifetime shortened to the current frame borrow.
+#[derive(Default)]
+struct HistoryBatch {
+    entries: Vec<GpuObjectHistory<'static>>,
+}
+
+impl HistoryBatch {
+    /// Clears the previous frame and lends the allocation for this one.
+    fn begin(&mut self) -> &mut Vec<GpuObjectHistory<'static>> {
+        self.entries.clear();
+        &mut self.entries
+    }
+
+    /// This frame's entries, in submission order.
+    fn as_slice(&self) -> &[GpuObjectHistory<'_>] {
+        self.entries.as_slice()
+    }
+}
+
 /// Texture units of the forward path's detail/wrinkle maps.
 ///
 /// They match the deferred G-buffer units and stay clear of albedo/normal/
@@ -4309,10 +4586,19 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
     gl::glVertexAttribPointer(4, 3, gl::GL_FLOAT, false, stride, base.add(24) as *const _);
     gl::glVertexAttribPointer(5, 3, gl::GL_FLOAT, false, stride, base.add(36) as *const _);
 
-    for (material, start, count) in &batch.ranges {
+    for (range_index, (material, start, count)) in batch.ranges.iter().enumerate() {
         let Some((range, count)) = range_indices(&batch.indices, *start, *count) else {
             continue;
         };
+        // CPU-deformed ranges are submitted in their entity's local frame
+        // (the model is the actor's transform); apply it per range so the
+        // forward fallback draws exactly the same picture as the deferred
+        // path. Ranges without a recorded model keep the identity.
+        let model = batch
+            .range_skins
+            .get(range_index)
+            .map_or(Mat4::IDENTITY, |skin| skin.model);
+        program.set_uniform_mat4("u_model", &model);
         let detail = forward_detail_inputs(material);
         apply_forward_map_flags(program, forward_textured_flags(material, detail));
         // Set every sampler this draw relies on, not just the flags: the tail
@@ -4344,6 +4630,7 @@ pub unsafe fn draw_textured(batch: &TexturedBatch, program: &GlProgram) {
 
     // Leave the shared program on neutral material state and unit 0 active so
     // later passes do not inherit this batch's texture flags or samplers.
+    program.set_uniform_mat4("u_model", &Mat4::IDENTITY);
     unsafe { reset_program_material(program) };
 
     gl::glDisableVertexAttribArray(5);
@@ -4701,6 +4988,7 @@ fn push_ground_shadow_quads(
 mod tests {
     use super::*;
     use crate::level::BoxCollider;
+    use crate::vehicles::Car;
     use ow_render::gpu_deferred::select_cascade_layer;
 
     fn vertex_index_at(surface: &WaterSurface, x: f32, z: f32) -> usize {
@@ -6811,6 +7099,389 @@ mod tests {
             tracked_range_previous(&mut history, &mut objects, &frame(model), 4),
             [Some(later)]
         );
+    }
+
+    // -- per-entity dynamic runs -------------------------------------------
+
+    /// Runs split the merged actor buffer in append order and leave every gap
+    /// as a plain identity draw; an overlapping run is trimmed, never drawn
+    /// twice.
+    #[test]
+    fn dyn_actor_runs_split_the_merged_buffer_into_entities_and_gaps() {
+        let model = Mat4::translation(Vec3::new(1.0, 0.0, 0.0));
+        let runs = [
+            ActorRun { entity_id: 1, index_start: 6, index_count: 6, model },
+            ActorRun { entity_id: 2, index_start: 30, index_count: 3, model },
+        ];
+        let mut visited = Vec::new();
+        for_each_dyn_segment(&runs, 40, |run, start, count| {
+            visited.push((run.map(|run| run.entity_id), start, count));
+        });
+        assert_eq!(
+            visited,
+            [
+                (None, 0, 6),
+                (Some(1), 6, 6),
+                (None, 12, 18),
+                (Some(2), 30, 3),
+                (None, 33, 7),
+            ]
+        );
+
+        // A hostile run claiming past the buffer is clamped to what remains.
+        let overlapping = [ActorRun {
+            entity_id: 3,
+            index_start: 2,
+            index_count: 50,
+            model,
+        }];
+        let mut visited = Vec::new();
+        for_each_dyn_segment(&overlapping, 10, |run, start, count| {
+            visited.push((run.map(|run| run.entity_id), start, count));
+        });
+        assert_eq!(visited, [(None, 0, 2), (Some(3), 2, 8)]);
+
+        // Nothing recorded: the whole buffer is the old single plain draw.
+        let mut visited = Vec::new();
+        for_each_dyn_segment(&[], 12, |run, start, count| {
+            visited.push((run.map(|run| run.entity_id), start, count));
+        });
+        assert_eq!(visited, [(None, 0, 12)]);
+    }
+
+    /// A vehicle run is tracked by its entity id: the second frame carries the
+    /// first model, and an absence retires the id instead of recycling it.
+    #[test]
+    fn a_vehicle_run_keeps_its_history_and_a_despawn_retires_it() {
+        let mut car = Car::suv(Vec3::new(0.0, 0.0, 2.0), 0.0);
+        let id = car.render_id;
+        let mut mesh = MeshBuf::new();
+        let first_model = car.build_local(&mut mesh, None);
+        let indices: Vec<u32> = mesh.indices.clone();
+
+        car.vehicle.position = Vec3::new(1.5, 0.0, 4.0);
+        car.yaw = 0.2;
+        let mut mesh = MeshBuf::new();
+        let second_model = car.build_local(&mut mesh, None);
+
+        let vertices = [Vertex::new(Vec3::ZERO)];
+        let mut objects = ObjectBatch::new();
+        let submit = |objects: &mut ObjectBatch, model: Mat4| {
+            let mut frame = objects.begin();
+            frame.push_tracked(
+                id,
+                GpuObject {
+                    vertices: &vertices,
+                    indices: &indices,
+                    model,
+                    material: GpuMaterial::flat(0.5, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            );
+            frame.as_history()[0].previous_model
+        };
+        assert_eq!(submit(&mut objects, first_model), None);
+        assert_eq!(submit(&mut objects, second_model), Some(first_model));
+        // The car despawns for a frame; the id cannot be inherited back.
+        objects.begin();
+        assert_eq!(submit(&mut objects, first_model), None);
+        assert_ne!(car.render_id, Car::suv(Vec3::ZERO, 0.0).render_id);
+    }
+
+    /// One sample through the TAA resolve's acceptance rules.
+    ///
+    /// `stored` is the world position the previous position buffer holds at
+    /// the reprojected pixel (the surface that was there), `motion` the
+    /// geometry pass's vector and carried depth. Returns whether history was
+    /// accepted and the resolved colour.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_sample(
+        prev_view_projection: &Mat4,
+        current_view_projection: &Mat4,
+        stored: Vec3,
+        current_world: Vec3,
+        (velocity, motion_z): (Vec2, f32),
+        current: Vec3,
+        history: Vec3,
+        inv_resolution: Vec2,
+    ) -> (bool, Vec3) {
+        use ow_render::gpu_deferred::{
+            reproject_previous, reproject_with_velocity, resolve_history,
+        };
+        let Some(current_uv) = reproject_previous(current_view_projection, current_world)
+        else {
+            return (false, current);
+        };
+        let Some(prev_uv) = reproject_with_velocity(current_uv, velocity, inv_resolution)
+        else {
+            return (false, current);
+        };
+        let clip = *prev_view_projection
+            * Vec4::new(current_world.x, current_world.y, current_world.z, 1.0);
+        if clip.w <= 0.0 {
+            return (false, current);
+        }
+        let expected = Vec2::new(
+            clip.x / clip.w * 0.5 + 0.5,
+            clip.y / clip.w * 0.5 + 0.5,
+        );
+        let velocity_error_px = Vec2::new(
+            (prev_uv.x - expected.x) / inv_resolution.x,
+            (prev_uv.y - expected.y) / inv_resolution.y,
+        )
+        .length();
+        let accept = if velocity_error_px <= 1.0 {
+            let tolerance = (0.02 * clip.w).max(0.05);
+            (motion_z - clip.w).abs() <= tolerance
+                && (stored - current_world).length() <= tolerance
+        } else {
+            let previous_clip = *prev_view_projection
+                * Vec4::new(stored.x, stored.y, stored.z, 1.0);
+            let tolerance = (0.02 * previous_clip.w.abs()).max(0.05);
+            previous_clip.w > 0.0 && (motion_z - previous_clip.w).abs() <= tolerance
+        };
+        let resolved = if accept {
+            resolve_history(
+                current,
+                history,
+                current - Vec3::splat(0.05),
+                current + Vec3::splat(0.05),
+                0.9,
+            )
+        } else {
+            current
+        };
+        (accept, resolved)
+    }
+
+    /// A driving vehicle keeps its TAA history.
+    ///
+    /// With the car's own previous model every sampled surface point is
+    /// reprojected onto the previous car and the resolve blends it. The old
+    /// merged submission had no previous model: its camera-only vector names
+    /// the pixel the car would cover if it had not moved, which holds the
+    /// background, so the same samples are rejected as disocclusions - zero
+    /// blended pixels.
+    #[test]
+    fn a_driving_vehicle_keeps_its_taa_history() {
+        use ow_render::gpu_deferred::motion_vector_between;
+
+        let resolution = Vec2::new(1280.0, 720.0);
+        let inv_resolution = Vec2::new(1.0 / resolution.x, 1.0 / resolution.y);
+        // Both the camera and the car move between the frames.
+        let previous_view = Mat4::look_at(
+            Vec3::new(0.0, 2.4, -5.0),
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::UP,
+        );
+        let current_view = Mat4::look_at(
+            Vec3::new(0.4, 2.5, -4.4),
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::UP,
+        );
+        let projection = Mat4::perspective(
+            58.0f32.to_radians(),
+            resolution.x / resolution.y,
+            0.08,
+            900.0,
+        );
+        let previous_view_projection = projection * previous_view;
+        let current_view_projection = projection * current_view;
+
+        // The real local build: the car is parked on the first frame and has
+        // driven (position and yaw) by the second.
+        let mut car = Car::suv(Vec3::new(0.0, 0.0, 2.0), 0.0);
+        let id = car.render_id;
+        let mut first = MeshBuf::new();
+        let first_model = car.build_local(&mut first, None);
+        car.vehicle.position = Vec3::new(0.9, 0.0, 3.4);
+        car.yaw = 0.15;
+        let mut second = MeshBuf::new();
+        let current_model = car.build_local(&mut second, None);
+
+        // The previous model comes from the real run history, not from the
+        // test holding on to the first build.
+        let mut objects = ObjectBatch::new();
+        let mut tracked_previous = None;
+        for (model, indices) in [(first_model, &first.indices), (current_model, &second.indices)]
+        {
+            let mut frame = objects.begin();
+            frame.push_tracked(
+                id,
+                GpuObject {
+                    vertices: &second.verts,
+                    indices,
+                    model,
+                    material: GpuMaterial::flat(0.5, 0.0),
+                    bones: None,
+                    bone_count: 0,
+                },
+            );
+            tracked_previous = frame.as_history()[0].previous_model;
+        }
+        let previous_model = tracked_previous.expect("the driving car keeps its history");
+        assert_eq!(previous_model, first_model);
+
+        let current = Vec3::new(0.2, 0.2, 0.2);
+        let history = Vec3::new(0.9, 0.9, 0.9);
+        let camera = current_view.inverse().expect("a view is invertible").transform_point(Vec3::ZERO);
+        // Pixels the resolve actually blended (resolved differs from current).
+        let mut blended_tracked = BTreeSet::new();
+        let mut blended_camera_only = BTreeSet::new();
+        let mut camera_only_evaluated = 0usize;
+        for vertex in &second.verts {
+            let local = vertex.position;
+            let now = current_model.transform_point(local);
+            let before = previous_model.transform_point(local);
+            let Some(current_uv) = ow_render::gpu_deferred::reproject_previous(
+                &current_view_projection,
+                now,
+            ) else {
+                continue;
+            };
+            let pixel = ((current_uv.x * resolution.x) as i32, (current_uv.y * resolution.y) as i32);
+
+            // Tracked: the entity's own previous model built the vector.
+            let Some((velocity, motion_z)) =
+                motion_vector_between(&previous_view_projection, &current_view_projection, before, now, resolution)
+            else {
+                continue;
+            };
+            let (_, tracked) = resolve_sample(
+                &previous_view_projection,
+                &current_view_projection,
+                before,
+                now,
+                (velocity, motion_z),
+                current,
+                history,
+                inv_resolution,
+            );
+            if (tracked - current).length() > 1.0e-6 {
+                blended_tracked.insert(pixel);
+            }
+
+            // Old: no previous model, so the vector is the camera
+            // reprojection of the current point. The pixel it names held the
+            // background (the car had not moved there yet).
+            let Some(camera_prev_uv) = ow_render::gpu_deferred::reproject_previous(
+                &previous_view_projection,
+                now,
+            ) else {
+                continue;
+            };
+            let camera_velocity = Vec2::new(
+                (camera_prev_uv.x - current_uv.x) * resolution.x,
+                (camera_prev_uv.y - current_uv.y) * resolution.y,
+            );
+            let camera_motion_z = (previous_view_projection
+                * Vec4::new(now.x, now.y, now.z, 1.0))
+                .w;
+            let background = now + (now - camera).normalize() * 30.0;
+            let (camera_only_accepted, untracked) = resolve_sample(
+                &previous_view_projection,
+                &current_view_projection,
+                background,
+                now,
+                (camera_velocity, camera_motion_z),
+                current,
+                history,
+                inv_resolution,
+            );
+            camera_only_evaluated += 1;
+            assert!(
+                !camera_only_accepted,
+                "the camera-only vector must be rejected against the background"
+            );
+            if (untracked - current).length() > 1.0e-6 {
+                blended_camera_only.insert(pixel);
+            }
+        }
+        assert!(
+            !blended_tracked.is_empty(),
+            "the driving car must keep its TAA history"
+        );
+        assert!(
+            camera_only_evaluated > 0,
+            "the old submission must be evaluated, not skipped"
+        );
+        assert!(
+            blended_camera_only.is_empty(),
+            "the old identity-model submission blended no pixel: {blended_camera_only:?}"
+        );
+    }
+
+    /// A skinned actor keeps its history across a pose change: the previous
+    /// bone palette is the one the last pose submitted, so bone motion is
+    /// reprojected onto the surface the previous frame actually stored. A
+    /// model-only history cannot see the pose change, and a despawn retires
+    /// the palette.
+    #[test]
+    fn a_skinned_actor_keeps_history_across_a_pose_change() {
+        use ow_render::gpu_deferred::motion_vector_between;
+
+        let entity = next_entity_id();
+        let model = Mat4::translation(Vec3::new(0.4, 0.0, 2.0));
+        // One bone that swings the vertex from +x to +y around the origin.
+        let bind = Mat4::IDENTITY;
+        let swung = Mat4::rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut bones = BoneHistory::default();
+        bones.begin(1);
+        bones.record(entity, &[bind]);
+        bones.begin(2);
+        assert_eq!(
+            bones.previous(entity),
+            Some(&[bind][..]),
+            "the previous pose is the animator's last submitted palette"
+        );
+
+        // The vertex is bind-pose (1,0,0); the current pose moved it to
+        // (0,1,0) and the model to `model`.
+        let local = Vec3::new(1.0, 0.0, 0.0);
+        let previous_skinned = bind.transform_point(local);
+        let current_skinned = swung.transform_point(local);
+        let previous_world = model.transform_point(previous_skinned);
+        let current_world = model.transform_point(current_skinned);
+
+        let previous_view =
+            Mat4::look_at(Vec3::new(0.0, 2.0, -4.0), Vec3::new(0.0, 1.0, 2.0), Vec3::UP);
+        let current_view =
+            Mat4::look_at(Vec3::new(0.2, 2.1, -3.8), Vec3::new(0.0, 1.0, 2.0), Vec3::UP);
+        let projection = Mat4::perspective(58.0f32.to_radians(), 16.0 / 9.0, 0.08, 900.0);
+        let previous_view_projection = projection * previous_view;
+        let current_view_projection = projection * current_view;
+
+        // With the previous bones, the vector names the stored surface and
+        // carries its depth.
+        let (velocity, motion_z) = motion_vector_between(
+            &previous_view_projection,
+            &current_view_projection,
+            previous_world,
+            current_world,
+            Vec2::new(1280.0, 720.0),
+        )
+        .expect("both frames put the actor on screen");
+        let previous_clip = previous_view_projection
+            * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+        let tolerance = (0.02 * previous_clip.w.abs()).max(0.05);
+        assert!(
+            (motion_z - previous_clip.w).abs() <= tolerance,
+            "the previous palette must reproduce the stored surface"
+        );
+        assert!(velocity.length() > 0.0);
+
+        // A model-only history re-skins with the current palette, so its
+        // notion of the previous surface is the wrong point.
+        let model_only_previous = model.transform_point(current_skinned);
+        assert!(
+            (model_only_previous - previous_world).length() > tolerance,
+            "a pose change is invisible to a model-only history"
+        );
+
+        // Despawn: the next frame has no palette for the entity.
+        bones.begin(3);
+        assert_eq!(bones.previous(entity), None);
     }
 
     #[test]
