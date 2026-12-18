@@ -85,6 +85,12 @@ Evidence: `cargo test -p ow-render` -> 37 passed (the MAE parity check is not am
 - 2.2 MEDIUM: `render()` does not restore caller GL state (cull disabled, depth
   func LEQUAL, FXAA program bound, viewport forced, units 0-6 left bound). Either
   save/restore or document the contract and restore in the Prologue.
+  - **2026-12-18:** the leaks named above are closed - `FrameState` captures the
+    draw/read framebuffer, viewport, current program, blend/depth state, active
+    texture unit and the sampler bindings on units 0-8 before the first
+    mutation, and a `RestoreGuard` restores them on every exit (`365bd3c`,
+    `crates/render/src/gpu_deferred.rs`); the bound VAO and element buffer are
+    restored the same way.
 - 2.3 LOW: readback helpers mutate `glReadBuffer`/depth attachment without restore.
 - 2.4 LOW: no `glGetError`; silent blit failure if the default FB has no depth;
   no VAO (compatibility profile assumed).
@@ -121,20 +127,20 @@ Evidence: `cargo test -p ow-render` -> 37 passed (the MAE parity check is not am
   size (latent, no caller today).
   - **2026-12-18:** pin in the tree -
     `resize_commits_the_new_size_only_after_the_deferred_rebuild`
-    (`prologue/src/render.rs:6371`); `Renderer::resize` is wired from the app
-    (`prologue/src/app.rs:1766`, `fd064f2`) and the rebuild is transactional
+    (`prologue/src/render.rs`); `Renderer::resize` is wired from the app
+    (`prologue/src/app.rs`, `fd064f2`) and the rebuild is transactional
     (`605ad3f`).
 - 5.3 MEDIUM: deferred vs forward material parameters disagree; deferred lighting
   is sun-only; skinned shadow casters use the bind pose.
   - **2026-12-18 (waves 24/25):** the skinned-caster part is closed - software
     shadow paths rasterise the pose
     (`skinned_shadow_casters_rasterise_with_the_pose`,
-    `crates/render/src/deferred.rs:6172`, `145e069`) and the GPU shadow passes
+    `crates/render/src/deferred.rs`, `145e069`) and the GPU shadow passes
     draw the CPU-posed vertices
     (`gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser`,
-    `crates/render/src/gpu_deferred.rs:8395`, `28505c2`; single-map pin
+    `crates/render/src/gpu_deferred.rs`, `28505c2`; single-map pin
     `4fcc1d7`, unit pins `shadow_posed_vertices_mirror_the_software_skinning`
-    `:9863` / `shadow_fit_bounds_follow_the_posed_copy` `:9944`; posed
+    / `shadow_fit_bounds_follow_the_posed_copy`; posed
     light-volume fit `c70a330`). The ignored GPU pin prints the gpu/software
     and bind-pose IoUs (recorded package run: IoU 1.0000 vs bind-pose 0.8594).
     The material-parameter part above is unchanged.

@@ -1138,15 +1138,20 @@ untouched.
       literal rectangle.
 25. **Input/rebinding residuals — PARTIAL**: wave7 F4 fixed by `5644046`
     pre-sync; wave7 F5 and wave4 IN-1 fixed by `8cfc8cb` — cumulative
-    look shares sum back exactly (`prologue/src/app.rs:1629-1632`, test
-    `:2192`), the zero-frame budget is checked before any presentation
-    (`app.rs:438`, tests `:2150,2162`), and modifier holding is
-    device-scoped (`crates/input/src/input_system.rs:536,547`). Remaining:
+    look shares sum back exactly (`fixed_step_input`/`look_share` in
+    `prologue/src/app.rs`, test `a_multi_step_frame_rotates_the_camera_once`),
+    the zero-frame budget is checked before any presentation
+    (`frame_budget_spent` in `prologue/src/app.rs`, tests
+    `a_zero_frame_budget_runs_no_frames` and
+    `a_zero_frame_budget_presents_no_splash`), and modifier holding is
+    device-scoped (`modifier_held`/`device_matches` in
+    `crates/input/src/input_system.rs`). Remaining:
     **Traced in wave 18**: all ten `qa-input.md` findings are already fixed at
     HEAD with pinning tests (`5688c3a`, `596775a`/`a2d57a3`/`36f5576`, `c8ceefa`),
     and `qa-rebinding.md` F-05/F-07/F-08/F-09/F-10/F-15 are fixed or by design
     with pins (`d43bfe8`); the `#[path]` duplication of `action.rs` in the
-    prologue is gone (`prologue/src/menu.rs:19`), so the two copies cannot drift.
+    prologue is gone (the binding-model comment in `prologue/src/menu.rs`), so
+    the two copies cannot drift.
     Two real defects were found and fixed: `InputSystem` could only add devices,
     so an unplugged gamepad kept its last sampled buttons and left its action
     `Held` for the rest of the session (`remove_keyboard`/`remove_mouse`/
@@ -1154,10 +1159,13 @@ untouched.
     `NativeWindow` retained no focus/minimisation state while `is_key_down` OR'd
     the desktop-global `GetAsyncKeyState` unconditionally, so an unfocused or
     minimised window answered for keys held in other applications
-    (`crates/platform/src/window.rs:105-112,140,699-718`, two pins). Remaining:
+    (`NativeWindow::is_key_down` and `key_down_state` in
+    `crates/platform/src/window.rs`, two pins). Remaining:
     `qa-rebinding` F-01..F-15 are all closed as of wave 23. They were
     re-verified id by id: 14 already carried a pin asserting the specific
-    contract (F-12, the once non-atomic `MenuKeys::read`, at `menu.rs:2871`),
+    contract (F-12, the once non-atomic `MenuKeys::read`, now
+    `MenuKeys::from_held` in `prologue/src/menu.rs`, pinned by
+    `menu_keys_derive_every_edge_from_one_snapshot`),
     and F-10 was the last real one - a later invalid `bind.*` value discarded
     an earlier valid one. `InputSettings::bindings` now keeps every candidate
     (`BindingOverrides`) and the menu falls back newest-first, reporting each
@@ -1208,11 +1216,12 @@ untouched.
       the caller's clock, bounded local input, typed errors
       (`NetplayError`/`NetplayEvent`) and a `NetplayMode::Disabled` path that
       leaves single-player untouched. Two-peer convergence is pinned in-module
-      (11 tests) and from outside the crate (`prologue/tests/netplay_tests.rs`,
+      and from outside the crate (`prologue/tests/netplay_tests.rs`,
       3 tests), including the in-process deterministic transport
       (`NetplaySession::pair`). Its module doc states the limits plainly: two
-      peers, no server loop or matchmaking, no prediction/reconciliation, no
-      input protocol, no NAT traversal.
+      peers, no server loop or matchmaking, no NAT traversal; remote entities
+      lag one round trip (a co-op slice in the same module predicts the joining
+      player's input, but the app does not wire it up).
     Remaining: wave7 F6 (Low) — CLI `=` path forms still take the value verbatim,
     empty included (`prologue/src/main.rs:98-105`), and `next_value` still accepts
     single-dash values (`:121-130`); wave7 F7 (Low) — smoke validation checks

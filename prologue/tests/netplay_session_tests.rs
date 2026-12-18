@@ -22,10 +22,15 @@
 //!
 //! # What is deliberately *not* here
 //!
-//! Netplay has no authenticated session layer: [`NetplaySession`] speaks
-//! `NetMessage` over an unauthenticated reliable channel and carries no
-//! `ow_net::Session`. The handshake test therefore runs beside the session test
-//! rather than inside it — joining the two needs production glue (routing
+//! The session tests here drive the plain in-process path:
+//! [`NetplaySession::new`] and [`NetplaySession::pair`] speak `NetMessage`
+//! over an unauthenticated reliable channel. The authenticated constructors
+//! ([`NetplaySession::new_authenticated`], [`NetplaySession::pair_authenticated`]
+//! and [`NetplaySession::pair_authenticated_with`]) own a
+//! `ow_net::SecureSessionTransport` and are covered in-module
+//! (`the_authenticated_pair_establishes_and_replicates`). The handshake test
+//! below therefore drives the `ow_net::Session` handshake directly rather than
+//! through the netplay session: joining the two needs production glue (routing
 //! `SessionOutput::Send`/`Payload` through the netplay loop), not a test change.
 //! Anything else would be a fake link pretending that glue exists.
 //!

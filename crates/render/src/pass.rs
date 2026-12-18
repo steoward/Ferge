@@ -321,11 +321,11 @@ impl RenderPass for ShadowPass {
         }
         let frame = renderer.deferred_frame();
         // The frame is the single source of the map size: it was sized from
-        // the renderer's `RenderConfig`, and `render_shadows` resizes the maps
-        // when asked for another size. The next `deferred_frame()` call would
-        // then replace the whole target set mid-frame, dropping the skinned
-        // queue and the maps already rendered, so never ask for a size the
-        // frame does not already have.
+        // the renderer's `RenderConfig`, and `render_shadows` ignores a
+        // different requested size instead of resizing the maps. Replacing the
+        // whole target set mid-frame would drop the skinned queue and the maps
+        // already rendered, so never ask for a size the frame does not already
+        // have.
         let map_size = frame.shadow.read().size;
         if self.shadow_map_size != map_size
             && !self.size_mismatch_reported.swap(true, Ordering::Relaxed)

@@ -282,10 +282,10 @@ Schema check (Python with `jsonschema`):
 python -c "import json; from jsonschema import Draft7Validator; s=json.load(open('prologue/assets/schema/level.schema.json', encoding='utf-8')); m=json.load(open('prologue/assets/generated/district/generated/level.json', encoding='utf-8')); print(len(list(Draft7Validator(s).iter_errors(m))))"
 ```
 
-Loader and traversal: `prologue/tests/level_tests.rs` already loads
-`prologue/assets` through `load_from_json` and holds the street invariants, but
-it points at the shipped root and has no district fixture or v2 district test.
-The permanent pin for this fixture belongs there (a file W24-23 does not own):
+Loader and traversal: `prologue/tests/level_tests.rs` loads
+`prologue/assets` through `load_from_json` and holds the street invariants; the
+district fixture's permanent pins live there too (they skip with a named reason
+when the gitignored `prologue/assets/generated/` tree is absent):
 
 - `district_fixture_loads_through_the_loader` — `load_district_from_json` on
   `prologue/assets/generated/district`, asserting the seven sector names,
@@ -303,8 +303,8 @@ A throwaway copy of the first two tests was run during authoring:
 `cargo test -p ferge-prologue --test tmp_w24_23_district -j 2 -- --nocapture`
 → **2 passed** (2,807 walk samples from the bank to `z = -685`).
 
-Until that pin lands, the fixture can be loaded end-to-end with the existing
-binary (one frame, exits immediately):
+The fixture can also be loaded end-to-end with the existing binary (one frame,
+exits immediately):
 
 ```powershell
 cargo run -p ferge-prologue -j 2 -- --assets prologue/assets/generated/district --no-audio --frames 1
