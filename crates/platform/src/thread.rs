@@ -1008,4 +1008,415 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(ran.load(Ordering::Relaxed), 10);
     }
+
+    // ------------------------------------------------------------------
+    // Bounded deterministic whole-system stress
+    // ------------------------------------------------------------------
+
+    type QueueWeak = std::sync::Weak<Mutex<crossbeam::channel::Receiver<Job>>>;
+
+    /// xorshift64* - dependency-free deterministic randomness for the stress.
+    struct StressRng(u64);
+
+    impl StressRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn chance(&mut self, one_in: usize) -> bool {
+            self.below(one_in) == 0
+        }
+    }
+
+    fn assert_each_once(slots: &[AtomicU64], label: &str) {
+        for (index, slot) in slots.iter().enumerate() {
+            assert_eq!(
+                slot.load(Ordering::Acquire),
+                1,
+                "{label}: item {index} did not run exactly once"
+            );
+        }
+    }
+
+    fn delivered_panic(result: &std::thread::Result<()>) -> Option<String> {
+        result
+            .as_ref()
+            .err()
+            .map(|payload| panic_message(&**payload))
+    }
+
+    /// Waits until every worker released its queue reference. Each worker holds
+    /// one for its whole life, so this proves the OS threads exited after drop.
+    fn wait_for_worker_exit(queue: &QueueWeak) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while queue.upgrade().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker threads leaked after the pool was dropped"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Plain `parallel_for` with zero to a few panicking items: every index runs
+    /// exactly once and the lowest panicking index is the delivered panic.
+    fn stress_plain_parallel_for(pool: &ThreadPool, rng: &mut StressRng, log: &mut Vec<String>) {
+        let count = 1 + rng.below(24);
+        let panics: Vec<usize> = (0..count).filter(|_| rng.chance(8)).collect();
+        let hits: Arc<Vec<AtomicU64>> =
+            Arc::new((0..count).map(|_| AtomicU64::new(0)).collect());
+        let closure_hits = Arc::clone(&hits);
+        let closure_panics = panics.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.parallel_for(count, move |i| {
+                closure_hits[i].fetch_add(1, Ordering::AcqRel);
+                if closure_panics.contains(&i) {
+                    panic!("item {i}");
+                }
+            });
+        }));
+        assert_each_once(&hits, "plain");
+        let expected = panics.iter().min().map(|i| format!("item {i}"));
+        assert_eq!(
+            delivered_panic(&result),
+            expected,
+            "plain: wrong panic delivered"
+        );
+        log.push(format!("plain count={count} panics={panics:?}"));
+    }
+
+    /// Nested `parallel_for`: outer items run inner calls which panic on one
+    /// index. Every (outer, inner) pair must run exactly once before the outer
+    /// lowest panic is re-raised.
+    fn stress_nested_parallel_for(
+        pool: &Arc<ThreadPool>,
+        rng: &mut StressRng,
+        log: &mut Vec<String>,
+    ) {
+        let outer = 1 + rng.below(5);
+        let inner = 1 + rng.below(8);
+        let panic_at = rng.chance(3).then(|| rng.below(inner));
+        let hits: Arc<Vec<AtomicU64>> =
+            Arc::new((0..outer * inner).map(|_| AtomicU64::new(0)).collect());
+        let pool_for_outer = Arc::clone(pool);
+        let hits_for_outer = Arc::clone(&hits);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            let pool_for_inner_outer = Arc::clone(&pool_for_outer);
+            pool_for_outer.parallel_for(outer, move |o| {
+                let pool_for_inner = Arc::clone(&pool_for_inner_outer);
+                let hits_for_inner = Arc::clone(&hits_for_outer);
+                pool_for_inner.parallel_for(inner, move |i| {
+                    hits_for_inner[o * inner + i].fetch_add(1, Ordering::AcqRel);
+                    if panic_at == Some(i) {
+                        panic!("inner item {i}");
+                    }
+                });
+            });
+        }));
+        assert_each_once(&hits, "nested");
+        let expected = panic_at.map(|i| format!("inner item {i}"));
+        assert_eq!(
+            delivered_panic(&result),
+            expected,
+            "nested: wrong panic delivered"
+        );
+        log.push(format!(
+            "nested outer={outer} inner={inner} panic_at={panic_at:?}"
+        ));
+    }
+
+    /// `parallel_for` from a thread spawned by a worker while the pool may be
+    /// saturated: the spawned thread must finish every item without help.
+    fn stress_worker_spawned_parallel_for(
+        pool: &Arc<ThreadPool>,
+        rng: &mut StressRng,
+        log: &mut Vec<String>,
+    ) {
+        let count = 1 + rng.below(10);
+        let panic_at = rng.chance(3).then(|| rng.below(count));
+        let hits: Arc<Vec<AtomicU64>> =
+            Arc::new((0..count).map(|_| AtomicU64::new(0)).collect());
+        let pool_for_spawn = Arc::clone(pool);
+        let hits_for_spawn = Arc::clone(&hits);
+        let handle = pool.submit(move || {
+            std::thread::spawn(move || {
+                pool_for_spawn.parallel_for(count, move |i| {
+                    hits_for_spawn[i].fetch_add(1, Ordering::AcqRel);
+                    if panic_at == Some(i) {
+                        panic!("spawned item {i}");
+                    }
+                });
+            })
+            .join()
+            .unwrap();
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| handle.wait()));
+        assert_each_once(&hits, "spawned");
+        assert_eq!(
+            result.is_err(),
+            panic_at.is_some(),
+            "spawned: unexpected panic outcome"
+        );
+        log.push(format!(
+            "spawned count={count} panic_at={panic_at:?} panicked={}",
+            result.is_err()
+        ));
+    }
+
+    /// A job that submits to the same pool and waits, directly or from a
+    /// worker-spawned thread; a panic must cross both waits.
+    fn stress_submit_and_wait(pool: &Arc<ThreadPool>, rng: &mut StressRng, log: &mut Vec<String>) {
+        let panics = rng.chance(4);
+        let via_spawn = rng.chance(2);
+        let inner = Arc::clone(pool);
+        let handle = pool.submit(move || {
+            let nested = move || {
+                if panics {
+                    panic!("nested job boom");
+                }
+            };
+            if via_spawn {
+                let inner = Arc::clone(&inner);
+                std::thread::spawn(move || inner.submit(nested).wait())
+                    .join()
+                    .unwrap();
+            } else {
+                inner.submit(nested).wait();
+            }
+        });
+        let result = catch_unwind(AssertUnwindSafe(|| handle.wait()));
+        assert_eq!(result.is_err(), panics, "submit+wait lost a panic");
+        log.push(format!(
+            "submit-wait spawn={via_spawn} panicked={}",
+            result.is_err()
+        ));
+    }
+
+    /// Several threads wait on one panicking job at the same time; every one of
+    /// them must observe the panic, not just the first.
+    fn stress_multi_waiter_panic(pool: &ThreadPool, rng: &mut StressRng, log: &mut Vec<String>) {
+        let waiters = 2 + rng.below(4);
+        let handle = pool.submit(|| panic!("shared boom"));
+        let observed = Arc::new(AtomicU64::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(waiters));
+        let threads: Vec<_> = (0..waiters)
+            .map(|_| {
+                let handle = handle.clone();
+                let observed = Arc::clone(&observed);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if catch_unwind(AssertUnwindSafe(|| handle.wait())).is_err() {
+                        observed.fetch_add(1, Ordering::AcqRel);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            observed.load(Ordering::Acquire),
+            waiters as u64,
+            "a waiter missed the panic"
+        );
+        log.push(format!("multi-waiter waiters={waiters}"));
+    }
+
+    /// A wait on pool B from a job running on pool A while B's only worker is
+    /// blocked: the waiter must run B's queued job itself.
+    fn stress_cross_pool_wait(
+        pool_a: &Arc<ThreadPool>,
+        pool_b: &Arc<ThreadPool>,
+        log: &mut Vec<String>,
+    ) {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let blocker_gate = Arc::clone(&gate);
+        let blocker_started = Arc::clone(&started);
+        let blocker = pool_b.submit(move || {
+            *blocker_started.0.lock() = true;
+            blocker_started.1.notify_all();
+            let (lock, ready) = &*blocker_gate;
+            let mut open = lock.lock();
+            while !*open {
+                ready.wait(&mut open);
+            }
+        });
+
+        // Wait until B's worker is really occupied - no sleeps.
+        {
+            let (lock, ready) = &*started;
+            let mut flag = lock.lock();
+            while !*flag {
+                ready.wait(&mut flag);
+            }
+        }
+
+        let pool_b_inner = Arc::clone(pool_b);
+        let outer = pool_a.submit(move || {
+            pool_b_inner.submit(|| {}).wait();
+        });
+        outer.wait();
+
+        let (lock, ready) = &*gate;
+        *lock.lock() = true;
+        ready.notify_all();
+        blocker.wait();
+        log.push("cross-pool".to_string());
+    }
+
+    /// Drops a pool while jobs are still queued and running, from the driver
+    /// or from a foreign thread: the drop drains them, every handle still
+    /// completes (and keeps its panic), and no worker thread survives.
+    fn stress_drop_racing(rng: &mut StressRng, log: &mut Vec<String>) {
+        let workers = 1 + rng.below(4);
+        let jobs = 4 + rng.below(8);
+        let via_spawn = rng.chance(2);
+        let mut panicking = Vec::new();
+        let ran = Arc::new(AtomicU64::new(0));
+        let pool = Arc::new(ThreadPool::new(workers));
+        let queue = Arc::downgrade(&pool.queue);
+        let mut handles = Vec::new();
+        for job in 0..jobs {
+            let panics = rng.chance(4);
+            if panics {
+                panicking.push(job);
+            }
+            let ran = Arc::clone(&ran);
+            handles.push(pool.submit(move || {
+                ran.fetch_add(1, Ordering::AcqRel);
+                std::thread::yield_now();
+                if panics {
+                    panic!("drop-race job {job}");
+                }
+            }));
+        }
+        if via_spawn {
+            std::thread::spawn(move || drop(pool)).join().unwrap();
+        } else {
+            drop(pool);
+        }
+        assert_eq!(
+            ran.load(Ordering::Acquire),
+            jobs as u64,
+            "drop returned before every queued job ran"
+        );
+        let mut observed = 0;
+        for handle in handles {
+            if catch_unwind(AssertUnwindSafe(|| handle.wait())).is_err() {
+                observed += 1;
+            }
+        }
+        assert_eq!(
+            observed,
+            panicking.len(),
+            "a waiter missed a drop-race panic"
+        );
+        wait_for_worker_exit(&queue);
+        log.push(format!(
+            "drop-race workers={workers} jobs={jobs} via_spawn={via_spawn} panicking={panicking:?}"
+        ));
+    }
+
+    /// The last `Arc<ThreadPool>` is dropped by a job on a worker while peer
+    /// jobs are still outstanding: workers detach, drain and exit, and every
+    /// handle completes.
+    fn stress_self_drop_racing(rng: &mut StressRng, log: &mut Vec<String>) {
+        let workers = 2 + rng.below(3);
+        let jobs = 4 + rng.below(6);
+        let pool = Arc::new(ThreadPool::new(workers));
+        let queue = Arc::downgrade(&pool.queue);
+        let ran = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+
+        let dropping = Arc::clone(&pool);
+        let ran_in_dropper = Arc::clone(&ran);
+        handles.push(pool.submit(move || {
+            drop(dropping);
+            ran_in_dropper.fetch_add(1, Ordering::AcqRel);
+        }));
+        for _ in 1..jobs {
+            let ran = Arc::clone(&ran);
+            handles.push(pool.submit(move || {
+                ran.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+        drop(pool);
+        for handle in handles {
+            let _ = catch_unwind(AssertUnwindSafe(|| handle.wait()));
+        }
+        assert_eq!(ran.load(Ordering::Acquire), jobs as u64);
+        wait_for_worker_exit(&queue);
+        log.push(format!("self-drop workers={workers} jobs={jobs}"));
+    }
+
+    /// Runs a bounded seeded workload and returns its completion log. Two runs
+    /// with the same seed must produce the same log: every event it records is
+    /// one the API promises deterministically (exactly-once items, lowest
+    /// panic, every waiter sees it).
+    fn run_thread_pool_stress(seed: u64) -> Vec<String> {
+        let mut rng = StressRng::new(seed);
+        let mut log = Vec::new();
+        let pool = Arc::new(ThreadPool::new(1 + rng.below(4)));
+        let other = Arc::new(ThreadPool::new(1 + rng.below(4)));
+        log.push(format!(
+            "seed={seed} pools={},{}",
+            pool.worker_count(),
+            other.worker_count()
+        ));
+
+        for round in 0..32 {
+            match rng.below(6) {
+                0 => stress_plain_parallel_for(&pool, &mut rng, &mut log),
+                1 => stress_nested_parallel_for(&pool, &mut rng, &mut log),
+                2 => stress_worker_spawned_parallel_for(&pool, &mut rng, &mut log),
+                3 => stress_submit_and_wait(&pool, &mut rng, &mut log),
+                4 => stress_multi_waiter_panic(&pool, &mut rng, &mut log),
+                _ => stress_cross_pool_wait(&pool, &other, &mut log),
+            }
+            log.push(format!("round {round} done"));
+        }
+
+        // Helper jobs from early-returning `parallel_for` calls may still be
+        // queued: dropping must drain them and exit every worker.
+        let pool_queue = Arc::downgrade(&pool.queue);
+        let other_queue = Arc::downgrade(&other.queue);
+        drop(pool);
+        drop(other);
+        wait_for_worker_exit(&pool_queue);
+        wait_for_worker_exit(&other_queue);
+
+        stress_drop_racing(&mut rng, &mut log);
+        stress_self_drop_racing(&mut rng, &mut log);
+        log
+    }
+
+    #[test]
+    fn deterministic_stress_across_nested_calls_panics_waits_and_drops() {
+        with_watchdog("thread pool stress", || {
+            let seed = 0xC0FFEE_u64;
+            let first = run_thread_pool_stress(seed);
+            let second = run_thread_pool_stress(seed);
+            assert_eq!(
+                first, second,
+                "the same seed must reproduce the same completion log"
+            );
+            assert!(first.len() > 24, "stress log unexpectedly short");
+        });
+    }
 }
