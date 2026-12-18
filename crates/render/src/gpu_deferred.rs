@@ -18,9 +18,12 @@
 //! vertex array object for those draws: binding a named VAO makes client-array
 //! setup fail with `GL_INVALID_OPERATION` on drivers that enforce the
 //! core-profile rule. Instanced submissions are the exception: an
-//! [`InstancedMeshBatch`] owns a VAO with buffer-backed attributes (0-5 plus
-//! the per-instance matrix columns at 9-12), so a frame binds it only around
-//! that batch's draw and restores the previous VAO immediately.
+//! [`InstancedMeshBatch`] owns a VAO with buffer-backed attributes (0-5, the
+//! per-instance matrix columns at 9-12 and the previous-instance columns at 6
+//! and 13-15), so a frame binds it only around that batch's draw and restores
+//! the previous VAO immediately. The previous-instance columns are configured
+//! once with the batch and only their buffer contents are updated, so nothing
+//! mutates the batch's VAO around a draw.
 //!
 //! Client arrays are stored in whichever VAO is bound, so a frame snapshots
 //! that VAO's attribute enables, layouts, divisors and pointers (plus the VAO
@@ -495,22 +498,20 @@ const INSTANCE_ATTRIB_NAMES: [(u32, &str); 4] = [
 /// The current-instance columns occupy 9-12 ([`INSTANCE_ATTRIB_COLUMNS`]);
 /// this layout takes the slots left inside the 16 attributes OpenGL 3.0
 /// guarantees: 6 (unbound by the deferred per-vertex layout, which uses 0-5,
-/// 7 and 8) and 13-15. Columns are listed in attribute order, so
+/// 7 and 8) and 13-15. It is the exact layout
+/// [`InstancedMeshBatch`] binds on its VAO, so the shader and the buffer
+/// cannot drift apart. Columns are listed in attribute order, so
 /// `in_previous_instance_col0` sits at 6 and the rest follow at 13, 14, 15.
-const PREVIOUS_INSTANCE_ATTRIB_COLUMNS: [(u32, i32, usize); 4] = [
-    (6, 4, 0),
-    (13, 4, 16),
-    (14, 4, 32),
-    (15, 4, 48),
-];
+const PREVIOUS_INSTANCE_ATTRIB_COLUMNS: [(u32, i32, usize); 4] =
+    crate::gpu_mesh::PREVIOUS_INSTANCE_ATTRIBUTE_COLUMNS;
 
 /// Attribute names of [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`], bound before
 /// linking the instanced G-buffer variant.
 const PREVIOUS_INSTANCE_ATTRIB_NAMES: [(u32, &str); 4] = [
-    (6, "in_previous_instance_col0"),
-    (13, "in_previous_instance_col1"),
-    (14, "in_previous_instance_col2"),
-    (15, "in_previous_instance_col3"),
+    (PREVIOUS_INSTANCE_ATTRIB_COLUMNS[0].0, "in_previous_instance_col0"),
+    (PREVIOUS_INSTANCE_ATTRIB_COLUMNS[1].0, "in_previous_instance_col1"),
+    (PREVIOUS_INSTANCE_ATTRIB_COLUMNS[2].0, "in_previous_instance_col2"),
+    (PREVIOUS_INSTANCE_ATTRIB_COLUMNS[3].0, "in_previous_instance_col3"),
 ];
 
 /// GLSL declarations that reconstruct one instance matrix from
@@ -2865,9 +2866,6 @@ pub struct GpuDeferred {
     /// One-element buffer holding the identity instance matrix, the default
     /// instance source of ordinary objects.
     identity_instance: u32,
-    /// Streamed buffer holding one previous-frame matrix per instance of the
-    /// batch being drawn, refilled before each history draw.
-    previous_instance: u32,
     /// Draw counts of the last frame's instanced submissions.
     instanced_counts: Cell<InstancedDrawCounts>,
     quad: [f32; 8],
@@ -3009,13 +3007,6 @@ impl GpuDeferred {
             let identity_instance = create_identity_instance_buffer();
             if identity_instance != 0 {
                 resources.buffer(identity_instance);
-            }
-            // Previous-instance transforms are streamed into this buffer
-            // around each history draw; zero disables them (the draw falls
-            // back to the camera-only vector).
-            let previous_instance = create_stream_buffer();
-            if previous_instance != 0 {
-                resources.buffer(previous_instance);
             }
             let bone_texture = create_bone_texture();
             resources.texture(bone_texture);
@@ -3280,7 +3271,6 @@ impl GpuDeferred {
                 point_shadow_instanced,
                 point_shadow_instanced_uniforms,
                 identity_instance,
-                previous_instance,
                 instanced_counts: Cell::new(InstancedDrawCounts::default()),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
@@ -4244,13 +4234,11 @@ impl GpuDeferred {
     /// `previous` is the usable slice (exactly one matrix per instance and
     /// non-empty) or `None` for the plain [`InstancedMeshBatch::draw`]. The
     /// helper also owns `has_previous_instance`: it sets the uniform from the
-    /// same decision that binds the columns, so a history slice that cannot be
-    /// bound (no stream buffer) can never make the shader read unbound
-    /// attributes. When bound, the matrices are streamed into the history
-    /// buffer and bound at [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] for this draw
-    /// only: the batch's VAO is restored (attributes disabled, divisors zero,
-    /// array binding) before returning, so every other user of the batch sees
-    /// it unchanged.
+    /// same upload that fills the batch's previous-instance buffer, so the
+    /// shader reads the columns exactly when they hold this frame's matrices.
+    /// The buffer and its [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] bindings belong
+    /// to the batch - the columns are configured once at creation - so the
+    /// draw neither attaches nor restores any VAO state.
     ///
     /// # Safety
     /// Requires a current GL context and the instanced geometry program bound.
@@ -4260,47 +4248,9 @@ impl GpuDeferred {
         previous: Option<&[Mat4]>,
         has_previous_instance: &UniformLocation,
     ) {
-        let previous = previous.filter(|previous| {
-            !previous.is_empty() && self.previous_instance != 0
-        });
-        has_previous_instance.set_1i(i32::from(previous.is_some()));
-        let Some(previous) = previous else {
-            batch.draw();
-            return;
-        };
-        let Some(mesh) = batch.mesh() else {
-            return;
-        };
-        let Ok(index_count) = i32::try_from(mesh.index_count) else {
-            return;
-        };
-        let Some(draw) = draw_elements_instanced_fn() else {
-            return;
-        };
-        if mesh.vao == 0 || index_count == 0 || batch.instance_count() == 0 {
-            return;
-        }
-        let previous_array_buffer = get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
-        gl::glBindBuffer(gl::GL_ARRAY_BUFFER, self.previous_instance);
-        gl::glBufferData(
-            gl::GL_ARRAY_BUFFER,
-            std::mem::size_of_val(previous) as isize,
-            previous.as_ptr() as *const _,
-            gl::GL_DYNAMIC_DRAW,
-        );
-        let previous_vao = get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
-        gl::glBindVertexArray(mesh.vao);
-        bind_previous_instance_columns();
-        draw(
-            gl::GL_TRIANGLES,
-            index_count,
-            gl::GL_UNSIGNED_INT,
-            std::ptr::null(),
-            batch.instance_count(),
-        );
-        disable_previous_instance_columns();
-        gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
-        gl::glBindVertexArray(previous_vao);
+        let uploaded = previous.is_some_and(|previous| batch.upload_previous_instances(previous));
+        has_previous_instance.set_1i(i32::from(uploaded));
+        batch.draw();
     }
 
     /// Draws every caster of one shadow pass: the objects, then each ready
@@ -10782,9 +10732,6 @@ impl Drop for GpuDeferred {
             if self.identity_instance != 0 {
                 gl::glDeleteBuffers(1, &self.identity_instance);
             }
-            if self.previous_instance != 0 {
-                gl::glDeleteBuffers(1, &self.previous_instance);
-            }
         }
     }
 }
@@ -11442,68 +11389,10 @@ unsafe fn bind_instance_columns(instance_buffer: u32) {
     gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous);
 }
 
-/// Points [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] at the instance-history buffer
-/// already bound to `GL_ARRAY_BUFFER`, one `vec4` column each with divisor
-/// one.
-///
-/// Writes into the currently bound VAO; [`disable_previous_instance_columns`]
-/// is the matching restore. The shader only reads these columns while
-/// `u_has_previous_instance` is one, so a batch drawn without them keeps the
-/// current-instance matrix.
-///
-/// # Safety
-/// Requires a current OpenGL context, the buffer bound to `GL_ARRAY_BUFFER`
-/// and a VAO bound.
-unsafe fn bind_previous_instance_columns() {
-    let stride = std::mem::size_of::<Mat4>() as i32;
-    for (location, components, offset) in PREVIOUS_INSTANCE_ATTRIB_COLUMNS {
-        gl::glEnableVertexAttribArray(location);
-        gl::glVertexAttribPointer(
-            location,
-            components,
-            gl::GL_FLOAT,
-            false,
-            stride,
-            offset as *const _,
-        );
-        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
-            set_divisor(location, 1);
-        }
-    }
-}
-
-/// Disables [`PREVIOUS_INSTANCE_ATTRIB_COLUMNS`] and resets their divisors, so
-/// the batch's VAO returns to the state its owner configured.
-///
-/// # Safety
-/// Requires a current OpenGL context and the batch's VAO bound.
-unsafe fn disable_previous_instance_columns() {
-    for (location, ..) in PREVIOUS_INSTANCE_ATTRIB_COLUMNS {
-        gl::glDisableVertexAttribArray(location);
-        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
-            set_divisor(location, 0);
-        }
-    }
-}
-
 unsafe fn disable_vertex_layout() {
     for index in (0..=12).rev() {
         gl::glDisableVertexAttribArray(index);
     }
-}
-
-/// Creates an empty buffer for data streamed around a draw.
-///
-/// The previous-instance matrices are uploaded before each history draw, so
-/// nothing is allocated here beyond the buffer name (zero reports failure and
-/// disables the history attributes).
-///
-/// # Safety
-/// Requires a current OpenGL context.
-unsafe fn create_stream_buffer() -> u32 {
-    let mut buffer = 0u32;
-    gl::glGenBuffers(1, &mut buffer);
-    buffer
 }
 
 /// Creates the one-element buffer holding the identity instance matrix.
