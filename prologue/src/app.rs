@@ -25,7 +25,7 @@ use ow_world::streaming::{SectorId, StreamRequest};
 
 use crate::{
     activities::{ActivityOutcome, SideActivities},
-    actors::ActorState,
+    actors::{ActorState, PLAYER_HEIGHT},
     assets::{AssetLibrary, AssetRoots},
     audio::{Ambient, Audio, MusicSource, MusicState, Sound, Stinger},
     camera::{CameraMode, CameraRig},
@@ -47,14 +47,15 @@ use crate::{
     navigator::{FollowStatus, NavAgent, Navigator, Path as NavPath, PathCursor},
     missions::{Status, CHASE_MISSION_ID, STEALTH_MISSION_ID},
     netplay::{
-        NetplayConfig, NetplayEntity, NetplayError, NetplayEvent, NetplayMode, NetplaySession,
+        CoopConfig, CoopEvent, CoopHost, CoopInput, CoopJoin, NetplayConfig, NetplayEntity,
+        NetplayError, NetplayMode, NetplaySession,
     },
     render::{self, CameraView, Renderer, ShadowCaster, ShadowKind, StreamApply},
     smoke::{SmokeRun, DEFAULT_SMOKE_FRAMES},
     ui,
     vehicles::Car,
     wanted::{SpawnSlot, UnitKind, Wanted, WantedEvent},
-    weapons::{SwitchResult, Weapon, WeaponKind, WeaponSlot},
+    weapons::{SwitchResult, Weapon, WeaponClass, WeaponKind, WeaponSlot},
     world_stream::WorldStream,
     FIXED_DT,
 };
@@ -358,21 +359,33 @@ pub fn resolve_netplay_config_explicit(
 
 /// App-level netplay composition.
 ///
-/// Owns one [`NetplaySession`] plus the app-side state around it: the
-/// simulation clock that drives the tick counter, the world a joining peer
-/// accumulates, and the events of the last step. [`App::new`] builds it from
-/// [`Options`] (or [`NETPLAY_ENV`]) so the driver is constructed by production
-/// code, not only by tests; [`NetplayDriver::pair`] is the same composition
-/// over the in-process transport for the loopback integration test.
+/// Owns the co-op slice ([`CoopHost`] or [`CoopJoin`]) around one
+/// [`NetplaySession`], plus the app-side state around it: the host world of the
+/// last step (for shot presentation), the events of the last step and the
+/// entities the renderer draws. [`App::new`] builds it from [`Options`] (or
+/// [`NETPLAY_ENV`]) so the driver is constructed by production code, not only
+/// by tests; [`NetplayDriver::pair`] is the same composition over the
+/// in-process transport for the loopback integration tests.
+///
+/// A disabled configuration composes no driver at all ([`Self::from_config`]
+/// returns `None`), so single-player never enters the co-op code and
+/// [`NetplayMode::Disabled`] stays the inert session it always was.
 pub struct NetplayDriver {
-    session: NetplaySession,
-    /// World received from the host, applied on a joining peer. Empty on the
-    /// host, which owns the authoritative state instead.
-    remote_world: Vec<NetplayEntity>,
-    /// Simulation seconds handed to the session's tick clock.
-    now: f64,
-    /// Events produced by the last [`Self::step`].
-    events: Vec<NetplayEvent>,
+    peer: NetplayPeer,
+    /// Host world of the last step, kept for shot presentation (muzzle, hit).
+    world: Vec<NetplayEntity>,
+    /// Co-op events produced by the last [`Self::step_world`].
+    events: Vec<CoopEvent>,
+    /// Entities the renderer draws: the host's joining player, or the join's
+    /// remote world interpolated between snapshots.
+    render_world: Vec<NetplayEntity>,
+}
+
+/// The co-op half a driver wraps. There is no `Disabled` variant: a disabled
+/// configuration composes no driver at all.
+enum NetplayPeer {
+    Host(CoopHost),
+    Join(CoopJoin),
 }
 
 /// Entity id the prologue replicates for its player.
@@ -397,15 +410,30 @@ impl NetplayDriver {
             NetplayMode::Join => Some(AuthenticatedTrust::Tofu(TofuStore::new())),
             _ => None,
         };
-        Ok(Some(Self::with_session(NetplaySession::new_authenticated(
-            config, identity, trust,
-        )?)))
+        let session =
+            NetplaySession::new_authenticated(config, identity, trust)?;
+        let coop = CoopConfig {
+            tick_rate: config.tick_rate,
+            max_entities: config.max_entities,
+            ..CoopConfig::default()
+        };
+        let driver = match config.mode {
+            NetplayMode::Host => Self::with_host(CoopHost::from_session(session, &coop)?),
+            NetplayMode::Join => Self::with_join(CoopJoin::from_session(session, &coop)?),
+            // The early return above owns it; kept total so a new mode cannot
+            // silently compose the wrong half.
+            NetplayMode::Disabled => return Ok(None),
+        };
+        Ok(Some(driver))
     }
 
-    /// Two drivers wired together in-process, used by the loopback test.
+    /// Two drivers wired together in-process, used by the loopback tests.
     pub fn pair(tick_rate: f64, max_entities: usize) -> Result<(Self, Self), NetplayError> {
-        let (host, join) = NetplaySession::pair(tick_rate, max_entities)?;
-        Ok((Self::with_session(host), Self::with_session(join)))
+        Self::pair_with_config(&CoopConfig {
+            tick_rate,
+            max_entities,
+            ..CoopConfig::default()
+        })
     }
 
     /// [`Self::pair`] over the authenticated transport (real handshake,
@@ -414,64 +442,178 @@ impl NetplayDriver {
         tick_rate: f64,
         max_entities: usize,
     ) -> Result<(Self, Self), NetplayError> {
-        let (host, join) = NetplaySession::pair_authenticated(tick_rate, max_entities)?;
-        Ok((Self::with_session(host), Self::with_session(join)))
+        Self::pair_with_config(&CoopConfig {
+            tick_rate,
+            max_entities,
+            authenticated: true,
+            ..CoopConfig::default()
+        })
     }
 
-    fn with_session(session: NetplaySession) -> Self {
+    /// Two drivers over one in-process co-op pair, with the full slice
+    /// configuration (link, spawn, weapon, pending window, ...).
+    pub fn pair_with_config(config: &CoopConfig) -> Result<(Self, Self), NetplayError> {
+        let (host, join) = CoopHost::pair(config)?;
+        Ok((Self::with_host(host), Self::with_join(join)))
+    }
+
+    fn with_host(host: CoopHost) -> Self {
         Self {
-            session,
-            remote_world: Vec::new(),
-            now: 0.0,
+            peer: NetplayPeer::Host(host),
+            world: Vec::new(),
             events: Vec::new(),
+            render_world: Vec::new(),
+        }
+    }
+
+    fn with_join(join: CoopJoin) -> Self {
+        Self {
+            peer: NetplayPeer::Join(join),
+            world: Vec::new(),
+            events: Vec::new(),
+            render_world: Vec::new(),
         }
     }
 
     pub fn session(&self) -> &NetplaySession {
-        &self.session
+        match &self.peer {
+            NetplayPeer::Host(host) => host.session(),
+            NetplayPeer::Join(join) => join.session(),
+        }
     }
 
-    /// The host world as a join has applied it.
+    /// The authoritative half, when this driver is a host.
+    pub fn host(&self) -> Option<&CoopHost> {
+        match &self.peer {
+            NetplayPeer::Host(host) => Some(host),
+            NetplayPeer::Join(_) => None,
+        }
+    }
+
+    /// The joining half, when this driver is a join.
+    pub fn join(&self) -> Option<&CoopJoin> {
+        match &self.peer {
+            NetplayPeer::Host(_) => None,
+            NetplayPeer::Join(join) => Some(join),
+        }
+    }
+
+    /// The host world as a join has applied it (empty on the host, which owns
+    /// the authoritative state instead).
     pub fn remote_world(&self) -> &[NetplayEntity] {
-        &self.remote_world
+        match &self.peer {
+            NetplayPeer::Host(_) => &[],
+            NetplayPeer::Join(join) => join.remote_world(),
+        }
     }
 
-    /// Events from the most recent [`Self::step`].
-    pub fn events(&self) -> &[NetplayEvent] {
+    /// Entities to draw this frame.
+    ///
+    /// On a join these are the remote entities interpolated between the last
+    /// received snapshots (never extrapolated); on a host it is the joining
+    /// player's authoritative body. The raw [`Self::remote_world`] stays
+    /// available for callers that want the last applied state.
+    pub fn render_world(&self) -> &[NetplayEntity] {
+        &self.render_world
+    }
+
+    /// Co-op events from the most recent [`Self::step_world`].
+    pub fn events(&self) -> &[CoopEvent] {
         &self.events
     }
 
-    /// One fixed step: advance the tick clock by `dt`, pump the transport,
-    /// apply received state on a join and publish `local` on a host.
-    ///
-    /// A host sends only when `local` differs from the last baseline, so
-    /// calling this every fixed step is cheap. Returns the events observed
-    /// this step.
+    /// Host world of the last step (empty on a join).
+    pub fn world(&self) -> &[NetplayEntity] {
+        &self.world
+    }
+
+    /// One entity of the host world of the last step, by id.
+    pub fn world_entity(&self, id: u32) -> Option<NetplayEntity> {
+        self.world.iter().copied().find(|entity| entity.id == id)
+    }
+
+    /// Muzzle origin and direction of the joining player's authoritative copy
+    /// on the host: exactly the eye and facing its shot was resolved from.
+    pub fn remote_shot_pose(&self) -> Option<(Vec3, Vec3)> {
+        let pose = self.host()?.remote_pose();
+        let origin = pose.position + Vec3::new(0.0, PLAYER_HEIGHT - 0.14, 0.0);
+        let direction = Vec3::new(pose.yaw.sin(), 0.0, pose.yaw.cos());
+        Some((origin, direction))
+    }
+
+    /// One fixed step, keeping the historical single-entity entry point.
     pub fn step(
         &mut self,
         dt: f64,
         local: Option<NetplayEntity>,
-    ) -> Result<&[NetplayEvent], NetplayError> {
-        if dt.is_finite() && dt > 0.0 {
-            self.now += dt;
+    ) -> Result<&[CoopEvent], NetplayError> {
+        self.step_with_input(dt, local, None)
+    }
+
+    /// [`Self::step`] with the local co-op input sample for a joining peer.
+    ///
+    /// A host ignores `input`: it has no local prediction, the joining
+    /// player's input arrives on the wire.
+    pub fn step_with_input(
+        &mut self,
+        dt: f64,
+        local: Option<NetplayEntity>,
+        input: Option<CoopInput>,
+    ) -> Result<&[CoopEvent], NetplayError> {
+        match local {
+            Some(entity) => self.step_world(dt, std::slice::from_ref(&entity), input),
+            None => self.step_world(dt, &[], input),
         }
-        self.session.advance(self.now)?;
-        let events = self.session.poll(self.now)?;
-        self.events.clear();
-        self.events.extend(events);
-        if self.session.mode() == NetplayMode::Join {
-            // `remote_world` mirrors the host, so it is rebuilt rather than
-            // merged: an entity the host removed must stop being drawn, and a
-            // local entity the join never received cannot leak into it.
-            self.remote_world.clear();
-            self.session.apply_remote(&mut self.remote_world);
-        }
-        if self.session.mode() == NetplayMode::Host {
-            if let Some(local) = local {
-                self.session.snapshot(std::slice::from_ref(&local))?;
+    }
+
+    /// One fixed step with the host world the caller authoritatively owns.
+    ///
+    /// A host runs [`CoopHost::step`]: it applies the joining player's input
+    /// exactly once, resolves shots against `world`, replicates the world plus
+    /// the joining player and answers authority/combat. A join runs
+    /// [`CoopJoin::step`]: it records `input` into the numbered input window,
+    /// repeats the unacknowledged window, applies replication, interpolates
+    /// and reconciles its prediction. `world` is the host's; a join never
+    /// authors it.
+    pub fn step_world(
+        &mut self,
+        dt: f64,
+        world: &[NetplayEntity],
+        input: Option<CoopInput>,
+    ) -> Result<&[CoopEvent], NetplayError> {
+        let mut buffer = std::mem::take(&mut self.events);
+        buffer.clear();
+        let outcome = match &mut self.peer {
+            NetplayPeer::Host(host) => {
+                self.world.clear();
+                self.world.extend_from_slice(world);
+                host.step(dt, &self.world)
+                    .map(|events| buffer.extend_from_slice(events))
+            }
+            NetplayPeer::Join(join) => join
+                .step(dt, input)
+                .map(|events| buffer.extend_from_slice(events)),
+        };
+        self.events = buffer;
+        outcome?;
+        self.refresh_render_world();
+        Ok(&self.events)
+    }
+
+    /// Rebuilds the draw list from the current peer state.
+    fn refresh_render_world(&mut self) {
+        self.render_world.clear();
+        match &self.peer {
+            NetplayPeer::Host(host) => self.render_world.push(host.remote_player()),
+            NetplayPeer::Join(join) => {
+                self.render_world
+                    .extend(join.render_entities().into_iter().map(|entity| {
+                        NetplayEntity::new(entity.id, entity.position, entity.velocity, entity.yaw)
+                            .with_kind(entity.kind)
+                            .with_model(entity.model)
+                    }));
             }
         }
-        Ok(&self.events)
     }
 }
 
@@ -1798,7 +1940,7 @@ impl App {
                 SystemId::Hud => self.step_hud(dt),
                 // The 3D frame is assembled in `present`; nothing to do here.
                 SystemId::Render => {}
-                SystemId::Netplay => self.pump_netplay(),
+                SystemId::Netplay => self.pump_netplay(input),
             }
         });
     }
@@ -2043,37 +2185,124 @@ impl App {
 
     /// One fixed step of the optional netplay driver.
     ///
-    /// The host publishes the local player's pose; a join accumulates the
-    /// host's state in the driver's replicated world. A transport error is
+    /// The co-op host publishes the local player's pose and resolves the
+    /// joining player's input; the join samples its own input into the
+    /// prediction protocol and reconciles on authority. A transport error is
     /// terminal for the session, so it is reported once and the driver is
     /// dropped while the rest of the game keeps running.
-    fn pump_netplay(&mut self) {
+    fn pump_netplay(&mut self, input: &PlayerInput) {
+        if self.netplay.is_none() {
+            return;
+        }
         let local = NetplayEntity::new(
             PLAYER_NETPLAY_ID,
             self.mission.player.position(),
             self.mission.player.actor.vel,
             self.mission.player.actor.yaw,
         );
+        // The pause menu freezes the simulation; the network session keeps
+        // running, but held keys must not fire or move the predicted body while
+        // the player is reading a menu.
+        let coop_input = (!self.menu.open).then(|| self.coop_input(input));
         let mut ended = false;
         if let Some(netplay) = self.netplay.as_mut() {
-            match netplay.step(FIXED_DT as f64, Some(local)) {
-                Ok(events) => {
-                    for event in events {
-                        match event {
-                            NetplayEvent::Connected => println!("[NETPLAY] peer connected"),
-                            NetplayEvent::Delta { .. } => {}
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!("[NETPLAY] session ended: {error}");
-                    ended = true;
-                }
+            if let Err(error) = netplay.step_with_input(FIXED_DT as f64, Some(local), coop_input) {
+                eprintln!("[NETPLAY] session ended: {error}");
+                ended = true;
             }
         }
         if ended {
             self.netplay = None;
+            return;
         }
+        self.present_netplay();
+    }
+
+    /// The co-op input sample for this fixed step: movement in world space
+    /// (the mission's own camera-relative basis), the aim heading and the fire
+    /// bit.
+    fn coop_input(&self, input: &PlayerInput) -> CoopInput {
+        let yaw = self.camera.yaw;
+        let (sin, cos) = (yaw.sin(), yaw.cos());
+        let mut wish = Vec3::new(input.right, 0.0, input.forward);
+        if wish.length() > 1.0 {
+            wish = wish.normalize();
+        }
+        let movement = Vec3::new(
+            sin * wish.z + cos * wish.x,
+            0.0,
+            cos * wish.z - sin * wish.x,
+        );
+        CoopInput::new(movement, yaw, input.shoot)
+    }
+
+    /// Routes the co-op events of the last netplay step into presentation.
+    ///
+    /// A host-side [`CoopEvent::RemoteShot`] is a real shot of the joining
+    /// player resolved by the authoritative weapon, so it becomes the same
+    /// muzzle/hit effects a local shot produces. A join-side
+    /// [`CoopEvent::CombatReconciled`] is the host's correction of the
+    /// predicted weapon: the HUD ammo follows the reconciled prediction instead
+    /// of the mission's local weapon.
+    fn present_netplay(&mut self) {
+        let mut fx = take_event_buffer(&mut self.sim_events);
+        let mut ammo = None;
+        let mut shot_sound = None;
+        {
+            let Some(netplay) = self.netplay.as_ref() else {
+                self.sim_events = fx;
+                return;
+            };
+            for event in netplay.events() {
+                match event {
+                    CoopEvent::Connected => println!("[NETPLAY] peer connected"),
+                    CoopEvent::RemoteShot {
+                        fired: true, hit, ..
+                    } => {
+                        let Some((origin, dir)) = netplay.remote_shot_pose() else {
+                            continue;
+                        };
+                        fx.push(MissionEvent::MuzzleFlash(origin + dir * 0.6, dir));
+                        let sound = match netplay.host().map(|host| host.remote_weapon().class()) {
+                            Some(WeaponClass::Rifle | WeaponClass::Smg | WeaponClass::Sniper) => {
+                                Sound::Rifle
+                            }
+                            _ => Sound::Pistol,
+                        };
+                        shot_sound = Some((sound, origin));
+                        if let Some(id) = hit {
+                            if let Some(target) = netplay.world_entity(*id) {
+                                let point = match target.kind {
+                                    EntityKind::Player | EntityKind::Ped => {
+                                        target.position + Vec3::new(0.0, PLAYER_HEIGHT * 0.6, 0.0)
+                                    }
+                                    _ => target.position + Vec3::new(0.0, 1.0, 0.0),
+                                };
+                                match target.kind {
+                                    EntityKind::Player | EntityKind::Ped => {
+                                        fx.push(MissionEvent::Blood(point, dir))
+                                    }
+                                    _ => fx.push(MissionEvent::Impact(point, dir * -1.0)),
+                                }
+                            }
+                        }
+                    }
+                    CoopEvent::CombatReconciled { .. } => {
+                        if let Some(join) = netplay.join() {
+                            ammo = Some(ammo_gauge(join.predicted_weapon().weapon()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(gauge) = ammo {
+            self.hud_extras.ammo = Some(gauge);
+        }
+        if let Some((sound, origin)) = shot_sound {
+            self.audio.play_at(sound, Some(origin));
+        }
+        self.sim_events = self.apply_events(fx);
     }
 
     /// Renders the current state and presents one frame.
@@ -2382,9 +2611,11 @@ impl App {
             }
         }
         // Replicated bodies are part of the scene too: the join draws them, so
-        // they ground exactly like the local bodies of the same kind.
+        // they ground exactly like the local bodies of the same kind. The draw
+        // list is the interpolated one, so a remote body grounds where it is
+        // drawn rather than at the last raw snapshot.
         if let Some(netplay) = self.netplay.as_ref() {
-            render::push_remote_shadow_casters(casters, netplay.remote_world());
+            render::push_remote_shadow_casters(casters, netplay.render_world());
         }
     }
 
@@ -2524,11 +2755,11 @@ impl App {
                 .dyn_actors
                 .append_transformed(&m, &Mat4::IDENTITY, Vec4::ONE);
         }
-        // The join's replicated world is drawn with its own kind/model/pose.
-        // It is never inserted into the mission, so local input cannot drive
-        // these entities; this is presentation only.
+        // The remote bodies are drawn with their own kind/model/pose, from the
+        // interpolated draw list. They are never inserted into the mission, so
+        // local input cannot drive these entities; this is presentation only.
         if let Some(netplay) = self.netplay.as_ref() {
-            self.renderer.build_remote_entities(netplay.remote_world());
+            self.renderer.build_remote_entities(netplay.render_world());
         }
     }
 
@@ -2550,10 +2781,11 @@ impl App {
             {
                 let anchor = minimap_anchor(&self.mission);
                 let mut blips = mission_blips(&self.mission, &self.level, anchor);
-                // The join's replicated bodies are on the HUD map too; they
-                // are display-only and never enter the mission entity lists.
+                // The peer's bodies are on the HUD map too, at the poses they
+                // are drawn with; they are display-only and never enter the
+                // mission entity lists.
                 if let Some(netplay) = self.netplay.as_ref() {
-                    blips.extend(netplay_blips(netplay.remote_world(), anchor));
+                    blips.extend(netplay_blips(netplay.render_world(), anchor));
                 }
                 let mut extras = self.hud_extras;
                 let state = self.hud_state(w as f32, h as f32, &blips);
@@ -4715,7 +4947,9 @@ mod tests {
         let (mut host, mut join) = NetplayDriver::pair(30.0, 8).expect("pair");
         let dt = FIXED_DT as f64;
         let first = NetplayEntity::new(1, Vec3::ZERO, Vec3::ZERO, 0.0);
-        let second = NetplayEntity::new(2, Vec3::new(8.0, 0.0, 0.0), Vec3::ZERO, 0.0);
+        // 2 is reserved for the joining player by the co-op slice, so the
+        // host's second body uses 3.
+        let second = NetplayEntity::new(3, Vec3::new(8.0, 0.0, 0.0), Vec3::ZERO, 0.0);
 
         for _ in 0..120 {
             host.step(dt, Some(first)).expect("host step");
@@ -4723,7 +4957,7 @@ mod tests {
         }
         assert_eq!(join.remote_world(), std::slice::from_ref(&first));
 
-        // The host's next snapshot carries only id 2: id 1 is a removal.
+        // The host's next snapshot carries only id 3: id 1 is a removal.
         for _ in 0..240 {
             host.step(dt, Some(second)).expect("host step");
             join.step(dt, None).expect("join step");
@@ -4732,6 +4966,237 @@ mod tests {
             join.remote_world(),
             std::slice::from_ref(&second),
             "a removed remote entity must leave the draw list"
+        );
+    }
+
+    /// A deterministic zero-latency link for the app-level co-op pins.
+    ///
+    /// The interpolation delay is wider than the default two ticks so the
+    /// interpolate pin can sample a render time strictly between two received
+    /// snapshots even though reliable delivery lands a couple of ticks after
+    /// the snapshot's own tick.
+    fn app_coop_config() -> CoopConfig {
+        CoopConfig {
+            interpolation_delay_ticks: 5,
+            link: ow_net::transport::LinkConfig {
+                latency: 0.0,
+                jitter: 0.0,
+                loss: 0.0,
+                duplicate: 0.0,
+                reorder: 0.0,
+            },
+            seed: 7,
+            ..CoopConfig::default()
+        }
+    }
+
+    /// One co-op tick at the config's snapshot rate.
+    fn app_coop_dt(config: &CoopConfig) -> f64 {
+        1.0 / config.tick_rate
+    }
+
+    /// The join fires, the host's authoritative weapon resolves exactly one
+    /// shot against the host world, the outcome replicates back into the join's
+    /// predicted weapon, and the duplicated unacknowledged window is applied
+    /// only once.
+    #[test]
+    fn app_coop_join_fire_replicates_and_a_duplicated_input_applies_once() {
+        let config = app_coop_config();
+        let (mut host, mut join) = NetplayDriver::pair_with_config(&config).expect("pair");
+        let dt = app_coop_dt(&config);
+        let target = NetplayEntity::new(10, Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.0)
+            .with_kind(EntityKind::Ped);
+
+        // One fire sample, then a second join step before the host runs: the
+        // unacknowledged window is repeated verbatim, so the host receives the
+        // same frame twice.
+        join.step_with_input(dt, None, Some(CoopInput::new(Vec3::ZERO, 0.0, true)))
+            .expect("join fire");
+        join.step_with_input(dt, None, None).expect("join repeat");
+
+        let mut host_events = Vec::new();
+        let mut join_events = Vec::new();
+        for _ in 0..240 {
+            host.step_world(dt, std::slice::from_ref(&target), None)
+                .expect("host step");
+            join.step_with_input(dt, None, None).expect("join step");
+            host_events.extend_from_slice(host.events());
+            join_events.extend_from_slice(join.events());
+            if host_events
+                .iter()
+                .any(|event| matches!(event, CoopEvent::RemoteShot { fired: true, .. }))
+                && join_events
+                    .iter()
+                    .any(|event| matches!(event, CoopEvent::CombatReconciled { .. }))
+            {
+                break;
+            }
+        }
+
+        let host_half = host.host().expect("host half");
+        assert_eq!(
+            host_half.applied_inputs(),
+            1,
+            "the repeated input window must apply once"
+        );
+        assert_eq!(host_half.remote_weapon().shots_fired, 1, "one host-side shot");
+        assert!(
+            host_events.iter().any(|event| matches!(
+                event,
+                CoopEvent::RemoteShot {
+                    fired: true,
+                    hit: Some(10),
+                    ..
+                }
+            )),
+            "the host must resolve the shot against its world: {host_events:?}"
+        );
+        assert!(
+            join_events
+                .iter()
+                .any(|event| matches!(event, CoopEvent::CombatReconciled { .. })),
+            "the shot outcome must replicate back: {join_events:?}"
+        );
+        let join_half = join.join().expect("join half");
+        assert_eq!(
+            join_half.predicted_weapon().weapon().in_magazine,
+            host_half.remote_weapon().in_magazine
+        );
+        assert_eq!(
+            join_half.predicted_weapon().weapon().reserve,
+            host_half.remote_weapon().reserve
+        );
+    }
+
+    /// A combat report from the join is never authority: the host counts and
+    /// discards it, leaving the weapon and the world untouched.
+    #[test]
+    fn app_coop_forged_combat_report_is_ignored() {
+        use crate::netplay::{CombatState, CoopMessage, ShotResult};
+
+        let config = app_coop_config();
+        // Keep the raw join session on this side of the pair: the forgery is
+        // what a hostile peer would put on the wire, and it must reach the
+        // composed app-level host through the real transport.
+        let (host_session, mut join_session) = NetplaySession::pair_with(
+            config.tick_rate,
+            config.max_entities,
+            config.link,
+            config.seed,
+        )
+        .expect("pair");
+        let mut host = NetplayDriver::with_host(
+            CoopHost::from_session(host_session, &config).expect("host"),
+        );
+
+        let forged = CoopMessage::Combat(CombatState {
+            ack_seq: u32::MAX - 1,
+            tick: 1,
+            shots: vec![ShotResult {
+                seq: 1,
+                fired: true,
+                hit: Some(PLAYER_NETPLAY_ID),
+            }],
+            magazine: 0,
+            reserve: 0,
+        });
+        join_session.send_coop(&forged).expect("queue the forgery");
+
+        let dt = app_coop_dt(&config);
+        let mut clock = 0.0;
+        for _ in 0..240 {
+            clock += dt;
+            join_session.advance(clock).expect("join clock");
+            join_session.poll(clock).expect("join pump");
+            host.step_world(dt, &[], None).expect("host step");
+            if host
+                .host()
+                .is_some_and(|half| half.rejected_combat_reports() > 0)
+            {
+                break;
+            }
+        }
+        let host_half = host.host().expect("host half");
+        assert_eq!(host_half.rejected_combat_reports(), 1);
+        assert_eq!(
+            host_half.remote_weapon().in_magazine,
+            WeaponClass::Pistol.spec().magazine,
+            "a forged report must not touch the ammo"
+        );
+        assert_eq!(host_half.remote_weapon().shots_fired, 0);
+        assert!(!host
+            .events()
+            .iter()
+            .any(|event| matches!(event, CoopEvent::RemoteShot { .. })));
+    }
+
+    /// The join's draw list interpolates the remote world between snapshots
+    /// instead of snapping to the newest one.
+    #[test]
+    fn app_coop_remote_entities_interpolate() {
+        let config = app_coop_config();
+        let (mut host, mut join) = NetplayDriver::pair_with_config(&config).expect("pair");
+        let dt = app_coop_dt(&config);
+        let first = NetplayEntity::new(1, Vec3::ZERO, Vec3::ZERO, 0.0);
+        let second = NetplayEntity::new(1, Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, 0.0);
+
+        for _ in 0..120 {
+            host.step_world(dt, std::slice::from_ref(&first), None)
+                .expect("host step");
+            join.step_with_input(dt, None, None).expect("join step");
+            if join.remote_world() == std::slice::from_ref(&first) {
+                break;
+            }
+        }
+        assert_eq!(join.remote_world(), std::slice::from_ref(&first));
+        // Let several ticks pass so the two samples are far apart.
+        for _ in 0..30 {
+            host.step_world(dt, std::slice::from_ref(&first), None)
+                .expect("host step");
+            join.step_with_input(dt, None, None).expect("join step");
+        }
+        for _ in 0..120 {
+            host.step_world(dt, std::slice::from_ref(&second), None)
+                .expect("host step");
+            join.step_with_input(dt, None, None).expect("join step");
+            if join.remote_world() == std::slice::from_ref(&second) {
+                break;
+            }
+        }
+        assert_eq!(join.remote_world(), std::slice::from_ref(&second));
+
+        // One more tick samples the delayed render time, which sits strictly
+        // between the two snapshots: the drawn position must not jump.
+        host.step_world(dt, std::slice::from_ref(&second), None)
+            .expect("host step");
+        join.step_with_input(dt, None, None).expect("join step");
+        let drawn = join.render_world();
+        let join_half = join.join().expect("join half");
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
+        assert!(
+            drawn[0].position.x > first.position.x && drawn[0].position.x < second.position.x,
+            "remote entity must interpolate, got {} (samples {:?}..{:?}, tick {}, delay {})",
+            drawn[0].position.x,
+            join_half.interpolator().oldest_tick(),
+            join_half.interpolator().newest_tick(),
+            join_half.session().tick(),
+            config.interpolation_delay_ticks,
+        );
+    }
+
+    /// A disabled configuration composes no co-op driver at all, so the
+    /// single-player path cannot enter the co-op code.
+    #[test]
+    fn app_netplay_disabled_composes_no_coop_driver() {
+        assert_eq!(Options::default().netplay.mode, NetplayMode::Disabled);
+        assert!(NetplayDriver::from_config(&NetplayConfig::disabled())
+            .expect("inert")
+            .is_none());
+        assert_eq!(
+            resolve_netplay_config_explicit(&NetplayConfig::disabled(), false, None)
+                .expect("default")
+                .mode,
+            NetplayMode::Disabled
         );
     }
 
