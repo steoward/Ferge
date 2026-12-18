@@ -86,11 +86,13 @@ fn goldens_regenerate_byte_for_byte() {
         names,
         vec![
             "BrightFragment",
+            "CascadeLightingFragment",
             "CopyFragment",
             "DownsampleFragment",
             "FxaaFragment",
             "GeometryFragment",
             "GeometryVertex",
+            "GeometryVertexInstanced",
             "GroundShadowFragment",
             "GroundShadowVertex",
             "LightingFragment",
@@ -101,6 +103,7 @@ fn goldens_regenerate_byte_for_byte() {
             "PostFragment",
             "QuadVertex",
             "ShadowVertex",
+            "ShadowVertexInstanced",
             "SkyDomeFragment",
             "SkyDomeVertex",
             "TaaFragment"
@@ -282,6 +285,11 @@ fn repeated_translation_is_byte_identical() {
 /// replacement that must change the generated GLSL.
 const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("BrightFragment", "0.2126", "0.3126"),
+    (
+        "CascadeLightingFragment",
+        "max(0.02, u_cascade_texel[layer])",
+        "max(0.03, u_cascade_texel[layer])",
+    ),
     // CopyFragment has no numeric literal: its one edit is the sample
     // coordinate, which must still change the generated GLSL.
     ("CopyFragment", "input.v_uv", "input.v_uv * 0.5"),
@@ -293,6 +301,11 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "clamp(surface.r, 0.06, 1.0)",
     ),
     ("GeometryVertex", "clamp(index, 0, 63)", "clamp(index, 0, 62)"),
+    (
+        "GeometryVertexInstanced",
+        "abs(determinant) < 1.0e-8",
+        "abs(determinant) < 1.0e-7",
+    ),
     ("GroundShadowFragment", "0.78", "0.88"),
     (
         "GroundShadowVertex",
@@ -319,13 +332,18 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
         "float4(input.in_position, 1.0)",
         "float4(input.in_position, 1.5)",
     ),
+    (
+        "ShadowVertexInstanced",
+        "float4(input.in_position, 1.0)",
+        "float4(input.in_position, 1.5)",
+    ),
     ("SkyDomeFragment", "float a = 2.51;", "float a = 2.61;"),
     (
         "SkyDomeVertex",
         "float4(input.in_position, 1.0)",
         "float4(input.in_position, 1.5)",
     ),
-    ("TaaFragment", "0.02 * clip.w", "0.03 * clip.w"),
+    ("TaaFragment", "0.02 * view_depth(clip, orthographic)", "0.03 * view_depth(clip, orthographic)"),
 ];
 
 #[test]
@@ -534,6 +552,9 @@ fn combined_sampler_names_are_reconstructed_from_the_hlsl() {
         let hlsl = read_source(job);
         let mut expected: Vec<String> = hlsl_texture_sampler_pairs(&hlsl)
             .into_iter()
+            // A declared-but-unread texture is dropped by dxc and never
+            // becomes a combined sampler.
+            .filter(|(texture, _)| texture_is_referenced(&hlsl, texture))
             .map(|(texture, sampler)| combined_sampler_name(&texture, &sampler))
             .collect();
         // A texture fetched by integer coordinate has no sampler of its own,
@@ -634,19 +655,57 @@ const INJECTED_UNIFORMS: &[(&str, &[&str])] = &[(
 /// `in_bone_weights`/`in_bone_indices` sixth and seventh but binds them at 7
 /// and 8 (locations 6 and 9-12 belong to other streams), so its real table is
 /// stated here instead of inferred.
-const ATTRIBUTE_BINDINGS: &[(&str, &[(u32, &str)])] = &[(
-    "GeometryVertex",
-    &[
-        (0, "in_position"),
-        (1, "in_normal"),
-        (2, "in_color"),
-        (3, "in_uv0"),
-        (4, "in_tangent"),
-        (5, "in_bitangent"),
-        (7, "in_bone_weights"),
-        (8, "in_bone_indices"),
-    ],
-)];
+const ATTRIBUTE_BINDINGS: &[(&str, &[(u32, &str)])] = &[
+    (
+        "GeometryVertex",
+        &[
+            (0, "in_position"),
+            (1, "in_normal"),
+            (2, "in_color"),
+            (3, "in_uv0"),
+            (4, "in_tangent"),
+            (5, "in_bitangent"),
+            (7, "in_bone_weights"),
+            (8, "in_bone_indices"),
+        ],
+    ),
+    (
+        // The assembled shadow variant declares in_position first and the
+        // instance columns after it, but the host binds them at 9..12.
+        "ShadowVertexInstanced",
+        &[
+            (0, "in_position"),
+            (9, "in_instance_col0"),
+            (10, "in_instance_col1"),
+            (11, "in_instance_col2"),
+            (12, "in_instance_col3"),
+        ],
+    ),
+    (
+        // The assembled G-buffer variant adds the current-instance columns at
+        // 9..12 and the previous-instance columns at 6 and 13..15 to the base
+        // table.
+        "GeometryVertexInstanced",
+        &[
+            (0, "in_position"),
+            (1, "in_normal"),
+            (2, "in_color"),
+            (3, "in_uv0"),
+            (4, "in_tangent"),
+            (5, "in_bitangent"),
+            (6, "in_previous_instance_col0"),
+            (7, "in_bone_weights"),
+            (8, "in_bone_indices"),
+            (9, "in_instance_col0"),
+            (10, "in_instance_col1"),
+            (11, "in_instance_col2"),
+            (12, "in_instance_col3"),
+            (13, "in_previous_instance_col1"),
+            (14, "in_previous_instance_col2"),
+            (15, "in_previous_instance_col3"),
+        ],
+    ),
+];
 
 /// HLSL packing members, keyed by port, that round a cbuffer to a 16-byte
 /// multiple and have no Rust twin.
@@ -745,6 +804,13 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         rust_constant: "LIGHTING_FRAGMENT",
     },
     PortPin {
+        // The assembled program itself: the pin re-evaluates
+        // `cascade_lighting_fragment()` from gpu_deferred.rs.
+        name: "CascadeLightingFragment",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "cascade_lighting_fragment",
+    },
+    PortPin {
         name: "PbrVertex",
         rust_file: "crates/render/src/pbr_pipeline.rs",
         rust_constant: "MODERN_PBR_VERTEX_SHADER",
@@ -785,6 +851,20 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "ShadowVertex",
         rust_file: "crates/render/src/gpu_deferred.rs",
         rust_constant: "SHADOW_VERTEX",
+    },
+    PortPin {
+        // The assembled program itself: the pin re-evaluates
+        // `shadow_vertex_instanced()` from gpu_deferred.rs.
+        name: "ShadowVertexInstanced",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "shadow_vertex_instanced",
+    },
+    PortPin {
+        // The assembled program itself: the pin re-evaluates
+        // `geometry_vertex_instanced()` from gpu_deferred.rs.
+        name: "GeometryVertexInstanced",
+        rust_file: "crates/render/src/gpu_deferred.rs",
+        rust_constant: "geometry_vertex_instanced",
     },
 ];
 
@@ -1260,6 +1340,13 @@ fn expected_combined_samplers(hlsl_source: &str, hlsl: &Interface) -> Vec<(Strin
     let queried = samplerless_textures(hlsl_source);
     let mut combined = Vec::new();
     for (texture, real, ty) in &hlsl.samplers {
+        // A texture that is declared but never read is eliminated by dxc, so
+        // it is not part of the compiled interface: the cascade lighting
+        // variant keeps the base's `u_shadow_map` declaration but samples only
+        // the array (shaders/README.md trap 11).
+        if !texture_is_referenced(hlsl_source, texture) {
+            continue;
+        }
         combined.push((real.clone(), ty.clone()));
         // An unpaired texture's `real` name IS the dummy one; do not list it twice.
         if queried.contains(texture) && !real.ends_with(DUMMY_SAMPLER) {
@@ -1267,6 +1354,35 @@ fn expected_combined_samplers(hlsl_source: &str, hlsl: &Interface) -> Vec<(Strin
         }
     }
     combined
+}
+
+/// Whether an HLSL texture is actually read, not merely declared.
+///
+/// Its declaration is one occurrence of the identifier; every use (a
+/// `Sample`, `Load` or `GetDimensions` call) adds one. dxc eliminates a
+/// declared-but-unused texture, so it is not part of the compiled interface
+/// even though the source declares it.
+fn texture_is_referenced(hlsl_source: &str, texture: &str) -> bool {
+    let text = strip_line_comments(hlsl_source);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut occurrences = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if &text[start..index] == texture {
+                occurrences += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+    occurrences > 1
 }
 
 /// The `N` of `key = N` inside a `layout(...)` qualifier.
@@ -1480,11 +1596,53 @@ fn parse_glsl_declaration(line: &str, location: Option<u32>) -> Option<(DeclKind
     ))
 }
 
-/// Reads one `&str` constant out of a Rust source file.
+/// A shipped program the renderer assembles at runtime from a base literal.
+///
+/// `ow-shader` cannot call `ow-render`, so the pin re-evaluates the generator's
+/// `.replace` chain from the `gpu_deferred.rs` source text: the same base
+/// literal, the same replacements, in the same order. A generator edit this
+/// evaluator cannot resolve fails the pin loudly instead of comparing stale
+/// text.
+struct AssembledSource {
+    /// The expression the renderer uses, as the pin names it.
+    expression: &'static str,
+    /// The function whose `.replace` chain builds the program.
+    generator: &'static str,
+    /// The literal the chain starts from.
+    base: &'static str,
+}
+
+/// Every assembled program that has an HLSL port.
+const ASSEMBLED_SOURCES: &[AssembledSource] = &[
+    AssembledSource {
+        expression: "geometry_vertex_instanced",
+        generator: "geometry_vertex_instanced_from",
+        base: "GEOMETRY_VERTEX",
+    },
+    AssembledSource {
+        expression: "shadow_vertex_instanced",
+        generator: "shadow_vertex_instanced",
+        base: "SHADOW_VERTEX",
+    },
+    AssembledSource {
+        expression: "cascade_lighting_fragment",
+        generator: "cascade_lighting_fragment",
+        base: "LIGHTING_FRAGMENT",
+    },
+];
+
+/// Reads one shader source out of a Rust file: either a `&str` constant or an
+/// assembled expression (see [`ASSEMBLED_SOURCES`]).
 fn rust_constant(relative_path: &str, name: &str) -> String {
     let path = repo_root().join(relative_path);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    // The checkout may be CRLF; the shader text is compared with LF goldens,
+    // and a `\` line continuation in a Rust literal is `\` + CRLF here.
+    let text = text.replace("\r\n", "\n");
+    if let Some(assembled) = ASSEMBLED_SOURCES.iter().find(|source| source.expression == name) {
+        return assemble_shader(&text, assembled);
+    }
     let marker = format!("const {name}: &str = r#\"");
     let start = text
         .find(&marker)
@@ -1495,6 +1653,517 @@ fn rust_constant(relative_path: &str, name: &str) -> String {
         .unwrap_or_else(|| panic!("{name} has no closing raw-string delimiter"))
         + start;
     text[start..end].to_string()
+}
+
+/// Rebuilds one assembled program from the `gpu_deferred.rs` source.
+fn assemble_shader(source: &str, assembled: &AssembledSource) -> String {
+    let generator = function_body(source, assembled.generator);
+    if assembled.expression != assembled.generator {
+        let wrapper = function_body(source, assembled.expression);
+        assert!(
+            wrapper.contains(assembled.generator) && wrapper.contains(assembled.base),
+            "{} must forward to {}({})",
+            assembled.expression,
+            assembled.generator,
+            assembled.base
+        );
+    } else {
+        assert!(
+            generator.contains(assembled.base),
+            "{} must start from {}",
+            assembled.generator,
+            assembled.base
+        );
+    }
+    let locals = local_bindings(generator);
+    let mut shader = resolve_expression(assembled.base, &locals, source);
+    let mut rest = generator;
+    let mut applied = 0;
+    while let Some(offset) = rest.find(".replace(") {
+        let call = &rest[offset + ".replace(".len()..];
+        let arguments = call_arguments(call);
+        let parts = split_arguments(arguments);
+        assert_eq!(
+            parts.len(),
+            2,
+            "{}: .replace takes two arguments",
+            assembled.expression
+        );
+        let from = resolve_expression(parts[0], &locals, source);
+        let to = resolve_expression(parts[1], &locals, source);
+        let matches = shader.matches(&from).count();
+        assert_eq!(
+            matches, 1,
+            "{}: replacement {applied} matched {matches} times instead of once: {from:?}",
+            assembled.expression
+        );
+        shader = shader.replace(&from, &to);
+        applied += 1;
+        rest = &call[arguments.len() + 1..];
+    }
+    assert!(
+        applied > 0,
+        "{}: the generator applies no replacements",
+        assembled.expression
+    );
+    assert!(
+        shader.starts_with("#version"),
+        "{}: the assembled source is not GLSL",
+        assembled.expression
+    );
+    shader
+}
+
+/// Resolves one expression of the assembly to the string it produces: a
+/// literal, a `format!` call, or a named binding (local first, then module).
+fn resolve_expression(expression: &str, locals: &BTreeMap<String, &str>, source: &str) -> String {
+    let stripped = strip_comments(expression);
+    let expression = stripped.trim();
+    if let Some(rest) = expression.strip_prefix('&') {
+        return resolve_expression(rest, locals, source);
+    }
+    if let Some(rest) = expression
+        .strip_prefix("Some(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return resolve_expression(rest, locals, source);
+    }
+    if expression.starts_with("format!(") {
+        return expand_format(expression, locals, source);
+    }
+    if expression.starts_with('"') || expression.starts_with("r\"") || expression.starts_with("r#")
+    {
+        let (value, _) = parse_literal(expression);
+        return value;
+    }
+    if let Some(value) = locals.get(expression) {
+        return resolve_expression(value, locals, source);
+    }
+    if let Some(value) = constant_expression(source, expression) {
+        return resolve_expression(&value, locals, source);
+    }
+    if !expression.is_empty()
+        && expression
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.' || character == '_')
+    {
+        // A numeric literal formatted into the shader (`8`, `0.02`).
+        return expression.replace('_', "");
+    }
+    panic!("cannot resolve the shader assembly expression `{expression}`");
+}
+
+/// Expands one `format!(...)` call: explicit named arguments plus implicit
+/// captures from the surrounding bindings.
+fn expand_format(expression: &str, locals: &BTreeMap<String, &str>, source: &str) -> String {
+    let inside = &expression["format!(".len()..expression.len() - 1];
+    let arguments = split_arguments(inside);
+    let (template, _) = parse_literal(arguments[0]);
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for argument in &arguments[1..] {
+        let (name, value) = argument
+            .split_once('=')
+            .unwrap_or_else(|| panic!("format argument `{argument}` is not named"));
+        named.insert(
+            name.trim().to_string(),
+            resolve_expression(value, locals, source),
+        );
+    }
+    let mut expanded = String::new();
+    let mut characters = template.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '{' => {
+                if characters.peek() == Some(&'{') {
+                    characters.next();
+                    expanded.push('{');
+                    continue;
+                }
+                let mut name = String::new();
+                for character in characters.by_ref() {
+                    if character == '}' {
+                        break;
+                    }
+                    name.push(character);
+                }
+                let name = name.trim();
+                let value = match named.get(name) {
+                    Some(value) => value.clone(),
+                    None => resolve_expression(name, locals, source),
+                };
+                expanded.push_str(&value);
+            }
+            '}' => {
+                if characters.peek() == Some(&'}') {
+                    characters.next();
+                }
+                expanded.push('}');
+            }
+            other => expanded.push(other),
+        }
+    }
+    expanded
+}
+
+/// The `const`/`let` bindings inside one function body, as expression text.
+fn local_bindings(body: &str) -> BTreeMap<String, &str> {
+    let bytes = body.as_bytes();
+    let mut bindings = BTreeMap::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            index = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else if (bytes[index..].starts_with(b"const ")
+            || bytes[index..].starts_with(b"let "))
+            && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+        {
+            let keyword = if bytes[index..].starts_with(b"const ") {
+                "const "
+            } else {
+                "let "
+            };
+            match parse_binding(&body[index + keyword.len()..]) {
+                Some((name, expression, consumed)) => {
+                    bindings.insert(name, expression);
+                    index += keyword.len() + consumed;
+                }
+                None => index += 1,
+            }
+        } else {
+            index += 1;
+        }
+    }
+    bindings
+}
+
+/// `NAME[: Type] = <expr>;` at the start of a declaration: the name, the
+/// expression and the bytes it spans.
+fn parse_binding(text: &str) -> Option<(String, &str, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() && is_identifier_byte(bytes[index]) {
+        index += 1;
+    }
+    if index == 0 {
+        return None;
+    }
+    let name = text[..index].to_string();
+    let mut cursor = index;
+    while cursor < bytes.len() && bytes[cursor] != b';' && bytes[cursor] != b'=' {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'=') {
+        return None;
+    }
+    let rest = text[cursor + 1..].trim_start();
+    let expression = expression_end(rest)?;
+    let consumed = (text.len() - rest.len()) + expression.len() + 1;
+    Some((name, expression, consumed))
+}
+
+/// The expression before the next top-level `;`, bracket- and string-aware.
+fn expression_end(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut depth = 0i32;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index = find_bytes(bytes, index, b"\n").unwrap_or(bytes.len());
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = find_bytes(bytes, index + 2, b"*/")? + 2;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else {
+            match bytes[index] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' if depth == 0 => return Some(&text[..index]),
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// The right-hand side of `const <name>: ... = <expr>;` in a Rust source.
+fn constant_expression(source: &str, name: &str) -> Option<String> {
+    let marker = format!("const {name}:");
+    let start = source.find(&marker)?;
+    let bytes = source.as_bytes();
+    let mut index = start + marker.len();
+    while index < bytes.len() && bytes[index] != b'=' {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    let rest = source[index + 1..].trim_start();
+    expression_end(rest).map(str::to_string)
+}
+
+/// The body of `fn <name>(...) { ... }`, braces balanced over strings and
+/// comments.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let marker = format!("fn {name}(");
+    let start = source
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{name} is not defined in gpu_deferred.rs"));
+    let bytes = source.as_bytes();
+    let open = start + source[start..].find('{').expect("a function body");
+    let mut depth = 0i32;
+    let mut index = open;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            index = find_bytes(bytes, index, b"\n").unwrap_or(bytes.len());
+        } else if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = find_bytes(bytes, index + 2, b"*/").expect("a closed comment") + 2;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else if bytes[index] == b'{' {
+            depth += 1;
+            index += 1;
+        } else if bytes[index] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return &source[open + 1..index];
+            }
+            index += 1;
+        } else {
+            index += 1;
+        }
+    }
+    panic!("unbalanced braces in {name}");
+}
+
+/// The text inside a call whose opening parenthesis was just consumed.
+fn call_arguments(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            index = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else {
+            match bytes[index] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' if depth == 0 => return &text[..index],
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    panic!("unbalanced call in the shader generator");
+}
+
+/// Splits a call's argument list at top-level commas.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut arguments = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            index = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else {
+            match bytes[index] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    arguments.push(text[start..index].trim());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    arguments.push(text[start..].trim());
+    arguments.retain(|argument| !argument.is_empty());
+    arguments
+}
+
+/// Decodes one literal expression: a normal or raw Rust string.
+fn parse_literal(text: &str) -> (String, &str) {
+    let text = text.trim_start();
+    if text.starts_with('r') && (text[1..].starts_with('"') || text[1..].starts_with('#')) {
+        parse_raw_literal(text)
+    } else {
+        parse_quoted_literal(text)
+    }
+}
+
+/// Decodes a normal Rust string literal at the start of `text`, returning its
+/// value and the remaining text.
+fn parse_quoted_literal(text: &str) -> (String, &str) {
+    assert!(text.starts_with('"'), "expected a string literal: {text}");
+    let mut value = String::new();
+    let mut characters = text[1..].char_indices();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '"' => return (value, &text[offset + 2..]),
+            '\\' => {
+                let (_, escaped) = characters.next().expect("an escape has a character");
+                match escaped {
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'r' => value.push('\r'),
+                    '0' => value.push('\0'),
+                    '\\' => value.push('\\'),
+                    '"' => value.push('"'),
+                    '\n' => {
+                        // A line continuation drops the newline and the next
+                        // line's indentation.
+                        while characters
+                            .clone()
+                            .next()
+                            .map(|(_, next)| next.is_whitespace())
+                            == Some(true)
+                        {
+                            characters.next();
+                        }
+                    }
+                    other => panic!("unsupported string escape \\{other}"),
+                }
+            }
+            other => value.push(other),
+        }
+    }
+    panic!("unterminated string literal");
+}
+
+/// Decodes a raw Rust string literal at the start of `text`.
+fn parse_raw_literal(text: &str) -> (String, &str) {
+    let bytes = text.as_bytes();
+    let mut index = 1;
+    let mut hashes = 0;
+    while bytes.get(index) == Some(&b'#') {
+        hashes += 1;
+        index += 1;
+    }
+    assert_eq!(bytes.get(index), Some(&b'"'), "expected a raw string: {text}");
+    index += 1;
+    let start = index;
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && (0..hashes).all(|offset| bytes.get(index + 1 + offset) == Some(&b'#'))
+        {
+            return (text[start..index].to_string(), &text[index + 1 + hashes..]);
+        }
+        index += 1;
+    }
+    panic!("unterminated raw string literal");
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Whether `bytes[index]` starts a Rust raw string (`r"` or `r#"`).
+fn is_raw_string_start(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index) == Some(&b'r')
+        && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+        && matches!(bytes.get(index + 1), Some(b'"') | Some(b'#'))
+}
+
+/// The byte after a quoted string starting at `index` (which holds `"`).
+fn skip_quoted(bytes: &[u8], mut index: usize) -> usize {
+    index += 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The byte after a raw string starting at `index` (which holds `r`).
+fn skip_raw(bytes: &[u8], mut index: usize) -> usize {
+    index += 1;
+    let mut hashes = 0;
+    while bytes.get(index) == Some(&b'#') {
+        hashes += 1;
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'"') {
+        return index;
+    }
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && (0..hashes).all(|offset| bytes.get(index + 1 + offset) == Some(&b'#'))
+        {
+            return index + 1 + hashes;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// The first occurrence of `needle` in `bytes` at or after `from`.
+fn find_bytes(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    if from > bytes.len() || needle.is_empty() {
+        return None;
+    }
+    bytes[from..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|offset| from + offset)
+}
+
+/// The byte after a `//` or `/* */` comment starting at `index`, if one does.
+fn skip_comment(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'/') {
+        return Some(find_bytes(bytes, index, b"\n").unwrap_or(bytes.len()));
+    }
+    if bytes.get(index) == Some(&b'/') && bytes.get(index + 1) == Some(&b'*') {
+        return Some(find_bytes(bytes, index + 2, b"*/").expect("a closed comment") + 2);
+    }
+    None
+}
+
+/// Removes `//` and `/* */` comments, leaving string literals intact.
+fn strip_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut stripped = String::new();
+    let mut index = 0;
+    let mut copied = 0;
+    while index < bytes.len() {
+        if let Some(next) = skip_comment(bytes, index) {
+            stripped.push_str(&source[copied..index]);
+            stripped.push(' ');
+            index = next;
+            copied = next;
+        } else if bytes[index] == b'"' {
+            index = skip_quoted(bytes, index);
+        } else if is_raw_string_start(bytes, index) {
+            index = skip_raw(bytes, index);
+        } else {
+            index += 1;
+        }
+    }
+    stripped.push_str(&source[copied..]);
+    stripped
 }
 
 /// `true` for an HLSL packing member (`_sky_pad0`, `_downsample_pad0`), which
@@ -1924,19 +2593,19 @@ fn assert_port_interface(
 
     // Vertex attributes: the HLSL and the Rust constant use the engine's
     // names, the golden's are derived from semantics.
-    let hlsl_attributes: Vec<(u32, String)> = hlsl
-        .attributes
-        .iter()
-        .map(|(location, _, ty)| (*location, ty.clone()))
-        .collect();
-    let rust_attributes: Vec<(u32, String)> = match attribute_bindings {
+    //
+    // The Rust constant declares attributes in source order, which is not the
+    // binding order once an assembled variant joins in (the instance columns
+    // sit before the bone streams in the source but after them in the VAO), so
+    // a port with an explicit table is compared in bound-location order.
+    let rust_attribute_locations: Vec<(u32, &str, String)> = match attribute_bindings {
         Some(bindings) => {
             assert_eq!(
                 bindings.len(),
                 rust.attributes.len(),
                 "{port}: the binding table must cover every declared attribute"
             );
-            let mut bound: Vec<(u32, String)> = rust
+            let mut bound: Vec<(u32, &str, String)> = rust
                 .attributes
                 .iter()
                 .map(|(_, name, ty)| {
@@ -1947,18 +2616,27 @@ fn assert_port_interface(
                             panic!("{port}: {name} has no bound attribute location")
                         })
                         .0;
-                    (location, ty.clone())
+                    (location, name.as_str(), ty.clone())
                 })
                 .collect();
-            bound.sort_by_key(|(location, _)| *location);
+            bound.sort_by_key(|(location, _, _)| *location);
             bound
         }
         None => rust
             .attributes
             .iter()
-            .map(|(location, _, ty)| (*location, ty.clone()))
+            .map(|(location, name, ty)| (*location, name.as_str(), ty.clone()))
             .collect(),
     };
+    let hlsl_attributes: Vec<(u32, String)> = hlsl
+        .attributes
+        .iter()
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
+    let rust_attributes: Vec<(u32, String)> = rust_attribute_locations
+        .iter()
+        .map(|(location, _, ty)| (*location, ty.clone()))
+        .collect();
     assert_eq!(
         hlsl_attributes, rust_attributes,
         "{port}: the HLSL attribute locations/types must be the Rust constant's"
@@ -1968,10 +2646,9 @@ fn assert_port_interface(
         .iter()
         .map(|(_, name, _)| name.as_str())
         .collect();
-    let rust_attribute_names: Vec<&str> = rust
-        .attributes
+    let rust_attribute_names: Vec<&str> = rust_attribute_locations
         .iter()
-        .map(|(_, name, _)| name.as_str())
+        .map(|(_, name, _)| *name)
         .collect();
     assert_eq!(
         hlsl_attribute_names, rust_attribute_names,
@@ -2278,6 +2955,70 @@ fn geometry_injection_matches_the_render_assembly() {
     assert_eq!(
         declared, pinned,
         "INJECTED_UNIFORMS must be exactly what geometry_fragment() inserts"
+    );
+}
+
+/// The assembled pins compare against the real variants, not their base
+/// literals.
+///
+/// The assembly evaluator is a source-text re-implementation of three
+/// renderer generators, so a resolver bug that silently returned the base
+/// would leave those pins green against the wrong program. These are the
+/// assembled facts each variant adds on top of its base, plus the cascade
+/// uniform order the assembler fixes (std140 layout).
+#[test]
+fn assembled_sources_resolve_to_the_variants_not_their_base_literals() {
+    let source = "crates/render/src/gpu_deferred.rs";
+    let geometry = rust_constant(source, "geometry_vertex_instanced");
+    assert!(geometry.contains("in vec4 in_instance_col0;"));
+    assert!(geometry.contains("in vec4 in_previous_instance_col0;"));
+    assert!(geometry.contains("uniform int u_has_previous_instance;"));
+    assert!(geometry.contains(
+        "mat3 normal_matrix = mat3(u_normal_matrix) * instance_normal_matrix(instance_model);"
+    ));
+    assert!(
+        !geometry.contains("vec4 world = u_model * local;"),
+        "the base world transform is replaced, not kept beside the instance one"
+    );
+
+    let shadow = rust_constant(source, "shadow_vertex_instanced");
+    assert!(shadow.contains("in vec4 in_instance_col0;"));
+    assert!(
+        !shadow.contains("gl_Position = u_light_mvp * u_model * vec4(in_position, 1.0);"),
+        "the base clip position is replaced by the instanced one"
+    );
+
+    let cascade = rust_constant(source, "cascade_lighting_fragment");
+    assert!(cascade.contains("uniform sampler2DArray u_cascade_shadow_map;"));
+    assert!(
+        !cascade.contains("float shadow_factor(vec3 world) {"),
+        "the single-map shadow function is replaced"
+    );
+    let interface = parse_glsl(&cascade, Stage::Fragment);
+    let leading: Vec<&str> = interface
+        .uniforms
+        .iter()
+        .take(6)
+        .map(|member| member.name.as_str())
+        .collect();
+    assert_eq!(
+        leading,
+        [
+            "u_cascade_light_vp",
+            "u_cascade_splits",
+            "u_cascade_bias",
+            "u_cascade_texel",
+            "u_cascade_count",
+            "u_cascade_view",
+        ],
+        "the assembler's declaration order is the std140 layout"
+    );
+    assert!(
+        interface
+            .samplers
+            .iter()
+            .any(|(texture, _, ty)| texture == "u_cascade_shadow_map" && ty == "sampler2DArray"),
+        "the cascade map stays a sampler2DArray"
     );
 }
 

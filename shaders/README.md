@@ -76,8 +76,9 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `SkyDomeFragment.glsl` | 3933 | `BD2704C25B30AA61` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
-| `TaaFragment.glsl` | 10837 | `4BA5FD297D14BFE3` |
+| `TaaFragment.glsl` | 15034 | `DA138EE63F23812A` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
+| `CascadeLightingFragment.glsl` | 26107 | `EFC4D4D939A6F2CD` |
 | `PbrVertex.glsl` | 6506 | `6F1B8E4DD77AA8CB` |
 | `ModernPbrFragment.glsl` | 31017 | `AF4F61E7C615318E` |
 | `FxaaFragment.glsl` | 2054 | `9DE40BA495E1092B` |
@@ -85,18 +86,22 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `PbrSimpleVertex.glsl` | 1738 | `903E71F4B845F24C` |
 | `PostFragment.glsl` | 827 | `43FF2561D7ACA280` |
 | `GeometryVertex.glsl` | 10518 | `40882D8DA4277626` |
+| `GeometryVertexInstanced.glsl` | 12041 | `1E8BE497797EEB76` |
 | `GeometryFragment.glsl` | 8509 | `AF47E39825EE8AC8` |
 | `BrightFragment.glsl` | 591 | `4DA75DF47F287AEE` |
 | `CopyFragment.glsl` | 290 | `A211E84A72B73415` |
 | `ShadowVertex.glsl` | 423 | `62F5C5F544BD0192` |
+| `ShadowVertexInstanced.glsl` | 706 | `79EC0C00661AC81D` |
 
-The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000.
+The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000. It also mirrors the ortho-aware motion validation: `clip_in_view` replaces the bare `w` sign test, `orthographic_projection` reads the previous projection's last column, and the depth tolerances go through `view_depth`, which recovers view depth from `clip.z` through the projection's depth column under an orthographic projection. GLSL indexes a matrix by column and HLSL by row, so where the Rust source says `u_prev_view_proj[3]` the HLSL reads the same column through `transpose(u_prev_view_proj)[3]`.
 
-The shadow vertex port pins the base `SHADOW_VERTEX` literal only: `shadow_vertex_instanced()` derives the instanced variant from it by string replacement, so the golden does not cover that assembled program.
+The shadow vertex port now covers both texts: `ShadowVertex` pins the base `SHADOW_VERTEX` literal, and `ShadowVertexInstanced` pins the assembled variant `shadow_vertex_instanced()` derives from it. The G-buffer vertex stage (`GeometryVertex`/`GeometryVertexInstanced`) and the lighting pass (`LightingFragment`/`CascadeLightingFragment`) have the same pairing.
+
+An assembled port is not pinned against its base literal: `ASSEMBLED_SOURCES` in `crates/shader/tests/pipeline.rs` names each generator and its base, and the pin re-evaluates the generator's `.replace` chain from the `gpu_deferred.rs` source text - literals, `format!` templates and local `const`/`let` bindings, applied in order - before comparing. A generator edit the evaluator cannot resolve fails the pin instead of comparing stale text. For `CascadeLightingFragment` the uniform order is part of the comparison: the injected declarations sit before `u_light_view_proj` in the assembled source, so the six `u_cascade_*` members lead the HLSL cbuffer, and the array sampler is a `Texture2DArray` (trap 13).
 
 The simple forward PBR vertex port completes the `PBR_VERTEX_SHADER` + `PBR_FRAGMENT_SHADER` pair: its seven TEXCOORD outputs are `PbrFragment`'s seven inputs, checked by location and type (`simple_pbr_stages_link_by_location_and_type`). Its cbuffer sits on binding 1 rather than 0 because the fragment half was ported first and owns point 0; the two stages of one program must not share a binding point.
 
-## Fourteen traps this pipeline actually produced
+## Fifteen traps this pipeline actually produced
 
 These are not hypotheticals. Traps 1-4 appeared while porting the two
 `GROUND_SHADOW_*` shaders, trap 5 while porting the first shader that samples a
@@ -114,7 +119,7 @@ constant is assembled from a base literal plus injected declarations, trap 13
 while refreshing the TAA port against a newer Rust source: the first array
 texture, which the interface pin mis-typed by prefix, and trap 14 while porting
 the modern PBR fragment stage: the first texture that is both sampled and
-size-queried, which lowers to two combined samplers. Each would have
+size-queried, which lowers to two combined samplers, and trap 15 while porting the assembled cascade lighting variant: the first declared-but-unused sampler, which dxc eliminates. Each would have
 shipped a wrong, invisible or unreproducible shader, and each is written up
 with the observation that produced it rather than from first principles.
 
@@ -503,6 +508,22 @@ pair; a pin that assumed one combined name per texture fails on this golden.
 The reverse direction is worth knowing too: the HLSL never says `textureSize`,
 yet the golden does - `GetDimensions` is lowered back to it, mip argument `0`
 included.
+
+### 15. A declared texture can vanish from the compiled interface
+
+The assembled cascade variant keeps the base's `uniform sampler2D u_shadow_map;`
+declaration - the assembly only swaps the shadow function that used it - so the
+HLSL faithfully declares `Texture2D u_shadow_map` with its `SamplerState`. dxc
+then eliminates the unused pair: the golden declares only the six combined
+samplers that are actually read, including `sampler2DArray
+SPIRV_Cross_Combinedu_cascade_shadow_mapu_cascade_shadow_map_sampler`. A pin
+that derives the expected combined names from declarations alone therefore
+expects one name the compiler cannot emit; `expected_combined_samplers` counts
+identifier occurrences and drops a texture whose only mention is its
+declaration. The declaration is still compared HLSL-vs-Rust (both source texts
+declare it, and the Rust sampler set maps onto the HLSL textures one-to-one),
+so the port stays faithful to the assembled source while the golden models
+what the compiler produces.
 
 ## What is *not* claimed here
 

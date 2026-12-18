@@ -234,8 +234,12 @@ impl GoldenSet {
 }
 
 /// Maps a file stem to its stage by the suffix every port in this tree uses.
+///
+/// `VertexInstanced` is a vertex stage too: the instanced variants
+/// (`GeometryVertexInstanced`, `ShadowVertexInstanced`) are vertex-stage
+/// derivations whose descriptive stem happens to end in `Instanced`.
 pub fn stage_for_stem(stem: &str) -> Option<Stage> {
-    if stem.ends_with("Vertex") {
+    if stem.ends_with("Vertex") || stem.ends_with("VertexInstanced") {
         Some(Stage::Vertex)
     } else if stem.ends_with("Fragment") {
         Some(Stage::Fragment)
@@ -398,6 +402,7 @@ mod tests {
     #[test]
     fn file_stems_map_to_their_stage() {
         assert_eq!(stage_for_stem("GroundShadowVertex"), Some(Stage::Vertex));
+        assert_eq!(stage_for_stem("GeometryVertexInstanced"), Some(Stage::Vertex));
         assert_eq!(stage_for_stem("QuadFragment"), Some(Stage::Fragment));
         assert_eq!(stage_for_stem("FooCompute"), Some(Stage::Compute));
         assert_eq!(stage_for_stem("Mystery"), None);

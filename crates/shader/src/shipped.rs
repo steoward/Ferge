@@ -21,6 +21,9 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL: &str =
 /// HLSL-derived GLSL for the lighting pass (ambient occlusion included).
 pub const LIGHTING_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/LightingFragment.glsl");
+/// HLSL-derived GLSL for the lighting pass with the cascade shadow array.
+pub const CASCADE_LIGHTING_FRAGMENT_GLSL: &str =
+    include_str!("../../../shaders/generated/CascadeLightingFragment.glsl");
 /// HLSL-derived GLSL for the modern PBR fragment stage (six samplers), the
 /// pair of [`PBR_VERTEX_GLSL`].
 pub const MODERN_PBR_FRAGMENT_GLSL: &str =
@@ -49,6 +52,9 @@ pub const FXAA_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/Fx
 /// HLSL-derived GLSL for the G-buffer geometry vertex stage (bone palette).
 pub const GEOMETRY_VERTEX_GLSL: &str =
     include_str!("../../../shaders/generated/GeometryVertex.glsl");
+/// HLSL-derived GLSL for the instanced G-buffer geometry vertex stage.
+pub const GEOMETRY_VERTEX_INSTANCED_GLSL: &str =
+    include_str!("../../../shaders/generated/GeometryVertexInstanced.glsl");
 /// HLSL-derived GLSL for the G-buffer geometry fragment stage (four targets).
 pub const GEOMETRY_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/GeometryFragment.glsl");
@@ -65,6 +71,9 @@ pub const COPY_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/Co
 /// HLSL-derived GLSL for the depth-only shadow vertex stage.
 pub const SHADOW_VERTEX_GLSL: &str =
     include_str!("../../../shaders/generated/ShadowVertex.glsl");
+/// HLSL-derived GLSL for the instanced depth-only shadow vertex stage.
+pub const SHADOW_VERTEX_INSTANCED_GLSL: &str =
+    include_str!("../../../shaders/generated/ShadowVertexInstanced.glsl");
 
 /// SHA-256 of [`GROUND_SHADOW_VERTEX_GLSL`].
 pub const GROUND_SHADOW_VERTEX_GLSL_SHA256: &str =
@@ -75,6 +84,9 @@ pub const GROUND_SHADOW_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`LIGHTING_FRAGMENT_GLSL`].
 pub const LIGHTING_FRAGMENT_GLSL_SHA256: &str =
     "9a9195d12ce88562ba05ac09c673992db0b9526db34c2ce97905bde2ccc75cb5";
+/// SHA-256 of [`CASCADE_LIGHTING_FRAGMENT_GLSL`].
+pub const CASCADE_LIGHTING_FRAGMENT_GLSL_SHA256: &str =
+    "efc4d4d939a6f2cd6e36c466b19ba4563e14d959a48c5212d66ba80a42b3b0ef";
 /// SHA-256 of [`MODERN_PBR_FRAGMENT_GLSL`].
 pub const MODERN_PBR_FRAGMENT_GLSL_SHA256: &str =
     "af4f61e7c615318e2244014fdb34bef10a9d8600ff9e181eb38bdf1f6bcee92e";
@@ -105,12 +117,15 @@ pub const FXAA_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`GEOMETRY_VERTEX_GLSL`].
 pub const GEOMETRY_VERTEX_GLSL_SHA256: &str =
     "40882d8da42776262a2eb56a3105638d9518a035f5aab4a1dc168bfb51748b15";
+/// SHA-256 of [`GEOMETRY_VERTEX_INSTANCED_GLSL`].
+pub const GEOMETRY_VERTEX_INSTANCED_GLSL_SHA256: &str =
+    "1e8be497797eeb76ec0a2cd50255066b301a4b21e0a10c1b2bbfe1781e7038bf";
 /// SHA-256 of [`GEOMETRY_FRAGMENT_GLSL`].
 pub const GEOMETRY_FRAGMENT_GLSL_SHA256: &str =
     "af47e39825ee8ac8a817297ac877a7fe08706a4c6d9d7aa1c482a1f7c87dfe36";
 /// SHA-256 of [`TAA_FRAGMENT_GLSL`].
 pub const TAA_FRAGMENT_GLSL_SHA256: &str =
-    "4ba5fd297d14bfe32b663f86b97dc8a7f2f74a87c370e0a9f8a58bee9b2e42be";
+    "da138ee63f23812a68696b6d934e87cca3ec2eff8233d911fdf1a8c2c6900d86";
 /// SHA-256 of [`POST_FRAGMENT_GLSL`].
 pub const POST_FRAGMENT_GLSL_SHA256: &str =
     "43ff2561d7aca280e90f3a0ac5e7bc31d44dd22d20127cc1405f71143b7d8301";
@@ -123,6 +138,9 @@ pub const COPY_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`SHADOW_VERTEX_GLSL`].
 pub const SHADOW_VERTEX_GLSL_SHA256: &str =
     "62f5c5f544bd019299c944a5acdc63016be010285a72bead8a3033e9a0c77e4f";
+/// SHA-256 of [`SHADOW_VERTEX_INSTANCED_GLSL`].
+pub const SHADOW_VERTEX_INSTANCED_GLSL_SHA256: &str =
+    "79ec0c00661ac81d9bd4a3981df7db80cf1a4e8c89d04ff42f63236883da3540";
 
 /// One embedded golden, with the stage it has to be compiled as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +162,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: BRIGHT_FRAGMENT_GLSL,
         sha256: BRIGHT_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "CascadeLightingFragment",
+        stage: Stage::Fragment,
+        glsl: CASCADE_LIGHTING_FRAGMENT_GLSL,
+        sha256: CASCADE_LIGHTING_FRAGMENT_GLSL_SHA256,
     },
     ShippedGolden {
         name: "CopyFragment",
@@ -174,6 +198,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Vertex,
         glsl: GEOMETRY_VERTEX_GLSL,
         sha256: GEOMETRY_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "GeometryVertexInstanced",
+        stage: Stage::Vertex,
+        glsl: GEOMETRY_VERTEX_INSTANCED_GLSL,
+        sha256: GEOMETRY_VERTEX_INSTANCED_GLSL_SHA256,
     },
     ShippedGolden {
         name: "GroundShadowFragment",
@@ -234,6 +264,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Vertex,
         glsl: SHADOW_VERTEX_GLSL,
         sha256: SHADOW_VERTEX_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "ShadowVertexInstanced",
+        stage: Stage::Vertex,
+        glsl: SHADOW_VERTEX_INSTANCED_GLSL,
+        sha256: SHADOW_VERTEX_INSTANCED_GLSL_SHA256,
     },
     ShippedGolden {
         name: "SkyDomeFragment",

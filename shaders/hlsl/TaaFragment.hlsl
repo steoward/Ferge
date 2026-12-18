@@ -65,6 +65,43 @@ struct PSOutput
     float4 accumulation  : SV_Target2;
 };
 
+// Whether a clip-space position is inside the view volume: in front of the
+// camera (w > 0) and between the near and far planes (-w <= z <= w). Under a
+// perspective projection w is the view depth, so the sign test is the
+// behind-camera test; under an orthographic projection w is a constant 1 and
+// only the z bounds reject a point behind the camera.
+bool clip_in_view(float4 clip)
+{
+    return clip.w > 0.0 && abs(clip.z) <= clip.w;
+}
+
+// Whether the previous view-projection is orthographic. Its last row is
+// (0, 0, -1, 0) for a perspective projection and (0, 0, 0, 1) for an
+// orthographic one: the row's xyz part is a unit vector in the first case and
+// exactly zero in the second. Testing the w entry alone would not work - on
+// a perspective view-projection it is the eye's z, not 0.
+bool orthographic_projection()
+{
+    // GLSL indexes a matrix by COLUMN (`u_prev_view_proj[3]` is the fourth
+    // column); HLSL indexes by ROW, so the column is read through a transpose.
+    return length(transpose(u_prev_view_proj)[3].xyz) < 0.5;
+}
+
+// View depth of a clip position, the quantity the tolerances below are
+// relative to: clip.w under a perspective projection, and under an
+// orthographic one (constant w) recovered from clip.z through the
+// projection's depth column. Positive in front of the camera.
+float view_depth(float4 clip, bool orthographic)
+{
+    if (!orthographic)
+    {
+        return clip.w;
+    }
+    // `[3].z` is the fourth COLUMN's z in GLSL, hence the transpose here;
+    // `[2].z` is the same element in both languages (row 2, column 2).
+    return -(clip.z - transpose(u_prev_view_proj)[3].z) / u_prev_view_proj[2].z;
+}
+
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
 // far below the half-float ceiling. Same test, same ceiling as the original.
 bool finite3(float3 c)
@@ -138,6 +175,7 @@ PSOutput PSMain(PSInput input)
         bool motion_valid = motion.w >= 0.5
             && all(motion.xy == motion.xy)
             && all(abs(motion.xy) < float2(1.0e30, 1.0e30));
+        bool orthographic = orthographic_projection();
         float4 clip = mul(u_prev_view_proj, float4(position4.xyz, 1.0));
         if (motion_valid)
         {
@@ -145,8 +183,13 @@ PSOutput PSMain(PSInput input)
             {
                 float4 previous = u_prev_position.Sample(u_prev_position_sampler, prev_uv);
                 bool previous_valid = previous.a >= 0.5 && finite3(previous.xyz);
+                float4 previous_clip = mul(u_prev_view_proj, float4(previous.xyz, 1.0));
                 bool accept = false;
-                if (clip.w > 0.0)
+                // The clip-volume test replaces the bare w sign: under an
+                // orthographic projection w never rejects (it is a constant),
+                // the z bounds do - and they also reject a point past the far
+                // plane, which has no history either.
+                if (clip_in_view(clip))
                 {
                     // Velocity agreement: the stored vector and the camera
                     // reprojection of the same world point must name the same
@@ -164,9 +207,15 @@ PSOutput PSMain(PSInput input)
                         // position at this depth, floored so very near
                         // surfaces still clear interpolation. The previous
                         // surface must be this same point, so object motion
-                        // and disocclusions are rejected.
-                        float tolerance = max(0.05, 0.02 * clip.w);
-                        accept = abs(motion.z - clip.w) <= tolerance
+                        // and disocclusions are rejected. Under ortho w is
+                        // constant, so the depth agreement is the stored
+                        // surface's view depth against this fragment's.
+                        float tolerance = max(0.05, 0.02 * view_depth(clip, orthographic));
+                        bool depth_agrees = orthographic
+                            ? (abs(view_depth(previous_clip, orthographic)
+                                - view_depth(clip, orthographic)) <= tolerance)
+                            : (abs(motion.z - clip.w) <= tolerance);
+                        accept = depth_agrees
                             && previous_valid
                             && distance(previous.xyz, position4.xyz) <= tolerance;
                     }
@@ -179,10 +228,15 @@ PSOutput PSMain(PSInput input)
                         // correct object vector agrees exactly, while a
                         // pixel the object just uncovered reads the
                         // background there and fails by its depth gap.
-                        float4 previous_clip = mul(u_prev_view_proj, float4(previous.xyz, 1.0));
-                        float tolerance = max(0.05, 0.02 * abs(previous_clip.w));
-                        accept = previous_clip.w > 0.0
-                            && abs(motion.z - previous_clip.w) <= tolerance;
+                        // Ortho: w is constant, so the depth agreement is
+                        // the stored surface's view depth against this
+                        // fragment's under the previous camera.
+                        float tolerance = max(0.05, 0.02 * abs(view_depth(previous_clip, orthographic)));
+                        bool depth_agrees = orthographic
+                            ? (abs(view_depth(previous_clip, orthographic)
+                                - view_depth(clip, orthographic)) <= tolerance)
+                            : (abs(motion.z - previous_clip.w) <= tolerance);
+                        accept = clip_in_view(previous_clip) && depth_agrees;
                     }
                 }
                 if (accept)
