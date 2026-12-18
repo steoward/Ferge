@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use parking_lot::RwLock;
-use ow_math::Mat4;
+use ow_math::{Mat4, Vec3, Vec4};
 use crate::camera::{Camera, CameraType};
 use crate::deferred::{DeferredFrame, SkinnedObject};
 use crate::gpu_deferred::{GpuObject, GpuObjectHistory};
@@ -10,6 +10,144 @@ use crate::mesh::Mesh;
 use crate::material::Material;
 use crate::light::Light;
 use crate::pass::RenderPass;
+
+/// Number of planes of a view frustum.
+pub const FRUSTUM_PLANES: usize = 6;
+
+/// A view frustum as six inward-facing, normalised planes
+/// (`ax + by + cz + d >= 0` inside).
+///
+/// Build it from a world -> clip matrix with [`Frustum::from_view_projection`]
+/// (or from a [`Camera`] with [`Frustum::from_camera`]) and test bounding
+/// spheres with [`Frustum::intersects_sphere`]. The test is conservative on
+/// untrusted input: a non-finite bound or an unusable matrix keeps the object
+/// instead of emptying the scene, because dropping drawable geometry is worse
+/// than one wasted draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frustum {
+    planes: [Vec4; FRUSTUM_PLANES],
+}
+
+impl Frustum {
+    /// A frustum that rejects nothing: six planes `(0, 0, 0, 1)`.
+    pub fn everything() -> Self {
+        Self {
+            planes: [Vec4::new(0.0, 0.0, 0.0, 1.0); FRUSTUM_PLANES],
+        }
+    }
+
+    /// Extracts the planes from a world -> clip matrix (`projection * view`).
+    ///
+    /// Gribb-Hartmann: each plane is the clip-space `w` row plus or minus one
+    /// of the `x`/`y`/`z` rows. [`Mat4`] is column-major (`m[col * 4 + row]`),
+    /// so a row is gathered across the four columns.
+    ///
+    /// A matrix with a non-finite element yields [`Frustum::everything`]: a
+    /// camera the renderer cannot trust must never cull the scene. Degenerate
+    /// planes are neutralised individually by `normalize_plane`.
+    pub fn from_view_projection(view_projection: &Mat4) -> Self {
+        if !view_projection.m.iter().all(|value| value.is_finite()) {
+            return Self::everything();
+        }
+        let m = &view_projection.m;
+        let row = |r: usize| Vec4::new(m[r], m[4 + r], m[8 + r], m[12 + r]);
+        let (x, y, z, w) = (row(0), row(1), row(2), row(3));
+        Self {
+            planes: [
+                normalize_plane(w + x),
+                normalize_plane(w - x),
+                normalize_plane(w + y),
+                normalize_plane(w - y),
+                normalize_plane(w + z),
+                normalize_plane(w - z),
+            ],
+        }
+    }
+
+    /// The frustum of a camera's current view and projection matrices.
+    ///
+    /// Uses `projection_matrix * view_matrix`, not the cached
+    /// `view_projection_matrix`: a camera whose matrices were assigned
+    /// directly is still tested against the volume it actually draws.
+    pub fn from_camera(camera: &Camera) -> Self {
+        Self::from_view_projection(&(camera.projection_matrix * camera.view_matrix))
+    }
+
+    /// Whether a bounding sphere touches the frustum.
+    ///
+    /// Conservative on untrusted bounds: a non-finite centre is kept, and a
+    /// non-finite radius (NaN or either infinity) is treated as infinite. A
+    /// plane distance that overflows is kept too. A hostile bound can
+    /// therefore only keep an object, never drop one.
+    pub fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
+            return true;
+        }
+        // +infinity passes every plane; NaN and -infinity are folded to it
+        // because a bound that cannot be trusted must not cull.
+        let radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            f32::INFINITY
+        };
+        self.planes.iter().all(|plane| {
+            let distance =
+                plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w;
+            // A non-finite distance means the plane or the centre overflowed:
+            // keep the object instead of trusting the sign.
+            !distance.is_finite() || distance >= -radius
+        })
+    }
+
+    /// Whether a point is inside the frustum (a zero-radius sphere).
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        self.intersects_sphere(point, 0.0)
+    }
+
+    /// The six planes, for callers composing their own test.
+    pub fn planes(&self) -> &[Vec4; FRUSTUM_PLANES] {
+        &self.planes
+    }
+}
+
+/// Normalises one frustum plane.
+///
+/// A degenerate plane (zero normal, or a non-finite one from a hostile
+/// matrix) is replaced by `(0, 0, 0, 1)`, which rejects nothing: a camera the
+/// renderer cannot trust must never cull the whole scene.
+fn normalize_plane(plane: Vec4) -> Vec4 {
+    let length = Vec3::new(plane.x, plane.y, plane.z).length();
+    if !length.is_finite() || length <= 1.0e-6 {
+        return Vec4::new(0.0, 0.0, 0.0, 1.0);
+    }
+    plane * (1.0 / length)
+}
+
+/// World-space bounding sphere of `mesh` drawn with `transform`.
+///
+/// The largest axis scale keeps the sphere conservative under rotation and
+/// non-uniform scale. A non-finite radius, scale or product becomes
+/// `+infinity`, so the object is never culled.
+fn world_bounding_sphere(mesh: &Mesh, transform: &Mat4) -> (Vec3, f32) {
+    let (center, radius) = mesh.bounding_sphere;
+    let m = &transform.m;
+    let column_length = |column: usize| {
+        Vec3::new(m[column * 4], m[column * 4 + 1], m[column * 4 + 2]).length()
+    };
+    let scale = column_length(0).max(column_length(1)).max(column_length(2));
+    let world_center = transform.transform_point(center);
+    let world_radius = if radius.is_finite() && scale.is_finite() {
+        let world = radius.max(0.0) * scale;
+        if world.is_finite() {
+            world
+        } else {
+            f32::INFINITY
+        }
+    } else {
+        f32::INFINITY
+    };
+    (world_center, world_radius)
+}
 
 #[derive(Debug, Clone)]
 pub struct RenderConfig {
@@ -49,6 +187,22 @@ pub struct RenderStats {
     pub shaders: u32,
     pub frame_time_ms: f32,
     pub fps: f32,
+}
+
+/// Counters from the renderer's view-culling test.
+///
+/// They accumulate across submissions until [`Renderer::reset_cull_stats`],
+/// so a caller reads them after its draws. The parallel geometry pass tests
+/// every object once per worker band, so `tested` counts tests performed, not
+/// unique objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CullStats {
+    /// Objects whose bounding sphere was tested.
+    pub tested: u64,
+    /// Objects rejected by the test and not submitted.
+    pub culled: u64,
+    /// Objects submitted (kept) after the test: `tested - culled`.
+    pub visible: u64,
 }
 
 /// One instance of a mesh in the scene.
@@ -701,6 +855,18 @@ pub struct Renderer {
     /// first render is a first render again.
     skinned_submitted: AtomicBool,
     stats: RwLock<RenderStats>,
+    /// Whether object submission is culled against camera 0's view.
+    ///
+    /// Off by default: [`Renderer::for_each_object`] also feeds the shadow
+    /// pass's light fitting and rasterisation, where the camera frustum is the
+    /// wrong volume and culling would drop casters outside the view. Callers
+    /// that enumerate the visible view opt in with
+    /// [`Renderer::set_culling_enabled`].
+    culling: AtomicBool,
+    /// Bounding spheres tested by the culling path, since the last reset.
+    cull_tested: AtomicU64,
+    /// Bounding spheres rejected by the culling path, since the last reset.
+    cull_culled: AtomicU64,
     next_mesh_id: RwLock<u32>,
     next_material_id: RwLock<u32>,
 }
@@ -720,6 +886,9 @@ impl Renderer {
             deferred: RwLock::new(None),
             skinned_submitted: AtomicBool::new(false),
             stats: RwLock::new(RenderStats::default()),
+            culling: AtomicBool::new(false),
+            cull_tested: AtomicU64::new(0),
+            cull_culled: AtomicU64::new(0),
             next_mesh_id: RwLock::new(0),
             next_material_id: RwLock::new(0),
         }
@@ -1017,6 +1186,69 @@ impl Renderer {
         self.render_passes.read().len()
     }
 
+    // -- View culling ------------------------------------------------------
+
+    /// Enables or disables per-object view culling for object submission.
+    ///
+    /// When enabled, [`Renderer::for_each_object`] and
+    /// [`Renderer::object_batches`] reject objects whose world bounding sphere
+    /// misses camera 0's frustum (see [`Frustum`]). Disabled by default
+    /// because `for_each_object` also feeds the shadow pass's light fitting
+    /// and rasterisation, where the camera frustum is the wrong volume; the
+    /// geometry view can opt in.
+    pub fn set_culling_enabled(&self, enabled: bool) {
+        self.culling.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether object submission is culled against camera 0's view.
+    pub fn culling_enabled(&self) -> bool {
+        self.culling.load(Ordering::Relaxed)
+    }
+
+    /// Counters from the culling test since the last reset.
+    pub fn cull_stats(&self) -> CullStats {
+        let tested = self.cull_tested.load(Ordering::Relaxed);
+        let culled = self.cull_culled.load(Ordering::Relaxed);
+        CullStats {
+            tested,
+            culled,
+            visible: tested.saturating_sub(culled),
+        }
+    }
+
+    /// Clears the culling counters.
+    pub fn reset_cull_stats(&self) {
+        self.cull_tested.store(0, Ordering::Relaxed);
+        self.cull_culled.store(0, Ordering::Relaxed);
+    }
+
+    /// The frustum object submission is culled against, when culling is on
+    /// and a camera is registered.
+    fn cull_frustum(&self, camera: Option<&Camera>) -> Option<Frustum> {
+        if !self.culling.load(Ordering::Relaxed) {
+            return None;
+        }
+        camera.map(Frustum::from_camera)
+    }
+
+    /// Tests one object's world bounding sphere and counts the test.
+    ///
+    /// Keeps the object when culling is off or the bound is untrusted: the
+    /// frustum test itself is conservative for hostile centres/radii.
+    fn sphere_in_view(&self, frustum: Option<&Frustum>, mesh: &Mesh, transform: &Mat4) -> bool {
+        let Some(frustum) = frustum else {
+            return true;
+        };
+        let (center, radius) = world_bounding_sphere(mesh, transform);
+        self.cull_tested.fetch_add(1, Ordering::Relaxed);
+        if frustum.intersects_sphere(center, radius) {
+            true
+        } else {
+            self.cull_culled.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
     // -- Scene objects -----------------------------------------------------
 
     /// Adds an instance; returns its index.
@@ -1054,6 +1286,12 @@ impl Renderer {
     /// its highest-detail level is kept. Meshes without a LOD chain draw
     /// exactly as before, so a scene that registers none renders unchanged.
     ///
+    /// When view culling is enabled ([`Renderer::set_culling_enabled`]) and a
+    /// camera is registered, an object whose world bounding sphere misses
+    /// camera 0's frustum is not submitted (see [`Frustum`]). The test runs
+    /// after LOD resolution, against the mesh level that will be drawn, and is
+    /// counted in [`Renderer::cull_stats`]. Untrusted bounds are kept.
+    ///
     /// The object, mesh, LOD and material maps stay read-locked for the
     /// duration of the callback, so the callback must not call back into
     /// methods that write-lock them (e.g. [`Renderer::register_mesh`]): that
@@ -1065,17 +1303,22 @@ impl Renderer {
         // Clone the camera before taking the other locks: the callback runs
         // under them and must never find the camera lock already held.
         let camera = self.cameras.read().first().cloned();
+        let frustum = self.cull_frustum(camera.as_ref());
         let objects = self.objects.read();
         let meshes = self.meshes.read();
         let lod_groups = self.lod_groups.read();
         let materials = self.materials.read();
         if objects.is_empty() {
             for mesh in meshes.values() {
-                f(mesh, None, Mat4::identity());
+                if self.sphere_in_view(frustum.as_ref(), mesh, &Mat4::identity()) {
+                    f(mesh, None, Mat4::identity());
+                }
             }
             for group in lod_groups.values() {
                 if let Some(level) = group.levels.first() {
-                    f(&level.mesh, None, Mat4::identity());
+                    if self.sphere_in_view(frustum.as_ref(), &level.mesh, &Mat4::identity()) {
+                        f(&level.mesh, None, Mat4::identity());
+                    }
                 }
             }
         } else {
@@ -1087,6 +1330,9 @@ impl Renderer {
                     object.mesh_id,
                     &object.transform,
                 ) {
+                    if !self.sphere_in_view(frustum.as_ref(), mesh, &object.transform) {
+                        continue;
+                    }
                     let material = object.material_id.and_then(|id| materials.get(&id));
                     f(mesh, material, object.transform);
                 }
@@ -1217,6 +1463,11 @@ impl Renderer {
     /// identity instance per registered mesh, highest-detail LOD). Without a
     /// registered camera every object keeps its highest-detail LOD level.
     ///
+    /// When view culling is enabled ([`Renderer::set_culling_enabled`]),
+    /// objects whose world bounding sphere misses the camera's frustum are
+    /// left out and counted in [`Renderer::cull_stats`]; untrusted bounds are
+    /// kept (see [`Frustum`]).
+    ///
     /// Hostile input follows one policy:
     ///
     /// - an object whose transform has a non-finite element is skipped (it
@@ -1289,7 +1540,12 @@ impl Renderer {
     }
 
     /// Resolves the scene's objects into `(batch key, instance)` pairs.
+    ///
+    /// When view culling is enabled and `camera` is registered, objects whose
+    /// world bounding sphere misses its frustum are left out and counted (see
+    /// [`Renderer::cull_stats`]); untrusted bounds are kept.
     fn resolved_objects(&self, camera: Option<&Camera>) -> Vec<(ObjectBatchKey, ObjectInstance)> {
+        let frustum = self.cull_frustum(camera);
         let objects = self.objects.read();
         let meshes = self.meshes.read();
         let lod_groups = self.lod_groups.read();
@@ -1300,6 +1556,16 @@ impl Renderer {
             ids.extend(lod_groups.keys().copied());
             ids.sort_unstable();
             for mesh_id in ids {
+                let mesh = match lod_groups.get(&mesh_id) {
+                    Some(group) => group.levels.first().map(|level| &level.mesh),
+                    None => meshes.get(&mesh_id),
+                };
+                let Some(mesh) = mesh else {
+                    continue;
+                };
+                if !self.sphere_in_view(frustum.as_ref(), mesh, &Mat4::identity()) {
+                    continue;
+                }
                 items.push((
                     ObjectBatchKey {
                         mesh_id,
@@ -1319,7 +1585,7 @@ impl Renderer {
                 if !object.transform.m.iter().all(|value| value.is_finite()) {
                     continue;
                 }
-                let Some((_mesh, lod)) = resolve_mesh(
+                let Some((mesh, lod)) = resolve_mesh(
                     &meshes,
                     &lod_groups,
                     camera,
@@ -1328,6 +1594,9 @@ impl Renderer {
                 ) else {
                     continue;
                 };
+                if !self.sphere_in_view(frustum.as_ref(), mesh, &object.transform) {
+                    continue;
+                }
                 let material_id = object.material_id.filter(|id| materials.contains_key(id));
                 items.push((
                     ObjectBatchKey {
@@ -2618,6 +2887,256 @@ mod tests {
 
         // The scene actually shades something (not an empty black vs black).
         assert!(in_scene_order.0.iter().filter(|pixel| pixel.x > 0.5).count() > 100);
+    }
+
+    // -- View culling ------------------------------------------------------
+
+    /// A plain camera-facing quad of the given half extent.
+    fn culling_quad(half: f32, name: &str) -> Mesh {
+        let vertex = |x: f32, y: f32| Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD);
+        Mesh::new(name)
+            .with_vertices(vec![
+                vertex(-half, -half),
+                vertex(half, -half),
+                vertex(half, half),
+                vertex(-half, half),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// The frustum test is exact on the easy cases and conservative on the
+    /// near plane: a sphere whose centre is too close but whose radius reaches
+    /// into the view is kept.
+    #[test]
+    fn frustum_keeps_intersecting_spheres_and_rejects_misses() {
+        let frustum = Frustum::from_camera(&deferred_test_camera());
+        // The camera sits at z = 5 looking towards the origin (-Z), with
+        // near 0.1 and far 100.
+        assert!(frustum.intersects_sphere(Vec3::ZERO, 0.1), "in front");
+        assert!(
+            frustum.intersects_sphere(Vec3::new(0.0, 0.0, 5.0), 1.0),
+            "a sphere around the eye reaches into the view"
+        );
+        assert!(
+            !frustum.intersects_sphere(Vec3::new(0.0, 0.0, 10.0), 0.1),
+            "behind the camera"
+        );
+        assert!(
+            !frustum.intersects_sphere(Vec3::new(0.0, 0.0, -200.0), 0.1),
+            "past the far plane"
+        );
+        assert!(
+            !frustum.intersects_sphere(Vec3::new(1000.0, 0.0, 0.0), 0.1),
+            "outside a side plane"
+        );
+        assert!(
+            frustum.intersects_sphere(Vec3::new(0.0, 0.0, 4.95), 0.2),
+            "the centre is closer than the near plane but the radius reaches in"
+        );
+        assert!(frustum.contains_point(Vec3::ZERO));
+        assert!(!frustum.contains_point(Vec3::new(0.0, 0.0, 10.0)));
+    }
+
+    /// A degenerate or hostile view-projection keeps everything: an unusable
+    /// camera must never empty the scene.
+    #[test]
+    fn frustum_from_an_untrusted_matrix_rejects_nothing() {
+        for matrix in [
+            Mat4 { m: [f32::NAN; 16] },
+            Mat4 { m: [f32::INFINITY; 16] },
+            Mat4 { m: [0.0; 16] },
+        ] {
+            let frustum = Frustum::from_view_projection(&matrix);
+            for center in [
+                Vec3::new(1.0e30, -1.0e30, 1.0e30),
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(f32::NAN, 0.0, 0.0),
+            ] {
+                assert!(
+                    frustum.intersects_sphere(center, 0.0),
+                    "{matrix:?} culled {center:?}"
+                );
+            }
+        }
+        // A usable matrix does reject.
+        let identity = Frustum::from_view_projection(&Mat4::identity());
+        assert!(identity.contains_point(Vec3::new(0.5, 0.5, 0.5)));
+        assert!(!identity.contains_point(Vec3::new(2.0, 0.0, 0.0)));
+    }
+
+    /// Objects in front of the camera are submitted, objects behind it or
+    /// outside its side planes are not; the counters report exactly that, and
+    /// switching culling off submits everything again, in insertion order.
+    #[test]
+    fn culling_submits_visible_objects_and_rejects_the_rest() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.add_camera(deferred_test_camera());
+        let front = renderer.register_mesh(unit_sphere_mesh("front"));
+        let behind = renderer.register_mesh(unit_sphere_mesh("behind"));
+        let side = renderer.register_mesh(unit_sphere_mesh("side"));
+        renderer.add_object(RenderObject::new(front, Mat4::identity()));
+        renderer.add_object(RenderObject::new(
+            behind,
+            Mat4::translation(Vec3::new(0.0, 0.0, 20.0)),
+        ));
+        renderer.add_object(RenderObject::new(
+            side,
+            Mat4::translation(Vec3::new(1000.0, 0.0, 0.0)),
+        ));
+
+        let collect = || {
+            let mut names = Vec::new();
+            renderer.for_each_object(|mesh, _, _| names.push(mesh.name.clone()));
+            names
+        };
+
+        assert_eq!(
+            collect(),
+            vec!["front", "behind", "side"],
+            "culling is off by default"
+        );
+        assert_eq!(renderer.cull_stats(), CullStats::default());
+
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        assert_eq!(collect(), vec!["front"]);
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats { tested: 3, culled: 2, visible: 1 }
+        );
+        // A pure function of the scene: repeating the pass repeats the answer.
+        assert_eq!(collect(), vec!["front"]);
+        assert_eq!(renderer.cull_stats().tested, 6);
+
+        renderer.set_culling_enabled(false);
+        renderer.reset_cull_stats();
+        assert_eq!(collect(), vec!["front", "behind", "side"]);
+        assert_eq!(renderer.cull_stats(), CullStats::default(), "no test while off");
+    }
+
+    /// An untrusted bound is conservative: a non-finite centre or radius, a
+    /// hostile transform scale and a hostile camera matrix all keep the object.
+    #[test]
+    fn culling_never_drops_an_object_with_an_untrusted_bound() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.add_camera(deferred_test_camera());
+        let behind = Mat4::translation(Vec3::new(0.0, 0.0, 50.0));
+        let hostile = |name: &str, center: Vec3, radius: f32| {
+            let mut mesh = unit_sphere_mesh(name);
+            mesh.bounding_sphere = (center, radius);
+            renderer.register_mesh(mesh)
+        };
+        for id in [
+            hostile("nan centre", Vec3::new(f32::NAN, 0.0, 0.0), 1.0),
+            hostile("infinite centre", Vec3::new(f32::INFINITY, 0.0, 0.0), 1.0),
+            hostile("nan radius", Vec3::ZERO, f32::NAN),
+            hostile("negative infinite radius", Vec3::ZERO, f32::NEG_INFINITY),
+            hostile("infinite radius", Vec3::ZERO, f32::INFINITY),
+        ] {
+            renderer.add_object(RenderObject::new(id, behind));
+        }
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        let mut submitted = Vec::new();
+        renderer.for_each_object(|mesh, _, _| submitted.push(mesh.name.clone()));
+        assert_eq!(
+            submitted.len(),
+            5,
+            "untrusted bounds must be kept: {submitted:?}"
+        );
+        assert_eq!(renderer.cull_stats().culled, 0);
+
+        // A hostile transform is untrusted too: its scale makes the radius
+        // infinite instead of collapsing the sphere to a point.
+        renderer.clear_objects();
+        let mesh = renderer.register_mesh(unit_sphere_mesh("hostile transform"));
+        renderer.add_object(RenderObject::new(mesh, Mat4 { m: [f32::INFINITY; 16] }));
+        renderer.reset_cull_stats();
+        let mut submitted = 0;
+        renderer.for_each_object(|_, _, _| submitted += 1);
+        assert_eq!(submitted, 1);
+        assert_eq!(renderer.cull_stats().culled, 0);
+
+        // A hostile camera matrix keeps the whole scene.
+        let mut camera = renderer.get_camera(0).unwrap();
+        camera.view_matrix = Mat4 { m: [f32::NAN; 16] };
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.add_camera(camera);
+        let mesh = renderer.register_mesh(unit_sphere_mesh("any"));
+        renderer.add_object(RenderObject::new(mesh, behind));
+        renderer.set_culling_enabled(true);
+        let mut submitted = 0;
+        renderer.for_each_object(|_, _, _| submitted += 1);
+        assert_eq!(submitted, 1, "a hostile camera must not empty the scene");
+    }
+
+    /// The instanced submission applies the same test as the immediate one.
+    #[test]
+    fn object_batches_submit_only_objects_inside_the_view() {
+        let renderer = Renderer::new(RenderConfig::default());
+        renderer.add_camera(deferred_test_camera());
+        let mesh = renderer.register_mesh(unit_sphere_mesh("sphere"));
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        renderer.add_object(RenderObject::new(
+            mesh,
+            Mat4::translation(Vec3::new(0.0, 0.0, 20.0)),
+        ));
+
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        let batches = renderer.object_batches(None);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].instances.len(), 1);
+        assert_eq!(batches[0].instances[0].transform, Mat4::identity());
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats { tested: 2, culled: 1, visible: 1 }
+        );
+
+        renderer.set_culling_enabled(false);
+        assert_eq!(renderer.object_batches(None)[0].instances.len(), 2);
+    }
+
+    /// The culling decision never changes a pixel: a scene with objects in
+    /// front of, behind and beside the camera renders bit-identically with
+    /// culling on and off, because the rejected objects could not shade
+    /// anything.
+    #[test]
+    fn culling_changes_no_software_pixel() {
+        let renderer = Renderer::new(deferred_test_config());
+        renderer.add_camera(deferred_test_camera());
+        let mesh = renderer.register_mesh(culling_quad(1.0, "quad"));
+        let material = renderer.register_material(
+            Material::new("m").with_base_color(Vec4::new(0.8, 0.4, 0.2, 1.0)),
+        );
+        for transform in [
+            Mat4::identity(),
+            Mat4::translation(Vec3::new(0.5, 0.0, -1.0)),
+            Mat4::translation(Vec3::new(0.0, 0.0, 20.0)),
+            Mat4::translation(Vec3::new(1000.0, 0.0, 0.0)),
+        ] {
+            renderer.add_object(RenderObject::new(mesh, transform).with_material(material));
+        }
+
+        renderer.set_culling_enabled(false);
+        renderer.reset_cull_stats();
+        let unculled = geometry_snapshot(&renderer);
+        assert_eq!(renderer.cull_stats(), CullStats::default());
+
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        let culled = geometry_snapshot(&renderer);
+        let stats = renderer.cull_stats();
+        assert!(stats.tested > 0);
+        assert_eq!(
+            stats.culled * 2,
+            stats.tested,
+            "exactly the behind and the off-screen quad are rejected per worker band"
+        );
+        assert_snapshots_equal("culling", &culled, &unculled);
+
+        // Non-vacuity: the kept quads actually shaded pixels.
+        assert!(culled.3.iter().any(|depth| *depth < 1.0));
     }
 
     // -- Skinned objects ---------------------------------------------------

@@ -55,7 +55,7 @@ pub use light::{Light, LightType, LightParams, DirectionalLight, PointLight, Spo
 pub use renderer::{
     Renderer, RenderConfig, RenderStats, RenderObject, SkinnedRenderObject,
     MeshLod, LodMetric, MeshLodGroup, ObjectInstance, ObjectBatchKey, ObjectDrawBatch,
-    ObjectBatch, ObjectFrame,
+    ObjectBatch, ObjectFrame, Frustum, CullStats, FRUSTUM_PLANES,
 };
 pub use deferred::{
     DeferredFrame, GBuffer, ShadowMap, CubeShadowMap, RenderTarget, DepthTarget, PostTargets,
@@ -127,10 +127,18 @@ mod public_surface_tests {
             cascade_shadow_parameters, cube_face_texel_world, cube_face_uv,
             material_scalar_property, perspective_texel_world, select_cascade_position,
             shadow_normal_offset, wrinkle_strength, Cascade, CascadeConfig, CascadeParams,
-            CubeShadowMap, FogSettings, GlError, InstancedMeshBatch, LightParams, LodMetric,
-            MaterialScalar, MeshBatch, MeshLod, MeshLodGroup, ObjectBatchKey, ObjectDrawBatch,
-            ObjectInstance, PostProcessEffect, ShadowCascades, Uniform, UniformType,
+            CubeShadowMap, CullStats, FogSettings, Frustum, GlError, InstancedMeshBatch,
+            LightParams, LodMetric, MaterialScalar, MeshBatch, MeshLod, MeshLodGroup,
+            ObjectBatchKey, ObjectDrawBatch, ObjectInstance, PostProcessEffect,
+            ShadowCascades, Uniform, UniformType, FRUSTUM_PLANES,
         };
+
+        let _: Option<Frustum> = None;
+        let _: Option<CullStats> = None;
+        assert_eq!(FRUSTUM_PLANES, 6);
+        let frustum = Frustum::everything();
+        assert!(frustum.intersects_sphere(Vec3::ZERO, 0.0));
+        assert_eq!(frustum.planes().len(), FRUSTUM_PLANES);
 
         let _: Option<MeshBatch> = None;
         let _: Option<InstancedMeshBatch> = None;
