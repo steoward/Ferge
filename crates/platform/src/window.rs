@@ -2510,7 +2510,10 @@ pub mod gl {
     pub const GL_VERTEX_SHADER: u32 = 0x8B31;
     pub const GL_COMPILE_STATUS: u32 = 0x8B81;
     pub const GL_LINK_STATUS: u32 = 0x8B82;
+    pub const GL_VALIDATE_STATUS: u32 = 0x8B83;
     pub const GL_INFO_LOG_LENGTH: u32 = 0x8B84;
+    pub const GL_ACTIVE_UNIFORMS: u32 = 0x8B86;
+    pub const GL_ACTIVE_UNIFORM_MAX_LENGTH: u32 = 0x8B87;
     pub const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
 
     // Multitexture & Framebuffer Object Constants
@@ -2535,12 +2538,15 @@ pub mod gl {
     pub type PfnGlAttachShader = unsafe extern "system" fn(u32, u32);
     pub type PfnGlDetachShader = unsafe extern "system" fn(u32, u32);
     pub type PfnGlLinkProgram = unsafe extern "system" fn(u32);
+    pub type PfnGlValidateProgram = unsafe extern "system" fn(u32);
     pub type PfnGlGetProgramiv = unsafe extern "system" fn(u32, u32, *mut i32);
     pub type PfnGlGetProgramInfoLog = unsafe extern "system" fn(u32, i32, *mut i32, *mut std::os::raw::c_char);
     pub type PfnGlUseProgram = unsafe extern "system" fn(u32);
     pub type PfnGlDeleteProgram = unsafe extern "system" fn(u32);
 
     pub type PfnGlGetUniformLocation = unsafe extern "system" fn(u32, *const std::os::raw::c_char) -> i32;
+    pub type PfnGlGetActiveUniform = unsafe extern "system" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut std::os::raw::c_char);
+    pub type PfnGlGetUniformiv = unsafe extern "system" fn(i32, *mut i32);
     pub type PfnGlUniform1f = unsafe extern "system" fn(i32, f32);
     pub type PfnGlUniform2f = unsafe extern "system" fn(i32, f32, f32);
     pub type PfnGlUniform3f = unsafe extern "system" fn(i32, f32, f32, f32);
@@ -2669,6 +2675,23 @@ pub mod gl {
         }
     }
 
+    /// Asks the driver to validate a linked program against the current GL
+    /// state and fills its info log.
+    ///
+    /// Returns `false` when the entry point is unavailable (a GL 1.x context),
+    /// in which case validation did not run and `GL_VALIDATE_STATUS` must not
+    /// be read: the status would keep its stale/default value and report a
+    /// failure that never happened.
+    pub unsafe fn glValidateProgram(program: u32) -> bool {
+        let ptr = get_proc_address("glValidateProgram");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlValidateProgram = std::mem::transmute(ptr);
+            func(program);
+            return true;
+        }
+        false
+    }
+
     pub unsafe fn glGetProgramiv(program: u32, pname: u32, params: *mut i32) {
         let ptr = get_proc_address("glGetProgramiv");
         if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
@@ -2716,6 +2739,33 @@ pub mod gl {
             }
         }
         -1
+    }
+
+    /// Enumerates one active uniform of `program`: writes its size, type and
+    /// NUL-terminated name into the caller's buffers.
+    pub unsafe fn glGetActiveUniform(
+        program: u32,
+        index: u32,
+        buf_size: i32,
+        length: *mut i32,
+        size: *mut i32,
+        type_: *mut u32,
+        name: *mut std::os::raw::c_char,
+    ) {
+        let ptr = get_proc_address("glGetActiveUniform");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetActiveUniform = std::mem::transmute(ptr);
+            func(program, index, buf_size, length, size, type_, name);
+        }
+    }
+
+    /// Reads the current int value(s) of a uniform location.
+    pub unsafe fn glGetUniformiv(location: i32, params: *mut i32) {
+        let ptr = get_proc_address("glGetUniformiv");
+        if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
+            let func: PfnGlGetUniformiv = std::mem::transmute(ptr);
+            func(location, params);
+        }
     }
 
     pub unsafe fn glUniform1f(location: i32, v: f32) {
@@ -3082,6 +3132,179 @@ fn matrix_array_count(mats_len: usize, requested: i32) -> i32 {
     requested.clamp(0, available)
 }
 
+/// Formats the error for a linked program that failed `glValidateProgram`.
+///
+/// The driver info log is stripped of its NUL padding and trailing whitespace;
+/// an empty log still yields a named error carrying the program id and the
+/// stage pair instead of a bare status.
+#[cfg(any(windows, test))]
+fn program_validation_error(program: u32, stages: &str, info_log: &str) -> String {
+    let log = info_log.trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
+    let log = if log.is_empty() {
+        "(driver returned an empty info log)"
+    } else {
+        log
+    };
+    format!(
+        "GLSL program validation failed (program {}, stages: {}):\n{}",
+        program, stages, log
+    )
+}
+
+/// Decides the outcome of one `glValidateProgram` probe.
+///
+/// `probe` returns `None` when the driver does not expose the entry point (a
+/// GL 1.x context), or `Some(GL_VALIDATE_STATUS)` after the call. `info_log`
+/// is only consulted on failure, so a passing program never pays for the
+/// driver log round trip and a missing entry point can never fail on a stale
+/// status.
+#[cfg(any(windows, test))]
+fn check_program_validation(
+    program: u32,
+    stages: &str,
+    probe: impl FnOnce() -> Option<i32>,
+    info_log: impl FnOnce() -> String,
+) -> Result<(), String> {
+    match probe() {
+        Some(0) => Err(program_validation_error(program, stages, &info_log())),
+        _ => Ok(()),
+    }
+}
+
+/// True for GLSL sampler uniform types (the GL 2.0-3.2 enum values).
+#[cfg(windows)]
+fn is_sampler_type(type_: u32) -> bool {
+    matches!(
+        type_,
+        0x8B5D..=0x8B64     // sampler1D/2D/3D/cube, shadows and 2D rect
+            | 0x8DC0..=0x8DC5 // 1D/2D array, buffer, array/cube shadows
+            | 0x8DC9..=0x8DD0 // int samplers
+            | 0x8DD1..=0x8DD8 // unsigned int samplers
+    )
+}
+
+/// One sampler assignment saved before validation so it can be restored.
+#[cfg(windows)]
+struct SavedSampler {
+    location: i32,
+    unit: i32,
+}
+
+/// Gives every active sampler uniform its own texture unit, returning the
+/// previous assignments for the caller to restore.
+///
+/// A freshly linked program leaves every sampler on unit 0. `glValidateProgram`
+/// checks samplers against the current state, so a perfectly usable program
+/// that mixes sampler types (the engine's lighting program has both a
+/// `sampler2D` and a `samplerCube`) would fail validation before it ever
+/// draws. Distinct units remove that false positive at the source instead of
+/// matching driver log text; genuine interface errors are still reported.
+#[cfg(windows)]
+unsafe fn separate_sampler_units(program: u32) -> Vec<SavedSampler> {
+    let mut saved = Vec::new();
+    let mut count = 0i32;
+    gl::glGetProgramiv(program, gl::GL_ACTIVE_UNIFORMS, &mut count);
+    let mut max_len = 0i32;
+    gl::glGetProgramiv(program, gl::GL_ACTIVE_UNIFORM_MAX_LENGTH, &mut max_len);
+    if count <= 0 || max_len <= 0 {
+        return saved;
+    }
+    let mut name = vec![0u8; max_len as usize];
+    let mut unit = 0i32;
+    for index in 0..count as u32 {
+        let mut size = 0i32;
+        let mut type_ = 0u32;
+        gl::glGetActiveUniform(
+            program,
+            index,
+            max_len,
+            std::ptr::null_mut(),
+            &mut size,
+            &mut type_,
+            name.as_mut_ptr() as *mut _,
+        );
+        if !is_sampler_type(type_) {
+            continue;
+        }
+        let name = std::ffi::CStr::from_ptr(name.as_ptr() as *const _);
+        let location = gl::glGetUniformLocation(program, &name.to_string_lossy());
+        if location < 0 {
+            continue;
+        }
+        // Array elements have consecutive locations.
+        for element in 0..size.max(1) {
+            let location = location + element;
+            let mut previous = 0i32;
+            gl::glGetUniformiv(location, &mut previous);
+            gl::glUniform1i(location, unit);
+            saved.push(SavedSampler {
+                location,
+                unit: previous,
+            });
+            unit += 1;
+        }
+    }
+    saved
+}
+
+/// Runs `glValidateProgram` against the current state and turns a failure into
+/// the named error. The program is made current for the check and the
+/// previously bound program is restored afterwards.
+#[cfg(windows)]
+fn validate_program_state(program: u32, stages: &str) -> Result<(), String> {
+    unsafe {
+        let mut previous = 0i32;
+        gl::glGetIntegerv(gl::GL_CURRENT_PROGRAM, &mut previous);
+        gl::glUseProgram(program);
+        let outcome = check_program_validation(
+            program,
+            stages,
+            || {
+                if gl::glValidateProgram(program) {
+                    let mut status = 1i32;
+                    gl::glGetProgramiv(program, gl::GL_VALIDATE_STATUS, &mut status);
+                    Some(status)
+                } else {
+                    None
+                }
+            },
+            || gl::glGetProgramInfoLog(program),
+        );
+        gl::glUseProgram(previous.max(0) as u32);
+        outcome
+    }
+}
+
+/// Debug-only `glValidateProgram` check for a freshly linked program.
+///
+/// It is a diagnostic, not a per-frame operation: a program can link and still
+/// be unable to execute, and that otherwise surfaces as a silently ignored
+/// uniform (a `-1` location) at draw time. Sampler units are separated for the
+/// duration of the check and restored afterwards, so creating a program does
+/// not change its sampler state.
+///
+/// Validation is skipped in release builds (`cfg!(debug_assertions)` is the
+/// documented default) and when the driver does not expose the entry point
+/// (GL 1.x); neither case can fail program creation.
+#[cfg(windows)]
+fn validate_linked_program(program: u32, stages: &str) -> Result<(), String> {
+    if !cfg!(debug_assertions) {
+        return Ok(());
+    }
+    unsafe {
+        let mut previous = 0i32;
+        gl::glGetIntegerv(gl::GL_CURRENT_PROGRAM, &mut previous);
+        gl::glUseProgram(program);
+        let saved = separate_sampler_units(program);
+        let outcome = validate_program_state(program, stages);
+        for sampler in saved {
+            gl::glUniform1i(sampler.location, sampler.unit);
+        }
+        gl::glUseProgram(previous.max(0) as u32);
+        outcome
+    }
+}
+
 impl GlProgram {
     /// Compiles vertex and fragment shaders and links them into a new OpenGL program.
     pub fn from_source(vert_src: &str, frag_src: &str) -> Result<Self, String> {
@@ -3159,6 +3382,15 @@ impl GlProgram {
             // Intermediate shader objects can be flagged for deletion
             gl::glDeleteShader(vs);
             gl::glDeleteShader(fs);
+
+            // Debug-only: a program can link and still be unable to run (a
+            // stage interface the driver accepted, samplers sharing a unit).
+            // Failing here names the program and stage pair with the driver
+            // log instead of letting a uniform lookup return a silent -1.
+            if let Err(err) = validate_linked_program(program, "vertex+fragment") {
+                gl::glDeleteProgram(program);
+                return Err(err);
+            }
 
             Ok(Self {
                 id: program,
@@ -3692,6 +3924,62 @@ mod tests {
         assert_eq!(matrix_array_count(48, i32::MAX), 3);
     }
 
+    /// A validation failure must name the program, the stage pair and the
+    /// driver log; NUL padding is stripped and an empty log still gets a
+    /// named placeholder rather than a trailing blank line.
+    #[test]
+    fn test_program_validation_error_names_the_program_stages_and_log() {
+        let message = program_validation_error(
+            7,
+            "vertex+fragment",
+            "Samplers of different types use texture unit 0\0\0\r\n",
+        );
+        assert!(message.contains("program 7"), "{}", message);
+        assert!(message.contains("vertex+fragment"), "{}", message);
+        assert!(
+            message.contains("Samplers of different types use texture unit 0"),
+            "{}",
+            message
+        );
+        assert!(!message.contains('\0'), "NUL padding leaked: {:?}", message);
+        assert!(!message.ends_with('\n'), "trailing whitespace leaked: {:?}", message);
+
+        let empty = program_validation_error(3, "vertex+fragment", "\0");
+        assert!(empty.contains("program 3"), "{}", empty);
+        assert!(empty.contains("empty info log"), "{}", empty);
+    }
+
+    /// The DoD's mismatched interface (a valid vertex stage and a fragment
+    /// stage reading an undeclared varying) pinned through a fake driver
+    /// probe: this AMD driver links and validates that program, so a real-GL
+    /// assertion would be vacuous here. The harness pins the contract the
+    /// creation hook implements when a driver does report it, and the
+    /// "no entry point" case must never read a stale status.
+    #[test]
+    fn test_program_validation_outcome_names_a_mismatched_stage_interface() {
+        let error = check_program_validation(
+            7,
+            "vertex+fragment",
+            || Some(0),
+            || String::from("fragment input v_undeclared has no matching vertex output"),
+        )
+        .expect_err("a zero validate status must fail");
+        assert!(error.contains("program 7"), "{}", error);
+        assert!(error.contains("vertex+fragment"), "{}", error);
+        assert!(error.contains("v_undeclared"), "{}", error);
+
+        // Missing entry point (GL 1.x): no failure even if status might read 0.
+        assert!(check_program_validation(7, "vertex+fragment", || None, String::new).is_ok());
+        // Passing status: the log is never fetched.
+        assert!(check_program_validation(
+            7,
+            "vertex+fragment",
+            || Some(1),
+            || panic!("the info log must not be read when validation passes"),
+        )
+        .is_ok());
+    }
+
     #[test]
     fn test_window_config_default() {
         let config = WindowConfig::default();
@@ -4023,6 +4311,43 @@ void main() {
 
                 GlProgram::unbind();
             }
+        }
+        window.close();
+    }
+
+    /// A program mixing sampler types must still be created (validation
+    /// separates the default unit 0), while a deliberate sampler-unit
+    /// conflict is still reported by the validator with the driver log.
+    #[cfg(windows)]
+    #[test]
+    fn test_gl_program_validation_separates_sampler_units_and_reports_conflicts() {
+        let window = hidden_window("GlProgram validation");
+        if window.init_gl_context().is_ok() {
+            let vert_src = r#"#version 130
+in vec3 in_position;
+void main() { gl_Position = vec4(in_position, 1.0); }
+"#;
+            let frag_src = r#"#version 130
+uniform sampler2D u_tex;
+uniform samplerCube u_cube;
+out vec4 FragColor;
+void main() {
+    FragColor = texture(u_tex, vec2(0.0)) + texture(u_cube, vec3(0.0));
+}
+"#;
+            let program = GlProgram::from_source(vert_src, frag_src)
+                .expect("a program mixing sampler types must still be created");
+            program.bind();
+            // Deliberately put two sampler types on one unit: the mismatch
+            // glValidateProgram exists to report.
+            program.set_uniform_1i("u_tex", 0);
+            program.set_uniform_1i("u_cube", 0);
+            let error = validate_program_state(program.id(), "vertex+fragment")
+                .expect_err("two sampler types on one unit must fail validation");
+            assert!(error.contains("validation"), "{}", error);
+            assert!(error.contains("vertex+fragment"), "{}", error);
+            assert!(!error.contains('\0'), "info log padding leaked: {:?}", error);
+            GlProgram::unbind();
         }
         window.close();
     }
