@@ -90,8 +90,24 @@ const TAA_JITTER_FRAMES: u32 = 16;
 /// cycle averages the jitter samples uniformly instead of favouring the tail.
 const TAA_ACCUMULATION_FRAMES: u32 = 16;
 
-/// Fraction of the resolved pixel kept from the clamped history once settled.
+/// Fraction of the resolved pixel kept from the clamped history once settled,
+/// at the reference frame rate [`TAA_REFERENCE_FRAME_TIME`] (60 fps).
 const TAA_HISTORY_WEIGHT: f32 = 0.9;
+
+/// Frame time the settled history weight is referenced to, in seconds.
+///
+/// At this frame rate [`TAA_HISTORY_WEIGHT`] keeps its original meaning (a
+/// 0.15 s ghost time constant); other frame rates rescale the weight so the
+/// time constant - the decay per second - matches (see
+/// [`taa_history_weight_at`]).
+const TAA_REFERENCE_FRAME_TIME: f32 = 1.0 / 60.0;
+
+/// Longest frame time the history weight honours, in seconds.
+///
+/// A one-second frame has all but dropped the history (weight `0.9^60`); a
+/// longer one is a stall or a tab-out and must not extrapolate the decay past
+/// that.
+const TAA_MAX_FRAME_TIME: f32 = 1.0;
 
 /// Upper bound written into the RGBA16F history (half-float saturates at
 /// 65504; leaving headroom keeps the EMA from ever storing Inf).
@@ -2960,6 +2976,11 @@ pub struct GpuDeferred {
     taa_has_history: Cell<bool>,
     /// Frame counter driving the Halton jitter sequence and the weight ramp.
     taa_frame: Cell<u32>,
+    /// Duration of the last frame in seconds, used to keep the settled TAA
+    /// history weight frame-rate independent. [`TAA_REFERENCE_FRAME_TIME`]
+    /// until a caller reports one through
+    /// [`GpuDeferred::set_taa_frame_time`].
+    taa_frame_time: Cell<f32>,
     /// Jittered view-projection of the previous TAA frame, for reprojection.
     taa_prev_view_projection: Cell<Mat4>,
     /// Unjittered camera matrices of the previous TAA frame, for cut detection.
@@ -3380,6 +3401,7 @@ impl GpuDeferred {
                 taa_history: Cell::new(0),
                 taa_has_history: Cell::new(false),
                 taa_frame: Cell::new(0),
+                taa_frame_time: Cell::new(TAA_REFERENCE_FRAME_TIME),
                 taa_prev_view_projection: Cell::new(Mat4::IDENTITY),
                 taa_prev_view: Cell::new(Mat4::IDENTITY),
                 taa_prev_projection: Cell::new(Mat4::IDENTITY),
@@ -3453,6 +3475,20 @@ impl GpuDeferred {
     /// Whether temporal anti-aliasing is currently enabled.
     pub fn taa_enabled(&self) -> bool {
         self.taa_enabled.get()
+    }
+
+    /// Sets the duration of the last frame, in seconds, so the settled TAA
+    /// history weight keeps the same ghost time constant at any frame rate.
+    ///
+    /// The default is the 60 fps reference ([`TAA_REFERENCE_FRAME_TIME`]).
+    /// Call it once per frame with the measured frame time; the first jitter
+    /// cycle is unaffected (it is the exact running mean over the jitter
+    /// samples). Non-finite or negative values are ignored - the last value is
+    /// kept - and values above one second clamp to one second.
+    pub fn set_taa_frame_time(&self, seconds: f32) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            self.taa_frame_time.set(seconds.min(TAA_MAX_FRAME_TIME));
+        }
     }
 
     /// Drops the temporal history: the next frame resolves at weight zero.
@@ -4854,7 +4890,7 @@ impl GpuDeferred {
             } else if cycle {
                 -(TAA_JITTER_FRAMES as f32)
             } else {
-                taa_history_weight(frame)
+                taa_history_weight_at(frame, self.taa_frame_time.get())
             });
             draw_quad(&self.quad);
         }
@@ -5786,18 +5822,42 @@ pub fn taa_jitter(frame: u32) -> Vec2 {
     Vec2::new(halton(sample, 2) - 0.5, halton(sample, 3) - 0.5)
 }
 
-/// History weight for `frame`: `n / (n + 1)` over the first jitter cycle is
-/// the running-mean weight for uninterrupted, unmodified history. Reprojection,
-/// rejection and neighbourhood clipping can change a pixel's actual history.
-/// From the next cycle on the weight caps at
+/// History weight for `frame` at the 60 fps reference frame rate: `n / (n + 1)`
+/// over the first jitter cycle is the running-mean weight for uninterrupted,
+/// unmodified history. Reprojection, rejection and neighbourhood clipping can
+/// change a pixel's actual history. From the next cycle on the weight caps at
 /// [`TAA_HISTORY_WEIGHT`] so the image can still adapt.
+///
+/// This is [`taa_history_weight_at`] with a frame time of
+/// [`TAA_REFERENCE_FRAME_TIME`]; frame-rate-correct callers pass their own.
 pub fn taa_history_weight(frame: u32) -> f32 {
+    taa_history_weight_at(frame, TAA_REFERENCE_FRAME_TIME)
+}
+
+/// History weight for `frame` when the previous frame took `frame_time`
+/// seconds: the same ghost time constant at any frame rate.
+///
+/// The first jitter cycle keeps the exact running mean `n / (n + 1)`
+/// unchanged: it averages the [`TAA_JITTER_FRAMES`] Halton samples, a
+/// frame-counted window tied to the jitter pattern, not a time window. Only
+/// the settled cap is rescaled: `w = TAA_HISTORY_WEIGHT^(frame_time * 60)`, so
+/// the per-second decay `exp(frame_time * 60 * ln 0.9)` is the 60 fps one at
+/// 20, 60 or 144 fps.
+///
+/// A non-finite or negative frame time falls back to the reference; anything
+/// above [`TAA_MAX_FRAME_TIME`] clamps to it. A zero frame time keeps the
+/// history unchanged (`w = 1`), the consistent limit of no elapsed time.
+pub fn taa_history_weight_at(frame: u32, frame_time: f32) -> f32 {
     if frame < TAA_ACCUMULATION_FRAMES {
         let accumulated = frame as f32;
-        accumulated / (accumulated + 1.0)
-    } else {
-        TAA_HISTORY_WEIGHT
+        return accumulated / (accumulated + 1.0);
     }
+    let frame_time = if frame_time.is_finite() && frame_time >= 0.0 {
+        frame_time.min(TAA_MAX_FRAME_TIME)
+    } else {
+        TAA_REFERENCE_FRAME_TIME
+    };
+    TAA_HISTORY_WEIGHT.powf(frame_time / TAA_REFERENCE_FRAME_TIME)
 }
 
 /// Applies a pixel-space jitter to a projection matrix.
@@ -7180,6 +7240,137 @@ mod tests {
         assert!(mean(TAA_JITTER_FRAMES).length() < mean(8).length());
     }
 
+    /// Replays one channel of the settled EMA for `seconds` at `fps` with
+    /// `weight`, starting from an empty history against a step to 1, and
+    /// returns the per-second log decay of the remaining error.
+    ///
+    /// The resolve is `mix(current, history, weight)`, so the error against a
+    /// constant current shrinks by the history weight each frame.
+    fn replay_decay(weight: impl Fn(u32) -> f32, fps: f32, seconds: f32) -> f32 {
+        let frames = (fps * seconds).round() as u32;
+        let mut error = 1.0f32;
+        for frame in TAA_ACCUMULATION_FRAMES..TAA_ACCUMULATION_FRAMES + frames {
+            error *= weight(frame);
+        }
+        error.ln() / seconds
+    }
+
+    #[test]
+    fn taa_history_decay_is_frame_rate_independent() {
+        // The settled weight is a per-second decay: at the 60 fps reference it
+        // is `ln(0.9) * 60`, and 20/144 fps must reproduce it with the
+        // rescaled weight. Two seconds is a whole number of frames at all
+        // three rates, so the compared wall time is exact.
+        let reference = 60.0 * TAA_HISTORY_WEIGHT.ln();
+        for fps in [20.0f32, 60.0, 144.0] {
+            let rate = replay_decay(|frame| taa_history_weight_at(frame, 1.0 / fps), fps, 2.0);
+            assert!(
+                (rate - reference).abs() <= reference.abs() * 0.005,
+                "the {fps} fps replay decays at {rate} per second, the 60 fps reference at {reference}"
+            );
+        }
+        // Failing-first: the same replay with the fixed per-frame weight is a
+        // different time constant at every rate, so the assertions above are
+        // exactly what a revert to a dt-less `TAA_HISTORY_WEIGHT` breaks.
+        for fps in [20.0f32, 144.0] {
+            let fixed = replay_decay(|_| TAA_HISTORY_WEIGHT, fps, 2.0);
+            assert!(
+                (fixed - reference).abs() > reference.abs() * 0.1,
+                "the fixed weight already matches at {fps} fps ({fixed}), the replay is not discriminating"
+            );
+        }
+        // The first cycle stays the exact frame-counted running mean: the
+        // jitter cycle is a frame window, and rescaling it by dt would break
+        // the uniform phase mean the cycle path converges to.
+        for frame in 0..TAA_ACCUMULATION_FRAMES {
+            let mean = frame as f32 / (frame as f32 + 1.0);
+            assert_eq!(taa_history_weight(frame), mean);
+            assert_eq!(taa_history_weight_at(frame, 1.0 / 144.0), mean);
+            assert_eq!(taa_history_weight_at(frame, 1.0 / 20.0), mean);
+        }
+        // Sanitising and the clamp.
+        assert_eq!(taa_history_weight_at(100, f32::NAN), TAA_HISTORY_WEIGHT);
+        assert_eq!(taa_history_weight_at(100, -1.0), TAA_HISTORY_WEIGHT);
+        assert_eq!(
+            taa_history_weight_at(100, TAA_REFERENCE_FRAME_TIME),
+            TAA_HISTORY_WEIGHT
+        );
+        assert_eq!(
+            taa_history_weight_at(100, 10.0),
+            taa_history_weight_at(100, TAA_MAX_FRAME_TIME)
+        );
+        assert!(taa_history_weight_at(100, 1.0 / 144.0) > TAA_HISTORY_WEIGHT);
+        assert!(taa_history_weight_at(100, 1.0 / 20.0) < TAA_HISTORY_WEIGHT);
+    }
+
+    #[test]
+    fn taa_half_history_stall_is_bounded() {
+        // The resolved history layer is RGBA16F (create_taa_target), so every
+        // resolve writes through a half store. Model one channel of the
+        // settled EMA: the shader blends in f32 (resolve_history), the
+        // attachment rounds the store, and the next frame reads it back. The
+        // 3x3 clamp can only pull the result toward the current colour, so a
+        // wide box - the most permissive case - isolates the storage.
+        let weight = TAA_HISTORY_WEIGHT;
+        let wide = |current: f32, history: f32| {
+            resolve_history(
+                Vec3::splat(current),
+                Vec3::splat(history),
+                Vec3::ZERO,
+                Vec3::splat(1.0e9),
+                weight,
+            )
+            .x
+        };
+        let mut worst_relative = 0.0f32;
+        for slope in [1.0 / 2000.0f32, 1.0 / 100_000.0] {
+            let mut exact = 0.8f32;
+            let mut stored = round_to_half(exact);
+            let (mut stalled, mut longest) = (0u32, 0u32);
+            for step in 0..20_000 {
+                // A lighting ramp: a sunset over a few seconds, then a very
+                // slow fade where the dead zone lasts longest.
+                let current = 0.8 + slope * step as f32;
+                exact = wide(current, exact);
+                let rounded = round_to_half(wide(current, stored));
+                if rounded == stored {
+                    stalled += 1;
+                    longest = longest.max(stalled);
+                } else {
+                    stalled = 0;
+                }
+                stored = rounded;
+                let difference = (stored - exact).abs();
+                worst_relative = worst_relative.max(difference / exact.abs().max(stored.abs()));
+                // One frame loses at most half an ulp to rounding while the
+                // EMA shrinks the gap by (1 - w): the steady state is at most
+                // ulp / (2 w) = 5 ulp. It is a bound, not drift: a slower ramp
+                // stalls longer but never further.
+                let ulp = half_ulp(exact.abs().max(stored.abs()));
+                assert!(
+                    difference <= 5.0 * ulp + 1.0e-7,
+                    "slope {slope}: step {step} drifted {difference} from the f32 history, over 5 ulp ({})",
+                    5.0 * ulp
+                );
+            }
+            if slope <= 1.0e-5 {
+                // A slow enough ramp really stalls - the stored half stays put
+                // for roughly one ulp / slope frames - so the bound above is
+                // not vacuous.
+                assert!(
+                    longest >= 50,
+                    "slope {slope}: longest stall was only {longest} frames"
+                );
+            }
+        }
+        // The documented worst case: 5 ulp is 5/1024, 0.49 %, at the bottom of
+        // a binade.
+        assert!(
+            worst_relative <= 5.0 / 1024.0 + 1.0e-6,
+            "worst relative stall {worst_relative}"
+        );
+    }
+
     #[test]
     fn taa_cycle_converges_to_the_uniform_phase_mean() {
         let phases = TAA_JITTER_FRAMES as usize;
@@ -7269,6 +7460,18 @@ mod tests {
     /// GPU never has.
     fn round_to_half(value: f32) -> f32 {
         from_half(to_half(value))
+    }
+
+    /// One f16 ulp at `value`'s magnitude: `2^(exponent - 15)` for a normal
+    /// half, `2^-24` below it (the subnormal step).
+    fn half_ulp(value: f32) -> f32 {
+        let half = to_half(value.abs().max(f32::MIN_POSITIVE)) & 0x7fff;
+        let exponent = (half >> 10) & 0x1f;
+        if exponent == 0 {
+            from_half(1)
+        } else {
+            from_half(exponent << 10)
+        }
     }
 
     /// The pieces of the resolve's cycle branch that the CPU mirror depends
@@ -12042,6 +12245,20 @@ impl Drop for GpuDeferred {
 /// Creates one TAA history target: a two-layer RGBA16F array (resolved HDR
 /// colour on layer 0, exact-cycle running mean and count on layer 1) plus the
 /// world-position attachment used by the next frame's disocclusion test.
+///
+/// Both history layers stay RGBA16F by decision (wave-25 W25-13). The replay
+/// attribution measured half storage as not the limiter (`qa-taa` TAA-08),
+/// and the EMA stall it can cause is bounded: one store loses at most half an
+/// ulp to rounding while the EMA shrinks the gap by `1 - TAA_HISTORY_WEIGHT`,
+/// so the history never drifts more than `ulp / (2 * TAA_HISTORY_WEIGHT)` = 5
+/// ulp - at most 0.49 % relative - from the f32 history, however slow the
+/// lighting changes (`taa_half_history_stall_is_bounded`). A 32F resolved
+/// layer cannot share this array's format with the half cycle layer, so it
+/// would need a second texture and a second sampler in the resolve (the
+/// `TaaFragment` interface pinned in `crates/shader`), manual bilinear because
+/// FP32 filtering is not core GL 3.x, and 16 more bytes per pixel; 5 ulp does
+/// not justify that. The cycle layer's count is an integer up to
+/// [`TAA_JITTER_FRAMES`], exact in half precision.
 unsafe fn create_taa_target(
     width: i32,
     height: i32,
