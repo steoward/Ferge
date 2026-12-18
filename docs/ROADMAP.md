@@ -537,14 +537,17 @@ claim. At this sync:
 
 - Older syncs' HEAD hashes are history; use `git log --oneline -1`. The wave-23
   and wave-24 work is pushed continuously to `origin/main`.
-- Latest mechanical anchor (counted by an independent review during wave 23 at
-  a then-current HEAD): **3,342 `#[test]` attributes** (`crates/` 2,330,
-  `prologue/` 834, root `src/`+`tests/` 178) and **9 `#[ignore]` attributes**.
-  Attribute counts are not passing counts. The 2,885 count at `547f6d4` and the
-  1,856 / 1,295 counts before it are superseded.
-- Crate-level suites reported green throughout the wave (per-package evidence
-  in `.swarm/wave23-results.md`); no workspace-wide passing count is claimed
-  here until the Lead's final run.
+- Full workspace gate at this sync: `cargo test --workspace --no-fail-fast
+  -j 2` -> **4,008 passing, 0 failed across 60 test targets**, and
+  `cargo clippy --workspace --all-targets -j 2 -- -D warnings` -> clean. One
+  earlier run of the same command failed only
+  `async_streamer::tests::bounded_capacity_rejects_until_space_is_available`,
+  a load-sensitive timeout that passes 5/5 alone and did not reproduce; it is
+  recorded here rather than hidden.
+- Mechanical anchors at this sync: **4,017 `#[test]` attributes** (`crates/`
+  2,572, `prologue/` 1,267, root `src/`+`tests/` 178) and **16 `#[ignore]`
+  attributes**. Attribute counts are not passing counts. The 3,342 count of
+  wave 23 and the 2,885 count at `547f6d4` are superseded.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
   `opencode/subq-savant-1.4-free`. The routing plugin is tracked
