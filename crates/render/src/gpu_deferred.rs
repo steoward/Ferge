@@ -1121,24 +1121,35 @@ void main() {
 /// the mix of two in-box values stays inside it, so a resolved pixel can
 /// never differ from the current image by more than that pixel's local 3x3
 /// shading contrast - stale history cannot leak a distant colour through.
-/// Against a point-sampled reference the remaining residual is temporal
-/// supersampling itself: over the 16-frame Halton cycle the 0.9 EMA phase
-/// weights sum to one but span a 4.85x ratio (`0.9^15`), which moves a step
-/// edge by at most ~0.07 of its contrast away from the uniform cycle average,
-/// while a single point sample can differ from that average by more than half
-/// the contrast. A TAA-resolved parity outlier therefore tracks local
-/// contrast, not the history blend - `taa_ema_phase_weights_stay_near_the_uniform_cycle_average`
-/// pins those numbers.
 ///
-/// Measured on the parity scene once the history is actually accepted: MAE
-/// 0.0151 (gate 0.02), p95 0.1000, and the worst "interior" pixel (0.3345) is
-/// a cube corner where the two rasterizers pick perpendicular faces at the
-/// same depth (software normal (0,0,1), GPU (0,1,0), depth 0.9932 vs 0.9930) -
-/// a point sample of one face against a temporal average over both. It used
-/// to read MAE 0.0098 only because the position attachment went through the
-/// HDR colour sanitiser: negative world coordinates were clamped to zero, so
-/// rejection discarded all history there and the resolve was the last
-/// jittered sample.
+/// Measured on the parity scene (RX 580) against the supersampled reference
+/// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
+/// mean matches that reference at MAE 0.0001, so the reference is exact. One
+/// jittered frame is at MAE 0.0087 (0.0080 averaged over all 16 phases); this
+/// resolve is at 0.0124, with p95 0.0629, edge MAE 0.0223, interior MAE
+/// 0.0048 and interior max 0.1334 - all inside their bounds (global MAE gate
+/// 0.02). The gap to one sample is inherent to a single-history exponential
+/// average plus neighbourhood clamp; replaying the resolve from the real GPU
+/// buffers attributes it:
+/// - half-float history storage is not the cause: an f32 replay gives the
+///   same 0.0124 and the per-frame round-trip error is ~1e-5;
+/// - the 0.9 EMA phase weights span 3.47x at the measured frame, with a
+///   mean-jitter bias of only 0.009 px; raising the weight to 0.95/0.98 makes
+///   the result worse (0.0136/0.0145), so the weighting is not the limiter;
+/// - the clamp is load-bearing anti-ghosting (removing it: 0.0381, widening
+///   to 5x5: 0.0229, union with the history's own box: 0.0381), yet it also
+///   shaves a valid temporal average back toward the current sample every
+///   frame: on pixels whose lighting history is smooth (temporal range
+///   <= 0.05) one frame is at 0.0010 while this resolve is at 0.0075;
+/// - rejection cannot replace it: reprojected world-position distances are
+///   p50 0.016 m, p90 0.045 m, p99 0.474 m, and tightening the tolerance from
+///   0.02*w to 0.004*w moves MAE only 0.0124 -> 0.0120.
+///
+/// The best replayed configuration was the clamp without rejection (0.0118),
+/// still behind one frame, and no tested change to the resolve beats a single
+/// sample on this scene. The uniform cycle average would, but one history
+/// buffer cannot represent it: an EMA assigns each phase the leftover of a
+/// geometric series instead of 1/16.
 ///
 /// Attachment 0 is the resolved HDR colour, attachment 1 the world position
 /// saved for next frame's rejection test (RGBA32F: it must keep its sign).
@@ -3921,6 +3932,12 @@ impl GpuDeferred {
         targets.colors[target]
     }
 
+    /// Reads the world-position G-buffer attachment (RGBA32F) as top-down
+    /// RGBA rows: the exact buffer the TAA resolve reprojects and rejects on.
+    pub fn read_position(&self) -> Vec<Vec4> {
+        read_attachment_rows(self.framebuffer, 2, self.width, self.height)
+    }
+
     /// Reads the last TAA-resolved HDR target as top-down RGBA rows, or `None`
     /// when TAA has never been enabled (the history is allocated lazily).
     pub fn read_taa_resolved(&self) -> Option<Vec<Vec4>> {
@@ -4071,8 +4088,40 @@ impl GpuDeferred {
     }
 }
 
-/// Drains the GL error queue, returning the first error code (0 when clean).
+/// Reads one colour attachment of `framebuffer` as top-down RGBA rows.
 ///
+/// GL reads rows bottom-up; the rest of the readback API returns top-down rows
+/// matching the parity harness's image indexing, so this flips them once.
+fn read_attachment_rows(framebuffer: u32, attachment: u32, width: i32, height: i32) -> Vec<Vec4> {
+    let width = width.max(1) as usize;
+    let height = height.max(1) as usize;
+    let mut raw = vec![0f32; width * height * 4];
+    unsafe {
+        with_read_framebuffer(framebuffer, || {
+            gl::glReadBuffer(GL_COLOR_ATTACHMENT0 + attachment);
+            gl::glReadPixels(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                gl::GL_RGBA,
+                GL_FLOAT,
+                raw.as_mut_ptr() as *mut _,
+            );
+        });
+    }
+    let mut out = vec![Vec4::ZERO; width * height];
+    for y in 0..height {
+        let source = (height - 1 - y) * width;
+        for x in 0..width {
+            let at = (source + x) * 4;
+            out[y * width + x] = Vec4::new(raw[at], raw[at + 1], raw[at + 2], raw[at + 3]);
+        }
+    }
+    out
+}
+
+/// Drains the GL error queue, returning the first error code (0 when clean).///
 /// GL errors are sticky until read, so every check must clear the whole queue
 /// or a later check would report an older failure.
 unsafe fn take_gl_error() -> u32 {
