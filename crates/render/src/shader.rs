@@ -1859,6 +1859,212 @@ fn uniform_base_name(name: &str) -> &str {
     }
 }
 
+// =============================================================================
+// Missing uniform-location reporting and audit
+//
+// `glGetUniformLocation` returns -1 for a name the linked program does not
+// declare, and every `glUniform*` setter then no-ops. For an optional uniform
+// that is intended (the setters keep their `>= 0` guard), but for a typo or a
+// removed declaration it is indistinguishable from success: the draw silently
+// uses the uniform's default. The reporter below records each missing name
+// once, and `audit_resolved_locations` compares a program's resolved names with
+// the interface its GLSL declares so the mistake fails a headless test.
+// =============================================================================
+
+/// One uniform name that resolved to no location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingUniformLocation {
+    /// Name passed to `glGetUniformLocation`, array suffix dropped
+    /// (`u_bones[0]` -> `u_bones`).
+    pub name: String,
+    /// How many times the name resolved to -1. Counts attempts, not reports.
+    pub attempts: u64,
+    /// Whether the one-time report for this name has been emitted.
+    pub reported: bool,
+}
+
+/// The once-per-name counter behind [`report_missing_uniform_location`].
+///
+/// A plain struct so the rule is testable without the process-wide registry:
+/// [`MissingUniformReporter::report`] returns `true` only the first time a name
+/// is seen and keeps counting attempts afterwards.
+#[derive(Debug, Default)]
+pub struct MissingUniformReporter {
+    entries: std::collections::BTreeMap<String, (u64, bool)>,
+}
+
+impl MissingUniformReporter {
+    /// Records one resolve that returned -1; `true` means "first report".
+    pub fn report(&mut self, name: &str) -> bool {
+        let entry = self
+            .entries
+            .entry(uniform_base_name(name).to_string())
+            .or_insert((0, false));
+        entry.0 += 1;
+        let first = !entry.1;
+        entry.1 = true;
+        first
+    }
+
+    /// The recorded names, sorted, with their attempt counts.
+    pub fn reports(&self) -> Vec<MissingUniformLocation> {
+        self.entries
+            .iter()
+            .map(|(name, (attempts, reported))| MissingUniformLocation {
+                name: name.clone(),
+                attempts: *attempts,
+                reported: *reported,
+            })
+            .collect()
+    }
+
+    /// Drains the recorded names.
+    pub fn take(&mut self) -> Vec<MissingUniformLocation> {
+        let reports = self.reports();
+        self.entries.clear();
+        reports
+    }
+
+    /// Whether nothing has been reported.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn missing_uniform_reporter() -> &'static std::sync::Mutex<MissingUniformReporter> {
+    static REPORTER: std::sync::OnceLock<std::sync::Mutex<MissingUniformReporter>> =
+        std::sync::OnceLock::new();
+    REPORTER.get_or_init(|| std::sync::Mutex::new(MissingUniformReporter::default()))
+}
+
+/// Records one uniform name that resolved to no location.
+///
+/// Returns `true` only for the first report of a name, so resolving the same
+/// missing uniform every frame cannot flood the log: the debug-build message is
+/// emitted on that first call and the registry keeps counting afterwards. The
+/// setters keep their `>= 0` guards - this only makes the no-op observable.
+pub fn report_missing_uniform_location(name: &str) -> bool {
+    let first = missing_uniform_reporter()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .report(name);
+    if first && cfg!(debug_assertions) {
+        eprintln!(
+            "uniform `{}` has no location in its program; its setters are no-ops",
+            uniform_base_name(name)
+        );
+    }
+    first
+}
+
+/// Snapshot of the process-wide missing-location reports.
+pub fn missing_uniform_location_reports() -> Vec<MissingUniformLocation> {
+    missing_uniform_reporter()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .reports()
+}
+
+/// Drains the process-wide missing-location reports (what tests read).
+pub fn take_missing_uniform_location_reports() -> Vec<MissingUniformLocation> {
+    missing_uniform_reporter()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// One resolved uniform name that its program's declared interface cannot
+/// satisfy, so `glGetUniformLocation` returns -1 and the setter no-ops.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UniformLocationMismatch {
+    /// Program label the resolve belongs to, e.g. `"lighting"`.
+    pub program: String,
+    /// Name passed to `glGetUniformLocation`, array suffix dropped.
+    pub name: String,
+    /// Nearest declared name, when it is close enough to be the intended one.
+    pub suggestion: Option<String>,
+}
+
+impl std::fmt::Display for UniformLocationMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: `{}` is not declared", self.program, self.name)?;
+        match &self.suggestion {
+            Some(suggestion) => write!(f, " (did you mean `{suggestion}`?)"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Compares every resolved uniform name with the program's declared interface.
+///
+/// `interfaces` are the validated stages linked into the program and
+/// `resolved` the names host code passes to `glGetUniformLocation` (array
+/// suffixes are dropped). Each name no stage declares becomes a
+/// [`UniformLocationMismatch`] carrying the program label and the name, so a
+/// typo or a removed declaration fails a test instead of drawing with the
+/// uniform's default.
+pub fn audit_resolved_locations(
+    program: &str,
+    interfaces: &[GlslInterface],
+    resolved: &[&str],
+) -> Vec<UniformLocationMismatch> {
+    let declared: std::collections::BTreeSet<String> = interfaces
+        .iter()
+        .flat_map(GlslInterface::uniform_location_names)
+        .map(|name| uniform_base_name(&name).to_string())
+        .collect();
+    let mut mismatches: Vec<UniformLocationMismatch> = resolved
+        .iter()
+        .map(|name| uniform_base_name(name))
+        .filter(|name| !declared.contains(*name))
+        .map(|name| UniformLocationMismatch {
+            program: program.to_string(),
+            name: name.to_string(),
+            suggestion: nearest_declared_name(name, &declared).map(str::to_string),
+        })
+        .collect();
+    mismatches.sort();
+    mismatches.dedup();
+    mismatches
+}
+
+/// The declared name closest to `name`, if any is within a small edit
+/// distance. A typo (`u_light_dri` for `u_light_dir`) gets a suggestion; an
+/// unrelated optional uniform does not.
+fn nearest_declared_name<'a>(
+    name: &str,
+    declared: &'a std::collections::BTreeSet<String>,
+) -> Option<&'a str> {
+    let max_distance = (name.len() / 3).clamp(1, 4);
+    declared
+        .iter()
+        .map(|candidate| (edit_distance(name, candidate), candidate))
+        .filter(|(distance, _)| *distance <= max_distance)
+        .min_by(|(left_distance, left), (right_distance, right)| {
+            left_distance.cmp(right_distance).then(left.cmp(right))
+        })
+        .map(|(_, candidate)| candidate.as_str())
+}
+
+/// Levenshtein distance in characters.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (row, left_char) in left.chars().enumerate() {
+        let mut current = vec![row + 1];
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != *right_char);
+            current.push(
+                substitution
+                    .min(previous[column + 1] + 1)
+                    .min(current[column] + 1),
+            );
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InterfaceKind {
     Uniform,
@@ -2918,6 +3124,16 @@ mod validation_tests {
                     '0' => value.push('\0'),
                     '\\' => value.push('\\'),
                     '"' => value.push('"'),
+                    '\n' | '\r' => {
+                        // Rust line continuation: the newline and the next
+                        // line's leading whitespace are not part of the value.
+                        // `\r` arrives first on a CRLF checkout; the loop below
+                        // consumes the following `\n` as whitespace.
+                        while matches!(characters.clone().next(), Some(character) if character.is_whitespace())
+                        {
+                            characters.next();
+                        }
+                    }
                     other => panic!("unsupported escape \\{other}"),
                 },
                 other => value.push(other),
@@ -4523,6 +4739,407 @@ void main() {
         assert!(ground_shadow_sources_for(ShaderSourceKind::RustConstant)
             .0
             .starts_with("#version 130"));
+    }
+
+    // -- wave 25: resolved uniform-location audit ---------------------------
+
+    /// Serialises the tests that read or drain the process-wide
+    /// missing-location registry.
+    fn missing_location_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Validates one named GLSL stage embedded in `gpu_deferred.rs`.
+    fn validated_stage(sources: &BTreeMap<String, String>, name: &str) -> GlslInterface {
+        let source = sources
+            .get(name)
+            .unwrap_or_else(|| panic!("missing GLSL source {name}"));
+        validate_glsl(source, stage_for_name(name))
+            .unwrap_or_else(|error| panic!("{name} does not validate: {error}"))
+    }
+
+    /// [`GEOMETRY_FRAGMENT`] with the detail/wrinkle declarations the
+    /// `geometry_fragment` assembly injects, so the audit sees the interface
+    /// the driver is actually given rather than the base source alone.
+    fn assembled_geometry_fragment(text: &str, base: &str) -> String {
+        let assembly = braced_block(text, "fn geometry_fragment() -> String {");
+        let call = &assembly[assembly
+            .find(".replace(")
+            .expect("geometry_fragment replaces the base source")
+            + ".replace(".len()..];
+        let arguments = call_arguments(call);
+        let (from, to) = split_argument(arguments);
+        let from = resolve_cascade_argument(from, &[]);
+        let to = resolve_cascade_argument(to, &[]);
+        assert_eq!(
+            from, "uniform sampler2D u_surface_map;",
+            "the assembly anchor moved: the audit would assemble a different program"
+        );
+        base.replacen(&from, &format!("{from}\n{to}"), 1)
+    }
+
+    /// Every `impl <Name>Uniforms {` block opener in `text`, sorted.
+    fn uniform_block_openers(text: &str) -> Vec<String> {
+        let mut openers = Vec::new();
+        let mut rest = text;
+        while let Some(offset) = rest.find("impl ") {
+            let tail = &rest[offset + "impl ".len()..];
+            let name: String = tail
+                .chars()
+                .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                .collect();
+            if name.ends_with("Uniforms") && tail[name.len()..].trim_start().starts_with('{') {
+                openers.push(format!("impl {name} {{"));
+            }
+            rest = &tail[name.len()..];
+        }
+        openers.sort();
+        openers.dedup();
+        openers
+    }
+
+    /// The `"..."` literal bodies in `text`, in order (no escapes are
+    /// expected in the names this is used on).
+    fn quoted_literals(text: &str) -> Vec<String> {
+        let mut literals = Vec::new();
+        let mut rest = text;
+        while let Some(open) = rest.find('"') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find('"') else { break };
+            literals.push(after[..close].to_string());
+            rest = &after[close + 1..];
+        }
+        literals
+    }
+
+    /// Resolved names a program may legitimately not declare.
+    ///
+    /// Each entry is a deliberate no-op: the setter keeps its `>= 0` guard and
+    /// the variant that declares the uniform is assembled separately. The
+    /// audit filters these and pins each one in both directions, so an entry
+    /// cannot outlive the resolve it excuses.
+    const OPTIONAL_RESOLVED_UNIFORMS: &[(&str, &str, &str)] = &[(
+        "geometry",
+        "u_has_previous_instance",
+        "declared only by the instanced G-buffer variant (PREVIOUS_INSTANCE_GLSL); \
+         the base program resolves it to -1 on purpose",
+    )];
+
+    /// Every `UniformLocation::resolve` name in `gpu_deferred.rs` must be
+    /// satisfiable by the interface its program declares. A typo or a removed
+    /// declaration otherwise draws with the uniform's default and no GL error.
+    #[test]
+    fn gpu_deferred_resolved_names_match_declared_interfaces() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> =
+            extract_glsl_literals(&text).into_iter().collect();
+        let geometry_fragment = assembled_geometry_fragment(
+            &text,
+            sources.get("GEOMETRY_FRAGMENT").expect("GEOMETRY_FRAGMENT"),
+        );
+        let mut failures = Vec::new();
+
+        // The `*Uniforms` blocks that resolve locations at program creation.
+        let programs: &[(&str, &[&str], &str)] = &[
+            (
+                "geometry",
+                &["GEOMETRY_VERTEX", "GEOMETRY_FRAGMENT"],
+                "impl GeometryUniforms {",
+            ),
+            (
+                "shadow",
+                &["SHADOW_VERTEX", "SHADOW_FRAGMENT"],
+                "impl ShadowUniforms {",
+            ),
+            (
+                "point shadow",
+                &["SHADOW_VERTEX", "POINT_SHADOW_FRAGMENT"],
+                "impl ShadowUniforms {",
+            ),
+            (
+                "lighting",
+                &["QUAD_VERTEX", "LIGHTING_FRAGMENT"],
+                "impl LightingUniforms {",
+            ),
+            ("taa", &["QUAD_VERTEX", "TAA_FRAGMENT"], "impl TaaUniforms {"),
+        ];
+        for (program, stages, opener) in programs {
+            let interfaces: Vec<GlslInterface> = stages
+                .iter()
+                .map(|name| {
+                    if *name == "GEOMETRY_FRAGMENT" {
+                        validate_glsl(&geometry_fragment, ShaderStage::Fragment)
+                            .expect("the assembled geometry fragment validates")
+                    } else {
+                        validated_stage(&sources, name)
+                    }
+                })
+                .collect();
+            let declared: Vec<String> = interfaces
+                .iter()
+                .flat_map(GlslInterface::uniform_location_names)
+                .collect();
+            let resolved = resolved_uniform_names(braced_block(&text, opener));
+            for (allowed_program, allowed_name, _) in OPTIONAL_RESOLVED_UNIFORMS {
+                if allowed_program != program {
+                    continue;
+                }
+                if !resolved.iter().any(|name| name == allowed_name) {
+                    failures.push(format!(
+                        "{program}: `{allowed_name}` is no longer resolved; drop the allowance"
+                    ));
+                }
+                if declared
+                    .iter()
+                    .any(|name| uniform_base_name(name) == *allowed_name)
+                {
+                    failures.push(format!(
+                        "{program}: `{allowed_name}` is now declared; drop the allowance"
+                    ));
+                }
+            }
+            let audited: Vec<&str> = resolved
+                .iter()
+                .map(String::as_str)
+                .filter(|name| {
+                    !OPTIONAL_RESOLVED_UNIFORMS.iter().any(
+                        |(allowed_program, allowed_name, _)| {
+                            allowed_program == program && allowed_name == name
+                        },
+                    )
+                })
+                .collect();
+            for mismatch in audit_resolved_locations(program, &interfaces, &audited) {
+                failures.push(mismatch.to_string());
+            }
+        }
+
+        // Every block is covered above except the cascade variant, which
+        // `generated_cascade_lighting_program_uniforms_match_resolved_locations`
+        // audits against its generated source.
+        assert_eq!(
+            uniform_block_openers(&text),
+            vec![
+                "impl CascadeLightingUniforms {",
+                "impl GeometryUniforms {",
+                "impl LightingUniforms {",
+                "impl ShadowUniforms {",
+                "impl TaaUniforms {",
+            ]
+        );
+
+        // The loose post-process resolves.
+        let loose_start = text.find("let bright_source").expect("bright_source resolve");
+        let loose_end = text[loose_start..]
+            .find("let copy_source")
+            .expect("copy_source resolve")
+            + loose_start
+            + "let copy_source".len();
+        let loose_resolved = resolved_uniform_names(&text[loose_start..loose_end]);
+        let loose_programs: &[(&str, &[&str], &[&str])] = &[
+            ("bright", &["QUAD_VERTEX", "BRIGHT_FRAGMENT"], &["u_source"]),
+            (
+                "post",
+                &["QUAD_VERTEX", "POST_FRAGMENT"],
+                &["u_hdr", "u_bloom_half", "u_bloom_quarter"],
+            ),
+            (
+                "fxaa",
+                &["QUAD_VERTEX", "FXAA_FRAGMENT"],
+                &["u_source", "u_inv_resolution"],
+            ),
+            ("copy", &["QUAD_VERTEX", "COPY_FRAGMENT"], &["u_source"]),
+        ];
+        let mut listed: Vec<&str> = loose_programs
+            .iter()
+            .flat_map(|(_, _, names)| names.iter().copied())
+            .collect();
+        listed.sort_unstable();
+        listed.dedup();
+        let expected: Vec<&str> = loose_resolved.iter().map(String::as_str).collect();
+        if listed != expected {
+            failures.push(format!(
+                "loose-resolve table drifted: listed {listed:?}, source resolves {expected:?}"
+            ));
+        }
+        for (program, stages, names) in loose_programs {
+            let interfaces: Vec<GlslInterface> = stages
+                .iter()
+                .map(|name| validated_stage(&sources, name))
+                .collect();
+            for mismatch in audit_resolved_locations(program, &interfaces, names) {
+                failures.push(mismatch.to_string());
+            }
+        }
+
+        // The bloom downsample, on both arms: the Rust constant addresses the
+        // sampler loosely, the derived golden addresses it by its spirv-cross
+        // name and its texel through the block instance.
+        let sampler_names = quoted_literals(braced_block(&text, "fn downsample_sampler_name("));
+        assert_eq!(
+            sampler_names.len(),
+            2,
+            "the downsample sampler has two arms: {sampler_names:?}"
+        );
+        let texel = format!("{}.u_texel", DOWNSAMPLE_PARAMS_BLOCK.instance);
+        let arms: &[(&str, Vec<GlslInterface>, Vec<&str>)] = &[
+            (
+                "downsample (rust)",
+                vec![
+                    validated_stage(&sources, "QUAD_VERTEX"),
+                    validated_stage(&sources, "DOWNSAMPLE_FRAGMENT"),
+                ],
+                vec![sampler_names[0].as_str(), "u_texel"],
+            ),
+            (
+                "downsample (hlsl)",
+                vec![
+                    validate_glsl(ow_shader::shipped::QUAD_VERTEX_GLSL, ShaderStage::Vertex)
+                        .expect("the derived quad validates"),
+                    validate_glsl(
+                        ow_shader::shipped::DOWNSAMPLE_FRAGMENT_GLSL,
+                        ShaderStage::Fragment,
+                    )
+                    .expect("the derived downsample validates"),
+                ],
+                vec![sampler_names[1].as_str(), texel.as_str()],
+            ),
+        ];
+        for (program, interfaces, names) in arms {
+            for mismatch in audit_resolved_locations(program, interfaces, names) {
+                failures.push(mismatch.to_string());
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "resolved uniform locations that no program declares:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The DoD case: a resolve name mutated from `u_light_dir` to
+    /// `u_light_dri` fails the audit naming the program and the typo.
+    #[test]
+    fn a_mutated_resolve_name_fails_the_audit_with_program_and_name() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> =
+            extract_glsl_literals(&text).into_iter().collect();
+        let interfaces = vec![
+            validated_stage(&sources, "QUAD_VERTEX"),
+            validated_stage(&sources, "LIGHTING_FRAGMENT"),
+        ];
+        let mut resolved = resolved_uniform_names(braced_block(&text, "impl LightingUniforms {"));
+        let index = resolved
+            .iter()
+            .position(|name| name == "u_light_dir")
+            .expect("LightingUniforms resolves u_light_dir");
+        resolved[index] = "u_light_dri".to_string();
+        let names: Vec<&str> = resolved.iter().map(String::as_str).collect();
+
+        let mismatches = audit_resolved_locations("lighting", &interfaces, &names);
+        assert_eq!(
+            mismatches,
+            vec![UniformLocationMismatch {
+                program: "lighting".to_string(),
+                name: "u_light_dri".to_string(),
+                suggestion: Some("u_light_dir".to_string()),
+            }]
+        );
+        let message = mismatches[0].to_string();
+        assert!(message.contains("lighting"), "{message}");
+        assert!(message.contains("u_light_dri"), "{message}");
+
+        // The unmutated list is clean: the failure above is the mutation, not
+        // an unrelated missing declaration.
+        resolved[index] = "u_light_dir".to_string();
+        let names: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        assert!(audit_resolved_locations("lighting", &interfaces, &names).is_empty());
+    }
+
+    /// The other direction: a declaration removed from the GLSL while the host
+    /// still resolves it fails the audit with the program and the name.
+    #[test]
+    fn a_removed_declaration_fails_the_audit_with_program_and_name() {
+        let text = std::fs::read_to_string(manifest_path("src/gpu_deferred.rs"))
+            .expect("read gpu_deferred.rs");
+        let sources: BTreeMap<String, String> =
+            extract_glsl_literals(&text).into_iter().collect();
+        let lighting = sources.get("LIGHTING_FRAGMENT").expect("LIGHTING_FRAGMENT");
+        assert!(lighting.contains("uniform vec3 u_light_dir;"));
+        let without = lighting.replace("uniform vec3 u_light_dir;", "");
+        let interfaces = vec![
+            validated_stage(&sources, "QUAD_VERTEX"),
+            validate_glsl(&without, ShaderStage::Fragment)
+                .expect("the edited lighting source still parses"),
+        ];
+        let resolved = resolved_uniform_names(braced_block(&text, "impl LightingUniforms {"));
+        let names: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        let mismatches = audit_resolved_locations("lighting", &interfaces, &names);
+        assert_eq!(
+            mismatches
+                .iter()
+                .map(|mismatch| (mismatch.program.as_str(), mismatch.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("lighting", "u_light_dir")]
+        );
+    }
+
+    /// The runtime report is once per name, not per frame: a hundred resolves
+    /// of the same missing uniform produce one report entry, and the flag
+    /// stays set afterwards.
+    #[test]
+    fn a_missing_uniform_is_reported_once_per_name_not_per_frame() {
+        let mut reporter = MissingUniformReporter::default();
+        assert!(reporter.is_empty());
+        assert!(reporter.report("u_light_dri"), "the first resolve reports");
+        for _ in 0..99 {
+            assert!(!reporter.report("u_light_dri"), "later resolves stay silent");
+        }
+        assert_eq!(
+            reporter.reports(),
+            vec![MissingUniformLocation {
+                name: "u_light_dri".to_string(),
+                attempts: 100,
+                reported: true,
+            }]
+        );
+        // Array elements collapse to the base name: one entry for u_bones.
+        assert!(reporter.report("u_bones[0]"));
+        assert!(!reporter.report("u_bones[7]"));
+        assert_eq!(
+            reporter.reports()[0],
+            MissingUniformLocation {
+                name: "u_bones".to_string(),
+                attempts: 2,
+                reported: true,
+            }
+        );
+        assert_eq!(reporter.take().len(), 2);
+        assert!(reporter.is_empty(), "take drains the counter");
+    }
+
+    #[test]
+    fn the_process_wide_missing_uniform_registry_drains_and_dedups() {
+        let _lock = missing_location_lock();
+        let _ = take_missing_uniform_location_reports();
+        assert!(
+            report_missing_uniform_location("u_light_dri"),
+            "the first report is emitted"
+        );
+        assert!(
+            !report_missing_uniform_location("u_light_dri"),
+            "the second report of the same name is suppressed"
+        );
+        assert_eq!(missing_uniform_location_reports().len(), 1);
+        let drained = take_missing_uniform_location_reports();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].name, "u_light_dri");
+        assert_eq!(drained[0].attempts, 2);
+        assert!(take_missing_uniform_location_reports().is_empty());
     }
 }
 
