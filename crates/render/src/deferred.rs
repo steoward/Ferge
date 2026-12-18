@@ -57,7 +57,7 @@
 //!   without writing depth. The queue is consumed by that pass, so one
 //!   submission draws exactly once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -73,7 +73,7 @@ use crate::particles::{
     sort_instances_back_to_front, ParticleInstance, ParticleQuadVertex, ParticleSystem,
 };
 use crate::pass::PostProcessEffect;
-use crate::renderer::Renderer;
+use crate::renderer::{Frustum, Renderer};
 use crate::shadow_map::{
     fit_cascades, fit_cascades_orthographic, select_cascade, Cascade, CascadeConfig, CascadeParams,
 };
@@ -540,6 +540,117 @@ impl PostTargets {
             self.final_target.clear(Vec4::ZERO);
         }
     }
+}
+
+/// Runs `f` with object-submission view culling set to `enabled`, restoring
+/// the caller's setting afterwards (also when `f` panics).
+///
+/// The render pipeline executes passes sequentially, so scoping the
+/// renderer-wide flag is safe, and nested scopes restore the previous value.
+/// The split it expresses is deliberate: the camera geometry submission is the
+/// only place where the camera frustum is the right volume
+/// ([`DeferredFrame::render_geometry`]), while every shadow enumeration runs
+/// inside an `enabled = false` scope ([`DeferredFrame::render_shadows`])
+/// because casters outside the view must still reach the light volumes.
+fn with_culling<T>(renderer: &Renderer, enabled: bool, f: impl FnOnce() -> T) -> T {
+    let _scope = CullingScope::new(renderer, enabled);
+    f()
+}
+
+/// The RAII half of [`with_culling`]: sets the flag on construction and
+/// restores the previous value on drop.
+struct CullingScope<'a> {
+    renderer: &'a Renderer,
+    previous: bool,
+}
+
+impl<'a> CullingScope<'a> {
+    fn new(renderer: &'a Renderer, enabled: bool) -> Self {
+        let previous = renderer.culling_enabled();
+        renderer.set_culling_enabled(enabled);
+        Self { renderer, previous }
+    }
+}
+
+impl Drop for CullingScope<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_culling_enabled(self.previous);
+    }
+}
+
+/// World-space bounding sphere of `mesh` drawn with `transform`.
+///
+/// Mirrors the renderer's submission test (`renderer::world_bounding_sphere`,
+/// private to that module): the largest axis scale keeps the sphere
+/// conservative under rotation and non-uniform scale, and an untrusted radius
+/// or scale becomes `+infinity`, so the object is never dropped. Used only
+/// when the caller has not enabled the renderer's own culling counters - the
+/// camera submission is culled either way.
+fn world_bounding_sphere(mesh: &Mesh, transform: &Mat4) -> (Vec3, f32) {
+    let (center, radius) = mesh.bounding_sphere;
+    let m = &transform.m;
+    let column_length = |column: usize| {
+        Vec3::new(m[column * 4], m[column * 4 + 1], m[column * 4 + 2]).length()
+    };
+    let scale = column_length(0).max(column_length(1)).max(column_length(2));
+    let world_center = transform.transform_point(center);
+    let world_radius = if radius.is_finite() && scale.is_finite() {
+        let world = radius.max(0.0) * scale;
+        if world.is_finite() {
+            world
+        } else {
+            f32::INFINITY
+        }
+    } else {
+        f32::INFINITY
+    };
+    (world_center, world_radius)
+}
+
+/// Identity of one submitted object for the geometry pass's cull mask.
+///
+/// View culling is a pure function of the mesh's bounding sphere and the
+/// object transform ([`crate::renderer::Frustum::intersects_sphere`] on the
+/// world bound), so two objects with equal keys always receive the same
+/// decision. The banded rasterisation can therefore reuse the decision of one
+/// culled enumeration instead of testing (and counting) the same object again
+/// in every band.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ObjectCullKey {
+    bound: [u32; 4],
+    transform: [u32; 16],
+}
+
+impl ObjectCullKey {
+    fn new(mesh: &Mesh, transform: &Mat4) -> Self {
+        let (center, radius) = mesh.bounding_sphere;
+        Self {
+            bound: [
+                center.x.to_bits(),
+                center.y.to_bits(),
+                center.z.to_bits(),
+                radius.to_bits(),
+            ],
+            transform: transform.m.map(f32::to_bits),
+        }
+    }
+}
+
+/// Enumerates the casters of a shadow pass, which are tested against the light
+/// volumes and never the camera frustum.
+///
+/// [`DeferredFrame::render_shadows`] enters this code with view culling
+/// disabled and restores the caller's setting on return; the assertion catches
+/// a future path that reaches a shadow enumeration without that scope.
+fn for_each_shadow_object<F>(renderer: &Renderer, f: F)
+where
+    F: FnMut(&Mesh, Option<&Material>, Mat4),
+{
+    debug_assert!(
+        !renderer.culling_enabled(),
+        "shadow casters are enumerated against the light volumes, not the camera frustum"
+    );
+    renderer.for_each_object(f);
 }
 
 /// Logical worker count used to split per-pixel passes.
@@ -1336,6 +1447,19 @@ impl DeferredFrame {
     /// would replace the whole target set (and drop the skinned queue) anyway.
     /// Configure the renderer before the frame is created to change the size.
     pub fn render_shadows(&self, renderer: &Renderer, requested_size: u32) {
+        // Shadow casters are enumerated against the light volumes, never the
+        // camera frustum: force view culling off for the whole call and
+        // restore the caller's setting afterwards. The implementation below is
+        // private and only reachable through this scope, so no shadow
+        // enumeration can run against the camera frustum by mistake.
+        with_culling(renderer, false, || {
+            self.render_shadows_unculled(renderer, requested_size)
+        });
+    }
+
+    /// Shadow rendering with view culling forced off by
+    /// [`DeferredFrame::render_shadows`].
+    fn render_shadows_unculled(&self, renderer: &Renderer, requested_size: u32) {
         let map_size = self.shadow.read().size;
         if requested_size != map_size {
             if !self
@@ -1395,7 +1519,7 @@ impl DeferredFrame {
         // Fit an orthographic light volume around the submitted geometry.
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
-        renderer.for_each_object(|mesh, _, transform| {
+        for_each_shadow_object(renderer, |mesh, _, transform| {
             for vertex in &mesh.vertex_buffer.vertices {
                 let p = transform.transform_point(vertex.position);
                 min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
@@ -1450,7 +1574,7 @@ impl DeferredFrame {
             for (band, part) in parts.drain(..).enumerate() {
                 let first_row = band * chunk;
                 scope.spawn(move || {
-                    renderer.for_each_object(|mesh, _, transform| {
+                    for_each_shadow_object(renderer, |mesh, _, transform| {
                         rasterize_shadow_mesh(
                             part,
                             size,
@@ -1651,7 +1775,7 @@ impl DeferredFrame {
                 clip_depth,
             );
         };
-        renderer.for_each_object(|mesh, _, transform| raster(mesh, transform, None));
+        for_each_shadow_object(renderer, |mesh, _, transform| raster(mesh, transform, None));
         for object in skinned.iter() {
             raster(&object.mesh, object.transform, Some(&object.bone_palette));
         }
@@ -1659,11 +1783,36 @@ impl DeferredFrame {
 
     // -- Geometry pass -----------------------------------------------------
 
+    /// Rasterises the scene from camera 0 into the G-buffer.
+    ///
+    /// This is the one submission where the camera frustum is the right
+    /// volume, so it is always culled here - unlike every shadow enumeration,
+    /// which runs inside [`DeferredFrame::render_shadows`]'s unculled scope.
+    /// The renderer's counters follow its culling flag: when the caller
+    /// enabled culling, a single culled enumeration resolves (and counts) the
+    /// visible set, so every object is counted exactly once instead of once
+    /// per raster band; otherwise the bands apply the same conservative
+    /// sphere test locally and leave the counters untouched. Skinned draws
+    /// keep their post-skin bounds filter, which is not counted.
     pub fn render_geometry(&self, renderer: &Renderer) {
         let Some(camera) = renderer.get_camera(0) else {
             return;
         };
         let view_proj = camera.projection_matrix * camera.view_matrix;
+        let frustum = Frustum::from_camera(&camera);
+        // One culled enumeration decides (and counts) the visible set. Testing
+        // inside every raster band would multiply the counters by the band
+        // count for the same object, so the bands below re-enumerate unculled
+        // and keep only the keys decided here. Without the caller's opt-in the
+        // bands filter against the same frustum locally, so no counter moves.
+        let visible = renderer.culling_enabled().then(|| {
+            let mut visible = HashSet::new();
+            renderer.for_each_object(|mesh, _, transform| {
+                visible.insert(ObjectCullKey::new(mesh, &transform));
+            });
+            visible
+        });
+        let visible: Option<&HashSet<ObjectCullKey>> = visible.as_ref();
         let mut gbuffer = self.gbuffer.write();
         gbuffer.clear();
         let width = gbuffer.width as usize;
@@ -1692,6 +1841,11 @@ impl DeferredFrame {
         let albedo_parts = gb.albedo.pixels.chunks_mut(chunk * width);
         let normal_parts = gb.normal.pixels.chunks_mut(chunk * width);
         let position_parts = gb.position.pixels.chunks_mut(chunk * width);
+        // The bands only rasterise the set resolved above (or everything when
+        // culling is off), so their own enumeration runs unculled: culling
+        // again in every band would multiply the counters by the band count
+        // for the same object.
+        let _unculled = CullingScope::new(renderer, false);
         std::thread::scope(|scope| {
             let parts = depth_parts
                 .zip(albedo_parts)
@@ -1815,7 +1969,18 @@ impl DeferredFrame {
                         }
                     };
                     renderer.for_each_object(|mesh, material, transform| {
-                        draw(mesh, material, transform, None)
+                        let keep = match visible {
+                            Some(visible) => {
+                                visible.contains(&ObjectCullKey::new(mesh, &transform))
+                            }
+                            None => {
+                                let (center, radius) = world_bounding_sphere(mesh, &transform);
+                                frustum.intersects_sphere(center, radius)
+                            }
+                        };
+                        if keep {
+                            draw(mesh, material, transform, None);
+                        }
                     });
                     for object in skinned.iter().copied() {
                         draw(
@@ -3980,7 +4145,7 @@ mod tests {
     use crate::mesh::{Mesh, Vertex};
     use crate::particles::ParticleEmitterConfig;
     use crate::pass::{GeometryPass, LightingPass, PostProcessPass, RenderPass, ShadowPass};
-    use crate::renderer::{RenderConfig, RenderObject};
+    use crate::renderer::{CullStats, RenderConfig, RenderObject};
     use crate::shadow_map::select_cascade;
 
     fn quad_mesh(half: f32) -> Mesh {
@@ -7087,6 +7252,197 @@ mod tests {
         assert_eq!(
             differing, 0,
             "culled and unculled frames differ in {differing} lighting pixels"
+        );
+    }
+
+    // -- Culling adoption --------------------------------------------------
+
+    /// The geometry submission opts into view culling exactly once: the
+    /// counters see each object once (not once per raster band), an object
+    /// behind the camera never reaches the G-buffer, and the caller's flag is
+    /// restored. Pixels are pinned against the same scene with only the
+    /// visible object: the culled draws could never contribute one.
+    #[test]
+    fn geometry_culls_once_per_object_and_draws_only_the_visible_set() {
+        let config = RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        };
+        let scene = || {
+            let renderer = Renderer::new(config.clone());
+            renderer.add_camera(camera());
+            let quad = renderer.register_mesh(quad_mesh(1.0));
+            renderer.add_object(RenderObject::new(quad, Mat4::identity()));
+            (renderer, quad)
+        };
+
+        let (renderer, quad) = scene();
+        renderer.add_object(RenderObject::new(
+            quad,
+            Mat4::translation(Vec3::new(0.0, 0.0, 20.0)),
+        ));
+        renderer.add_object(RenderObject::new(
+            quad,
+            Mat4::translation(Vec3::new(1000.0, 0.0, 0.0)),
+        ));
+        let frame = renderer.deferred_frame();
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        frame.render_geometry(&renderer);
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats { tested: 3, culled: 2, visible: 1 },
+            "the counters must see each object once, not once per raster band"
+        );
+        assert!(
+            renderer.culling_enabled(),
+            "the geometry bands must restore the caller's flag"
+        );
+
+        // Reference: the same camera with only the object that can contribute.
+        let (reference, _) = scene();
+        let reference_frame = reference.deferred_frame();
+        reference_frame.render_geometry(&reference);
+        let gbuffer = frame.gbuffer.read();
+        let reference = reference_frame.gbuffer.read();
+        assert_eq!(
+            gbuffer.depth.depth, reference.depth.depth,
+            "culling changed a depth pixel"
+        );
+        assert_eq!(
+            gbuffer.albedo.pixels, reference.albedo.pixels,
+            "culling changed an albedo pixel"
+        );
+        assert!(
+            gbuffer.occupied() > 0,
+            "the visible quad must cover pixels or the comparison is vacuous"
+        );
+    }
+
+    /// The geometry submission is culled even when the caller did not opt into
+    /// the counters, and its local mirror of the renderer's bound test is
+    /// conservative on hostile input: an untrusted bound stays visible, and
+    /// the G-buffer is identical with culling on (renderer test) and off
+    /// (local mirror).
+    #[test]
+    fn geometry_culls_without_counting_and_keeps_untrusted_bounds() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(camera());
+        let mut hostile = quad_mesh(1.0);
+        hostile.bounding_sphere = (Vec3::new(f32::NAN, 0.0, 0.0), f32::NAN);
+        let hostile = renderer.register_mesh(hostile);
+        renderer.add_object(RenderObject::new(hostile, Mat4::identity()));
+        let behind = renderer.register_mesh(quad_mesh(1.0));
+        renderer.add_object(RenderObject::new(
+            behind,
+            Mat4::translation(Vec3::new(0.0, 0.0, 20.0)),
+        ));
+
+        let frame = renderer.deferred_frame();
+        frame.render_geometry(&renderer);
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats::default(),
+            "no counter moves without the caller's opt-in"
+        );
+        let local = frame.gbuffer.read().depth.depth.clone();
+        assert!(local.iter().any(|depth| *depth < 1.0), "the quad must shade");
+
+        renderer.set_culling_enabled(true);
+        renderer.reset_cull_stats();
+        frame.render_geometry(&renderer);
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats { tested: 2, culled: 1, visible: 1 },
+            "the untrusted bound is kept, the behind object is rejected"
+        );
+        assert_eq!(
+            frame.gbuffer.read().depth.depth,
+            local,
+            "the local mirror and the renderer's test must agree"
+        );
+    }
+
+    /// Shadow rendering never consults the camera frustum, whatever the caller
+    /// left enabled: for the single map and the cascaded path, culling on
+    /// produces bit-identical maps to culling off - including the light-volume
+    /// fit, so a caster behind the camera still shapes and fills the volume -
+    /// and the caller's flag is restored.
+    #[test]
+    fn shadow_rendering_enumerates_every_caster_whatever_the_caller_set() {
+        let scene = || {
+            let renderer = Renderer::new(RenderConfig {
+                width: 64,
+                height: 64,
+                shadow_map_size: 256,
+                ..RenderConfig::default()
+            });
+            renderer.add_camera(camera());
+            let quad = renderer.register_mesh(quad_mesh(0.5));
+            renderer.add_object(RenderObject::new(quad, Mat4::identity()));
+            renderer.add_object(RenderObject::new(
+                quad,
+                Mat4::translation(Vec3::new(3.0, 0.0, 20.0)),
+            ));
+            renderer.add_light(
+                Light::new("sun", LightType::Directional)
+                    .with_direction(Vec3::new(0.0, 0.0, -1.0))
+                    .with_shadows(true),
+            );
+            renderer
+        };
+
+        for cascade_count in [1u32, 3] {
+            let unculled = scene();
+            let unculled_frame = unculled.deferred_frame();
+            unculled_frame.set_cascade_count(cascade_count);
+            unculled_frame.render_shadows(&unculled, 256);
+            let expected = shadow_contents(&unculled_frame);
+
+            let culled = scene();
+            culled.set_culling_enabled(true);
+            let culled_frame = culled.deferred_frame();
+            culled_frame.set_cascade_count(cascade_count);
+            culled_frame.render_shadows(&culled, 256);
+            assert!(
+                culled.culling_enabled(),
+                "render_shadows must restore the caller's flag"
+            );
+            assert_eq!(
+                shadow_contents(&culled_frame),
+                expected,
+                "culling changed a shadow map ({cascade_count} cascades)"
+            );
+            assert_eq!(
+                culled_frame.cascade_cull_stats(),
+                unculled_frame.cascade_cull_stats(),
+                "culling skipped a caster before the per-cascade bounds test \
+                 ({cascade_count} cascades)"
+            );
+        }
+
+        // The behind-the-camera quad is really inside the single map's fitted
+        // light volume: its centre projects to a covered texel, so the
+        // equality above is not a comparison of two blank maps.
+        let culled = scene();
+        let culled_frame = culled.deferred_frame();
+        culled_frame.render_shadows(&culled, 256);
+        let shadow = culled_frame.shadow.read();
+        let map = shadow.first();
+        let (u, v, _) = map
+            .project(Vec3::new(3.0, 0.0, 20.0))
+            .expect("the behind-the-camera caster must be inside the light volume");
+        let texel = map.get((u * map.size as f32) as u32, (v * map.size as f32) as u32);
+        assert!(
+            texel < 1.0,
+            "the caster behind the camera cast no shadow: texel depth {texel}"
         );
     }
 

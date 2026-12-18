@@ -417,6 +417,11 @@ impl RenderPass for GeometryPass {
         // before every pass, so the shadow pass and this pass consume the same
         // submissions. Callers that drive the passes by hand can queue draws
         // with `DeferredFrame::submit_skinned`.
+        //
+        // The camera submission is the one place where the camera frustum is
+        // the right volume: `render_geometry` always culls it, counting
+        // through the renderer when the caller opted in. The shadow pass never
+        // runs culled (see `DeferredFrame::render_shadows`).
         renderer.deferred_frame().render_geometry(renderer);
     }
 
@@ -585,7 +590,7 @@ mod tests {
     use crate::light::{Light, LightType};
     use crate::material::Material;
     use crate::mesh::{Mesh, Vertex};
-    use crate::renderer::{RenderConfig, RenderObject, Renderer, SkinnedRenderObject};
+    use crate::renderer::{CullStats, RenderConfig, RenderObject, Renderer, SkinnedRenderObject};
     use crate::shadow_map::{frustum_slice_corners_orthographic, select_cascade};
     use ow_math::Vec4;
 
@@ -1422,6 +1427,66 @@ mod tests {
             gbuffer_snapshot(&renderer),
             direct_image,
             "the unskinned path must render the same image through the pass"
+        );
+    }
+
+    /// Culling is scoped to the camera geometry submission: in the production
+    /// `ShadowPass -> GeometryPass` order a caster behind the camera is not
+    /// submitted for geometry (and counted exactly once) while its shadow is
+    /// still cast, and neither pass leaks the caller's flag.
+    #[test]
+    fn culling_is_scoped_to_the_geometry_submission() {
+        let renderer = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        renderer.add_camera(shadow_camera());
+        renderer.add_light(
+            Light::new("sun", LightType::Directional)
+                .with_shadows(true)
+                .with_direction(Vec3::new(0.0, 0.0, -1.0)),
+        );
+        let mesh = renderer.register_mesh(influenced_quad());
+        renderer.add_object(RenderObject::new(mesh, Mat4::identity()));
+        // Behind the camera (at z = 10 looking down -Z) but inside the light
+        // volume, which is fitted around every caster.
+        renderer.add_object(RenderObject::new(
+            mesh,
+            Mat4::translation(Vec3::new(3.0, 0.0, 20.0)),
+        ));
+
+        // Leave culling on: each pass must scope it itself and restore it.
+        renderer.set_culling_enabled(true);
+        ShadowPass::new(256, 1).execute(&renderer);
+        assert!(
+            renderer.culling_enabled(),
+            "the shadow pass must restore the caller's flag"
+        );
+        {
+            let frame = renderer.deferred_frame();
+            let shadow = frame.shadow.read();
+            let map = shadow.first();
+            let (u, v, _) = map
+                .project(Vec3::new(3.0, 0.0, 20.0))
+                .expect("the behind-the-camera caster must be inside the light volume");
+            let texel = map.get((u * map.size as f32) as u32, (v * map.size as f32) as u32);
+            assert!(
+                texel < 1.0,
+                "the caster behind the camera cast no shadow: texel depth {texel}"
+            );
+        }
+
+        GeometryPass::new().execute(&renderer);
+        assert!(
+            renderer.culling_enabled(),
+            "the geometry pass must restore the caller's flag"
+        );
+        assert_eq!(
+            renderer.cull_stats(),
+            CullStats { tested: 2, culled: 1, visible: 1 },
+            "exactly the behind-the-camera object is rejected, once"
         );
     }
 }
