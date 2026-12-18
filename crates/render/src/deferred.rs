@@ -8,11 +8,40 @@
 //! Everything is CPU-side and deterministic; the output can be inspected
 //! pixel by pixel, which is what the tests below do.
 //!
+//! # Skinning
+//!
+//! [`RenderObject`] carries no bone palette, so objects submitted through the
+//! renderer render in bind pose. A skinned draw is submitted to the frame
+//! directly with [`DeferredFrame::submit_skinned`] and a [`SkinnedObject`],
+//! which pairs a mesh with the current-pose bone palette. Each vertex is
+//! skinned with linear blend skinning, `v' = Σ w_i * (M_i * v)`, where `M_i` is
+//! `bone_palette[bone_indices[i]]`: the weighted matrices are summed and the
+//! sum is applied to position, normal, tangent and bitangent, exactly like the
+//! GPU geometry shader's `skin_mat * local_pos` (the normal is then
+//! renormalised, the GPU normalises after interpolation instead).
+//!
+//! One hostile-input rule, matching the animation crate's reference skinning
+//! plus a finiteness check on the palette:
+//!
+//! - a weight that is non-finite or `<= 0` is ignored;
+//! - a bone index outside the palette is ignored;
+//! - a palette matrix with a non-finite element is ignored (treated as
+//!   missing);
+//! - the remaining weights are renormalised (in `f64`) into a convex
+//!   combination;
+//! - if no influence remains - a zero-weight vertex, an empty palette, every
+//!   index out of range - the vertex keeps its bind-pose attributes.
+//!
+//! The GPU shader clamps instead (index into the palette, weight into
+//! `[0, 1]`) and does not renormalise; for well-formed assets (indices in
+//! range, weights summing to one) both compute the same sum. An empty or
+//! all-identity palette is a no-op, so a static object is bit-identical to the
+//! unskinned path, and [`SkinnedObject::world_bounds`] recomputes bounds from
+//! the skinned positions. Shadow maps rasterise skinned submits in bind pose,
+//! matching the GPU shadow program, which carries no bone inputs.
+//!
 //! # Limitations
 //!
-//! - Skinned meshes render in bind pose: [`RenderObject`] carries no bone
-//!   palette, so the software geometry pass ignores `bone_weights` and
-//!   `bone_indices` (see [`project_vertex`]). The GPU path skins them.
 //! - Particles are composited by [`DeferredFrame::render_particles`] at the
 //!   end of the lighting pass, not by the geometry pass: submitted instances
 //!   are sorted back to front and depth-tested against the opaque G-buffer
@@ -980,6 +1009,89 @@ fn bounds_miss_clip_volume(bounds: (Vec3, Vec3), view_projection: &Mat4) -> bool
     high.x < -1.0 || low.x > 1.0 || high.y < -1.0 || low.y > 1.0 || high.z < -1.0 || low.z > 1.0
 }
 
+/// One skinned draw for the software deferred path.
+///
+/// [`RenderObject`] has no bone palette, so skinned geometry is submitted to
+/// the frame directly with [`DeferredFrame::submit_skinned`]. The mesh carries
+/// per-vertex [`Vertex::bone_indices`] and [`Vertex::bone_weights`];
+/// `bone_palette` holds the current-pose skinning matrices (`bind_model *
+/// inverse_bind`), the same palette the GPU uploads for `u_bones`.
+///
+/// Hostile inputs follow the rule documented in the [module docs](self): an
+/// unusable influence is ignored, the rest are renormalised, and a vertex with
+/// none keeps its bind pose. `transform` is applied after skinning, exactly
+/// like the GPU's `u_model`.
+#[derive(Debug, Clone)]
+pub struct SkinnedObject {
+    pub mesh: Mesh,
+    pub material: Option<Material>,
+    /// Object-to-world transform applied after skinning.
+    pub transform: Mat4,
+    /// Current-pose bone matrices indexed by the vertices' bone indices.
+    pub bone_palette: Vec<Mat4>,
+}
+
+impl SkinnedObject {
+    pub fn new(mesh: Mesh, transform: Mat4) -> Self {
+        Self {
+            mesh,
+            material: None,
+            transform,
+            bone_palette: Vec::new(),
+        }
+    }
+
+    pub fn with_material(mut self, material: Material) -> Self {
+        self.material = Some(material);
+        self
+    }
+
+    pub fn with_bone_palette(mut self, bone_palette: Vec<Mat4>) -> Self {
+        self.bone_palette = bone_palette;
+        self
+    }
+
+    /// World-space position of one mesh vertex after skinning.
+    pub fn world_position(&self, vertex: &Vertex) -> Vec3 {
+        let local = if is_identity_palette(&self.bone_palette) {
+            vertex.position
+        } else {
+            skin_matrix(
+                &self.bone_palette,
+                vertex.bone_indices,
+                vertex.bone_weights,
+            )
+            .map_or(vertex.position, |skin| skin.transform_point(vertex.position))
+        };
+        self.transform.transform_point(local)
+    }
+
+    /// World-space axis-aligned bounds of the skinned draw, or `None` when it
+    /// has no vertices or a non-finite entry.
+    ///
+    /// Recomputed from the skinned positions: the mesh's own bind-pose bounds
+    /// no longer describe the posed geometry. An empty or all-identity palette
+    /// bounds the bind pose exactly.
+    pub fn world_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut vertices = self.mesh.vertex_buffer.vertices.iter();
+        let first = self.world_position(vertices.next()?);
+        let mut min = first;
+        let mut max = first;
+        for vertex in vertices {
+            let world = self.world_position(vertex);
+            min = Vec3::new(min.x.min(world.x), min.y.min(world.y), min.z.min(world.z));
+            max = Vec3::new(max.x.max(world.x), max.y.max(world.y), max.z.max(world.z));
+        }
+        (min.x.is_finite()
+            && min.y.is_finite()
+            && min.z.is_finite()
+            && max.x.is_finite()
+            && max.y.is_finite()
+            && max.z.is_finite())
+        .then_some((min, max))
+    }
+}
+
 /// All deferred targets for one renderer, shared by the four passes.
 pub struct DeferredFrame {
     pub width: u32,
@@ -1007,6 +1119,8 @@ pub struct DeferredFrame {
     /// texture id (detail, wrinkle and surface maps).
     pub textures: RwLock<HashMap<u32, Texture>>,
     next_texture_id: AtomicU32,
+    /// Skinned draws submitted through [`DeferredFrame::submit_skinned`].
+    skinned: RwLock<Vec<SkinnedObject>>,
     /// Casters examined by per-cascade bounds culling on the last cascaded
     /// shadow render (diagnostics, see [`DeferredFrame::cascade_cull_stats`]).
     cascade_casters_tested: AtomicUsize,
@@ -1046,6 +1160,7 @@ impl DeferredFrame {
             cascade_scene_bounds: RwLock::new(None),
             textures: RwLock::new(HashMap::new()),
             next_texture_id: AtomicU32::new(0),
+            skinned: RwLock::new(Vec::new()),
             cascade_casters_tested: AtomicUsize::new(0),
             cascade_casters_culled: AtomicUsize::new(0),
         }
@@ -1062,6 +1177,30 @@ impl DeferredFrame {
     /// Clones a registered texture, if the id is live.
     pub fn get_texture(&self, id: u32) -> Option<Texture> {
         self.textures.read().get(&id).cloned()
+    }
+
+    // -- Skinned draws -------------------------------------------------------
+
+    /// Queues a skinned draw for the next geometry and shadow passes and
+    /// returns its index.
+    ///
+    /// The queue lives on the frame, so it is visible to every pass that runs
+    /// against this frame; [`DeferredFrame::clear_skinned`] empties it. Draws
+    /// are rasterised after the renderer's own objects, in submission order.
+    pub fn submit_skinned(&self, object: SkinnedObject) -> usize {
+        let mut skinned = self.skinned.write();
+        skinned.push(object);
+        skinned.len() - 1
+    }
+
+    /// Removes every queued skinned draw.
+    pub fn clear_skinned(&self) {
+        self.skinned.write().clear();
+    }
+
+    /// Number of queued skinned draws.
+    pub fn skinned_count(&self) -> usize {
+        self.skinned.read().len()
     }
 
     /// Sets the distance fog applied by the lighting pass.
@@ -1232,6 +1371,15 @@ impl DeferredFrame {
                 max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
             }
         });
+        // Skinned submits cast in bind pose, like the GPU shadow program (it
+        // has no bone inputs), so their bind-pose positions are the fit.
+        for object in self.skinned.read().iter() {
+            for vertex in &object.mesh.vertex_buffer.vertices {
+                let p = object.transform.transform_point(vertex.position);
+                min = Vec3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
+                max = Vec3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));
+            }
+        }
         if !min.x.is_finite() || !max.x.is_finite() {
             min = Vec3::splat(-1.0);
             max = Vec3::splat(1.0);
@@ -1338,60 +1486,10 @@ impl DeferredFrame {
             };
             let view = Mat4::look_at(position, position + direction, up);
             spot_shadow.light_view_proj = projection * view;
-            let light_view_proj = spot_shadow.light_view_proj;
-            let size = spot_shadow.size as usize;
-            renderer.for_each_object(|mesh, _, transform| {
-                let vertices = &mesh.vertex_buffer.vertices;
-                let indices = &mesh.index_buffer.indices;
-                let triangles = if indices.is_empty() {
-                    vertices.len() / 3
-                } else {
-                    indices.len() / 3
-                };
-                for t in 0..triangles {
-                    let (i0, i1, i2) = if indices.is_empty() {
-                        (t * 3, t * 3 + 1, t * 3 + 2)
-                    } else {
-                        (
-                            indices[t * 3] as usize,
-                            indices[t * 3 + 1] as usize,
-                            indices[t * 3 + 2] as usize,
-                        )
-                    };
-                    if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
-                        continue;
-                    }
-                    let world = |v: &Vertex| transform.transform_point(v.position);
-                    let project = |p: Vec3| -> Option<(Vec3, f32)> {
-                        let clip = light_view_proj * Vec4::new(p.x, p.y, p.z, 1.0);
-                        if clip.w <= 1.0e-5 {
-                            return None;
-                        }
-                        let inv = 1.0 / clip.w;
-                        let ndc = Vec3::new(clip.x * inv, clip.y * inv, clip.z * inv);
-                        let depth = (ndc.z + 1.0) * 0.5;
-                        if !(0.0..=1.0).contains(&depth) {
-                            return None;
-                        }
-                        Some((
-                            Vec3::new(
-                                (ndc.x + 1.0) * 0.5 * size as f32,
-                                (1.0 - ndc.y) * 0.5 * size as f32,
-                                depth,
-                            ),
-                            depth,
-                        ))
-                    };
-                    let (Some((s0, d0)), Some((s1, d1)), Some((s2, d2))) = (
-                        project(world(&vertices[i0])),
-                        project(world(&vertices[i1])),
-                        project(world(&vertices[i2])),
-                    ) else {
-                        continue;
-                    };
-                    raster_depth_triangle(&mut spot_shadow.depth, size, 0, s0, s1, s2, [d0, d1, d2]);
-                }
-            });
+            // Same rasterisation as the cube faces and the direction map
+            // (including queued skinned submits in bind pose); only the
+            // perspective matrix differs.
+            self.rasterize_shadow(renderer, &mut spot_shadow, true);
         } else {
             // No casting spot light: clear the previous frame's map.
             self.spot_shadow
@@ -1511,7 +1609,11 @@ impl DeferredFrame {
     ) {
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
-        renderer.for_each_object(|mesh, _, transform| {
+        // Skinned submits cast in bind pose, like the GPU shadow program (it
+        // has no bone inputs): only the object transform applies here.
+        let skinned = self.skinned.read();
+        let depth = &mut shadow.depth;
+        let mut raster = |mesh: &Mesh, transform: Mat4| {
             if cull {
                 let bounds = caster_world_bounds(mesh, &transform);
                 if bounds.is_some() {
@@ -1572,9 +1674,13 @@ impl DeferredFrame {
                 ) else {
                     continue;
                 };
-                raster_depth_triangle(&mut shadow.depth, size, 0, s0, s1, s2, [d0, d1, d2]);
+                raster_depth_triangle(depth, size, 0, s0, s1, s2, [d0, d1, d2]);
             }
-        });
+        };
+        renderer.for_each_object(|mesh, _, transform| raster(mesh, transform));
+        for object in skinned.iter() {
+            raster(&object.mesh, object.transform);
+        }
     }
 
     // -- Geometry pass -----------------------------------------------------
@@ -1594,6 +1700,20 @@ impl DeferredFrame {
         let gb: &mut GBuffer = &mut gbuffer;
         let textures = self.textures.read();
         let textures: &HashMap<u32, Texture> = &textures;
+        // Post-skin bounds: a posed mesh no longer fits its bind-pose box, so
+        // the frustum test is made against the skinned AABB. A draw whose
+        // bounds are unavailable (empty mesh, hostile transform) is kept and
+        // left to the per-vertex clip rejection.
+        let skinned = self.skinned.read();
+        let skinned: Vec<&SkinnedObject> = skinned
+            .iter()
+            .filter(|object| {
+                object
+                    .world_bounds()
+                    .is_none_or(|bounds| !bounds_miss_clip_volume(bounds, &view_proj))
+            })
+            .collect();
+        let skinned: &[&SkinnedObject] = &skinned;
         let depth_parts = gb.depth.depth.chunks_mut(chunk * width);
         let albedo_parts = gb.albedo.pixels.chunks_mut(chunk * width);
         let normal_parts = gb.normal.pixels.chunks_mut(chunk * width);
@@ -1608,7 +1728,10 @@ impl DeferredFrame {
                 let first_row = band * chunk;
                 let rows = depth_buf.len() / width;
                 scope.spawn(move || {
-                    renderer.for_each_object(|mesh, material, transform| {
+                    let mut draw = |mesh: &Mesh,
+                                    material: Option<&Material>,
+                                    transform: Mat4,
+                                    bone_palette: Option<&[Mat4]>| {
                         // `base_color` is a public field, so a direct write can
                         // bypass `Material::with_base_color`'s guard; the G-buffer
                         // albedo must stay finite either way (qa-render R11).
@@ -1628,6 +1751,14 @@ impl DeferredFrame {
                         } else {
                             indices.len() / 3
                         };
+                        // Skinning happens in local space, before the object
+                        // transform, exactly like the GPU vertex shader.
+                        let local = |index: usize| -> Vertex {
+                            match bone_palette {
+                                Some(palette) => skin_vertex(&vertices[index], palette),
+                                None => vertices[index],
+                            }
+                        };
 
                         for t in 0..triangles {
                             let (i0, i1, i2) = if indices.is_empty() {
@@ -1645,7 +1776,7 @@ impl DeferredFrame {
                             }
                             let (Some(p0), Some(p1), Some(p2)) = (
                                 project_vertex(
-                                    &vertices[i0],
+                                    &local(i0),
                                     &mvp,
                                     &transform,
                                     &normal_model,
@@ -1653,7 +1784,7 @@ impl DeferredFrame {
                                     height as f32,
                                 ),
                                 project_vertex(
-                                    &vertices[i1],
+                                    &local(i1),
                                     &mvp,
                                     &transform,
                                     &normal_model,
@@ -1661,7 +1792,7 @@ impl DeferredFrame {
                                     height as f32,
                                 ),
                                 project_vertex(
-                                    &vertices[i2],
+                                    &local(i2),
                                     &mvp,
                                     &transform,
                                     &normal_model,
@@ -1708,7 +1839,18 @@ impl DeferredFrame {
                                 },
                             );
                         }
+                    };
+                    renderer.for_each_object(|mesh, material, transform| {
+                        draw(mesh, material, transform, None)
                     });
+                    for object in skinned.iter().copied() {
+                        draw(
+                            &object.mesh,
+                            object.material.as_ref(),
+                            object.transform,
+                            Some(&object.bone_palette),
+                        );
+                    }
                 });
             }
         });
@@ -2763,10 +2905,104 @@ fn normal_matrix(model: &Mat4) -> Mat4 {
     out
 }
 
+/// True when every entry of `matrix` is finite.
+fn matrix_is_finite(matrix: &Mat4) -> bool {
+    matrix.m.iter().all(|entry| entry.is_finite())
+}
+
+/// True when `palette` is empty or every entry is exactly the identity.
+///
+/// Such a palette is a no-op: returning the stored attributes unchanged keeps
+/// a static object bit-identical to the unskinned path (a weighted sum of
+/// identities is only identity up to rounding).
+fn is_identity_palette(palette: &[Mat4]) -> bool {
+    palette.iter().all(|matrix| *matrix == Mat4::IDENTITY)
+}
+
+/// Weighted palette sum for one vertex, or `None` when no influence is usable.
+///
+/// This is the single hostile-input rule from the module docs:
+/// non-finite or non-positive weights, out-of-range bone indices and
+/// non-finite matrices are ignored, the remaining weights are renormalised in
+/// `f64`, and an empty remainder is rejected so the caller keeps the bind pose.
+fn skin_matrix(bone_palette: &[Mat4], bone_indices: [u32; 4], bone_weights: Vec4) -> Option<Mat4> {
+    if bone_palette.is_empty() {
+        return None;
+    }
+    let weights = [
+        bone_weights.x,
+        bone_weights.y,
+        bone_weights.z,
+        bone_weights.w,
+    ];
+    let usable = |slot: usize| -> Option<(&Mat4, f32)> {
+        let weight = weights[slot];
+        if !weight.is_finite() || weight <= 0.0 {
+            return None;
+        }
+        let matrix = bone_palette.get(bone_indices[slot] as usize)?;
+        matrix_is_finite(matrix).then_some((matrix, weight))
+    };
+    let total: f64 = (0..4)
+        .filter_map(usable)
+        .map(|(_, weight)| f64::from(weight))
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    // Accumulate in weight order, like the GPU's
+    // `w0 * u_bones[i0] + w1 * u_bones[i1] + ...`: for weights that already
+    // sum to one the normalised weights are the originals, so both paths run
+    // the same f32 operations.
+    let mut out: Option<[f32; 16]> = None;
+    for slot in 0..4 {
+        let Some((matrix, weight)) = usable(slot) else {
+            continue;
+        };
+        let weight = (f64::from(weight) / total) as f32;
+        match &mut out {
+            Some(accumulated) => {
+                for (dst, src) in accumulated.iter_mut().zip(matrix.m.iter()) {
+                    *dst += src * weight;
+                }
+            }
+            None => out = Some(std::array::from_fn(|i| matrix.m[i] * weight)),
+        }
+    }
+    out.map(|m| Mat4 { m })
+}
+
+/// Skins one local-space vertex with `bone_palette`.
+///
+/// The weighted matrix is applied to position, normal, tangent and bitangent
+/// (the GPU shader's `mat3(skin_mat)` rotation-block approximation, which is
+/// exact for uniform bone scale and is also what the animation crate
+/// documents), and the normal is renormalised like the animation reference.
+/// Every other attribute is copied.
+///
+/// An empty or all-identity palette returns the vertex unchanged, bit for bit;
+/// an unusable influence set (see `skin_matrix`) keeps the bind pose too.
+pub fn skin_vertex(vertex: &Vertex, bone_palette: &[Mat4]) -> Vertex {
+    if is_identity_palette(bone_palette) {
+        return *vertex;
+    }
+    let Some(skin) = skin_matrix(bone_palette, vertex.bone_indices, vertex.bone_weights) else {
+        return *vertex;
+    };
+    Vertex {
+        position: skin.transform_point(vertex.position),
+        normal: skin.transform_vector(vertex.normal).normalize(),
+        tangent: skin.transform_vector(vertex.tangent),
+        bitangent: skin.transform_vector(vertex.bitangent),
+        ..*vertex
+    }
+}
+
 /// Transforms one vertex to clip/world space for the geometry pass.
 ///
-/// Skinning is not applied: `bone_weights`/`bone_indices` are ignored and the
-/// mesh renders in bind pose (see the module-level limitations).
+/// Skinning is not applied here: the geometry pass calls [`skin_vertex`]
+/// first for skinned draws, and objects without a palette render in bind pose
+/// (see the module-level skinning section).
 fn project_vertex(
     vertex: &Vertex,
     mvp: &Mat4,
@@ -5598,6 +5834,231 @@ mod tests {
         .expect("projects");
         // No bone palette is carried, so the bind-pose position is used.
         assert_eq!(projected.world, Vec3::new(1.0, 2.0, 0.5));
+    }
+
+    // -- Software skinning --------------------------------------------------
+
+    fn exact_vec3(a: Vec3) -> [u32; 3] {
+        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()]
+    }
+
+    /// The weighted palette sum is the linear blend of the per-bone results:
+    /// for affine `M_i`, `Σ w_i * (M_i * v) == (Σ w_i * M_i) * v`.
+    #[test]
+    fn skin_vertex_matches_the_weighted_palette_sum() {
+        let mut vertex = Vertex::new(Vec3::new(1.0, -2.0, 3.0)).with_normal(Vec3::UP);
+        vertex.bone_weights = Vec4::new(0.5, 0.25, 0.25, 0.0);
+        vertex.bone_indices = [0, 2, 1, 0];
+        let palette = [
+            Mat4::translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::rotation_z(0.5),
+            Mat4::translation(Vec3::new(0.0, 2.0, 0.0)) * Mat4::rotation_y(0.25),
+        ];
+
+        let skinned = skin_vertex(&vertex, &palette);
+
+        let expected_position = palette[0].transform_point(vertex.position) * 0.5
+            + palette[2].transform_point(vertex.position) * 0.25
+            + palette[1].transform_point(vertex.position) * 0.25;
+        let expected_normal = palette[0].transform_vector(vertex.normal) * 0.5
+            + palette[2].transform_vector(vertex.normal) * 0.25
+            + palette[1].transform_vector(vertex.normal) * 0.25;
+        assert!(
+            (skinned.position - expected_position).length() < 1.0e-5,
+            "{:?} vs {expected_position:?}",
+            skinned.position
+        );
+        assert!(
+            (skinned.normal - expected_normal.normalize()).length() < 1.0e-5,
+            "{:?} vs {expected_normal:?}",
+            skinned.normal
+        );
+    }
+
+    /// An empty or all-identity palette must return the stored attributes
+    /// unchanged, including signed zeros: static objects submitted through the
+    /// skinned path stay bit-identical to the unskinned one.
+    #[test]
+    fn identity_palette_is_bit_identical_to_the_unskinned_vertex() {
+        let mut vertex = Vertex::new(Vec3::new(-0.0, 2.5, -1.25));
+        vertex.normal = Vec3::new(-0.0, 1.0, 0.0);
+        vertex.bone_weights = Vec4::new(0.3, 0.7, 0.0, 0.0);
+        vertex.bone_indices = [3, 1, 0, 0];
+
+        for palette in [Vec::new(), vec![Mat4::IDENTITY; 4]] {
+            let skinned = skin_vertex(&vertex, &palette);
+            assert_eq!(exact_vec3(skinned.position), exact_vec3(vertex.position));
+            assert_eq!(exact_vec3(skinned.normal), exact_vec3(vertex.normal));
+            assert_eq!(skinned, vertex);
+        }
+    }
+
+    /// The documented hostile-input rule, case by case: unusable influences are
+    /// ignored, and a vertex with none left keeps its bind pose.
+    #[test]
+    fn skin_vertex_hostile_influences_fall_back_to_the_bind_pose() {
+        // `Vertex`'s `PartialEq` makes NaN weights unequal to themselves, so
+        // compare the attributes bitwise.
+        let assert_bind_pose = |skinned: Vertex, vertex: &Vertex| {
+            assert_eq!(exact_vec3(skinned.position), exact_vec3(vertex.position));
+            assert_eq!(exact_vec3(skinned.normal), exact_vec3(vertex.normal));
+            assert_eq!(exact_vec3(skinned.tangent), exact_vec3(vertex.tangent));
+            assert_eq!(exact_vec3(skinned.bitangent), exact_vec3(vertex.bitangent));
+        };
+        let mut vertex = Vertex::new(Vec3::new(1.0, 2.0, 3.0)).with_normal(Vec3::UP);
+        vertex.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        vertex.bone_indices = [0, 0, 0, 0];
+        let translation = Mat4::translation(Vec3::new(5.0, 0.0, 0.0));
+
+        // Empty palette.
+        assert_bind_pose(skin_vertex(&vertex, &[]), &vertex);
+        // Index past the palette.
+        vertex.bone_indices = [7, 0, 0, 0];
+        assert_bind_pose(skin_vertex(&vertex, &[translation]), &vertex);
+        // Zero, negative and non-finite weights.
+        vertex.bone_indices = [0, 0, 0, 0];
+        for weights in [
+            Vec4::new(0.0, 0.0, 0.0, 0.0),
+            Vec4::new(-1.0, -2.0, 0.0, 0.0),
+            Vec4::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0),
+        ] {
+            vertex.bone_weights = weights;
+            assert_bind_pose(skin_vertex(&vertex, &[translation]), &vertex);
+        }
+        // Non-finite palette matrix: treated as missing.
+        vertex.bone_weights = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        assert_bind_pose(
+            skin_vertex(&vertex, &[Mat4 { m: [f32::NAN; 16] }]),
+            &vertex,
+        );
+    }
+
+    /// Unusable influences next to a valid one are dropped and the valid weight
+    /// renormalises to one: the result equals the single-bone transform.
+    #[test]
+    fn skin_vertex_renormalises_the_usable_influences() {
+        let mut vertex = Vertex::new(Vec3::new(1.0, 2.0, 3.0)).with_normal(Vec3::UP);
+        vertex.bone_weights = Vec4::new(0.25, f32::NAN, 0.75, 0.0);
+        vertex.bone_indices = [0, 1, 7, 0];
+        let palette = [Mat4::translation(Vec3::new(2.0, 0.0, 0.0))];
+
+        let skinned = skin_vertex(&vertex, &palette);
+
+        let expected = palette[0].transform_point(vertex.position);
+        assert!((skinned.position - expected).length() < 1.0e-6);
+        assert!(skinned.normal.x.is_finite() && skinned.normal.y.is_finite());
+    }
+
+    #[test]
+    fn skinned_object_world_bounds_follow_the_pose() {
+        let bind = SkinnedObject::new(quad_mesh(1.0), Mat4::identity());
+        assert_eq!(
+            bind.world_bounds(),
+            Some((Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)))
+        );
+
+        let posed = SkinnedObject::new(quad_mesh(1.0), Mat4::identity())
+            .with_bone_palette(vec![Mat4::translation(Vec3::new(5.0, 0.0, 0.0))]);
+        assert_eq!(
+            posed.world_bounds(),
+            Some((Vec3::new(4.0, -1.0, 0.0), Vec3::new(6.0, 1.0, 0.0))),
+            "bounds must be recomputed from the skinned positions"
+        );
+    }
+
+    /// A skinned submit reaches the G-buffer through the ordinary geometry
+    /// pass, and an all-identity palette produces exactly the unskinned image.
+    #[test]
+    fn skinned_objects_render_through_the_geometry_pass() {
+        let exact_vec4 = |v: Vec4| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), v.w.to_bits()];
+        let snapshot = |renderer: &Renderer| {
+            let frame = renderer.deferred_frame();
+            let gbuffer = frame.gbuffer.read();
+            (
+                gbuffer.albedo.pixels.iter().map(|p| exact_vec4(*p)).collect::<Vec<_>>(),
+                gbuffer.normal.pixels.iter().map(|p| exact_vec4(*p)).collect::<Vec<_>>(),
+                gbuffer.position.pixels.iter().map(|p| exact_vec4(*p)).collect::<Vec<_>>(),
+                gbuffer.depth.depth.iter().map(|d| d.to_bits()).collect::<Vec<_>>(),
+                gbuffer.occupied(),
+            )
+        };
+
+        let plain = scene();
+        GeometryPass::new().execute(&plain);
+        let plain_image = snapshot(&plain);
+
+        let skinned = Renderer::new(RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        });
+        skinned.add_camera(camera());
+        let frame = skinned.deferred_frame();
+        frame.submit_skinned(
+            SkinnedObject::new(quad_mesh(1.0), Mat4::identity())
+                .with_material(Material::new("red").with_base_color(Vec4::new(1.0, 0.0, 0.0, 1.0)))
+                .with_bone_palette(vec![Mat4::IDENTITY]),
+        );
+        assert_eq!(frame.skinned_count(), 1);
+        GeometryPass::new().execute(&skinned);
+        let skinned_image = snapshot(&skinned);
+        assert_eq!(
+            skinned_image, plain_image,
+            "identity palette changed the G-buffer"
+        );
+        frame.clear_skinned();
+        assert_eq!(frame.skinned_count(), 0);
+    }
+
+    /// Hostile palettes and transforms must not poison the G-buffer or the
+    /// lighting target.
+    #[test]
+    fn hostile_skinned_inputs_do_not_poison_the_deferred_path() {
+        for (palette, transform) in [
+            (vec![Mat4 { m: [f32::NAN; 16] }], Mat4::identity()),
+            (vec![Mat4 { m: [f32::INFINITY; 16] }], Mat4::identity()),
+            (
+                vec![Mat4::translation(Vec3::new(1.0, 0.0, 0.0))],
+                Mat4 { m: [f32::NAN; 16] },
+            ),
+            (
+                vec![Mat4::translation(Vec3::new(f32::INFINITY, 0.0, 0.0))],
+                Mat4::identity(),
+            ),
+        ] {
+            let renderer = scene();
+            let frame = renderer.deferred_frame();
+            frame.submit_skinned(
+                SkinnedObject::new(quad_mesh(1.0), transform).with_bone_palette(palette),
+            );
+            GeometryPass::new().execute(&renderer);
+            {
+                let gbuffer = frame.gbuffer.read();
+                for (name, target) in [
+                    ("albedo", &gbuffer.albedo),
+                    ("normal", &gbuffer.normal),
+                    ("position", &gbuffer.position),
+                ] {
+                    for (index, pixel) in target.pixels.iter().enumerate() {
+                        assert!(
+                            pixel.x.is_finite()
+                                && pixel.y.is_finite()
+                                && pixel.z.is_finite()
+                                && pixel.w.is_finite(),
+                            "{name}[{index}] poisoned: {pixel:?}"
+                        );
+                    }
+                }
+            }
+            LightingPass::new().execute(&renderer);
+            for (index, pixel) in frame.lighting.read().pixels.iter().enumerate() {
+                assert!(
+                    pixel.x.is_finite() && pixel.y.is_finite() && pixel.z.is_finite(),
+                    "lighting[{index}] poisoned: {pixel:?}"
+                );
+            }
+        }
     }
 
     // -- Optimized math ----------------------------------------------------

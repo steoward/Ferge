@@ -3523,15 +3523,162 @@ fn parity_scene_fog(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
 
 /// Scene 6: skinned geometry.
 ///
-/// The GPU G-buffer skins vertices through `GpuObject::bones`, but the
-/// software deferred path has no skinning at all: `RenderObject` carries no
-/// bone palette and `project_vertex` ignores `bone_weights`/`bone_indices`.
-/// Comparing would only measure the bind pose against a skinned pose, so this
-/// is documented as skipped instead of asserted.
-fn parity_scene_skinned() {
-    println!(
-        "  [skinned geometry] SKIPPED: software deferred has no skinning path (RenderObject carries no bone palette)"
+/// The GPU G-buffer skins vertices through `GpuObject::bones`; the software
+/// reference skins through [`ow_render::deferred::SkinnedObject`]. Both get
+/// the same two-bone palette and per-face weights that sum to exactly one in
+/// f32 (0.75/0.25, 0.5/0.5, 1.0), so the GPU's raw weighted sum and the
+/// software's renormalised one are the same arithmetic. Weights are constant
+/// per cube face, so the normal is constant across every triangle and the two
+/// normalisation orders (per vertex on the CPU, per fragment on the GPU)
+/// agree exactly.
+fn parity_scene_skinned(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 2.5, 9.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.5, -1.0, -0.4).normalize();
+    let (mut vertices, indices) = bench_cube_buffers();
+
+    // Two-bone bend: bone 0 is the bind pose, bone 1 rotates and lifts.
+    let palette = [
+        Mat4::IDENTITY,
+        Mat4::translation(Vec3::new(0.9, 0.4, 0.0)) * Mat4::rotation_z(0.7),
+    ];
+    // `bench_cube_mesh` emits four vertices per face in the order
+    // (-z, +z, -x, +x, -y, +y): one blend per face keeps the weights constant
+    // inside every triangle.
+    let face_weights = [0.5f32, 0.25, 0.75, 0.25, 0.0, 0.5];
+    for (index, vertex) in vertices.iter_mut().enumerate() {
+        let weight = face_weights[(index / 4).min(face_weights.len() - 1)];
+        vertex.bone_weights = Vec4::new(1.0 - weight, weight, 0.0, 0.0);
+        vertex.bone_indices = [0, 1, 0, 0];
+    }
+    let model = Mat4::identity().scale(Vec3::splat(2.2));
+
+    let objects = [GpuObject {
+        vertices: &vertices,
+        indices: &indices,
+        model,
+        material: GpuMaterial::flat(0.5, 0.0),
+        bones: Some(&palette),
+        bone_count: palette.len() as u32,
+    }];
+    let lighting = GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO);
+
+    let reference = parity_reference(eye, view, projection);
+    reference.deferred_frame().submit_skinned(
+        ow_render::deferred::SkinnedObject::new(
+            DeferredMesh::new("skinned")
+                .with_vertices(vertices.clone())
+                .with_indices(indices.clone()),
+            model,
+        )
+        .with_material(
+            DeferredMaterial::new("skinned")
+                .with_base_color(Vec4::ONE)
+                .with_roughness(0.5),
+        )
+        .with_bone_palette(palette.to_vec()),
     );
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(true),
+    );
+
+    vec![run_parity(
+        "skinned geometry",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &objects,
+        &lighting,
+        true,
+        &parity_shadow_pass(1),
+    )]
+}
+
+/// Pins the software deferred skinning against the animation crate's LBS
+/// reference: for a known skeleton and pose the skinned vertices agree within
+/// 1e-6.
+///
+/// The deferred path sums the bone matrices first and applies the sum once
+/// (like the GPU shader), while the reference sums the per-bone vertex
+/// results; the two orders differ only in f32 rounding.
+#[test]
+fn software_skinning_matches_the_animation_reference() {
+    use ow_animation::skinning::{apply_skinning, BoneWeight, Skin, VertexInfluences};
+
+    let palette = [
+        Mat4::IDENTITY,
+        Mat4::translation(Vec3::new(1.5, -0.5, 0.25)) * Mat4::rotation_y(0.6),
+        Mat4::rotation_z(-0.8) * Mat4::scaling(Vec3::new(1.0, 2.0, 0.5)),
+        Mat4::translation(Vec3::new(-0.75, 2.0, 1.0)) * Mat4::rotation_x(0.35),
+    ];
+    let influence_sets: [&[(u16, f32)]; 4] = [
+        &[(0, 0.5), (1, 0.25), (2, 0.25)],
+        &[(1, 1.0)],
+        &[(2, 0.4), (3, 0.6)],
+        &[(0, 0.125), (3, 0.375), (1, 0.5)],
+    ];
+    let base_positions = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, -2.0, 0.5),
+        Vec3::new(-3.0, 1.5, 2.0),
+        Vec3::new(0.25, 0.75, -1.0),
+    ];
+    let base_normals = [
+        Vec3::UP,
+        Vec3::RIGHT,
+        Vec3::new(0.3, -0.4, 0.5).normalize(),
+        Vec3::FORWARD,
+    ];
+
+    let mut skin = Skin::new(Vec::with_capacity(influence_sets.len()));
+    let mut vertices = Vec::with_capacity(influence_sets.len());
+    for (index, entries) in influence_sets.iter().enumerate() {
+        let mut influences = VertexInfluences::default();
+        for (slot, (bone, weight)) in entries.iter().enumerate() {
+            influences.weights[slot] = BoneWeight {
+                bone_index: *bone,
+                weight: *weight,
+            };
+        }
+        let mut vertex = Vertex::new(base_positions[index]).with_normal(base_normals[index]);
+        for (slot, influence) in influences.weights.iter().enumerate() {
+            vertex.bone_indices[slot] = influence.bone_index as u32;
+        }
+        vertex.bone_weights = Vec4::new(
+            influences.weights[0].weight,
+            influences.weights[1].weight,
+            influences.weights[2].weight,
+            influences.weights[3].weight,
+        );
+        vertices.push(vertex);
+        skin.influences.push(influences);
+    }
+
+    let (expected_positions, expected_normals) =
+        apply_skinning(&skin, &base_positions, &base_normals, &palette);
+    for (index, vertex) in vertices.iter().enumerate() {
+        let skinned = ow_render::deferred::skin_vertex(vertex, &palette);
+        let position_error = (skinned.position - expected_positions[index]).length();
+        let normal_error = (skinned.normal - expected_normals[index]).length();
+        assert!(
+            position_error <= 1.0e-6,
+            "vertex {index}: position {:?} vs reference {:?} (error {position_error})",
+            skinned.position,
+            expected_positions[index]
+        );
+        assert!(
+            normal_error <= 1.0e-6,
+            "vertex {index}: normal {:?} vs reference {:?} (error {normal_error})",
+            skinned.normal,
+            expected_normals[index]
+        );
+    }
 }
 
 /// Scene 7: the multi-cascade directional shadow scheme the game ships (CSM-4).
@@ -3754,8 +3901,8 @@ fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     metrics.extend(parity_scene_concave_ssao(gpu));
     metrics.extend(parity_scene_second_casting_light(gpu));
     metrics.extend(parity_scene_fog(gpu));
+    metrics.extend(parity_scene_skinned(gpu));
     metrics.extend(parity_scene_cascaded_shadows(gpu));
-    parity_scene_skinned();
     metrics
 }
 
