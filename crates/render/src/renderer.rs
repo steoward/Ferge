@@ -3,7 +3,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use ow_math::Mat4;
 use crate::camera::{Camera, CameraType};
-use crate::deferred::DeferredFrame;
+use crate::deferred::{DeferredFrame, SkinnedObject};
 use crate::gpu_deferred::GpuObject;
 use crate::mesh::Mesh;
 use crate::material::Material;
@@ -70,6 +70,92 @@ impl RenderObject {
     pub fn with_material(mut self, material_id: u32) -> Self {
         self.material_id = Some(material_id);
         self
+    }
+}
+
+/// A [`RenderObject`] posed by a bone palette: the documented skinned variant
+/// of the object submission path.
+///
+/// The mesh must carry per-vertex bone influences in
+/// [`crate::mesh::Vertex::bone_weights`] and
+/// [`crate::mesh::Vertex::bone_indices`] (the pinned vertex ABI does, see
+/// [`crate::mesh::Vertex`]). `bone_palette` holds the current-pose skinning
+/// matrices (`bind_model * inverse_bind`), the same palette the GPU uploads
+/// for `u_bones`; `transform` is applied after skinning, exactly like the
+/// GPU's `u_model`.
+///
+/// Skinned instances live in their own list
+/// ([`Renderer::add_skinned_object`]) because a bone palette cannot fit
+/// [`ObjectInstance`]'s `Copy` batch data. They are drawn by the deferred
+/// skinned queue: call [`Renderer::submit_skinned_objects`] before the
+/// geometry pass and each one is queued through
+/// [`DeferredFrame::submit_skinned`] exactly like a direct [`SkinnedObject`]
+/// submission. [`Renderer::for_each_object`] never visits them, and a plain
+/// [`RenderObject`] never enters the skinned queue, so the unskinned path is
+/// unchanged.
+///
+/// # Hostile input
+///
+/// The palette is consumed by the deferred skinning rule (see the module docs
+/// of [`crate::deferred`]): non-finite or non-positive weights, out-of-range
+/// bone indices and non-finite palette entries are ignored, the remaining
+/// weights are renormalised, and a vertex with no usable influence keeps its
+/// bind pose. An empty palette therefore renders every vertex in bind pose,
+/// whatever its weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinnedRenderObject {
+    /// Mesh (or LOD group) id, resolved exactly like [`RenderObject::mesh_id`].
+    pub mesh_id: u32,
+    /// Material id, resolved exactly like [`RenderObject::material_id`].
+    pub material_id: Option<u32>,
+    /// Object-to-world transform, applied after skinning.
+    pub transform: Mat4,
+    /// Current-pose bone matrices indexed by the vertices' bone indices.
+    /// Empty keeps the bind pose.
+    pub bone_palette: Vec<Mat4>,
+}
+
+impl SkinnedRenderObject {
+    pub fn new(mesh_id: u32, transform: Mat4) -> Self {
+        Self {
+            mesh_id,
+            material_id: None,
+            transform,
+            bone_palette: Vec::new(),
+        }
+    }
+
+    pub fn with_material(mut self, material_id: u32) -> Self {
+        self.material_id = Some(material_id);
+        self
+    }
+
+    /// Sets the bone palette. An empty palette is a no-op (bind pose).
+    pub fn with_bone_palette(mut self, bone_palette: Vec<Mat4>) -> Self {
+        self.bone_palette = bone_palette;
+        self
+    }
+
+    /// The base object this instance draws: same mesh, material and transform.
+    ///
+    /// Without a palette the base object renders exactly like this instance
+    /// would (bind pose), which is the migration path from
+    /// [`Renderer::add_object`].
+    pub fn base_object(&self) -> RenderObject {
+        let mut object = RenderObject::new(self.mesh_id, self.transform);
+        object.material_id = self.material_id;
+        object
+    }
+}
+
+impl From<RenderObject> for SkinnedRenderObject {
+    fn from(object: RenderObject) -> Self {
+        Self {
+            mesh_id: object.mesh_id,
+            material_id: object.material_id,
+            transform: object.transform,
+            bone_palette: Vec::new(),
+        }
     }
 }
 
@@ -345,6 +431,9 @@ pub struct Renderer {
     materials: RwLock<HashMap<u32, Material>>,
     lights: RwLock<Vec<Light>>,
     objects: RwLock<Vec<RenderObject>>,
+    /// Posed instances, kept apart from [`Renderer::objects`]: they carry a
+    /// palette and are drawn by the deferred skinned queue.
+    skinned_objects: RwLock<Vec<SkinnedRenderObject>>,
     render_passes: RwLock<Vec<Box<dyn RenderPass>>>,
     deferred: RwLock<Option<Arc<DeferredFrame>>>,
     stats: RwLock<RenderStats>,
@@ -362,6 +451,7 @@ impl Renderer {
             materials: RwLock::new(HashMap::new()),
             lights: RwLock::new(Vec::new()),
             objects: RwLock::new(Vec::new()),
+            skinned_objects: RwLock::new(Vec::new()),
             render_passes: RwLock::new(Vec::new()),
             deferred: RwLock::new(None),
             stats: RwLock::new(RenderStats::default()),
@@ -716,6 +806,112 @@ impl Renderer {
         }
     }
 
+    // -- Skinned scene objects ---------------------------------------------
+
+    /// Adds a posed instance; returns its index in the skinned list.
+    ///
+    /// Skinned objects are kept separately from [`Renderer::add_object`]
+    /// instances: [`Renderer::object_count`] does not count them and
+    /// [`Renderer::for_each_object`] never visits them. Submit them to a
+    /// deferred frame with [`Renderer::submit_skinned_objects`].
+    pub fn add_skinned_object(&self, object: SkinnedRenderObject) -> usize {
+        let mut objects = self.skinned_objects.write();
+        objects.push(object);
+        objects.len() - 1
+    }
+
+    pub fn remove_skinned_object(&self, index: usize) {
+        self.skinned_objects.write().remove(index);
+    }
+
+    /// Removes every skinned instance; the ordinary object list is untouched.
+    pub fn clear_skinned_objects(&self) {
+        self.skinned_objects.write().clear();
+    }
+
+    pub fn skinned_object_count(&self) -> usize {
+        self.skinned_objects.read().len()
+    }
+
+    /// A copy of one skinned instance, if the index is live.
+    pub fn get_skinned_object(&self, index: usize) -> Option<SkinnedRenderObject> {
+        self.skinned_objects.read().get(index).cloned()
+    }
+
+    /// Visits every skinned instance with its resolved mesh level and
+    /// material, without cloning.
+    ///
+    /// Ids resolve exactly like [`Renderer::for_each_object`]: LOD groups
+    /// select the level for camera 0 (highest detail without a camera), an
+    /// unregistered mesh id is skipped and a dangling material id degrades to
+    /// `None`. There is no "no objects" fallback: a skinned draw is never
+    /// synthesised for every registered mesh.
+    ///
+    /// The camera, skinned object, mesh, LOD and material maps stay
+    /// read-locked for the duration of the callback, so it must not call back
+    /// into methods that write-lock them.
+    pub fn for_each_skinned_object<F>(&self, mut f: F)
+    where
+        F: FnMut(&Mesh, Option<&Material>, &SkinnedRenderObject),
+    {
+        let camera = self.cameras.read().first().cloned();
+        let objects = self.skinned_objects.read();
+        let meshes = self.meshes.read();
+        let lod_groups = self.lod_groups.read();
+        let materials = self.materials.read();
+        for object in objects.iter() {
+            let Some((mesh, _lod)) = resolve_mesh(
+                &meshes,
+                &lod_groups,
+                camera.as_ref(),
+                object.mesh_id,
+                &object.transform,
+            ) else {
+                continue;
+            };
+            let material = object.material_id.and_then(|id| materials.get(&id));
+            f(mesh, material, object);
+        }
+    }
+
+    /// Queues every skinned instance on `frame`'s skinned draw queue and
+    /// returns how many draws were queued.
+    ///
+    /// This is the bridge from the object list to
+    /// [`DeferredFrame::submit_skinned`]: the geometry and shadow passes
+    /// consume that queue after the renderer's ordinary objects, so one
+    /// queued instance draws exactly like a direct `submit_skinned` call with
+    /// the same mesh level, material, transform and palette. Resolution
+    /// follows [`Renderer::for_each_skinned_object`], so unregistered mesh
+    /// ids are skipped (and not counted) and dangling material ids become
+    /// `None`.
+    ///
+    /// The queue is appended to, never rebuilt: call
+    /// [`DeferredFrame::clear_skinned`] before re-submitting a frame (or when
+    /// mixing direct submissions), exactly like the deferred API itself.
+    /// Each queued draw owns a clone of its mesh and palette, because
+    /// [`SkinnedObject`] owns its data; the renderer keeps the originals.
+    ///
+    /// This takes the frame's skinned queue write lock, so it must not be
+    /// called from inside a pass that is already reading that queue (the
+    /// geometry and shadow passes hold it while they draw).
+    pub fn submit_skinned_objects(&self, frame: &DeferredFrame) -> usize {
+        let mut draws = Vec::new();
+        self.for_each_skinned_object(|mesh, material, object| {
+            let mut draw = SkinnedObject::new(mesh.clone(), object.transform)
+                .with_bone_palette(object.bone_palette.clone());
+            if let Some(material) = material {
+                draw = draw.with_material(material.clone());
+            }
+            draws.push(draw);
+        });
+        let count = draws.len();
+        for draw in draws {
+            frame.submit_skinned(draw);
+        }
+        count
+    }
+
     /// Groups the scene's objects into instanced batches, in stable order.
     ///
     /// Each object is LOD-resolved against `camera` exactly like
@@ -907,6 +1103,93 @@ mod tests {
             .map(|i| Vertex::new(Vec3::new(i as f32, 0.0, 0.0)))
             .collect();
         Mesh::new(name).with_vertices(vertices)
+    }
+
+    /// A camera-facing quad whose vertices carry the given bone influences.
+    fn influenced_quad(bone_indices: [u32; 4], bone_weights: Vec4) -> Mesh {
+        let vertex = |x: f32, y: f32| {
+            let mut vertex = Vertex::new(Vec3::new(x, y, 0.0)).with_normal(Vec3::FORWARD);
+            vertex.bone_indices = bone_indices;
+            vertex.bone_weights = bone_weights;
+            vertex
+        };
+        Mesh::new("influenced-quad")
+            .with_vertices(vec![
+                vertex(-1.0, -1.0),
+                vertex(1.0, -1.0),
+                vertex(1.0, 1.0),
+                vertex(-1.0, 1.0),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// The two-bone quad used by the palette tests.
+    fn weighted_quad() -> Mesh {
+        influenced_quad([0, 1, 0, 0], Vec4::new(0.75, 0.25, 0.0, 0.0))
+    }
+
+    fn deferred_test_config() -> RenderConfig {
+        RenderConfig {
+            width: 64,
+            height: 64,
+            shadow_map_size: 256,
+            ..RenderConfig::default()
+        }
+    }
+
+    fn deferred_test_camera() -> Camera {
+        let mut camera =
+            Camera::new_perspective(Vec3::new(0.0, 0.0, 5.0), 60f32.to_radians(), 0.1, 100.0);
+        camera.view_matrix = Mat4::look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::UP);
+        camera.projection_matrix = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        camera
+    }
+
+    type GbufferSnapshot = (Vec<Vec4>, Vec<Vec4>, Vec<Vec4>, Vec<f32>);
+
+    /// Runs the geometry pass and copies every G-buffer channel out, so two
+    /// scenes can be compared pixel for pixel.
+    fn geometry_snapshot(renderer: &Renderer) -> GbufferSnapshot {
+        use crate::pass::GeometryPass;
+        let frame = renderer.deferred_frame();
+        GeometryPass::new().execute(renderer);
+        let gbuffer = frame.gbuffer.read();
+        (
+            gbuffer.albedo.pixels.clone(),
+            gbuffer.normal.pixels.clone(),
+            gbuffer.position.pixels.clone(),
+            gbuffer.depth.depth.clone(),
+        )
+    }
+
+    /// Asserts two G-buffer snapshots are bit-identical, reporting only the
+    /// first differing texel instead of two full image dumps.
+    fn assert_snapshots_equal(label: &str, actual: &GbufferSnapshot, expected: &GbufferSnapshot) {
+        for (name, (a, e)) in [
+            ("albedo", (&actual.0, &expected.0)),
+            ("normal", (&actual.1, &expected.1)),
+            ("position", (&actual.2, &expected.2)),
+        ] {
+            if let Some(index) = a.iter().zip(e.iter()).position(|(x, y)| x != y) {
+                panic!("{label}: {name} differs at texel {index}: {:?} != {:?}", a[index], e[index]);
+            }
+        }
+        if let Some(index) = actual.3.iter().zip(&expected.3).position(|(x, y)| x != y) {
+            panic!(
+                "{label}: depth differs at texel {index}: {} != {}",
+                actual.3[index], expected.3[index]
+            );
+        }
+    }
+
+    /// Keeps `for_each_object`'s "no objects" fallback out of a skinned scene:
+    /// with an empty ordinary object list the fallback draws every registered
+    /// mesh at identity, which would add a second, unskinned copy of the
+    /// skinned mesh. An empty static object suppresses it without shading
+    /// anything.
+    fn suppress_mesh_fallback(renderer: &Renderer) {
+        let empty = renderer.register_mesh(Mesh::new("fallback-suppressor"));
+        renderer.add_object(RenderObject::new(empty, Mat4::identity()));
     }
 
     #[test]
@@ -1623,5 +1906,234 @@ mod tests {
 
         // The scene actually shades something (not an empty black vs black).
         assert!(in_scene_order.0.iter().filter(|pixel| pixel.x > 0.5).count() > 100);
+    }
+
+    // -- Skinned objects ---------------------------------------------------
+
+    /// Submitting a [`SkinnedRenderObject`] is exactly a direct
+    /// [`DeferredFrame::submit_skinned`] call: the G-buffer matches pixel for
+    /// pixel for a real pose and for every hostile palette shape (empty
+    /// palette with non-zero weights, out-of-range bone index, non-finite
+    /// palette entry, mixed usable/hostile influences).
+    #[test]
+    fn skinned_render_object_submission_equals_submit_skinned() {
+        let palettes: Vec<(&str, Vec<Mat4>)> = vec![
+            (
+                "two-bone pose",
+                vec![
+                    Mat4::IDENTITY,
+                    Mat4::translation(Vec3::new(0.5, 0.25, 0.0)),
+                ],
+            ),
+            ("empty palette", Vec::new()),
+            (
+                "out-of-range bone index",
+                vec![Mat4::translation(Vec3::new(1.0, 0.0, 0.0))],
+            ),
+            ("non-finite palette entry", vec![Mat4 { m: [f32::NAN; 16] }]),
+            (
+                "mixed usable and hostile",
+                vec![Mat4::IDENTITY, Mat4 { m: [f32::INFINITY; 16] }],
+            ),
+        ];
+        for (label, palette) in palettes {
+            let transform = Mat4::translation(Vec3::new(0.1, 0.0, 0.0));
+            let material =
+                Material::new("mat").with_base_color(Vec4::new(0.8, 0.4, 0.2, 1.0));
+
+            let renderer = Renderer::new(deferred_test_config());
+            renderer.add_camera(deferred_test_camera());
+            suppress_mesh_fallback(&renderer);
+            let mesh_id = renderer.register_mesh(weighted_quad());
+            let material_id = renderer.register_material(material.clone());
+            renderer.add_skinned_object(
+                SkinnedRenderObject::new(mesh_id, transform)
+                    .with_material(material_id)
+                    .with_bone_palette(palette.clone()),
+            );
+            let frame = renderer.deferred_frame();
+            assert_eq!(renderer.submit_skinned_objects(&frame), 1, "{label}");
+            assert_eq!(frame.skinned_count(), 1, "{label}");
+            let from_objects = geometry_snapshot(&renderer);
+
+            let direct = Renderer::new(deferred_test_config());
+            direct.add_camera(deferred_test_camera());
+            suppress_mesh_fallback(&direct);
+            direct.deferred_frame().submit_skinned(
+                SkinnedObject::new(weighted_quad(), transform)
+                    .with_material(material)
+                    .with_bone_palette(palette),
+            );
+            let from_submit = geometry_snapshot(&direct);
+
+            assert_snapshots_equal(label, &from_objects, &from_submit);
+            assert!(
+                from_objects.3.iter().any(|depth| *depth < 1.0),
+                "{label}: nothing was drawn, the comparison is empty"
+            );
+        }
+    }
+
+    /// One hostile-input policy, inherited from the deferred skinning rule:
+    /// an empty palette with non-zero weights, an out-of-range bone index and
+    /// a non-finite palette entry all render the bind pose, bit-identically to
+    /// the unskinned object.
+    #[test]
+    fn hostile_skinned_palettes_keep_the_bind_pose() {
+        let cases: Vec<(&str, Vec<Mat4>, [u32; 4], Vec4)> = vec![
+            (
+                "empty palette with non-zero weights",
+                Vec::new(),
+                [0, 1, 0, 0],
+                Vec4::new(0.75, 0.25, 0.0, 0.0),
+            ),
+            (
+                "out-of-range bone index",
+                vec![Mat4::translation(Vec3::new(2.0, 0.0, 0.0))],
+                [9, 9, 9, 9],
+                Vec4::new(1.0, 0.0, 0.0, 0.0),
+            ),
+            (
+                "non-finite palette entry",
+                vec![Mat4 { m: [f32::NAN; 16] }],
+                [0, 0, 0, 0],
+                Vec4::new(1.0, 0.0, 0.0, 0.0),
+            ),
+        ];
+        for (label, palette, indices, weights) in cases {
+            let mesh = influenced_quad(indices, weights);
+            let transform = Mat4::translation(Vec3::new(0.25, -0.25, 0.0));
+
+            let skinned = Renderer::new(deferred_test_config());
+            skinned.add_camera(deferred_test_camera());
+            suppress_mesh_fallback(&skinned);
+            let mesh_id = skinned.register_mesh(mesh.clone());
+            skinned.add_skinned_object(
+                SkinnedRenderObject::new(mesh_id, transform).with_bone_palette(palette),
+            );
+            let frame = skinned.deferred_frame();
+            assert_eq!(skinned.submit_skinned_objects(&frame), 1, "{label}");
+            let skinned_image = geometry_snapshot(&skinned);
+
+            let plain = Renderer::new(deferred_test_config());
+            plain.add_camera(deferred_test_camera());
+            suppress_mesh_fallback(&plain);
+            let mesh_id = plain.register_mesh(mesh);
+            plain.add_object(RenderObject::new(mesh_id, transform));
+            let plain_image = geometry_snapshot(&plain);
+
+            assert_snapshots_equal(label, &skinned_image, &plain_image);
+            assert!(
+                plain_image.3.iter().any(|depth| *depth < 1.0),
+                "{label}: nothing was drawn, the comparison is empty"
+            );
+        }
+    }
+
+    /// The unskinned path is untouched: adding a skinned instance leaves the
+    /// ordinary object list, its batches and `for_each_object` draws exactly
+    /// as they were, and converting a [`RenderObject`] keeps its base fields.
+    #[test]
+    fn unskinned_object_path_is_unchanged_by_skinned_objects() {
+        let renderer = Renderer::new(RenderConfig::default());
+        let mesh = renderer.register_mesh(sample_mesh("static", 3));
+        let material = renderer.register_material(Material::new("mat"));
+        renderer.add_object(
+            RenderObject::new(mesh, Mat4::translation(Vec3::new(1.0, 2.0, 3.0)))
+                .with_material(material),
+        );
+
+        let collect_draws = || {
+            let mut draws = Vec::new();
+            renderer.for_each_object(|mesh, material, transform| {
+                draws.push((
+                    mesh.name.clone(),
+                    material.map(|material| material.name.clone()),
+                    transform,
+                ));
+            });
+            draws
+        };
+        let draws_before = collect_draws();
+        let batches_before = renderer.object_batches(None);
+        let object_before = renderer.get_object(0).unwrap();
+
+        let skinned_mesh = renderer.register_mesh(weighted_quad());
+        renderer.add_skinned_object(
+            SkinnedRenderObject::new(skinned_mesh, Mat4::identity())
+                .with_bone_palette(vec![Mat4::IDENTITY]),
+        );
+
+        assert_eq!(collect_draws(), draws_before);
+        assert_eq!(renderer.object_batches(None), batches_before);
+        assert_eq!(renderer.get_object(0), Some(object_before));
+        assert_eq!(renderer.object_count(), 1, "the skinned list is separate");
+        assert_eq!(renderer.skinned_object_count(), 1);
+
+        // Migration path: a plain object becomes a skinned one with an empty
+        // palette and keeps mesh, material and transform.
+        let converted = SkinnedRenderObject::from(object_before);
+        assert_eq!(converted.base_object(), object_before);
+        assert!(converted.bone_palette.is_empty());
+    }
+
+    /// Skinned ids resolve like ordinary object ids when submitting: a
+    /// dangling mesh is skipped, a dangling material degrades to `None`, and
+    /// the queued draws equal the direct submissions.
+    #[test]
+    fn skinned_object_submission_resolves_ids_and_supports_crud() {
+        let renderer = Renderer::new(deferred_test_config());
+        renderer.add_camera(deferred_test_camera());
+        suppress_mesh_fallback(&renderer);
+        let mesh = renderer.register_mesh(weighted_quad());
+        let material = renderer.register_material(Material::new("mat"));
+        let a = Mat4::translation(Vec3::new(-1.5, 0.0, 0.0));
+        let b = Mat4::translation(Vec3::new(0.0, 1.5, 0.0));
+
+        assert_eq!(
+            renderer.add_skinned_object(
+                SkinnedRenderObject::new(mesh, a).with_material(material)
+            ),
+            0
+        );
+        renderer.add_skinned_object(SkinnedRenderObject::new(999, b));
+        renderer.add_skinned_object(SkinnedRenderObject::new(mesh, b).with_material(999));
+        assert_eq!(renderer.skinned_object_count(), 3);
+        assert_eq!(
+            renderer.get_skinned_object(0).unwrap().material_id,
+            Some(material)
+        );
+
+        let frame = renderer.deferred_frame();
+        assert_eq!(
+            renderer.submit_skinned_objects(&frame),
+            2,
+            "the dangling mesh id is skipped"
+        );
+        assert_eq!(frame.skinned_count(), 2);
+        let from_objects = geometry_snapshot(&renderer);
+
+        let direct = Renderer::new(deferred_test_config());
+        direct.add_camera(deferred_test_camera());
+        suppress_mesh_fallback(&direct);
+        direct.deferred_frame().submit_skinned(
+            SkinnedObject::new(weighted_quad(), a)
+                .with_material(Material::new("mat")),
+        );
+        direct
+            .deferred_frame()
+            .submit_skinned(SkinnedObject::new(weighted_quad(), b));
+        assert_snapshots_equal(
+            "skinned ids",
+            &from_objects,
+            &geometry_snapshot(&direct),
+        );
+
+        let ordinary = renderer.object_count();
+        renderer.remove_skinned_object(1);
+        assert_eq!(renderer.skinned_object_count(), 2);
+        renderer.clear_skinned_objects();
+        assert_eq!(renderer.skinned_object_count(), 0);
+        assert_eq!(renderer.object_count(), ordinary, "the ordinary list is untouched");
     }
 }
