@@ -927,4 +927,404 @@ mod tests {
             cam.current_distance
         );
     }
+
+    // ------------------------------------------------------------------
+    // Hostile sweep
+    // ------------------------------------------------------------------
+
+    /// Deterministic xorshift32 used by the hostile sweeps. The identical
+    /// generator and seed are repeated in `ow-render::camera`'s sweep so both
+    /// crates are probed with the same raw input stream.
+    struct XorShift32(u32);
+
+    impl XorShift32 {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        /// Uniform in `[0, 1)`.
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32)
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn pick(&mut self, values: &[f32]) -> f32 {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// Values a hostile caller can put in a public `f32` camera field:
+    /// zero, subnormal, both signs, huge magnitudes, both infinities and NaN.
+    const HOSTILE_F32: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::EPSILON,
+        1.0e-30,
+        -1.0e-30,
+        1.0e30,
+        -1.0e30,
+        1.0e38,
+        -1.0e38,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+
+    fn hostile_f32(rng: &mut XorShift32) -> f32 {
+        match rng.next_u32() % 3 {
+            0 => rng.pick(HOSTILE_F32),
+            1 => {
+                // Log-uniform magnitude across the whole 1e-30..1e30 range.
+                let magnitude = 10.0f32.powf(rng.range(-30.0, 30.0));
+                if (rng.next_u32() & 1) == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            }
+            _ => rng.range(-4.0, 4.0),
+        }
+    }
+
+    fn hostile_vec3(rng: &mut XorShift32) -> Vec3 {
+        Vec3::new(hostile_f32(rng), hostile_f32(rng), hostile_f32(rng))
+    }
+
+    fn hostile_quat(rng: &mut XorShift32) -> Quat {
+        match rng.next_u32() % 4 {
+            0 => Quat::IDENTITY,
+            1 => Quat::from_euler(hostile_f32(rng), hostile_f32(rng), hostile_f32(rng)),
+            2 => Quat::new(
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+            ),
+            _ => {
+                // Pole poses: looking straight up or down.
+                let pitch = if (rng.next_u32() & 1) == 0 {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                };
+                Quat::from_euler(0.0, pitch, rng.range(-7.0, 7.0))
+            }
+        }
+    }
+
+    fn hostile_aabb(rng: &mut XorShift32) -> AABB {
+        // Finite, non-finite and inverted (`min > max`) boxes are all hostile
+        // inputs the slab test must survive.
+        AABB::new(hostile_vec3(rng), hostile_vec3(rng))
+    }
+
+    fn hostile_rig(rng: &mut XorShift32) -> OrbitCameraRig {
+        let mut rig = OrbitCameraRig::new();
+        rig.mode = match rng.next_u32() % 3 {
+            0 => CameraMode::Character,
+            1 => CameraMode::Vehicle,
+            _ => CameraMode::FreeOrbit,
+        };
+        rig.target_position = hostile_vec3(rng);
+        rig.current_position = hostile_vec3(rng);
+        rig.current_rotation = hostile_quat(rng);
+        rig.yaw = hostile_f32(rng);
+        rig.pitch = hostile_f32(rng);
+        rig.min_pitch = hostile_f32(rng);
+        rig.max_pitch = hostile_f32(rng);
+        rig.target_distance = hostile_f32(rng);
+        rig.current_distance = hostile_f32(rng);
+        rig.min_distance = hostile_f32(rng);
+        rig.height_offset = hostile_f32(rng);
+        rig.shoulder_offset = hostile_f32(rng);
+        rig.position_damping = hostile_f32(rng);
+        rig.rotation_damping = hostile_f32(rng);
+        rig.collision_radius = hostile_f32(rng);
+        rig.fov_degrees = hostile_f32(rng);
+        rig
+    }
+
+    #[test]
+    fn hostile_sweep_keeps_orbit_rig_state_finite() {
+        let mut rng = XorShift32::new(0xC0FF_EE22);
+        let mut collider_escapes = 0u32;
+        for case in 0..512 {
+            let mut rig = hostile_rig(&mut rng);
+            let dt = hostile_f32(&mut rng);
+            let target = hostile_vec3(&mut rng);
+            let velocity = hostile_vec3(&mut rng);
+            let collider_count = (rng.next_u32() % 5) as usize;
+            let colliders: Vec<AABB> = (0..collider_count).map(|_| hostile_aabb(&mut rng)).collect();
+
+            rig.update(dt, target, velocity, &colliders);
+
+            let pivot = rig.compute_pivot();
+            assert!(finite_vec(pivot), "case {case}: pivot {pivot:?}");
+            assert!(
+                finite_vec(rig.current_position),
+                "case {case}: position {:?}",
+                rig.current_position
+            );
+            assert!(
+                rig.current_distance.is_finite(),
+                "case {case}: distance {}",
+                rig.current_distance
+            );
+            let rotation_length = rig.current_rotation.length();
+            assert!(
+                rotation_length.is_finite() && rotation_length > 0.0,
+                "case {case}: rotation length {rotation_length}"
+            );
+
+            // The raw tuning fields may stay hostile (they are only sanitized
+            // where used), but every derived quantity is finite and ordered.
+            let min_distance = rig.effective_min_distance();
+            let target_distance = rig.effective_target_distance();
+            assert!(
+                min_distance.is_finite() && target_distance.is_finite(),
+                "case {case}: {min_distance} {target_distance}"
+            );
+            assert!(min_distance <= target_distance, "case {case}");
+            assert!(
+                rig.current_distance >= min_distance,
+                "case {case}: {} < {min_distance}",
+                rig.current_distance
+            );
+
+            let ideal = rig.compute_ideal_position(pivot, rig.current_distance);
+            assert!(finite_vec(ideal), "case {case}: ideal {ideal:?}");
+
+            let view = rig.compute_view_matrix();
+            assert!(
+                view.m.iter().all(|v| v.is_finite()),
+                "case {case}: view {:?}",
+                view.m
+            );
+            assert_eq!(view.m[15], 1.0, "case {case}");
+            assert!(view.inverse().is_some(), "case {case}: view must invert");
+
+            let resolved = rig.resolve_collision_distance(pivot, &colliders);
+            assert!(resolved.is_finite(), "case {case}: resolved {resolved}");
+            if rig.resolve_collision(pivot, &colliders).1 {
+                collider_escapes += 1;
+            }
+        }
+        assert!(
+            collider_escapes > 0,
+            "sweep never started inside a collider, so the escape path is untested"
+        );
+    }
+
+    #[test]
+    fn hostile_sweep_keeps_pole_and_huge_yaw_orientation_finite() {
+        let mut rng = XorShift32::new(0x51CE_5EED);
+        for case in 0..256 {
+            let mut rig = hostile_rig(&mut rng);
+            if (rng.next_u32() & 1) == 0 {
+                // Half the cases let the pole be reached exactly.
+                rig.min_pitch = -std::f32::consts::FRAC_PI_2;
+                rig.max_pitch = std::f32::consts::FRAC_PI_2;
+            }
+            let pole = rng.pick(&[
+                std::f32::consts::FRAC_PI_2,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::PI,
+                1.0e30,
+                f32::NAN,
+                f32::INFINITY,
+            ]);
+            let huge_yaw = rng.pick(&[
+                0.0,
+                TAU,
+                1.0e30,
+                3.0e38,
+                f32::MAX,
+                -1.0e30,
+                f32::NAN,
+                f32::INFINITY,
+            ]);
+            rig.pitch = pole;
+            rig.yaw = huge_yaw;
+
+            let delta_yaw = hostile_f32(&mut rng);
+            let delta_pitch = hostile_f32(&mut rng);
+            rig.rotate(delta_yaw, delta_pitch);
+            if delta_yaw.is_finite() && delta_pitch.is_finite() {
+                assert!(
+                    rig.yaw.is_finite() && (0.0..TAU).contains(&rig.yaw),
+                    "case {case}: yaw {}",
+                    rig.yaw
+                );
+                assert!(rig.pitch.is_finite(), "case {case}: pitch {}", rig.pitch);
+            }
+
+            let yaw = rig.effective_yaw();
+            let pitch = rig.effective_pitch();
+            assert!(yaw.is_finite() && (0.0..TAU).contains(&yaw), "case {case}");
+            assert!(pitch.is_finite(), "case {case}");
+
+            // Put the hostile orientation back so the pole and the huge yaw
+            // are the ones the view math below actually consumes.
+            rig.pitch = pole;
+            rig.yaw = huge_yaw;
+            let pivot = rig.compute_pivot();
+            assert!(finite_vec(pivot), "case {case}: pivot {pivot:?}");
+            let ideal = rig.compute_ideal_position(pivot, hostile_f32(&mut rng));
+            assert!(finite_vec(ideal), "case {case}: ideal {ideal:?}");
+
+            let view = rig.compute_view_matrix();
+            assert!(
+                view.m.iter().all(|v| v.is_finite()),
+                "case {case}: view {:?}",
+                view.m
+            );
+            // The view always carries a unit forward, even at the poles.
+            let view_forward = Vec3::new(-view.m[2], -view.m[6], -view.m[10]);
+            assert!(
+                (view_forward.length() - 1.0).abs() < 1.0e-3,
+                "case {case}: forward {view_forward:?}"
+            );
+
+            rig.update(
+                hostile_f32(&mut rng),
+                hostile_vec3(&mut rng),
+                hostile_vec3(&mut rng),
+                &[],
+            );
+            assert!(finite_vec(rig.current_position), "case {case}");
+            assert!(rig.current_distance.is_finite(), "case {case}");
+            assert!(rig.current_rotation.length().is_finite(), "case {case}");
+        }
+    }
+
+    /// The same rule pinned by the render sweep: the view looks along the
+    /// normalized eye-to-pivot direction whenever that direction is
+    /// representable, and keeps a unit forward when it is not.
+    #[test]
+    fn hostile_sweep_view_looks_along_the_sanitized_forward() {
+        let mut rng = XorShift32::new(0x1EAD_BEEF);
+        for case in 0..256 {
+            let mut rig = hostile_rig(&mut rng);
+            rig.height_offset = 0.0;
+            rig.shoulder_offset = 0.0;
+            rig.target_position = hostile_vec3(&mut rng);
+            rig.current_position = hostile_vec3(&mut rng);
+
+            let pivot = rig.compute_pivot();
+            let eye = if finite_vec(rig.current_position) {
+                rig.current_position
+            } else {
+                pivot
+            };
+            let view = rig.compute_view_matrix();
+            assert!(
+                view.m.iter().all(|v| v.is_finite()),
+                "case {case}: view {:?}",
+                view.m
+            );
+            let view_forward = Vec3::new(-view.m[2], -view.m[6], -view.m[10]);
+            assert!(
+                (view_forward.length() - 1.0).abs() < 1.0e-3,
+                "case {case}: forward {view_forward:?}"
+            );
+
+            let direction = pivot - eye;
+            if finite_vec(direction) && direction.length() > 1.0e-4 {
+                let expected = direction.normalize();
+                assert!(
+                    (view_forward - expected).length() < 1.0e-3,
+                    "case {case}: view {view_forward:?} != {expected:?}"
+                );
+            }
+        }
+    }
+
+    /// Rotation keys interpolated by `update` (the rig's slerp) must not let a
+    /// non-finite key poison the stored pose - the same invariant the prologue
+    /// rail pins for its keyframe interpolation.
+    #[test]
+    fn hostile_sweep_interpolated_rotation_keys_stay_finite() {
+        let mut rng = XorShift32::new(0xD15E_A5E1);
+        for case in 0..256 {
+            let mut rig = OrbitCameraRig::new();
+            rig.current_rotation = hostile_quat(&mut rng);
+            rig.yaw = hostile_f32(&mut rng);
+            rig.pitch = hostile_f32(&mut rng);
+            rig.min_pitch = hostile_f32(&mut rng);
+            rig.max_pitch = hostile_f32(&mut rng);
+            rig.rotation_damping = hostile_f32(&mut rng);
+            rig.update(hostile_f32(&mut rng), Vec3::ZERO, Vec3::ZERO, &[]);
+            let length = rig.current_rotation.length();
+            assert!(
+                length.is_finite() && length > 0.0,
+                "case {case}: rotation {:?} length {length}",
+                rig.current_rotation
+            );
+            assert!(finite_vec(rig.current_position), "case {case}");
+        }
+    }
+
+    /// Entering and leaving vehicle mode derives and restores the tuning; a
+    /// hostile starting tuning must still leave both fields finite.
+    #[test]
+    fn hostile_sweep_vehicle_mode_keeps_tuning_finite() {
+        let mut rng = XorShift32::new(0x0A7B_0C1D);
+        for case in 0..256 {
+            let mut rig = hostile_rig(&mut rng);
+            rig.mode = CameraMode::Vehicle;
+            rig.update(
+                hostile_f32(&mut rng),
+                hostile_vec3(&mut rng),
+                hostile_vec3(&mut rng),
+                &[],
+            );
+            assert!(
+                rig.target_distance.is_finite(),
+                "case {case}: distance {}",
+                rig.target_distance
+            );
+            assert!(
+                rig.fov_degrees.is_finite(),
+                "case {case}: fov {}",
+                rig.fov_degrees
+            );
+
+            rig.mode = CameraMode::Character;
+            rig.update(
+                hostile_f32(&mut rng),
+                hostile_vec3(&mut rng),
+                hostile_vec3(&mut rng),
+                &[],
+            );
+            assert!(
+                rig.target_distance.is_finite(),
+                "case {case}: restored distance {}",
+                rig.target_distance
+            );
+            assert!(
+                rig.fov_degrees.is_finite(),
+                "case {case}: restored fov {}",
+                rig.fov_degrees
+            );
+        }
+    }
 }

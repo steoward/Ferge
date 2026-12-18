@@ -109,13 +109,22 @@ fn sanitized_fov_y(fov_y: f32) -> f32 {
 /// Orders and widens an orthographic box so both axes have a non-zero extent.
 ///
 /// `Mat4::orthographic` divides by `right - left` and `top - bottom`; a
-/// collapsed axis (the default box of a not-yet-configured camera) would give
-/// an infinite scale.
+/// collapsed axis (the default of a not-yet-configured camera) would give an
+/// infinite scale, and an axis spanning opposite `f32::MAX` ends overflows the
+/// extent itself to infinity, giving a zero scale instead - both unusable.
 fn sanitized_ortho_box(left: f32, right: f32, bottom: f32, top: f32) -> (f32, f32, f32, f32) {
     fn axis(min: f32, max: f32) -> (f32, f32) {
         let min = if min.is_finite() { min } else { -1.0 };
         let max = if max.is_finite() { max } else { 1.0 };
-        let (low, high) = if max >= min { (min, max) } else { (max, min) };
+        let (mut low, mut high) = if max >= min { (min, max) } else { (max, min) };
+        // Ends are individually finite but their difference may not be. Pull
+        // the box in around its exact f64 centre so the span stays finite.
+        if !(high - low).is_finite() {
+            let center = (low as f64 + high as f64) * 0.5;
+            let half = f32::MAX as f64 * 0.25;
+            low = (center - half) as f32;
+            high = (center + half) as f32;
+        }
         if high - low > MIN_ORTHO_EXTENT {
             (low, high)
         } else {
@@ -141,6 +150,36 @@ fn conservative_projection(camera_type: CameraType) -> Mat4 {
         }
         CameraType::Orthographic => Mat4::orthographic(-1.0, 1.0, -1.0, 1.0, MIN_NEAR, far),
     }
+}
+
+/// Builds a view matrix for `eye` looking along `forward` with `up`.
+///
+/// `Mat4::look_at(eye, eye + forward, up)` loses the direction when `eye` is so
+/// large that `forward` vanishes in the sum (an f32 ulp at 1e30 is 1e23, so the
+/// target rounds back onto the eye and the camera silently looks along
+/// `Vec3::FORWARD`). The basis is therefore built at the origin, where the
+/// direction survives, and only the translation is applied here - saturated
+/// exactly like `look_at` does.
+fn view_matrix(eye: Vec3, forward: Vec3, up: Vec3) -> Mat4 {
+    let mut view = Mat4::look_at(Vec3::ZERO, forward, up);
+    let rows = [
+        (Vec3::new(view.m[0], view.m[4], view.m[8]), true),
+        (Vec3::new(view.m[1], view.m[5], view.m[9]), true),
+        (Vec3::new(-view.m[2], -view.m[6], -view.m[10]), false),
+    ];
+    for (index, (direction, negate)) in rows.into_iter().enumerate() {
+        let mut value = direction.dot(&eye);
+        if !value.is_finite() {
+            let exact = direction.x as f64 * eye.x as f64
+                + direction.y as f64 * eye.y as f64
+                + direction.z as f64 * eye.z as f64;
+            if exact.is_finite() {
+                value = exact.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32;
+            }
+        }
+        view.m[12 + index] = if negate { -value } else { value };
+    }
+    view
 }
 
 #[derive(Debug, Clone)]
@@ -233,7 +272,7 @@ impl Camera {
         } else {
             Vec3::ZERO
         };
-        self.view_matrix = Mat4::look_at(eye, eye + forward, up);
+        self.view_matrix = view_matrix(eye, forward, up);
     }
 
     /// Rebuilds the projection from the lens fields.
@@ -554,6 +593,10 @@ mod tests {
             (f32::NAN, 1.0, f32::INFINITY, -1.0),
             (10.0, 0.0, 5.0, -5.0),
             (-1.0e30, 1.0e30, -1.0e30, 1.0e30),
+            // Opposite f32::MAX ends: the extent itself overflows, so the
+            // naive span check kept it and `Mat4::orthographic` got a zero
+            // scale (finite but singular).
+            (-f32::MAX, f32::MAX, -f32::MAX, f32::MAX),
         ];
         for (left, right, bottom, top) in boxes {
             let mut camera =
@@ -684,5 +727,497 @@ mod tests {
         camera.view_projection_matrix = Mat4 { m: [0.0; 16] };
         let world = camera.screen_to_world(Vec2::new(10.0, 20.0), 0.5);
         assert!(world.x.is_finite() && world.y.is_finite() && world.z.is_finite());
+    }
+
+    // ------------------------------------------------------------------
+    // Hostile sweep
+    // ------------------------------------------------------------------
+
+    /// Deterministic xorshift32 used by the hostile sweeps. The identical
+    /// generator and seed are repeated in `ow-world::camera`'s sweep so both
+    /// crates are probed with the same raw input stream.
+    struct XorShift32(u32);
+
+    impl XorShift32 {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        /// Uniform in `[0, 1)`.
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32)
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn pick(&mut self, values: &[f32]) -> f32 {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+    }
+
+    /// Values a hostile caller can put in a public `f32` camera field:
+    /// zero, subnormal, both signs, huge magnitudes, both infinities and NaN.
+    const HOSTILE_F32: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::EPSILON,
+        1.0e-30,
+        -1.0e-30,
+        1.0e30,
+        -1.0e30,
+        1.0e38,
+        -1.0e38,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+
+    fn hostile_f32(rng: &mut XorShift32) -> f32 {
+        match rng.next_u32() % 3 {
+            0 => rng.pick(HOSTILE_F32),
+            1 => {
+                // Log-uniform magnitude across the whole 1e-30..1e30 range.
+                let magnitude = 10.0f32.powf(rng.range(-30.0, 30.0));
+                if (rng.next_u32() & 1) == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            }
+            _ => rng.range(-4.0, 4.0),
+        }
+    }
+
+    fn hostile_vec3(rng: &mut XorShift32) -> Vec3 {
+        Vec3::new(hostile_f32(rng), hostile_f32(rng), hostile_f32(rng))
+    }
+
+    fn hostile_quat(rng: &mut XorShift32) -> ow_math::Quat {
+        match rng.next_u32() % 4 {
+            0 => ow_math::Quat::IDENTITY,
+            1 => ow_math::Quat::from_euler(
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+            ),
+            2 => ow_math::Quat::new(
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+            ),
+            _ => {
+                // Pole poses: looking straight up or down.
+                let pitch = if (rng.next_u32() & 1) == 0 {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                };
+                ow_math::Quat::from_euler(0.0, pitch, rng.range(-7.0, 7.0))
+            }
+        }
+    }
+
+    fn hostile_viewport(rng: &mut XorShift32) -> Viewport {
+        // `u32` cannot be negative; zero, tiny, ordinary and huge cover the
+        // hostile ends of the public viewport type.
+        const SIDES: &[u32] = &[0, 1, 2, 3, 640, 720, 1920, u32::MAX / 2, u32::MAX];
+        let mut side = || SIDES[(rng.next_u32() as usize) % SIDES.len()];
+        Viewport::new(0, 0, side(), side())
+    }
+
+    /// `(fov_y, near, far)` with every degenerate combination the public lens
+    /// fields allow: outside 1..179 degrees, zero, NaN, equal, reversed,
+    /// subnormal and overflow-prone pairs.
+    fn hostile_lens(rng: &mut XorShift32) -> (f32, f32, f32) {
+        let fov = match rng.next_u32() % 4 {
+            0 => rng.range(1.0f32.to_radians(), 179.0f32.to_radians()),
+            1 => rng.pick(&[
+                0.0,
+                std::f32::consts::PI,
+                -1.0,
+                180.0f32.to_radians(),
+                1.0e30,
+            ]),
+            2 => rng.range(-3.2, 6.4),
+            _ => rng.pick(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+        };
+        let near = match rng.next_u32() % 6 {
+            0 => 0.0,
+            1 => rng.range(-10.0, 10.0),
+            2 => rng.pick(&[
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+            ]),
+            3 => 10.0f32.powf(rng.range(-30.0, 38.0)),
+            4 => rng.range(0.0, 1.0e4),
+            _ => 1.0e-4,
+        };
+        let far = match rng.next_u32() % 5 {
+            0 => near,       // collapsed range
+            1 => near * 0.5, // reversed range
+            2 => rng.pick(&[
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+            ]),
+            3 => 10.0f32.powf(rng.range(-30.0, 38.0)),
+            _ => rng.range(0.0, 1.0e6),
+        };
+        (fov, near, far)
+    }
+
+    fn hostile_camera(rng: &mut XorShift32) -> Camera {
+        let position = hostile_vec3(rng);
+        let rotation = hostile_quat(rng);
+        let (fov, near, far) = hostile_lens(rng);
+        let viewport = hostile_viewport(rng);
+        let mut camera = if (rng.next_u32() & 1) == 0 {
+            Camera::new_perspective(position, fov, near, far)
+        } else {
+            Camera::new_orthographic(
+                position,
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+                hostile_f32(rng),
+                near,
+                far,
+            )
+        };
+        camera.rotation = rotation;
+        camera.viewport = viewport;
+        camera.update();
+        camera
+    }
+
+    fn finite_vec(v: Vec3) -> bool {
+        v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+    }
+
+    #[test]
+    fn hostile_sweep_keeps_camera_matrices_finite() {
+        let mut rng = XorShift32::new(0xC0FF_EE22);
+        let mut perspective = 0u32;
+        let mut orthographic = 0u32;
+        let mut conservative = 0u32;
+        for case in 0..512 {
+            let camera = hostile_camera(&mut rng);
+            match camera.camera_type {
+                CameraType::Perspective => perspective += 1,
+                CameraType::Orthographic => orthographic += 1,
+            }
+            if camera.projection_matrix.m == conservative_projection(camera.camera_type).m {
+                // The lens overflowed an intermediate product: the sweep must
+                // reach the fallback, not just the ordinary sanitized path.
+                conservative += 1;
+            }
+            for (name, matrix) in [
+                ("view", camera.view_matrix),
+                ("projection", camera.projection_matrix),
+            ] {
+                assert!(
+                    matrix.m.iter().all(|v| v.is_finite()),
+                    "case {case}: {name} has a non-finite entry: {:?}",
+                    matrix.m
+                );
+            }
+            assert!(
+                camera.view_matrix.inverse().is_some(),
+                "case {case}: view must stay invertible"
+            );
+            assert!(
+                camera.projection_matrix.inverse().is_some(),
+                "case {case}: projection must stay invertible"
+            );
+            // The product can overflow f32 when a huge eye meets a huge depth
+            // term; `inverse` refuses a non-finite product and both consumers
+            // then return their documented sentinels (pinned in the consumer
+            // sweep). Even a finite product can be too ill-conditioned to
+            // certify, so only the refusal direction is a hard contract.
+            if !camera
+                .view_projection_matrix
+                .m
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                assert!(
+                    camera.view_projection_matrix.inverse().is_none(),
+                    "case {case}: non-finite view-projection cannot invert"
+                );
+            }
+        }
+        assert!(perspective > 64, "sweep missed perspective cameras: {perspective}");
+        assert!(
+            orthographic > 64,
+            "sweep missed orthographic cameras: {orthographic}"
+        );
+        assert!(
+            conservative > 0,
+            "sweep never reached the conservative projection fallback"
+        );
+    }
+
+    #[test]
+    fn hostile_sweep_keeps_consumers_finite_or_on_their_sentinel() {
+        let mut rng = XorShift32::new(0xD15E_A5E1);
+        for case in 0..512 {
+            let camera = hostile_camera(&mut rng);
+            let position = camera.position;
+            let fallback = if finite_vec(position) {
+                position
+            } else {
+                Vec3::ZERO
+            };
+
+            // A hostile world point may be off-screen or unrepresentable, but
+            // the screen vector itself never escapes as non-finite.
+            let world = hostile_vec3(&mut rng);
+            let screen = camera.world_to_screen(world);
+            assert!(
+                screen.x.is_finite() && screen.y.is_finite(),
+                "case {case}: world {world:?} -> screen {screen:?}"
+            );
+
+            // Non-finite unprojection inputs map to the documented fallback
+            // (the camera position, or the origin when that is non-finite).
+            let hostile_screen = Vec2::new(hostile_f32(&mut rng), hostile_f32(&mut rng));
+            let hostile_depth = hostile_f32(&mut rng);
+            let world = camera.screen_to_world(hostile_screen, hostile_depth);
+            assert!(
+                finite_vec(world),
+                "case {case}: screen {hostile_screen:?} at {hostile_depth} -> {world:?}"
+            );
+            if !hostile_screen.x.is_finite()
+                || !hostile_screen.y.is_finite()
+                || !hostile_depth.is_finite()
+            {
+                assert_eq!(
+                    world, fallback,
+                    "case {case}: non-finite input must use the documented fallback"
+                );
+            }
+
+            // The matrix product itself can overflow f32 when a huge eye meets
+            // a huge depth term; `world_to_screen`/`screen_to_world` are the
+            // documented contract at that edge and stay finite above. A finite
+            // product is not always certifiably invertible either (the inverse
+            // is best-effort at extreme conditioning), so invertibility is only
+            // pinned by the round-trip test below where it is meaningful.
+        }
+    }
+
+    /// The view matrix must look along the sanitized forward direction even
+    /// when the quaternion is hostile. `ow-world::camera`'s sweep pins the same
+    /// rule for its look-at basis, so the two crates agree where they overlap.
+    #[test]
+    fn hostile_sweep_view_looks_along_the_sanitized_forward() {
+        let mut rng = XorShift32::new(0x1EAD_BEEF);
+        for case in 0..256 {
+            let camera = hostile_camera(&mut rng);
+            let normalized = camera.rotation.normalize();
+            let (forward, _) = view_basis(
+                normalized.rotate_vector(Vec3::FORWARD),
+                normalized.rotate_vector(Vec3::UP),
+            );
+            // Column-major: m[2], m[6], m[10] are the z row of the rotation.
+            let view_forward = Vec3::new(
+                -camera.view_matrix.m[2],
+                -camera.view_matrix.m[6],
+                -camera.view_matrix.m[10],
+            );
+            let error = (view_forward - forward).length();
+            assert!(
+                error < 1.0e-3,
+                "case {case}: view forward {view_forward:?} != sanitized {forward:?}"
+            );
+            assert!(
+                (forward.length() - 1.0).abs() < 1.0e-3,
+                "case {case}: forward is not unit: {forward:?}"
+            );
+        }
+    }
+
+    /// For every representable view-projection, a point in front round-trips
+    /// through `world_to_screen` / `screen_to_world`; points behind map to the
+    /// sentinel instead of being mirrored onto the screen.
+    #[test]
+    fn hostile_sweep_round_trips_in_front_and_rejects_behind() {
+        let mut rng = XorShift32::new(0x51CE_5EED);
+        let mut checked = 0u32;
+        for case in 0..256 {
+            // Origin eye keeps every lens representable in the view-projection
+            // product; orientation, FOV, near/far and viewport stay hostile.
+            let rotation = hostile_quat(&mut rng);
+            let (fov, near, far) = hostile_lens(&mut rng);
+            let mut camera = Camera::new_perspective(Vec3::ZERO, fov, near, far);
+            camera.rotation = rotation;
+            camera.viewport = Viewport::new(0, 0, 640, 360);
+            camera.update();
+
+            // The projection may have fallen back to the conservative one
+            // (huge near times huge far overflows an intermediate product), so
+            // read the effective near plane back from the matrix instead of
+            // assuming the fields were used verbatim:
+            // m[10] = -(f+n)/(f-n), m[14] = -2fn/(f-n) => n = m14/(m10-1).
+            let m = camera.projection_matrix.m;
+            let near = m[14] / (m[10] - 1.0);
+            assert!(near > 0.0 && near.is_finite(), "case {case}: near {near}");
+            // NDC z approached as the distance grows without bound.
+            let asymptote = -m[10];
+            let normalized = rotation.normalize();
+            let (forward, _) = view_basis(
+                normalized.rotate_vector(Vec3::FORWARD),
+                normalized.rotate_vector(Vec3::UP),
+            );
+            let clip_of = |world: Vec3| {
+                camera.view_projection_matrix * Vec4::new(world.x, world.y, world.z, 1.0)
+            };
+
+            // Within a hundred near planes of the eye, where f32 depth
+            // precision still supports a round trip.
+            for factor in [1.5f32, 10.0, 100.0] {
+                let distance = (near * factor).min(f32::MAX);
+                let front = forward * distance;
+                let clip = clip_of(front);
+                assert!(
+                    clip.w.is_finite() && clip.w > 0.0,
+                    "case {case}: a front point must have a positive finite w, got {}",
+                    clip.w
+                );
+
+                let ndc = Vec2::new(clip.x / clip.w, clip.y / clip.w);
+                let expected = Vec2::new(
+                    (ndc.x + 1.0) * 0.5 * camera.viewport.width as f32,
+                    (1.0 - ndc.y) * 0.5 * camera.viewport.height as f32,
+                );
+                let screen = camera.world_to_screen(front);
+                if expected.x.is_finite() && expected.y.is_finite() {
+                    assert_eq!(screen, expected, "case {case}: screen must be the ndc");
+                }
+
+                // Behind the eye the perspective divide would mirror the
+                // point onto the screen; it must be rejected for every lens.
+                let behind = -forward * distance;
+                assert_eq!(
+                    camera.world_to_screen(behind),
+                    Vec2::ZERO,
+                    "case {case}: a behind point must map to the sentinel, not mirror"
+                );
+
+                let depth = clip.z / clip.w;
+                let unprojected = camera.screen_to_world(screen, depth);
+                assert!(
+                    finite_vec(unprojected),
+                    "case {case}: unprojection escaped finite: {unprojected:?}"
+                );
+                if screen == Vec2::ZERO || !depth.is_finite() {
+                    // The f32 product cannot represent this pixel or depth;
+                    // the documented sentinel is the only contract left.
+                    continue;
+                }
+                if asymptote - depth <= 1.0e-3 * asymptote.abs().max(1.0) {
+                    // Numerically at the plane at infinity: the inverse cannot
+                    // recover a distance, so the finite fallback asserted above
+                    // is the whole contract for this sample.
+                    continue;
+                }
+                let error = (unprojected - front).length();
+                let tolerance = 1.0e-2 * (1.0 + front.length());
+                assert!(
+                    error <= tolerance,
+                    "case {case}: lens {fov} {near} {far}, {front:?} -> {screen:?} at {depth} -> {unprojected:?} (error {error})"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 256, "sweep degenerated: only {checked} cases");
+    }
+
+    /// Orthographic and perspective keep their defining row structure and map
+    /// their near/far planes per contract even after hostile lens fields.
+    #[test]
+    fn hostile_sweep_projection_kind_contracts() {
+        let mut rng = XorShift32::new(0x0A7B_0C1D);
+        for case in 0..512 {
+            let camera = hostile_camera(&mut rng);
+            match camera.camera_type {
+                CameraType::Perspective => {
+                    assert_eq!(camera.projection_matrix.m[11], -1.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[15], 0.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[3], 0.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[7], 0.0, "case {case}");
+                }
+                CameraType::Orthographic => {
+                    assert_eq!(camera.projection_matrix.m[3], 0.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[7], 0.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[11], 0.0, "case {case}");
+                    assert_eq!(camera.projection_matrix.m[15], 1.0, "case {case}");
+                }
+            }
+        }
+
+        // Near and far planes on a sane camera, along its actual forward.
+        let mut camera = test_camera();
+        camera.rotation = ow_math::Quat::IDENTITY;
+        camera.update();
+        let forward = Vec3::FORWARD;
+        let ndc_z = |camera: &Camera, world: Vec3| {
+            let clip = camera.view_projection_matrix * Vec4::new(world.x, world.y, world.z, 1.0);
+            clip.z / clip.w
+        };
+        let near = ndc_z(&camera, camera.position + forward * camera.near);
+        let far = ndc_z(&camera, camera.position + forward * camera.far);
+        assert!((near + 1.0).abs() < 1.0e-3, "near -> {near}");
+        assert!((far - 1.0).abs() < 1.0e-2, "far -> {far}");
+
+        // Orthographic: the box maps onto the clip cube and w stays 1, so a
+        // behind point is *not* rejected (there is no perspective divide).
+        let mut camera =
+            Camera::new_orthographic(Vec3::ZERO, -2.0, 6.0, -3.0, 5.0, 1.0, 11.0);
+        camera.update();
+        // The view looks along +Z, so the near plane sits at world z = +1.
+        for (world, expected) in [
+            (Vec3::new(-2.0, -3.0, 1.0), Vec3::new(-1.0, -1.0, -1.0)),
+            (Vec3::new(6.0, 5.0, 11.0), Vec3::new(1.0, 1.0, 1.0)),
+        ] {
+            let clip = camera.view_projection_matrix * Vec4::new(world.x, world.y, world.z, 1.0);
+            assert_eq!(clip.w, 1.0);
+            let ndc = clip.xyz();
+            assert!(
+                (ndc - expected).length() < 1.0e-4,
+                "{world:?} -> {ndc:?}, expected {expected:?}"
+            );
+        }
+        // Behind the orthographic camera (view space z is positive), where a
+        // perspective matrix would have a negative w: still a finite point.
+        let behind = Vec3::new(0.0, 0.0, -5.0);
+        assert!(finite_vec(behind));
+        let screen = camera.world_to_screen(behind);
+        assert!(
+            screen.x.is_finite() && screen.y.is_finite(),
+            "ortho has no behind sentinel: {screen:?}"
+        );
     }
 }
