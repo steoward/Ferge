@@ -27,6 +27,7 @@
 //! struct; it is not what engine draws use.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::sync::OnceLock;
@@ -54,6 +55,9 @@ const MAX_GL_ERRORS_PER_DRAIN: usize = 32;
 const CREATE_OPERATION: &str = "GpuMesh::create";
 const UPDATE_VERTICES_OPERATION: &str = "GpuMesh::update_vertices";
 const UPDATE_INDICES_OPERATION: &str = "GpuMesh::update_indices";
+const CONFIGURE_INSTANCES_OPERATION: &str = "InstancedMeshBatch::configure_instances";
+const UPLOAD_INSTANCES_OPERATION: &str = "InstancedMeshBatch::upload_instances";
+const UPLOAD_PREVIOUS_INSTANCES_OPERATION: &str = "InstancedMeshBatch::upload_previous_instances";
 
 /// Complete `Vertex`-field-order attribute layout: every field at its struct
 /// offset, in declaration order.
@@ -428,7 +432,11 @@ pub struct GpuMesh {
     pub vertex_count: usize,
     pub is_dynamic: bool,
     /// Most recent GL error observed by this mesh, if any.
-    last_error: Option<GlError>,
+    ///
+    /// A `Cell` keeps the error readable through a shared reference: the
+    /// previous-instance upload borrows the batch immutably but must still
+    /// report what GL told it.
+    last_error: Cell<Option<GlError>>,
 }
 
 impl GpuMesh {
@@ -460,7 +468,7 @@ impl GpuMesh {
     /// operation does not clear it, and an inert mesh keeps the error that
     /// made it inert. `None` means no error has been observed.
     pub fn last_error(&self) -> Option<GlError> {
-        self.last_error
+        self.last_error.get()
     }
 
     fn create(vertices: &[Vertex], indices: &[u32], dynamic: bool) -> Self {
@@ -499,8 +507,8 @@ impl GpuMesh {
         // than discarded, so the upload's own failures stay attributable.
         let mut errors = drain_gl_errors(api);
         if vao == 0 {
-            let mut mesh = Self::inert(dynamic);
-            mesh.last_error = errors.report(CREATE_OPERATION);
+            let mesh = Self::inert(dynamic);
+            mesh.last_error.set(errors.report(CREATE_OPERATION));
             return mesh;
         }
 
@@ -546,7 +554,7 @@ impl GpuMesh {
             index_count: indices.len(),
             vertex_count: vertices.len(),
             is_dynamic: dynamic,
-            last_error: errors.report(CREATE_OPERATION),
+            last_error: Cell::new(errors.report(CREATE_OPERATION)),
         };
         if vbo == 0 || ebo == 0 || !after.is_clean() {
             mesh.release(api);
@@ -586,7 +594,7 @@ impl GpuMesh {
         let after = drain_gl_errors(api);
         errors.absorb(after);
         if let Some(error) = errors.report(UPDATE_VERTICES_OPERATION) {
-            self.last_error = Some(error);
+            self.last_error.set(Some(error));
         }
 
         if after.is_clean() && vertices.len() > self.vertex_count {
@@ -637,7 +645,7 @@ impl GpuMesh {
         let after = drain_gl_errors(api);
         errors.absorb(after);
         if let Some(error) = errors.report(UPDATE_INDICES_OPERATION) {
-            self.last_error = Some(error);
+            self.last_error.set(Some(error));
         }
 
         if after.is_clean() {
@@ -683,7 +691,7 @@ impl GpuMesh {
             index_count: 0,
             vertex_count: 0,
             is_dynamic: dynamic,
-            last_error: None,
+            last_error: Cell::new(None),
         }
     }
 
@@ -889,17 +897,27 @@ impl InstancedMeshBatch {
                 self.failed = true;
                 return false;
             }
-            self.configure_instances(api, instance_bytes, &instances);
+            if !self.configure_instances(api, instance_bytes, &instances) {
+                // Same contract as a failed mesh creation: release the
+                // objects, keep the inert mesh (and its error), never retry.
+                self.release_with(api);
+                self.failed = true;
+                return false;
+            }
             self.instance_capacity = instances.len();
+            self.instance_count = instance_count;
         } else {
             if let Some(mut mesh) = self.mesh.take() {
                 mesh.update_vertices_with(api, vertices);
                 mesh.update_indices_with(api, indices);
                 self.mesh = Some(mesh);
             }
-            self.upload_instances(api, &instances, instance_bytes);
+            // Only adopt the new count when the upload's error check was
+            // clean: a failed upload keeps the previous, still-backed state.
+            if self.upload_instances(api, &instances, instance_bytes) {
+                self.instance_count = instance_count;
+            }
         }
-        self.instance_count = instance_count;
         self.is_ready()
     }
 
@@ -910,13 +928,20 @@ impl InstancedMeshBatch {
     /// previous-instance columns at [`PREVIOUS_INSTANCE_ATTRIBUTE_COLUMNS`],
     /// each `vec4` column with divisor one. Every later frame only overwrites
     /// buffer contents, so the VAO is never mutated around a draw.
-    fn configure_instances(&self, api: &impl MeshGl, bytes: isize, instances: &[Mat4]) {
+    ///
+    /// Returns whether the GL error check after the uploads was clean; the
+    /// first error observed is kept on the mesh ([`GpuMesh::last_error`]).
+    fn configure_instances(&self, api: &impl MeshGl, bytes: isize, instances: &[Mat4]) -> bool {
         let Some(mesh) = &self.mesh else {
-            return;
+            return false;
         };
         let previous_vao = api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32;
         let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
         let stride = size_of::<Mat4>() as i32;
+
+        // Errors left behind by earlier code are drained and reported rather
+        // than discarded, so the upload's own failures stay attributable.
+        let mut errors = drain_gl_errors(api);
 
         api.bind_vertex_array(mesh.vao);
         api.bind_buffer(gl::GL_ARRAY_BUFFER, self.instance_buffer);
@@ -954,33 +979,56 @@ impl InstancedMeshBatch {
         }
         api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
         api.bind_vertex_array(previous_vao);
+
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+        if let Some(error) = errors.report(CONFIGURE_INSTANCES_OPERATION) {
+            mesh.last_error.set(Some(error));
+        }
+        after.is_clean()
     }
 
     /// Uploads a new instance list into the existing buffer.
     ///
     /// Growing re-specifies both streams (the previous buffer gets the same
-    /// storage size with no data), shrinking overwrites in place.
-    fn upload_instances(&mut self, api: &impl MeshGl, instances: &[Mat4], bytes: isize) {
+    /// storage size with no data), shrinking overwrites in place. Returns
+    /// whether the GL error check after the uploads was clean; the first
+    /// error observed is kept on the mesh ([`GpuMesh::last_error`]) and the
+    /// old capacity is kept.
+    fn upload_instances(&mut self, api: &impl MeshGl, instances: &[Mat4], bytes: isize) -> bool {
         if self.instance_buffer == 0 {
-            return;
+            return false;
         }
         let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+
+        // Errors left behind by earlier code are drained and reported rather
+        // than discarded, so the upload's own failures stay attributable.
+        let mut errors = drain_gl_errors(api);
+
         api.bind_buffer(gl::GL_ARRAY_BUFFER, self.instance_buffer);
-        if instances.len() > self.instance_capacity {
+        let grew = instances.len() > self.instance_capacity;
+        if grew {
             api.buffer_data_instances(bytes, data_ptr(instances), gl::GL_DYNAMIC_DRAW);
             if self.previous_buffer != 0 {
                 api.bind_buffer(gl::GL_ARRAY_BUFFER, self.previous_buffer);
-                api.buffer_data_previous_instances(
-                    bytes,
-                    std::ptr::null(),
-                    gl::GL_DYNAMIC_DRAW,
-                );
+                api.buffer_data_previous_instances(bytes, std::ptr::null(), gl::GL_DYNAMIC_DRAW);
             }
-            self.instance_capacity = instances.len();
         } else {
             api.buffer_sub_data_instances(0, bytes, data_ptr(instances));
         }
         api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
+
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+        if let Some(error) = errors.report(UPLOAD_INSTANCES_OPERATION) {
+            if let Some(mesh) = &self.mesh {
+                mesh.last_error.set(Some(error));
+            }
+        }
+        if after.is_clean() && grew {
+            self.instance_capacity = instances.len();
+        }
+        after.is_clean()
     }
 
     /// Uploads the previous-frame transform of every instance.
@@ -988,9 +1036,10 @@ impl InstancedMeshBatch {
     /// The batch owns the previous-instance buffer (created with it and bound
     /// at [`PREVIOUS_INSTANCE_ATTRIBUTE_COLUMNS`] with divisor one), so this
     /// only overwrites its contents in place: no GL object is created and no
-    /// VAO state changes. Returns whether `previous` reached the buffer; an
-    /// empty slice, a batch without a previous buffer, or a slice larger than
-    /// the instance buffer's capacity is rejected as a whole.
+    /// VAO state changes. Returns whether `previous` reached the buffer and
+    /// the GL error check after the upload was clean; an empty slice, a batch
+    /// without a previous buffer, or a slice larger than the instance
+    /// buffer's capacity is rejected as a whole.
     pub fn upload_previous_instances(&self, previous: &[Mat4]) -> bool {
         self.upload_previous_instances_with(&RealGl, previous)
     }
@@ -1005,11 +1054,24 @@ impl InstancedMeshBatch {
         if previous.len() > self.instance_capacity {
             return false;
         }
+
+        // Errors left behind by earlier code are drained and reported rather
+        // than discarded, so the upload's own failures stay attributable.
+        let mut errors = drain_gl_errors(api);
+
         let previous_array_buffer = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
         api.bind_buffer(gl::GL_ARRAY_BUFFER, self.previous_buffer);
         api.buffer_sub_data_previous_instances(0, bytes, data_ptr(previous));
         api.bind_buffer(gl::GL_ARRAY_BUFFER, previous_array_buffer);
-        true
+
+        let after = drain_gl_errors(api);
+        errors.absorb(after);
+        if let Some(error) = errors.report(UPLOAD_PREVIOUS_INSTANCES_OPERATION) {
+            if let Some(mesh) = &self.mesh {
+                mesh.last_error.set(Some(error));
+            }
+        }
+        after.is_clean()
     }
 
     /// Whether the batch has a drawable mesh and at least one instance.
@@ -1064,12 +1126,16 @@ impl InstancedMeshBatch {
         self.mesh.as_ref()
     }
 
-    /// The most recent GL error observed by the batch's mesh, if any.
+    /// The most recent GL error observed by the batch's mesh or one of its
+    /// instance uploads, if any.
     pub fn last_error(&self) -> Option<GlError> {
         self.mesh.as_ref().and_then(GpuMesh::last_error)
     }
 
     /// Deletes the instance buffers and the mesh's objects exactly once.
+    ///
+    /// The released mesh stays in place (inert, keeping its error) so
+    /// [`InstancedMeshBatch::last_error`] still reports why it failed.
     fn release_with(&mut self, api: &impl MeshGl) {
         if self.instance_buffer != 0 {
             api.delete_buffer(self.instance_buffer);
@@ -1079,7 +1145,7 @@ impl InstancedMeshBatch {
             api.delete_buffer(self.previous_buffer);
             self.previous_buffer = 0;
         }
-        if let Some(mut mesh) = self.mesh.take() {
+        if let Some(mesh) = &mut self.mesh {
             mesh.release(api);
         }
         self.instance_capacity = 0;
@@ -1342,6 +1408,8 @@ mod tests {
         calls: RefCell<Vec<Call>>,
         /// How many upcoming buffer uploads fail with `GL_OUT_OF_MEMORY`.
         fail_next_buffer_data: Cell<u32>,
+        /// How many upcoming instance uploads fail with `GL_OUT_OF_MEMORY`.
+        fail_next_instance_data: Cell<u32>,
         /// GL's error queue, oldest error first.
         pending_errors: RefCell<VecDeque<u32>>,
         uploaded_vertices: RefCell<Vec<Vertex>>,
@@ -1383,6 +1451,25 @@ mod tests {
         fn inject_failure(&self) {
             self.fail_next_buffer_data
                 .set(self.fail_next_buffer_data.get() + 1);
+        }
+
+        /// Makes the next instance upload fail, leaving the vertex/index
+        /// uploads alone.
+        fn inject_instance_failure(&self) {
+            self.fail_next_instance_data
+                .set(self.fail_next_instance_data.get() + 1);
+        }
+
+        /// Spends one injected failure from `budget` on the upload that just
+        /// ran: the GL error is queued exactly like a driver answering
+        /// `GL_OUT_OF_MEMORY`.
+        fn spend_injected_failure(&self, budget: &Cell<u32>) {
+            if budget.get() > 0 {
+                budget.set(budget.get() - 1);
+                self.pending_errors
+                    .borrow_mut()
+                    .push_back(GL_OUT_OF_MEMORY);
+            }
         }
 
         /// Queues a GL error as if an earlier GL call had failed.
@@ -1529,13 +1616,7 @@ mod tests {
                 null: data.is_null(),
             });
             self.record_upload(target, size, data);
-            if self.fail_next_buffer_data.get() > 0 {
-                self.fail_next_buffer_data
-                    .set(self.fail_next_buffer_data.get() - 1);
-                self.pending_errors
-                    .borrow_mut()
-                    .push_back(GL_OUT_OF_MEMORY);
-            }
+            self.spend_injected_failure(&self.fail_next_buffer_data);
         }
 
         fn buffer_sub_data(&self, target: u32, offset: isize, size: isize, data: *const c_void) {
@@ -1545,13 +1626,7 @@ mod tests {
                 size,
             });
             self.record_upload(target, size, data);
-            if self.fail_next_buffer_data.get() > 0 {
-                self.fail_next_buffer_data
-                    .set(self.fail_next_buffer_data.get() - 1);
-                self.pending_errors
-                    .borrow_mut()
-                    .push_back(GL_OUT_OF_MEMORY);
-            }
+            self.spend_injected_failure(&self.fail_next_buffer_data);
         }
 
         fn enable_vertex_attrib_array(&self, index: u32) {
@@ -1614,6 +1689,7 @@ mod tests {
                 let uploaded = unsafe { std::slice::from_raw_parts(data.cast::<Mat4>(), count) };
                 self.uploaded_instances.borrow_mut().extend_from_slice(uploaded);
             }
+            self.spend_injected_failure(&self.fail_next_instance_data);
         }
 
         fn buffer_sub_data_instances(&self, offset: isize, size: isize, data: *const c_void) {
@@ -1627,6 +1703,7 @@ mod tests {
                 let uploaded = unsafe { std::slice::from_raw_parts(data.cast::<Mat4>(), count) };
                 self.uploaded_instances.borrow_mut().extend_from_slice(uploaded);
             }
+            self.spend_injected_failure(&self.fail_next_instance_data);
         }
 
         fn buffer_data_previous_instances(&self, size: isize, data: *const c_void, usage: u32) {
@@ -1642,6 +1719,7 @@ mod tests {
                     .borrow_mut()
                     .extend_from_slice(uploaded);
             }
+            self.spend_injected_failure(&self.fail_next_instance_data);
         }
 
         fn buffer_sub_data_previous_instances(
@@ -1660,6 +1738,7 @@ mod tests {
                     .borrow_mut()
                     .extend_from_slice(uploaded);
             }
+            self.spend_injected_failure(&self.fail_next_instance_data);
         }
 
         fn vertex_attrib_divisor(&self, index: u32, divisor: u32) {
@@ -2824,6 +2903,151 @@ mod tests {
             .iter()
             .any(|call| matches!(call, Call::PreviousBufferSubData { .. })));
         assert!(batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn clean_instance_uploads_report_no_gl_error() {
+        let fake = FakeGl::new();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        assert!(batch.last_error().is_none(), "a clean submit reports nothing");
+
+        assert!(batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+        assert!(
+            batch.last_error().is_none(),
+            "a clean history upload reports nothing"
+        );
+        assert_eq!(fake.pending_error_count(), 0);
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn failed_instance_configuration_reports_the_gl_error_and_stays_inert() {
+        let fake = FakeGl::new();
+        fake.inject_instance_failure();
+        let mut batch = InstancedMeshBatch::new();
+
+        assert!(!batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        assert!(!batch.is_ready());
+
+        let error = batch
+            .last_error()
+            .expect("a failed instance configuration must not be silent");
+        assert_eq!(error.operation, "InstancedMeshBatch::configure_instances");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0, "the queue is clean afterwards");
+        assert_eq!(batch.instance_buffer, 0, "the failed buffers were released");
+        assert_eq!(batch.previous_buffer, 0);
+
+        // The failed context is not retried every frame.
+        fake.calls.borrow_mut().clear();
+        assert!(!batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn failed_instance_upload_reports_the_gl_error_and_keeps_the_old_state() {
+        let fake = FakeGl::new();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        fake.inject_instance_failure();
+
+        // The batch still draws its previous, still-backed instances, but the
+        // failed reallocation is reported and the new count is not adopted.
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(3)
+        ));
+        let error = batch
+            .last_error()
+            .expect("a failed instance upload must not be silent");
+        assert_eq!(error.operation, "InstancedMeshBatch::upload_instances");
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0, "the queue is clean afterwards");
+        assert_eq!(batch.instance_count(), 2, "the old count is kept");
+        assert_eq!(batch.instance_capacity(), 2, "the old capacity is kept");
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn failed_previous_instance_upload_returns_false_and_reports_the_gl_error() {
+        let fake = FakeGl::new();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        fake.inject_instance_failure();
+
+        assert!(!batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+
+        let error = batch
+            .last_error()
+            .expect("a failed history upload must not be silent");
+        assert_eq!(
+            error.operation,
+            "InstancedMeshBatch::upload_previous_instances"
+        );
+        assert_eq!(error.code, GL_OUT_OF_MEMORY);
+        assert_eq!(fake.pending_error_count(), 0, "the queue is clean afterwards");
+
+        // A later clean upload succeeds again.
+        assert!(batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+        assert_eq!(fake.pending_error_count(), 0);
+
+        batch.release_with(&fake);
+    }
+
+    #[test]
+    fn previous_instance_upload_drains_errors_queued_before_it() {
+        let fake = FakeGl::new();
+        let mut batch = InstancedMeshBatch::new();
+        assert!(batch.submit_with(
+            &fake,
+            &triangle_vertices(),
+            &[0, 1, 2],
+            &translation_instances(2)
+        ));
+        fake.inject_error(GL_INVALID_VALUE);
+
+        // The upload itself is clean, so it still succeeds ...
+        assert!(batch.upload_previous_instances_with(&fake, &translation_instances(2)));
+        // ... but the stale error is attributed instead of discarded.
+        let error = batch.last_error().expect("queued errors must be reported");
+        assert_eq!(
+            error.operation,
+            "InstancedMeshBatch::upload_previous_instances"
+        );
+        assert_eq!(error.code, GL_INVALID_VALUE);
+        assert_eq!(fake.pending_error_count(), 0);
 
         batch.release_with(&fake);
     }
