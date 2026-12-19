@@ -2713,8 +2713,9 @@ impl MapLayout {
 ///
 /// The ray from the rect centre keeps its bearing for huge finite offsets
 /// (computed in f64, since their f32 length can overflow), an infinite axis
-/// pins to its edge, a NaN axis reads as the centre on that axis and an
-/// all-NaN point falls back to the top edge.
+/// pins to its edge, a NaN axis reads as the centre on that axis while the
+/// other axis still clamps exactly to the rectangle, and an all-NaN point
+/// falls back to the top edge.
 fn clamp_to_rect(rect: Rect, point: Vec2) -> (Vec2, bool) {
     let right = rect.x + rect.w;
     let bottom = rect.y + rect.h;
@@ -2726,17 +2727,30 @@ fn clamp_to_rect(rect: Rect, point: Vec2) -> (Vec2, bool) {
     if point.x.is_nan() && point.y.is_nan() {
         return (Vec2::new(cx, rect.y), true);
     }
-    // NaN has no bearing on its axis; everything else keeps its f64 value.
-    let ox = if point.x.is_nan() {
-        0.0
-    } else {
-        point.x as f64 - cx as f64
-    };
-    let oy = if point.y.is_nan() {
-        0.0
-    } else {
-        point.y as f64 - cy as f64
-    };
+    // A NaN axis has no bearing: it reads as the centre on that axis while
+    // the other axis keeps its ordinary clamp (an infinity pins to its edge).
+    // This is decided per axis, not through the ray below: when the finite
+    // axis sits exactly on the centre the ray scale is `0 * inf = NaN`, which
+    // used to poison both axes.
+    if point.x.is_nan() || point.y.is_nan() {
+        let axis = |v: f32, lo: f32, hi: f32, centre: f32| {
+            if v.is_nan() {
+                centre
+            } else {
+                v.clamp(lo, hi)
+            }
+        };
+        return (
+            Vec2::new(
+                axis(point.x, rect.x, right, cx),
+                axis(point.y, rect.y, bottom, cy),
+            ),
+            true,
+        );
+    }
+    // The ray from the rect centre keeps the bearing of every non-NaN point.
+    let ox = point.x as f64 - cx as f64;
+    let oy = point.y as f64 - cy as f64;
     let (hx, hy) = (f64::from(rect.w) * 0.5, f64::from(rect.h) * 0.5);
     if ox.is_finite() && oy.is_finite() {
         let (ax, ay) = (ox.abs(), oy.abs());
@@ -4388,6 +4402,61 @@ mod tests {
             let (point, _) = layout.marker(screen.anchor + Vec2::new(*bx, *bz));
             assert!(layout.rect.contains(point));
         }
+    }
+
+    #[test]
+    fn map_clamp_keeps_a_mixed_nan_point_finite_and_clamps_the_other_axis() {
+        let layout = map_layout();
+        let rect = layout.rect;
+        let right = rect.x + rect.w;
+        let bottom = rect.y + rect.h;
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+
+        // One documented policy: a NaN axis has no bearing and reads as the
+        // rect centre on that axis, while the other axis keeps its exact
+        // clamp. A finite axis exactly on the centre used to make the ray
+        // scale `0 * infinity`, poisoning both axes to NaN.
+        let cases = [
+            (Vec2::new(f32::NAN, cy), Vec2::new(cx, cy)),
+            (Vec2::new(cx, f32::NAN), Vec2::new(cx, cy)),
+            (Vec2::new(f32::NAN, rect.y - 50.0), Vec2::new(cx, rect.y)),
+            (Vec2::new(rect.x - 50.0, f32::NAN), Vec2::new(rect.x, cy)),
+            (Vec2::new(f32::NAN, bottom + 50.0), Vec2::new(cx, bottom)),
+            (Vec2::new(right + 50.0, f32::NAN), Vec2::new(right, cy)),
+            (Vec2::new(f32::NAN, f32::INFINITY), Vec2::new(cx, bottom)),
+            (Vec2::new(f32::NEG_INFINITY, f32::NAN), Vec2::new(rect.x, cy)),
+            (Vec2::new(f32::NAN, f32::NEG_INFINITY), Vec2::new(cx, rect.y)),
+            (Vec2::new(f32::INFINITY, f32::NAN), Vec2::new(right, cy)),
+            // All-NaN keeps the documented top-edge fallback.
+            (Vec2::new(f32::NAN, f32::NAN), Vec2::new(cx, rect.y)),
+        ];
+        for (point, expected) in cases {
+            let (placed, clamped) = layout.clamp_to_map(point);
+            assert!(clamped, "{point:?}");
+            assert_eq!(placed, expected, "{point:?}");
+        }
+
+        // Finite points keep the old behaviour: inside is untouched, outside
+        // keeps its bearing and lands on the edge.
+        let inside = Vec2::new(500.0, 300.0);
+        assert_eq!(layout.clamp_to_map(inside), (inside, false));
+        let (outside, clamped) = layout.clamp_to_map(Vec2::new(-1e6, cy));
+        assert!(clamped);
+        approx(outside.x, rect.x);
+        approx(outside.y, cy);
+        let (huge, clamped) = layout.clamp_to_map(Vec2::new(f32::MAX, cy));
+        assert!(clamped);
+        assert!((huge.x - right).abs() <= 1e-2, "{huge:?}");
+        approx(huge.y, cy);
+
+        // The reported world-space path stays finite too.
+        let (marker, _) = layout.marker(Vec2::new(f32::NAN, 1.0));
+        assert!(
+            marker.x.is_finite() && marker.y.is_finite(),
+            "{marker:?}"
+        );
+        approx(marker.x, cx);
     }
 
     #[test]
