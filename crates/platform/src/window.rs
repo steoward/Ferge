@@ -2455,6 +2455,24 @@ pub mod gl {
         }
     }
 
+    /// Whether an OpenGL context is current on the calling thread.
+    ///
+    /// Win32 answers exactly through `wglGetCurrentContext`. Other platforms
+    /// bind no query: the renderer only creates contexts on Win32 (see
+    /// [`crate::window::NativeWindow::init_gl_context`]), so there the strict
+    /// contract is kept - the caller must hold the context - and this reports
+    /// `true` (the GL bindings are no-op stubs off Windows anyway).
+    pub fn context_is_current() -> bool {
+        #[cfg(windows)]
+        unsafe {
+            !wglGetCurrentContext().is_null()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     /// Dynamically query and invoke wglSwapIntervalEXT to set buffer swap interval.
     /// When enabled (`interval = 1`), buffer swaps are synchronized with the monitor's V-Blank interval.
     #[allow(non_snake_case)]
@@ -3120,6 +3138,13 @@ pub mod gl {
 /// Uniform setters operate on the currently bound program: call
 /// [`GlProgram::bind`] first (no implicit bind is performed, to keep uniform
 /// uploads free of per-call GL state queries).
+///
+/// # Context contract
+/// A program belongs to the context that created it. `Drop` deletes it only
+/// while a context is current on the dropping thread
+/// ([`gl::context_is_current`]); without one it leaves the handle to die with
+/// its context instead of calling `glDeleteProgram` on no context, which is
+/// undefined and may crash the driver.
 #[derive(Debug)]
 pub struct GlProgram {
     id: u32,
@@ -3523,10 +3548,16 @@ impl Drop for GlProgram {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
-            if self.id != 0 {
-                gl::glDeleteProgram(self.id);
-                self.id = 0;
+            if self.id == 0 {
+                return;
             }
+            // Context contract (see the type docs): never call GL without a
+            // current context; the program dies with the context that owns it.
+            if !gl::context_is_current() {
+                return;
+            }
+            gl::glDeleteProgram(self.id);
+            self.id = 0;
         }
     }
 }

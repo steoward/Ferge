@@ -2696,6 +2696,31 @@ struct TaaTargets {
     display_framebuffer: u32,
 }
 
+impl TaaTargets {
+    /// Every texture this allocation owns, in teardown order.
+    ///
+    /// The display copy is part of the allocation: leaving it out is a leak
+    /// (`taa_target_teardown_covers_the_display_copy`).
+    fn owned_textures(&self) -> [u32; 5] {
+        [
+            self.colors[0],
+            self.colors[1],
+            self.positions[0],
+            self.positions[1],
+            self.display,
+        ]
+    }
+
+    /// Every framebuffer this allocation owns, in teardown order.
+    fn owned_framebuffers(&self) -> [u32; 3] {
+        [
+            self.framebuffers[0],
+            self.framebuffers[1],
+            self.display_framebuffer,
+        ]
+    }
+}
+
 /// Runs a restore action when dropped, so GL state is put back on every exit
 /// path - normal return, early return or panic - instead of only the happy one.
 struct RestoreGuard<F: FnMut()> {
@@ -2932,6 +2957,15 @@ unsafe fn restore_blend_func(src_rgb: i32, dst_rgb: i32, src_alpha: i32, dst_alp
 }
 
 /// Deferred GPU pipeline owning its framebuffers and programs.
+///
+/// # Context contract
+/// Every GL object here belongs to the context that created it. [`Drop`]
+/// deletes them only while a context is current on the dropping thread
+/// ([`gl::context_is_current`]); dropping without one skips the deletes
+/// instead of issuing undefined GL calls. The check is necessary, not
+/// sufficient: the current context must own the objects (or share their
+/// names). Keep the window/context alive until the pipeline is dropped to
+/// reclaim its GPU memory.
 pub struct GpuDeferred {
     width: i32,
     height: i32,
@@ -3189,22 +3223,44 @@ impl GpuDeferred {
             // cheaper than a conditional deletion path.
             let identity_instance = create_identity_instance_buffer();
             if identity_instance != 0 {
-                resources.buffer(identity_instance);
+                resources.buffer(identity_instance)?;
             }
-            let bone_texture = create_bone_texture();
-            resources.texture(bone_texture);
+            let bone_texture = resources.texture(create_bone_texture())?;
             let mut framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut framebuffer);
-            resources.framebuffer(framebuffer);
+            resources.framebuffer(framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
-            let albedo = create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE);
-            let normal = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
-            let position =
-                create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
+            let albedo = resources.texture(create_color_texture(
+                width,
+                height,
+                gl::GL_RGBA as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+            ))?;
+            let normal = resources.texture(create_color_texture(
+                width,
+                height,
+                GL_RGBA16F,
+                gl::GL_RGBA,
+                GL_FLOAT,
+            ))?;
+            let position = resources.texture(create_color_texture(
+                width,
+                height,
+                GL_RGBA32F,
+                gl::GL_RGBA,
+                GL_FLOAT,
+            ))?;
             // Motion vectors need sub-pixel precision (the jitter is a fraction
             // of a pixel); half floats would quantise them to ~0.25 px.
-            let velocity = create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
-            let depth = create_depth_texture(width, height);
+            let velocity = resources.texture(create_color_texture(
+                width,
+                height,
+                GL_RGBA32F,
+                gl::GL_RGBA,
+                GL_FLOAT,
+            ))?;
+            let depth = resources.texture(create_depth_texture(width, height))?;
             for (index, texture) in [albedo, normal, position, velocity].into_iter().enumerate() {
                 gl::glFramebufferTexture2D(
                     GL_FRAMEBUFFER,
@@ -3223,8 +3279,6 @@ impl GpuDeferred {
             );
             let attachments = [GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_COLOR_ATTACHMENT0 + 3];
             gl::glDrawBuffers(4, attachments.as_ptr());
-            resources.textures.extend([albedo, normal, position, velocity, depth]);
-            resources.framebuffers.push(framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("G-buffer framebuffer incomplete ({status:#x})"));
@@ -3232,8 +3286,15 @@ impl GpuDeferred {
 
             let mut lighting_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut lighting_framebuffer);
+            resources.framebuffer(lighting_framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, lighting_framebuffer);
-            let lighting = create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT);
+            let lighting = resources.texture(create_color_texture(
+                width,
+                height,
+                GL_RGBA16F,
+                gl::GL_RGBA,
+                GL_FLOAT,
+            ))?;
             gl::glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
@@ -3242,8 +3303,6 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
-            resources.textures.push(lighting);
-            resources.framebuffers.push(lighting_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("lighting framebuffer incomplete ({status:#x})"));
@@ -3255,6 +3314,7 @@ impl GpuDeferred {
             // lighting pass never wants a depth buffer, the overlay pass does.
             let mut overlay_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut overlay_framebuffer);
+            resources.framebuffer(overlay_framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, overlay_framebuffer);
             gl::glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
@@ -3271,7 +3331,6 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
-            resources.framebuffers.push(overlay_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("overlay framebuffer incomplete ({status:#x})"));
@@ -3279,15 +3338,16 @@ impl GpuDeferred {
             let shadow_size = 1024i32;
             let mut shadow_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut shadow_framebuffer);
+            resources.framebuffer(shadow_framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, shadow_framebuffer);
-            let shadow_color = create_color_texture(
+            let shadow_color = resources.texture(create_color_texture(
                 shadow_size,
                 shadow_size,
                 gl::GL_RGBA as i32,
                 gl::GL_RGBA,
                 gl::GL_UNSIGNED_BYTE,
-            );
-            let shadow_depth = create_depth_texture(shadow_size, shadow_size);
+            ))?;
+            let shadow_depth = resources.texture(create_depth_texture(shadow_size, shadow_size))?;
             gl::glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
@@ -3303,8 +3363,6 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
-            resources.textures.extend([shadow_color, shadow_depth]);
-            resources.framebuffers.push(shadow_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("shadow framebuffer incomplete ({status:#x})"));
@@ -3313,15 +3371,17 @@ impl GpuDeferred {
             let spot_shadow_size = 512i32;
             let mut spot_shadow_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut spot_shadow_framebuffer);
+            resources.framebuffer(spot_shadow_framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, spot_shadow_framebuffer);
-            let spot_shadow_color = create_color_texture(
+            let spot_shadow_color = resources.texture(create_color_texture(
                 spot_shadow_size,
                 spot_shadow_size,
                 gl::GL_RGBA as i32,
                 gl::GL_RGBA,
                 gl::GL_UNSIGNED_BYTE,
-            );
-            let spot_shadow_depth = create_depth_texture(spot_shadow_size, spot_shadow_size);
+            ))?;
+            let spot_shadow_depth =
+                resources.texture(create_depth_texture(spot_shadow_size, spot_shadow_size))?;
             gl::glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
@@ -3337,8 +3397,6 @@ impl GpuDeferred {
                 0,
             );
             gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
-            resources.textures.extend([spot_shadow_color, spot_shadow_depth]);
-            resources.framebuffers.push(spot_shadow_framebuffer);
             let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if status != GL_FRAMEBUFFER_COMPLETE {
                 return Err(format!("spot shadow framebuffer incomplete ({status:#x})"));
@@ -3347,16 +3405,15 @@ impl GpuDeferred {
             let point_shadow_size = 256i32;
             let mut point_shadow_framebuffer = 0u32;
             gl::glGenFramebuffers(1, &mut point_shadow_framebuffer);
-            resources.framebuffer(point_shadow_framebuffer);
+            resources.framebuffer(point_shadow_framebuffer)?;
             gl::glBindFramebuffer(GL_FRAMEBUFFER, point_shadow_framebuffer);
-            let point_shadow_color = create_color_texture(
+            let point_shadow_color = resources.texture(create_color_texture(
                 point_shadow_size,
                 point_shadow_size,
                 gl::GL_RGBA as i32,
                 gl::GL_RGBA,
                 gl::GL_UNSIGNED_BYTE,
-            );
-            resources.texture(point_shadow_color);
+            ))?;
             gl::glFramebufferTexture2D(
                 GL_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
@@ -3368,7 +3425,7 @@ impl GpuDeferred {
 
             let mut point_shadow_cube = 0u32;
             gl::glGenTextures(1, &mut point_shadow_cube);
-            resources.texture(point_shadow_cube);
+            resources.texture(point_shadow_cube)?;
             gl::glBindTexture(GL_TEXTURE_CUBE_MAP, point_shadow_cube);
             gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
             gl::glTexParameteri(GL_TEXTURE_CUBE_MAP, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
@@ -4847,7 +4904,9 @@ impl GpuDeferred {
         unsafe {
             let mut texture = 0u32;
             gl::glGenTextures(1, &mut texture);
-            resources.texture(texture);
+            if resources.texture(texture).is_err() {
+                return false;
+            }
             gl::glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
             for (parameter, value) in [
                 (gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32),
@@ -4872,7 +4931,10 @@ impl GpuDeferred {
             for layer in 0..layers {
                 let mut framebuffer = 0u32;
                 gl::glGenFramebuffers(1, &mut framebuffer);
-                resources.framebuffer(framebuffer);
+                if resources.framebuffer(framebuffer).is_err() {
+                    complete = false;
+                    break;
+                }
                 gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
                 framebuffer_texture_layer(
                     GL_FRAMEBUFFER,
@@ -6491,11 +6553,112 @@ pub fn ao_tap_contribution(
     Some(((diff / distance).dot(&normal) - 0.1).max(0.0))
 }
 
+/// Kind of GL object owned by [`GlResources`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlObjectKind {
+    Texture,
+    Framebuffer,
+    Buffer,
+}
+
+impl GlObjectKind {
+    /// The GL entry point that creates this kind of object.
+    fn generator(self) -> &'static str {
+        match self {
+            Self::Texture => "glGenTextures",
+            Self::Framebuffer => "glGenFramebuffers",
+            Self::Buffer => "glGenBuffers",
+        }
+    }
+
+    /// Noun that names the resource in an error.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Texture => "texture",
+            Self::Framebuffer => "framebuffer",
+            Self::Buffer => "buffer",
+        }
+    }
+}
+
+/// A `glGen*` call returned the zero name, so the resource was not created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GlNameError {
+    kind: GlObjectKind,
+}
+
+impl std::fmt::Display for GlNameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} returned no {} name",
+            self.kind.generator(),
+            self.kind.noun()
+        )
+    }
+}
+
+impl From<GlNameError> for String {
+    fn from(error: GlNameError) -> Self {
+        error.to_string()
+    }
+}
+
+/// Receives the deletes of one [`GlResources`] release.
+///
+/// The registry owns names, not the driver: separating the two lets the
+/// ownership rule (each name released exactly once) be pinned by a counting
+/// backend in a unit test that needs no GL context.
+trait GlObjectDeleter {
+    fn delete_framebuffer(&mut self, name: u32);
+    fn delete_texture(&mut self, name: u32);
+    fn delete_buffer(&mut self, name: u32);
+    /// Runs once after the objects, so a release leaves nothing bound.
+    fn unbind_framebuffer(&mut self);
+}
+
+/// Deletes through the GL context that is current on this thread.
+struct CurrentGlContext;
+
+impl GlObjectDeleter for CurrentGlContext {
+    fn delete_framebuffer(&mut self, name: u32) {
+        unsafe { gl::glDeleteFramebuffers(1, &name) };
+    }
+
+    fn delete_texture(&mut self, name: u32) {
+        unsafe { gl::glDeleteTextures(1, &name) };
+    }
+
+    fn delete_buffer(&mut self, name: u32) {
+        unsafe { gl::glDeleteBuffers(1, &name) };
+    }
+
+    fn unbind_framebuffer(&mut self) {
+        unsafe { gl::glBindFramebuffer(GL_FRAMEBUFFER, 0) };
+    }
+}
+
 /// Deletes partially created GL objects when [`GpuDeferred::new`] fails.
 ///
 /// Resources are registered as soon as they are created; on success the guard
 /// is disarmed because the pipeline takes ownership, on any error return its
-/// `Drop` deletes everything and rebinds the default framebuffer.
+/// `Drop` deletes everything.
+///
+/// Registration is checked and idempotent: a zero name is a [`GlNameError`]
+/// and is never stored, and a name registered twice (the same framebuffer
+/// reached from two build paths) is deleted once. Release deletes
+/// framebuffers before textures: a texture must not be deleted while a live
+/// FBO still references it (CSM-18).
+///
+/// # Context contract
+/// GL objects belong to the context that created them, and every GL call
+/// needs that context current on the calling thread. `Drop` therefore
+/// releases only when [`gl::context_is_current`] reports a current context;
+/// without one it does nothing instead of issuing undefined calls (which can
+/// crash the driver). The objects die with their context anyway. The check is
+/// necessary, not sufficient: the current context must be the one that
+/// created the objects (or share their names). Keep the context current and
+/// alive until the registry is dropped to reclaim them.
 struct GlResources {
     textures: Vec<u32>,
     framebuffers: Vec<u32>,
@@ -6511,19 +6674,33 @@ impl GlResources {
         }
     }
 
-    fn texture(&mut self, texture: u32) -> u32 {
-        self.textures.push(texture);
-        texture
+    /// Registers `name` as owned, rejecting the zero name GL returns on
+    /// failure instead of storing it.
+    fn register(&mut self, kind: GlObjectKind, name: u32) -> Result<u32, GlNameError> {
+        if name == 0 {
+            return Err(GlNameError { kind });
+        }
+        let owned = match kind {
+            GlObjectKind::Texture => &mut self.textures,
+            GlObjectKind::Framebuffer => &mut self.framebuffers,
+            GlObjectKind::Buffer => &mut self.buffers,
+        };
+        if !owned.contains(&name) {
+            owned.push(name);
+        }
+        Ok(name)
     }
 
-    fn framebuffer(&mut self, framebuffer: u32) -> u32 {
-        self.framebuffers.push(framebuffer);
-        framebuffer
+    fn texture(&mut self, texture: u32) -> Result<u32, GlNameError> {
+        self.register(GlObjectKind::Texture, texture)
     }
 
-    fn buffer(&mut self, buffer: u32) -> u32 {
-        self.buffers.push(buffer);
-        buffer
+    fn framebuffer(&mut self, framebuffer: u32) -> Result<u32, GlNameError> {
+        self.register(GlObjectKind::Framebuffer, framebuffer)
+    }
+
+    fn buffer(&mut self, buffer: u32) -> Result<u32, GlNameError> {
+        self.register(GlObjectKind::Buffer, buffer)
     }
 
     fn disarm(&mut self) {
@@ -6531,33 +6708,183 @@ impl GlResources {
         self.framebuffers.clear();
         self.buffers.clear();
     }
+
+    /// Deletes every owned object through `deleter`, exactly once per name,
+    /// and empties the registry.
+    fn release(&mut self, deleter: &mut impl GlObjectDeleter) {
+        if self.textures.is_empty() && self.framebuffers.is_empty() && self.buffers.is_empty() {
+            return;
+        }
+        for framebuffer in self.framebuffers.drain(..) {
+            deleter.delete_framebuffer(framebuffer);
+        }
+        for texture in self.textures.drain(..) {
+            deleter.delete_texture(texture);
+        }
+        for buffer in self.buffers.drain(..) {
+            deleter.delete_buffer(buffer);
+        }
+        deleter.unbind_framebuffer();
+    }
+
+    /// [`Self::release`] gated on the context decision `Drop` makes: without a
+    /// current context no GL call is issued. Returns whether release ran.
+    fn release_if_current(
+        &mut self,
+        context_is_current: bool,
+        deleter: &mut impl GlObjectDeleter,
+    ) -> bool {
+        if !context_is_current {
+            return false;
+        }
+        self.release(deleter);
+        true
+    }
 }
 
 impl Drop for GlResources {
     fn drop(&mut self) {
-        if self.textures.is_empty() && self.framebuffers.is_empty() && self.buffers.is_empty() {
-            return;
-        }
-        unsafe {
-            // Framebuffers first: a texture must not be deleted while an FBO
-            // still references it (CSM-18).
-            for framebuffer in &self.framebuffers {
-                gl::glDeleteFramebuffers(1, framebuffer);
-            }
-            for texture in &self.textures {
-                gl::glDeleteTextures(1, texture);
-            }
-            for buffer in &self.buffers {
-                gl::glDeleteBuffers(1, buffer);
-            }
-            gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        }
+        self.release_if_current(gl::context_is_current(), &mut CurrentGlContext);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records the deletes a [`GlResources`] release issues, so ownership can
+    /// be checked without a GL context or a driver.
+    #[derive(Default)]
+    struct CountingGlDeleter {
+        framebuffers: Vec<u32>,
+        textures: Vec<u32>,
+        buffers: Vec<u32>,
+        unbinds: usize,
+    }
+
+    impl GlObjectDeleter for CountingGlDeleter {
+        fn delete_framebuffer(&mut self, name: u32) {
+            self.framebuffers.push(name);
+        }
+
+        fn delete_texture(&mut self, name: u32) {
+            self.textures.push(name);
+        }
+
+        fn delete_buffer(&mut self, name: u32) {
+            self.buffers.push(name);
+        }
+
+        fn unbind_framebuffer(&mut self) {
+            self.unbinds += 1;
+        }
+    }
+
+    /// A zero `glGen*` result is a typed failure naming the resource, and it
+    /// is never stored: what was registered before stays owned.
+    #[test]
+    fn gl_resources_rejects_zero_names_and_names_the_resource() {
+        let mut resources = GlResources::new();
+        assert_eq!(resources.texture(7).unwrap(), 7);
+
+        let error = resources.texture(0).unwrap_err();
+        assert_eq!(error.kind, GlObjectKind::Texture);
+        assert_eq!(error.to_string(), "glGenTextures returned no texture name");
+        assert_eq!(
+            resources.framebuffer(0).unwrap_err().to_string(),
+            "glGenFramebuffers returned no framebuffer name"
+        );
+        assert_eq!(
+            resources.buffer(0).unwrap_err().to_string(),
+            "glGenBuffers returned no buffer name"
+        );
+
+        assert_eq!(
+            resources.textures,
+            vec![7],
+            "a rejected name must not be stored"
+        );
+        assert!(resources.framebuffers.is_empty());
+        assert!(resources.buffers.is_empty());
+    }
+
+    /// Every owned name is deleted exactly once, even when two build paths
+    /// register the same name, and a second release deletes nothing.
+    #[test]
+    fn gl_resources_deletes_each_owned_name_exactly_once() {
+        let mut resources = GlResources::new();
+        // The G-buffer registers its framebuffer right after glGen and could
+        // reach it again through its attachment list; duplicates collapse.
+        resources.framebuffer(5).unwrap();
+        resources.framebuffer(5).unwrap();
+        resources.texture(3).unwrap();
+        resources.texture(3).unwrap();
+        resources.texture(4).unwrap();
+        resources.buffer(9).unwrap();
+
+        let mut deleter = CountingGlDeleter::default();
+        resources.release(&mut deleter);
+
+        assert_eq!(deleter.framebuffers, vec![5]);
+        assert_eq!(deleter.textures, vec![3, 4]);
+        assert_eq!(deleter.buffers, vec![9]);
+        assert_eq!(deleter.unbinds, 1);
+
+        resources.release(&mut deleter);
+        assert_eq!(
+            (
+                deleter.framebuffers.len(),
+                deleter.textures.len(),
+                deleter.buffers.len(),
+                deleter.unbinds
+            ),
+            (1, 2, 1, 1),
+            "a drained registry owns nothing and must not delete again"
+        );
+    }
+
+    /// The `Drop` decision: without a current context no GL call is issued;
+    /// with one the registry releases. `disarm` transfers ownership instead.
+    #[test]
+    fn gl_resources_releases_only_with_a_current_context() {
+        let mut resources = GlResources::new();
+        resources.texture(3).unwrap();
+
+        let mut deleter = CountingGlDeleter::default();
+        assert!(!resources.release_if_current(false, &mut deleter));
+        assert!(deleter.textures.is_empty());
+        assert_eq!(deleter.unbinds, 0);
+
+        assert!(resources.release_if_current(true, &mut deleter));
+        assert_eq!(deleter.textures, vec![3]);
+        assert_eq!(deleter.unbinds, 1);
+
+        let mut disarmed = GlResources::new();
+        disarmed.texture(4).unwrap();
+        disarmed.disarm();
+        assert!(disarmed.release_if_current(true, &mut deleter));
+        assert_eq!(
+            deleter.textures,
+            vec![3],
+            "disarmed resources belong to the caller"
+        );
+    }
+
+    /// The lazily allocated TAA history owns the display copy and its
+    /// framebuffer too; teardown must cover every name, or each TAA enable
+    /// leaks two GL objects.
+    #[test]
+    fn taa_target_teardown_covers_the_display_copy() {
+        let targets = TaaTargets {
+            framebuffers: [1, 2],
+            colors: [3, 4],
+            positions: [5, 6],
+            display: 7,
+            display_framebuffer: 8,
+        };
+        assert_eq!(targets.owned_framebuffers(), [1, 2, 8]);
+        assert_eq!(targets.owned_textures(), [3, 4, 5, 6, 7]);
+    }
 
     /// The receiver-offset floor is declared twice - once here for the GLSL and
     /// once in the software reference - so this test is the only thing keeping
@@ -13284,7 +13611,28 @@ fn light_view_projection((min, max): (Vec3, Vec3), direction: Vec3, size: u32) -
 
 impl Drop for GpuDeferred {
     fn drop(&mut self) {
+        // Context contract (see the type docs): without a current context
+        // every glDelete* is undefined and may crash the driver, so the objects
+        // are left to die with the context instead.
+        if !gl::context_is_current() {
+            return;
+        }
         unsafe {
+            // Framebuffers first: a texture must not be deleted while a live
+            // FBO still references it (CSM-18).
+            for framebuffer in [
+                self.framebuffer,
+                self.lighting_framebuffer,
+                self.overlay_framebuffer,
+                self.shadow_framebuffer,
+                self.spot_shadow_framebuffer,
+                self.point_shadow_framebuffer,
+                self.bloom_half_framebuffer,
+                self.bloom_quarter_framebuffer,
+                self.ldr_framebuffer,
+            ] {
+                gl::glDeleteFramebuffers(1, &framebuffer);
+            }
             for texture in [
                 self.albedo,
                 self.normal,
@@ -13305,31 +13653,21 @@ impl Drop for GpuDeferred {
             ] {
                 gl::glDeleteTextures(1, &texture);
             }
-            for framebuffer in [
-                self.framebuffer,
-                self.lighting_framebuffer,
-                self.shadow_framebuffer,
-                self.spot_shadow_framebuffer,
-                self.point_shadow_framebuffer,
-                self.bloom_half_framebuffer,
-                self.bloom_quarter_framebuffer,
-                self.ldr_framebuffer,
-            ] {
-                gl::glDeleteFramebuffers(1, &framebuffer);
-            }
             // The cascade array is allocated lazily, so it may be absent.
             let cascades = self.cascade_targets.replace(CascadeTargets::default());
             delete_cascade_targets(&cascades);
-            // The TAA history is allocated lazily, so it may be absent.
+            // The TAA history is allocated lazily, so it may be absent. The
+            // display copy and its framebuffer are part of the same allocation
+            // and must be released with the history, not leaked.
             let taa = self.taa_targets.get();
-            for texture in [taa.colors[0], taa.colors[1], taa.positions[0], taa.positions[1]] {
-                if texture != 0 {
-                    gl::glDeleteTextures(1, &texture);
-                }
-            }
-            for framebuffer in [taa.framebuffers[0], taa.framebuffers[1]] {
+            for framebuffer in taa.owned_framebuffers() {
                 if framebuffer != 0 {
                     gl::glDeleteFramebuffers(1, &framebuffer);
+                }
+            }
+            for texture in taa.owned_textures() {
+                if texture != 0 {
+                    gl::glDeleteTextures(1, &texture);
                 }
             }
             if self.identity_instance != 0 {
@@ -13371,13 +13709,13 @@ unsafe fn create_taa_target(
     };
     let mut framebuffer = 0u32;
     gl::glGenFramebuffers(1, &mut framebuffer);
-    resources.framebuffer(framebuffer);
+    resources.framebuffer(framebuffer)?;
     gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     // Layer 0 is the resolved image and layer 1 the cycle mean, so both fit
     // in one allocation of a fixed two layers.
     let mut color = 0u32;
     gl::glGenTextures(1, &mut color);
-    resources.texture(color);
+    resources.texture(color)?;
     gl::glBindTexture(GL_TEXTURE_2D_ARRAY, color);
     for (parameter, value) in [
         (gl::GL_TEXTURE_MIN_FILTER, gl::GL_LINEAR as i32),
@@ -13400,7 +13738,7 @@ unsafe fn create_taa_target(
         std::ptr::null(),
     );
     let position = create_color_texture(width, height, GL_RGBA32F, gl::GL_RGBA, GL_FLOAT);
-    resources.texture(position);
+    resources.texture(position)?;
     framebuffer_texture_layer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color, 0, 0);
     gl::glFramebufferTexture2D(
         GL_FRAMEBUFFER,
@@ -13432,14 +13770,14 @@ unsafe fn create_target(
     let height = height.max(1);
     let mut framebuffer = 0u32;
     gl::glGenFramebuffers(1, &mut framebuffer);
-    resources.framebuffer(framebuffer);
+    resources.framebuffer(framebuffer)?;
     gl::glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     let texture = if hdr {
         create_color_texture(width, height, GL_RGBA16F, gl::GL_RGBA, GL_FLOAT)
     } else {
         create_color_texture(width, height, gl::GL_RGBA as i32, gl::GL_RGBA, gl::GL_UNSIGNED_BYTE)
     };
-    resources.texture(texture);
+    resources.texture(texture)?;
     gl::glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, gl::GL_TEXTURE_2D, texture, 0);
     gl::glDrawBuffers(1, [GL_COLOR_ATTACHMENT0].as_ptr());
     let status = gl::glCheckFramebufferStatus(GL_FRAMEBUFFER);
