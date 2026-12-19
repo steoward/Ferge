@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
@@ -2006,10 +2006,16 @@ struct ReadPool {
     next_sequence: Mutex<u64>,
     /// Pending completions by submission sequence, with their owner.
     routes: Mutex<HashMap<u64, (usize, mpsc::Sender<RoutedRead>)>>,
-    /// Held while a caller blocks in [`AsyncStreamer::wait`]: exactly one
-    /// thread drains completions at a time and routes each one before
-    /// releasing the lock, so no completion can be lost between waiters.
-    drain: Mutex<()>,
+    /// True while a caller is blocked in [`AsyncStreamer::wait`].
+    ///
+    /// Exactly one caller waits at a time: it pops one completion and routes
+    /// it before clearing the flag, so no completion can be lost between
+    /// waiters. The mutex is released across the blocking wait itself, and a
+    /// caller whose completions are already delivered never touches it.
+    drain: Mutex<bool>,
+    /// Signaled when the waiting caller has routed a completion (or the
+    /// stream closed), so callers parked for their own result re-check.
+    drained: Condvar,
 }
 
 impl ReadPool {
@@ -2018,7 +2024,8 @@ impl ReadPool {
             streamer: AsyncStreamer::new(workers),
             next_sequence: Mutex::new(0),
             routes: Mutex::new(HashMap::new()),
-            drain: Mutex::new(()),
+            drain: Mutex::new(false),
+            drained: Condvar::new(),
         }
     }
 
@@ -2075,30 +2082,47 @@ impl ReadPool {
         } = pending;
         let mut received = 0usize;
         while received < outstanding {
-            // One drainer at a time. While it holds this token, a completion
-            // popped from the streamer is routed before anyone pops the next.
-            let drain = lock(&self.drain);
+            // Take what is already routed to this call first: a delivered
+            // completion must not queue behind another caller's blocking read.
             while let Ok((index, result)) = receiver.try_recv() {
                 slots[index] = Some(result);
                 received += 1;
             }
             if received == outstanding {
-                drop(drain);
                 break;
             }
+
+            // One caller waits on the streamer at a time. The flag's mutex is
+            // released across the blocking wait and the waiter routes the one
+            // completion it popped before clearing it again, so a parked
+            // caller can never miss a completion routed to it.
+            let mut waiting = lock(&self.drain);
+            if *waiting {
+                // Another caller is in `wait`: it will route our completion
+                // and signal us. Park instead of queueing behind its read.
+                drop(self.drained.wait(waiting));
+                continue;
+            }
+            *waiting = true;
+            drop(waiting);
+
             // Park on the completion condvar instead of sleep-polling: `wait`
             // blocks until the next read finishes (or the stream is shut down
             // and drained), so there is no fixed sleep and no busy retry.
-            let Some(completed) = self.streamer.wait() else {
+            let completed = self.streamer.wait();
+            let stream_closed = completed.is_none();
+            if let Some(completed) = completed {
+                if let Some((index, owner)) = lock(&self.routes).remove(&completed.sequence) {
+                    let _ = owner.send((index, completed.result));
+                }
+            }
+            *lock(&self.drain) = false;
+            self.drained.notify_all();
+            if stream_closed {
                 // Only reachable after shutdown; the unmet slots become errors
                 // in the mapping below instead of hanging forever.
-                drop(drain);
                 break;
-            };
-            if let Some((index, owner)) = lock(&self.routes).remove(&completed.sequence) {
-                let _ = owner.send((index, completed.result));
             }
-            drop(drain);
         }
 
         // Shutdown can close the stream with routes still registered; drop the
@@ -3229,10 +3253,12 @@ mod tests {
         );
     }
 
-    /// Two calls are outstanding at once with identical ids and paths (and a
-    /// missing file): draining the first must route the second's completions
-    /// to it, not steal or drop them. Keying routing by `(id, path)` alone
-    /// would hand one call's result to the other.
+    /// Two calls are outstanding at once with overlapping ids and paths (and a
+    /// missing file), and each also asks for one `(id, path)` pair the other
+    /// does not: draining the first must route the second's completions to it,
+    /// not steal or drop them. Keying routing by `(id, path)` alone would hand
+    /// one call's result to the other, and the disjoint pairs make that
+    /// visible in the received sets instead of only in identical duplicates.
     #[test]
     fn outstanding_read_many_calls_route_completions_to_their_owner() {
         let dir = TempDir::new();
@@ -3240,16 +3266,22 @@ mod tests {
         let data = vec![0x5Au8; 4096];
         std::fs::write(&present, &data).unwrap();
         let missing = dir.path().join("missing.bin");
+        let only_first = dir.path().join("only-first.bin");
+        std::fs::write(&only_first, b"first").unwrap();
+        let only_second = dir.path().join("only-second.bin");
+        std::fs::write(&only_second, b"second").unwrap();
 
         let first = vec![
             (7u64, present.clone(), 0.0f32),
             (7u64, missing.clone(), 2.0f32),
             (9u64, present.clone(), 1.0f32),
+            (11u64, only_first.clone(), 1.5f32),
         ];
         let second = vec![
             (7u64, missing.clone(), 2.0f32),
             (7u64, present.clone(), 0.0f32),
             (9u64, present.clone(), 1.0f32),
+            (12u64, only_second.clone(), 1.5f32),
         ];
 
         let pool = ReadPool::new(2);
@@ -3261,11 +3293,28 @@ mod tests {
 
         for (results, reads) in [(&results_first, &first), (&results_second, &second)] {
             assert_eq!(results.len(), reads.len());
+
+            // Exactly this call's requests, one result each: no stolen or
+            // duplicated (id, path) pair from the other call.
+            let mut got: Vec<(u64, PathBuf)> = results
+                .iter()
+                .map(|(id, path, _)| (*id, path.clone()))
+                .collect();
+            let mut expected: Vec<(u64, PathBuf)> =
+                reads.iter().map(|(id, path, _)| (*id, path.clone())).collect();
+            got.sort();
+            expected.sort();
+            assert_eq!(got, expected, "a call must receive exactly its own set");
+
             for ((id, path, result), (expected_id, expected_path, _)) in results.iter().zip(reads) {
                 assert_eq!(id, expected_id);
                 assert_eq!(path, expected_path);
                 if *expected_path == present {
                     assert_eq!(result.as_deref(), Ok(data.as_slice()), "bytes for id {id}");
+                } else if *expected_path == only_first {
+                    assert_eq!(result.as_deref(), Ok(&b"first"[..]), "bytes for id {id}");
+                } else if *expected_path == only_second {
+                    assert_eq!(result.as_deref(), Ok(&b"second"[..]), "bytes for id {id}");
                 } else {
                     assert!(
                         result.is_err(),
@@ -3278,6 +3327,38 @@ mod tests {
             pool.routes_are_empty(),
             "no routed completion may be left behind"
         );
+    }
+
+    /// A caller whose completions are already delivered returns even while
+    /// another caller is parked in the streamer's blocking wait. The drain
+    /// state is set exactly as that slow read leaves it (one waiter), and this
+    /// call's result is delivered by hand: routing it needs no further work,
+    /// so queueing behind the waiter would be a lost wakeup.
+    #[test]
+    fn a_done_caller_returns_while_another_read_is_pending() {
+        let pool = std::sync::Arc::new(ReadPool::new(1));
+        let (sender, receiver) = mpsc::channel();
+        sender.send((0, Ok(vec![1, 2, 3]))).unwrap();
+        let pending = PendingReads {
+            receiver,
+            requests: vec![(5, PathBuf::from("done.bin"))],
+            slots: vec![None],
+            sequences: Vec::new(),
+            outstanding: 1,
+        };
+        // A caller parked in `AsyncStreamer::wait` holds exactly this state.
+        *lock(&pool.drain) = true;
+
+        let worker_pool = std::sync::Arc::clone(&pool);
+        let (done_sender, done_receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_sender.send(worker_pool.collect(pending));
+        });
+        let results = done_receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a delivered completion must not wait behind another caller's read");
+        assert_eq!(results, [(5, PathBuf::from("done.bin"), Ok(vec![1, 2, 3]))]);
+        *lock(&pool.drain) = false;
     }
 
     /// Shutdown drains instead of abandoning: requests submitted before the

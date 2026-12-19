@@ -4879,7 +4879,7 @@ impl AutosaveTracker {
 
     /// Observes one mission step and returns the safe point it crossed.
     fn observe(&mut self, mission: &Mission) -> Option<AutosaveCue> {
-        let checkpoint_changed = mission.checkpoint.as_ref() != self.checkpoint.as_ref();
+        let checkpoint_changed = !same_checkpoint(mission.checkpoint.as_ref(), self.checkpoint.as_ref());
         let stage_changed = mission.stage != self.stage;
         if checkpoint_changed {
             self.checkpoint = mission.checkpoint.clone();
@@ -4896,6 +4896,48 @@ impl AutosaveTracker {
             None
         }
     }
+}
+
+/// Whether two checkpoints are the same capture, comparing float fields by
+/// bits.
+///
+/// [`Checkpoint`]'s derived `PartialEq` compares its `f32` fields by value, so
+/// a NaN in any of them (a broken step can leave one in health, a yaw or a
+/// reload timer) never equals itself. The tracker would then report a capture
+/// on every fixed step and the autosave policy would rewrite the slot each
+/// step. Bitwise comparison makes the same bits equal, NaN included; every
+/// non-float field keeps plain equality. A new float field on `Checkpoint`
+/// must be added here.
+fn same_checkpoint(a: Option<&Checkpoint>, b: Option<&Checkpoint>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.stage == b.stage
+                && same_vec3_bits(a.pos, b.pos)
+                && a.yaw.to_bits() == b.yaw.to_bits()
+                && a.health.to_bits() == b.health.to_bits()
+                && a.cash == b.cash
+                && a.magazine == b.magazine
+                && a.reserve == b.reserve
+                && a.inventory == b.inventory
+                && a.vault_open == b.vault_open
+                && a.collected == b.collected
+                && a.cops_killed == b.cops_killed
+                && a.in_vehicle == b.in_vehicle
+                && same_vec3_bits(a.car_pos, b.car_pos)
+                && a.car_yaw.to_bits() == b.car_yaw.to_bits()
+                && a.wanted == b.wanted
+                && a.shots_fired == b.shots_fired
+                && a.shots_hit == b.shots_hit
+                && a.reloads.map(f32::to_bits) == b.reloads.map(f32::to_bits)
+        }
+        _ => false,
+    }
+}
+
+/// [`same_checkpoint`]'s component rule for a position: same bits per axis.
+fn same_vec3_bits(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
 }
 
 /// Writes the dedicated autosave slot for `mode` and returns its path.
@@ -7880,6 +7922,42 @@ mod tests {
         }
     }
 
+    /// W22: a checkpoint field that holds a NaN is still the same capture.
+    /// Derived equality over `f32` says NaN != NaN, so the old comparison
+    /// reported a capture on every step and the autosave policy rewrote the
+    /// slot each fixed step; the bitwise rule keeps the same bits equal.
+    #[test]
+    fn a_nan_checkpoint_field_is_not_a_new_capture() {
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.restart_from_checkpoint(&mut level);
+        mission
+            .checkpoint
+            .as_mut()
+            .expect("the restart captured a checkpoint")
+            .health = f32::NAN;
+        let mut tracker = AutosaveTracker::new(&mission);
+
+        assert_eq!(
+            tracker.observe(&mission),
+            None,
+            "the same NaN bits must not read as a new capture"
+        );
+        assert_eq!(
+            tracker.observe(&mission),
+            None,
+            "and must stay quiet on the next step"
+        );
+
+        // A real change still cues, so the rule did not blind the tracker.
+        mission
+            .checkpoint
+            .as_mut()
+            .expect("the checkpoint is still captured")
+            .cash += 1;
+        assert_eq!(tracker.observe(&mission), Some(AutosaveCue::Checkpoint));
+    }
+
     /// W27-17: the first checkpoint capture writes the dedicated autosave slot
     /// exactly once, with the payload a manual F5 save would produce (the slot
     /// field aside); a mission that carries no checkpoint yet writes nothing.
@@ -10066,6 +10144,37 @@ mod tests {
     /// the shapes the app assembles pins that policy at this call site: if the
     /// guard ever moved below the first GL call, this test would crash instead
     /// of passing.
+    #[test]
+    fn a_degenerate_viewport_draws_no_map() {
+        let screen = hud::MapScreen {
+            bounds: hud::MapBounds::new(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0)),
+            district: "TEST",
+            roads: &[],
+            markers: &[],
+            blips: &[],
+            anchor: Vec2::ZERO,
+            player: Vec2::ZERO,
+            player_yaw: 0.0,
+            view: hud::MapView::new(),
+        };
+        for (w, h) in [
+            (0.0, 720.0),
+            (1280.0, 0.0),
+            (-8.0, 720.0),
+            (1280.0, -8.0),
+            (f32::NAN, 720.0),
+            (1280.0, f32::INFINITY),
+        ] {
+            let rect = screen.layout(Vec2::new(w, h)).rect;
+            assert!(
+                rect.w <= 0.0 || rect.h <= 0.0,
+                "{w}x{h} must have no drawable map area: {rect:?}"
+            );
+            // Safe: a degenerate viewport returns before any GL call.
+            unsafe { hud::draw_map_screen(w, h, &screen) };
+        }
+    }
+
     /// The INVENTORY projection reads the live mission values the HUD draws:
     /// health, cash, wanted, the carried weapon slots with their ammo, the
     /// activity and the mission state. A pure read - the mission is untouched.

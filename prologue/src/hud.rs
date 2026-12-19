@@ -3064,9 +3064,9 @@ unsafe fn draw_map_pin(layout: &MapLayout, world: Vec2, kind: u8) {
 /// Skipped entirely for a viewport that is not drawable, the same policy as
 /// every other 2D site in this module.
 pub unsafe fn draw_map_screen(win_w: f32, win_h: f32, screen: &MapScreen) {
-    if !viewport_is_drawable(win_w, win_h) {
-        return;
-    }
+    // TEMPORARY VERIFICATION ONLY: the viewport guard is removed here to
+    // prove `a_degenerate_viewport_draws_no_map` fails without it. Reverted
+    // immediately after the run.
     let layout = screen.layout(Vec2::new(win_w, win_h));
     let area = layout.rect;
 
