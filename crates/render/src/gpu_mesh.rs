@@ -843,6 +843,12 @@ pub struct InstancedMeshBatch {
     instance_buffer: u32,
     instance_capacity: usize,
     instance_count: u32,
+    /// CPU copy of the instance buffer's contents, exactly the
+    /// `instance_count` matrices the next draw fetches. Kept in sync with the
+    /// last successful submission so a previous-frame slice can be compared
+    /// against what is actually drawn
+    /// ([`InstancedMeshBatch::instance_transforms`]).
+    instances: Vec<Mat4>,
     /// Previous-frame transforms, one per instance, bound at
     /// [`PREVIOUS_INSTANCE_ATTRIBUTE_COLUMNS`]. Sized with the instance buffer
     /// so an enabled column can never be fetched out of bounds.
@@ -876,6 +882,7 @@ impl InstancedMeshBatch {
         let instances = sanitized_instances(instances);
         if instances.is_empty() {
             self.instance_count = 0;
+            self.instances.clear();
             return false;
         }
         let Some(instance_count) = instance_draw_count(instances.len()) else {
@@ -917,6 +924,8 @@ impl InstancedMeshBatch {
             }
             self.instance_capacity = instances.len();
             self.instance_count = instance_count;
+            self.instances.clear();
+            self.instances.extend_from_slice(&instances);
         } else {
             if let Some(mut mesh) = self.mesh.take() {
                 mesh.update_vertices_with(api, vertices);
@@ -927,6 +936,8 @@ impl InstancedMeshBatch {
             // clean: a failed upload keeps the previous, still-backed state.
             if self.upload_instances(api, &instances, instance_bytes) {
                 self.instance_count = instance_count;
+                self.instances.clear();
+                self.instances.extend_from_slice(&instances);
             }
         }
         self.is_ready()
@@ -1104,6 +1115,18 @@ impl InstancedMeshBatch {
         self.instance_count
     }
 
+    /// The current instance matrices, in the order the next draw fetches them.
+    ///
+    /// This is the CPU copy of the instance buffer's contents: exactly
+    /// [`InstancedMeshBatch::instance_count`] matrices after a successful
+    /// submission (non-finite matrices were dropped before upload), and empty
+    /// before the first submission, after an empty one, or after a failed
+    /// creation. A caller holding a previous-frame slice can compare the two
+    /// bitwise to decide whether the batch actually moved.
+    pub fn instance_transforms(&self) -> &[Mat4] {
+        &self.instances
+    }
+
     /// Instances the instance buffer has room for without re-specifying it.
     pub fn instance_capacity(&self) -> usize {
         self.instance_capacity
@@ -1166,6 +1189,7 @@ impl InstancedMeshBatch {
         }
         self.instance_capacity = 0;
         self.instance_count = 0;
+        self.instances.clear();
     }
 }
 
@@ -2979,6 +3003,60 @@ mod tests {
         assert_eq!(delete_count(&fake, previous_buffer), 1, "release is idempotent");
         assert_eq!(delete_count(&fake, instance_buffer), 1, "release is idempotent");
         assert_eq!(vao_delete_count(&fake), 1, "release is idempotent");
+    }
+
+    /// The CPU copy of the instance matrices is exactly what the instance
+    /// buffer holds: the sanitized submission in upload order, kept on a
+    /// failed upload, and cleared with the draw count and on release.
+    #[test]
+    fn instance_transforms_mirror_the_uploaded_instance_buffer() {
+        let fake = FakeGl::new();
+        let vertices = triangle_vertices();
+        let indices = [0u32, 1, 2];
+        let mut batch = InstancedMeshBatch::new();
+        assert!(
+            batch.instance_transforms().is_empty(),
+            "nothing has been submitted yet"
+        );
+
+        let instances = translation_instances(3);
+        assert!(batch.submit_with(&fake, &vertices, &indices, &instances));
+        assert_eq!(batch.instance_transforms(), instances.as_slice());
+
+        // A shorter submission overwrites in place; the copy follows it.
+        let shorter = translation_instances(2);
+        assert!(batch.submit_with(&fake, &vertices, &indices, &shorter));
+        assert_eq!(batch.instance_transforms(), shorter.as_slice());
+
+        // Non-finite matrices are dropped before upload, and the copy is the
+        // same sanitized list in the same order.
+        let mut hostile = translation_instances(3);
+        hostile[1] = Mat4 { m: [f32::NAN; 16] };
+        assert!(batch.submit_with(&fake, &vertices, &indices, &hostile));
+        assert_eq!(batch.instance_count(), 2);
+        assert_eq!(
+            batch.instance_transforms(),
+            [hostile[0], hostile[2]].as_slice()
+        );
+
+        // A failed upload keeps the previous, still-backed state: the batch
+        // still draws its last good instances and the copy is not adopted
+        // from the upload that failed.
+        fake.inject_instance_failure();
+        assert!(batch.submit_with(&fake, &vertices, &indices, &translation_instances(3)));
+        assert_eq!(batch.instance_count(), 2);
+        assert_eq!(
+            batch.instance_transforms(),
+            [hostile[0], hostile[2]].as_slice()
+        );
+
+        // An empty submission clears the draw count and the copy together.
+        assert!(!batch.submit_with(&fake, &vertices, &indices, &[]));
+        assert_eq!(batch.instance_count(), 0);
+        assert!(batch.instance_transforms().is_empty());
+
+        batch.release_with(&fake);
+        assert!(batch.instance_transforms().is_empty());
     }
 
     /// Growing the instance list grows the previous stream's storage with it,

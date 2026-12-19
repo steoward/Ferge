@@ -2092,11 +2092,11 @@ pub struct GpuInstancedObject<'a> {
 ///   `(1e-5, 1e30)`) then marks the vector invalid, and the TAA resolve
 ///   rejects an invalid vector.
 ///
-/// The batch keeps its current instance matrices only in its GPU buffer, with
-/// no CPU copy to read back, so a supplied previous slice is conservatively
-/// taken as motion by the TAA cycle decision even when every transform is
-/// unchanged (see [`frame_has_tracked_motion`]); object and bone transforms
-/// are compared bitwise and do keep the exact cycle.
+/// The batch also keeps a CPU copy of its current instance matrices
+/// ([`InstancedMeshBatch::instance_transforms`]), so the TAA cycle decision
+/// compares a supplied previous slice against them bitwise like the object and
+/// bone transforms: a stationary batch keeps the exact cycle mean and only a
+/// genuinely moved one takes the EMA path (see [`frame_has_tracked_motion`]).
 pub struct GpuInstancedObjectHistory<'a> {
     pub instanced: GpuInstancedObject<'a>,
     pub previous_instances: Option<&'a [Mat4]>,
@@ -2153,6 +2153,11 @@ trait InstancedFrame {
         let _ = index;
         None
     }
+    /// Current instance transforms of `index`, the CPU copy the batch keeps
+    /// of what it draws ([`InstancedMeshBatch::instance_transforms`]).
+    fn current_instances(&self, index: usize) -> &[Mat4] {
+        self.instanced(index).batch.instance_transforms()
+    }
 }
 
 impl<'a> InstancedFrame for [GpuInstancedObject<'a>] {
@@ -2185,13 +2190,9 @@ impl<'a> InstancedFrame for [GpuInstancedObjectHistory<'a>] {
 /// A previous model is compared against the current one bitwise, like the bone
 /// palette: an unchanged transform is a static image and must keep the cycle
 /// mean (see [`matrix_changed`] for the comparison policy). A previous bone
-/// palette is compared the same way (see [`bone_palette_changed`]).
-///
-/// Instance transforms are still presence-based: an [`InstancedMeshBatch`]
-/// keeps only the current instance matrices in its GPU buffer and exposes no
-/// CPU copy, so a supplied previous slice cannot be compared against them and
-/// is conservatively taken as motion. Making that half bitwise needs an
-/// accessor on the batch (see [`GpuInstancedObjectHistory`]).
+/// palette is compared the same way (see [`bone_palette_changed`]), and a
+/// previous instance slice against the batch's current matrices
+/// ([`instance_transforms_changed`]).
 fn frame_has_tracked_motion(
     objects: &(impl ObjectFrame + ?Sized),
     instanced: &(impl InstancedFrame + ?Sized),
@@ -2213,7 +2214,11 @@ fn frame_has_tracked_motion(
         )
     });
     objects_moved
-        || (0..instanced.batch_count()).any(|index| instanced.previous_instances(index).is_some())
+        || (0..instanced.batch_count()).any(|index| {
+            instanced.previous_instances(index).is_some_and(|previous| {
+                instance_transforms_changed(instanced.current_instances(index), previous)
+            })
+        })
 }
 
 /// Whether the exact-cycle TAA accumulation may run this frame: there is a
@@ -7159,6 +7164,123 @@ mod tests {
             (resolved - mean).length() < 1.0e-5,
             "the last phase must resolve to the cycle mean: {resolved:?} vs {mean:?}"
         );
+    }
+
+    /// A stationary instanced batch keeps the exact-cycle TAA mean: the
+    /// previous instance slice is compared bitwise against the batch's
+    /// current matrices, exactly like the model and bone transforms. Before
+    /// the bitwise instance comparison the mere presence of a previous slice
+    /// forced the EMA path and lost the cycle mean.
+    #[test]
+    fn stationary_instances_keep_the_cycle_mean() {
+        let batch = InstancedMeshBatch::new();
+        let make = || GpuInstancedObject {
+            batch: &batch,
+            material: GpuMaterial::flat(0.5, 0.0),
+        };
+        // The batch cannot be submitted without a GL context, so this frame
+        // supplies both instance slices directly; the trait's default
+        // `current_instances` reads the same accessor from a real batch.
+        struct TestInstancedFrame<'a> {
+            instanced: GpuInstancedObject<'a>,
+            current: &'a [Mat4],
+            previous: Option<&'a [Mat4]>,
+        }
+        impl<'a> InstancedFrame for TestInstancedFrame<'a> {
+            fn batch_count(&self) -> usize {
+                1
+            }
+            fn instanced(&self, _index: usize) -> &GpuInstancedObject<'_> {
+                &self.instanced
+            }
+            fn previous_instances(&self, _index: usize) -> Option<&[Mat4]> {
+                self.previous
+            }
+            fn current_instances(&self, _index: usize) -> &[Mat4] {
+                self.current
+            }
+        }
+
+        let no_objects: &[GpuObject] = &[];
+        let transforms = [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::rotation_y(0.25),
+        ];
+        // Equal previous slice: nothing moved, the cycle may continue.
+        let stationary = TestInstancedFrame {
+            instanced: make(),
+            current: &transforms,
+            previous: Some(&transforms),
+        };
+        assert!(
+            !frame_has_tracked_motion(no_objects, &stationary),
+            "a stationary instanced batch must keep the cycle mean"
+        );
+        // One changed matrix is motion and takes the EMA path.
+        let mut moved_transforms = transforms;
+        moved_transforms[1] = Mat4::translation(Vec3::new(1.5, 0.0, 0.0));
+        let moved = TestInstancedFrame {
+            instanced: make(),
+            current: &transforms,
+            previous: Some(&moved_transforms),
+        };
+        assert!(frame_has_tracked_motion(no_objects, &moved));
+        // The same bitwise policy as the model and bone comparisons: signed
+        // zero differs although numerically equal, and a NaN is always
+        // motion even against the identical NaN bit pattern.
+        let zero = [Mat4 { m: [0.0; 16] }];
+        let negative_zero = [Mat4 { m: [-0.0; 16] }];
+        assert_eq!(zero, negative_zero);
+        let signed_zero = TestInstancedFrame {
+            instanced: make(),
+            current: &zero,
+            previous: Some(&negative_zero),
+        };
+        assert!(frame_has_tracked_motion(no_objects, &signed_zero));
+        let nan = [Mat4 { m: [f32::NAN; 16] }];
+        let poisoned = TestInstancedFrame {
+            instanced: make(),
+            current: &nan,
+            previous: Some(&nan),
+        };
+        assert!(frame_has_tracked_motion(no_objects, &poisoned));
+        // A previous slice that does not line up with the current matrices
+        // is never read as "unchanged".
+        let mismatched = TestInstancedFrame {
+            instanced: make(),
+            current: &transforms,
+            previous: Some(&transforms[..2]),
+        };
+        assert!(frame_has_tracked_motion(no_objects, &mismatched));
+        // Without a previous slice the batch is the plain camera-only path.
+        let plain = TestInstancedFrame {
+            instanced: make(),
+            current: &transforms,
+            previous: None,
+        };
+        assert!(!frame_has_tracked_motion(no_objects, &plain));
+
+        // The gate the cycle path hangs on: stationary instances keep it,
+        // any instance motion drops it.
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.5, 0.1, 100.0);
+        assert!(taa_cycle_allowed(
+            true,
+            frame_has_tracked_motion(no_objects, &stationary),
+            &view,
+            &view,
+            &projection,
+            &projection
+        ));
+        assert!(!taa_cycle_allowed(
+            true,
+            frame_has_tracked_motion(no_objects, &moved),
+            &view,
+            &view,
+            &projection,
+            &projection
+        ));
     }
 
     /// Under an orthographic projection `clip.w` is a constant 1, so the
@@ -13468,9 +13590,8 @@ fn effective_bone_count(object: &GpuObject<'_>) -> usize {
     })
 }
 
-/// Whether two matrices differ by any bit, the shared policy of the model and
-/// bone motion comparisons (the instance transforms have no CPU copy to
-/// compare against yet, see [`frame_has_tracked_motion`]).
+/// Whether two matrices differ by any bit, the shared policy of the model,
+/// bone and instance motion comparisons.
 ///
 /// - identical bits mean the same matrix: no motion;
 /// - any different bit means motion. This is conservative: a transform
@@ -13487,6 +13608,24 @@ fn matrix_changed(current: &Mat4, previous: &Mat4) -> bool {
         .iter()
         .zip(previous.m.iter())
         .any(|(a, b)| a.is_nan() || b.is_nan() || a.to_bits() != b.to_bits())
+}
+
+/// Whether an instanced batch's transforms differ from its previous ones, the
+/// instance arm of [`frame_has_tracked_motion`].
+///
+/// Each compared pair goes through [`matrix_changed`], so an equal batch is
+/// stationary (the exact-cycle accumulation may continue), while any different
+/// bit - including a NaN against itself and `+0.0` against `-0.0` - is motion.
+/// A length mismatch is motion too: the previous slice is only admitted when
+/// it covers the batch exactly
+/// ([`GpuInstancedObjectHistory::usable_previous_instances`]), and a pair that
+/// does not line up must never read as "unchanged".
+fn instance_transforms_changed(current: &[Mat4], previous: &[Mat4]) -> bool {
+    current.len() != previous.len()
+        || current
+            .iter()
+            .zip(previous)
+            .any(|(current, previous)| matrix_changed(current, previous))
 }
 
 /// Whether a skinned object's pose differs from its previous one.
