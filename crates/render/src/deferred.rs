@@ -59,9 +59,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 
@@ -668,32 +670,287 @@ fn worker_bands() -> usize {
     })
 }
 
+/// OS threads the band pool has spawned so far (test-only pin counter).
+#[cfg(test)]
+static BAND_THREADS_SPAWNED: AtomicUsize = AtomicUsize::new(0);
+
+/// Threads spawned by the band pool so far (test-only pin counter).
+#[cfg(test)]
+fn band_threads_spawned() -> usize {
+    BAND_THREADS_SPAWNED.load(Ordering::Relaxed)
+}
+
+/// The process-wide band pool, created by the first banded pass.
+fn band_pool() -> &'static BandPool {
+    static POOL: OnceLock<BandPool> = OnceLock::new();
+    POOL.get_or_init(|| BandPool::new(worker_bands()))
+}
+
+thread_local! {
+    /// True on a band-pool worker. A banded call made from there runs inline:
+    /// the pool owns one job at a time and that job is the one the worker is
+    /// already running, so waiting for it would deadlock.
+    static IS_BAND_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Persistent worker pool feeding every banded software pass.
+///
+/// The bands of a pass are disjoint slices of one output, so they run
+/// concurrently and each writes only its own pixels. The pool is created once
+/// per process and later passes only install a job; workers live for the
+/// process lifetime. One caller owns the pool at a time (renders are
+/// sequential in practice); concurrent callers queue instead of clobbering the
+/// shared job slot.
+struct BandPool {
+    shared: Arc<BandPoolShared>,
+}
+
+struct BandPoolShared {
+    state: Mutex<BandState>,
+    /// Signals workers that a job was installed.
+    work: Condvar,
+    /// Signals the owning caller that every band finished.
+    done: Condvar,
+    /// Signals queued callers that the pool is free again.
+    idle: Condvar,
+}
+
+struct BandState {
+    /// Installed job; `None` between jobs.
+    job: Option<BandJob>,
+    /// Bands handed out so far; `next_band..bands` still have to run.
+    next_band: usize,
+    /// Bands in the current job.
+    bands: usize,
+    /// Bands still running.
+    remaining: usize,
+    /// First panic payload raised by a band, re-raised by the caller.
+    panic: Option<Box<dyn std::any::Any + Send>>,
+    /// True while a caller owns the pool.
+    active: bool,
+}
+
+/// A type-erased band job borrowed from the caller that installed it.
+#[derive(Clone, Copy)]
+struct BandJob {
+    /// Monomorphised trampoline for the job's element and closure types.
+    run: unsafe fn(*mut (), usize, usize, usize),
+    /// Pointer to the caller's [`BandJobCtx`].
+    ctx: *mut (),
+    /// Elements per band.
+    chunk: usize,
+    /// Elements in the whole slice.
+    total: usize,
+}
+
+// SAFETY: the pointers are only dereferenced by workers while the pool reports
+// the job running, and the caller that installed it keeps the slice and the
+// closure alive until every band has finished (see `BandPool::run`).
+unsafe impl Send for BandJob {}
+
+/// Borrowed inputs of one [`BandJob`], owned by the waiting caller's stack.
+struct BandJobCtx<T, F> {
+    data: *mut T,
+    f: *const F,
+}
+
+/// Runs one band of an installed job.
+///
+/// # Safety
+///
+/// `ctx` must point at the `BandJobCtx<T, F>` of the job currently installed in
+/// the pool (same `T` and `F`), `band` must be below the job's band count, and
+/// the caller of [`BandPool::run`] must keep the slice and closure alive until
+/// the pool reports the job complete.
+unsafe fn run_band<T, F>(ctx: *mut (), band: usize, chunk: usize, total: usize)
+where
+    T: Send,
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    // SAFETY: guaranteed by the caller, see the function docs.
+    let ctx = unsafe { &*ctx.cast::<BandJobCtx<T, F>>() };
+    let offset = band * chunk;
+    let len = chunk.min(total - offset);
+    // SAFETY: bands cover disjoint ranges of the caller's slice, which stays
+    // alive and is not otherwise accessed until the job completes.
+    let part = unsafe { std::slice::from_raw_parts_mut(ctx.data.add(offset), len) };
+    // SAFETY: the caller keeps the closure alive for the whole job.
+    let f = unsafe { &*ctx.f };
+    f(band, offset, part);
+}
+
+/// Body of one band worker: drains the installed job band by band, then parks
+/// until the next job.
+fn band_worker(shared: Arc<BandPoolShared>) {
+    IS_BAND_WORKER.with(|flag| flag.set(true));
+    loop {
+        let (job, band) = {
+            let mut state = shared.state.lock();
+            while state.next_band >= state.bands {
+                shared.work.wait(&mut state);
+            }
+            let job = state
+                .job
+                .expect("a band is available only while a job is installed");
+            let band = state.next_band;
+            state.next_band += 1;
+            (job, band)
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the owning caller keeps the job's context alive until
+            // every band reports completion; this is one of its bands.
+            unsafe { (job.run)(job.ctx, band, job.chunk, job.total) }
+        }));
+        let mut state = shared.state.lock();
+        if let Err(payload) = result {
+            if state.panic.is_none() {
+                state.panic = Some(payload);
+            }
+        }
+        state.remaining -= 1;
+        if state.remaining == 0 {
+            shared.done.notify_all();
+        }
+    }
+}
+
+impl BandPool {
+    fn new(workers: usize) -> Self {
+        let workers = workers.max(1);
+        let shared = Arc::new(BandPoolShared {
+            state: Mutex::new(BandState {
+                job: None,
+                next_band: 0,
+                bands: 0,
+                remaining: 0,
+                panic: None,
+                active: false,
+            }),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            idle: Condvar::new(),
+        });
+        for index in 0..workers {
+            let shared = Arc::clone(&shared);
+            // The pool lives for the process lifetime, so the handles are
+            // detached: a worker exits with the process, never with the pool.
+            std::thread::Builder::new()
+                .name(format!("ow-render-band-{index}"))
+                .spawn(move || band_worker(shared))
+                .expect("spawn a band worker");
+            #[cfg(test)]
+            BAND_THREADS_SPAWNED.fetch_add(1, Ordering::Relaxed);
+        }
+        Self { shared }
+    }
+
+    /// Runs `f(band, offset, slice)` for every band of `data` and waits for all
+    /// of them.
+    ///
+    /// The caller keeps `data` and `f` alive across the wait, which is what
+    /// makes the type erasure in [`BandJob`] sound. A call made from a worker
+    /// runs its bands inline instead of waiting for a pool it is part of.
+    fn run<T, F>(&self, data: &mut [T], chunk: usize, f: F)
+    where
+        T: Send,
+        F: Fn(usize, usize, &mut [T]) + Sync,
+    {
+        debug_assert!(chunk > 0);
+        let chunk = chunk.max(1);
+        let bands = data.len().div_ceil(chunk);
+        if bands == 0 {
+            return;
+        }
+        if bands == 1 || IS_BAND_WORKER.with(|flag| flag.get()) {
+            for band in 0..bands {
+                let offset = band * chunk;
+                let len = chunk.min(data.len() - offset);
+                f(band, offset, &mut data[offset..offset + len]);
+            }
+            return;
+        }
+        let ctx = BandJobCtx {
+            data: data.as_mut_ptr(),
+            f: &f as *const F,
+        };
+        let job = BandJob {
+            run: run_band::<T, F>,
+            ctx: (&ctx as *const BandJobCtx<T, F>).cast_mut().cast(),
+            chunk,
+            total: data.len(),
+        };
+        let shared = &self.shared;
+        let mut state = shared.state.lock();
+        while state.active {
+            shared.idle.wait(&mut state);
+        }
+        state.active = true;
+        state.job = Some(job);
+        state.bands = bands;
+        state.next_band = 0;
+        state.remaining = bands;
+        state.panic = None;
+        drop(state);
+        shared.work.notify_all();
+
+        let mut state = shared.state.lock();
+        while state.remaining > 0 {
+            shared.done.wait(&mut state);
+        }
+        state.job = None;
+        state.active = false;
+        let panic = state.panic.take();
+        drop(state);
+        shared.idle.notify_one();
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+    }
+}
+
 /// Splits `data` into contiguous bands and runs `f(band, element_offset, slice)`
-/// for each band on its own scoped thread.
+/// for each band on the persistent band pool.
 ///
 /// The work inside a band is independent by construction: the deferred passes
-/// only write the pixels of their own band and read immutable inputs. Scoped
-/// threads keep this allocation- and lifetime-safe without a global pool, and
-/// the chunks are consumed straight from the slice iterator so a call does not
-/// allocate the per-band slice vec.
+/// only write the pixels of their own band and read immutable inputs. The band
+/// split and the per-band work order are unchanged from the scoped-thread
+/// version, so the output stays bit-identical.
 fn parallel_bands<T, F>(data: &mut [T], bands: usize, f: F)
 where
     T: Send,
     F: Fn(usize, usize, &mut [T]) + Sync,
 {
     let bands = bands.clamp(1, data.len().max(1));
-    // Small bands cost more to spawn than to run; keep tiny mips serial.
+    // Small bands cost more to dispatch than to run; keep tiny mips serial.
     if bands == 1 || data.len() < 4096 {
         f(0, 0, data);
         return;
     }
     let chunk = data.len().div_ceil(bands);
-    std::thread::scope(|scope| {
-        for (index, part) in data.chunks_mut(chunk).enumerate() {
-            let f = &f;
-            scope.spawn(move || f(index, index * chunk, part));
-        }
-    });
+    parallel_chunks(data, chunk, f);
+}
+
+/// Runs `f(band, element_offset, slice)` over `data` in chunks of exactly
+/// `chunk` elements on the band pool.
+///
+/// This is the row-aligned form: band `i` starts at `i * chunk`, so a caller
+/// that passes a whole number of rows keeps every band on row boundaries, the
+/// split the hand-spawned shadow, geometry and presentation passes used.
+fn parallel_chunks<T, F>(data: &mut [T], chunk: usize, f: F)
+where
+    T: Send,
+    F: Fn(usize, usize, &mut [T]) + Sync,
+{
+    debug_assert!(chunk > 0);
+    if data.is_empty() {
+        return;
+    }
+    let chunk = chunk.max(1);
+    if data.len() <= chunk {
+        f(0, 0, data);
+        return;
+    }
+    band_pool().run(data, chunk, f);
 }
 
 /// Distance-fog parameters for the deferred lighting pass.
@@ -1208,6 +1465,16 @@ impl SkinnedObject {
     }
 }
 
+/// One row band of the G-buffer: the four targets the geometry pass writes,
+/// split together so a band owns the same rows in every attachment.
+struct GeometryBand<'a> {
+    first_row: usize,
+    depth: &'a mut [f32],
+    albedo: &'a mut [Vec4],
+    normal: &'a mut [Vec4],
+    position: &'a mut [Vec4],
+}
+
 /// All deferred targets for one renderer, shared by the four passes.
 pub struct DeferredFrame {
     pub width: u32,
@@ -1566,43 +1833,36 @@ impl DeferredFrame {
         shadow.texel_world = 2.0 * radius / shadow.size as f32;
         let light_view_proj = shadow.light_view_proj;
         let size = shadow.size as usize;
-        let bands = worker_bands().min(size);
-        let chunk = size.div_ceil(bands);
-        let mut parts: Vec<&mut [f32]> = shadow.depth.chunks_mut(chunk * size).collect();
-        // Same queue the geometry pass reads: the guard is shared by reference
-        // with each band thread, which only reads it.
+        // Enumerate the casters once and project them once, then let every
+        // band rasterise the shared list: a band no longer re-traverses the
+        // scene or re-projects every triangle.
         let skinned = self.skinned.read();
-        let skinned: &[SkinnedObject] = &skinned;
-        std::thread::scope(|scope| {
-            for (band, part) in parts.drain(..).enumerate() {
-                let first_row = band * chunk;
-                scope.spawn(move || {
-                    for_each_shadow_object(renderer, |mesh, _, transform| {
-                        rasterize_shadow_mesh(
-                            part,
-                            size,
-                            first_row,
-                            mesh,
-                            &transform,
-                            None,
-                            &light_view_proj,
-                            true,
-                        );
-                    });
-                    for object in skinned {
-                        rasterize_shadow_mesh(
-                            part,
-                            size,
-                            first_row,
-                            &object.mesh,
-                            &object.transform,
-                            Some(&object.bone_palette),
-                            &light_view_proj,
-                            true,
-                        );
-                    }
-                });
-            }
+        let mut triangles = Vec::new();
+        for_each_shadow_object(renderer, |mesh, _, transform| {
+            project_shadow_mesh(
+                &mut triangles,
+                mesh,
+                &transform,
+                None,
+                &light_view_proj,
+                true,
+                size,
+            );
+        });
+        for object in skinned.iter() {
+            project_shadow_mesh(
+                &mut triangles,
+                &object.mesh,
+                &object.transform,
+                Some(&object.bone_palette),
+                &light_view_proj,
+                true,
+                size,
+            );
+        }
+        let chunk = size.div_ceil(worker_bands().min(size)) * size;
+        parallel_chunks(&mut shadow.depth, chunk, |_, offset, part| {
+            rasterize_projected_shadow(part, size, offset / size, &triangles);
         });
         shadow.clear_cascades();
         } else {
@@ -1638,16 +1898,21 @@ impl DeferredFrame {
                 .ensure_size(map_size.clamp(64, 512));
         }
 
-        // Point-light cube shadow map: six perspective faces.
+        // Point-light cube shadow map: six perspective faces. The faces are
+        // the bands of one pass: each band rasterises the faces it owns, so
+        // the six maps fill concurrently instead of one after another. A face
+        // owns its own depth buffer, so the split cannot change a texel.
         if let Some((position, range)) = point_light {
             let mut cube = self.point_shadow.write();
             cube.ensure_size(map_size.clamp(64, 256));
             cube.set_position(position, 0.1, range.max(1.0));
-            // Iterate the faces themselves: the counter was only ever an index
-            // into the face array, and each face rasterises with its own view.
-            for face in cube.faces.iter_mut() {
-                self.rasterize_shadow(renderer, face, true);
-            }
+            let bands = worker_bands().min(cube.faces.len());
+            let chunk = cube.faces.len().div_ceil(bands);
+            parallel_chunks(&mut cube.faces, chunk, |_, _, part| {
+                for face in part.iter_mut() {
+                    self.rasterize_shadow(renderer, face, true);
+                }
+            });
         } else {
             // No casting point light: clear the previous frame's cube.
             self.point_shadow
@@ -1754,6 +2019,10 @@ impl DeferredFrame {
         // a skinned caster writes the depth of its current pose.
         let skinned = self.skinned.read();
         let depth = &mut shadow.depth;
+        // One projection buffer reused by every caster: projecting a caster
+        // never allocates, and the list is drained into the map before the
+        // next one.
+        let mut triangles = Vec::new();
         let mut raster = |mesh: &Mesh, transform: Mat4, bone_palette: Option<&[Mat4]>| {
             if cull {
                 let bounds = caster_world_bounds(mesh, &transform, bone_palette);
@@ -1767,16 +2036,17 @@ impl DeferredFrame {
                     }
                 }
             }
-            rasterize_shadow_mesh(
-                depth,
-                size,
-                0,
+            triangles.clear();
+            project_shadow_mesh(
+                &mut triangles,
                 mesh,
                 &transform,
                 bone_palette,
                 &light_view_proj,
                 clip_depth,
+                size,
             );
+            rasterize_projected_shadow(depth, size, 0, &triangles);
         };
         for_each_shadow_object(renderer, |mesh, _, transform| raster(mesh, transform, None));
         for object in skinned.iter() {
@@ -1840,160 +2110,172 @@ impl DeferredFrame {
             })
             .collect();
         let skinned: &[&SkinnedObject] = &skinned;
-        let depth_parts = gb.depth.depth.chunks_mut(chunk * width);
-        let albedo_parts = gb.albedo.pixels.chunks_mut(chunk * width);
-        let normal_parts = gb.normal.pixels.chunks_mut(chunk * width);
-        let position_parts = gb.position.pixels.chunks_mut(chunk * width);
         // The bands only rasterise the set resolved above (or everything when
         // culling is off), so their own enumeration runs unculled: culling
         // again in every band would multiply the counters by the band count
-        // for the same object.
+        // for the same object. The row-aligned split is the one the hand
+        // spawned bands used; only the dispatch changed.
         let _unculled = CullingScope::new(renderer, false);
-        std::thread::scope(|scope| {
-            let parts = depth_parts
-                .zip(albedo_parts)
-                .zip(normal_parts)
-                .zip(position_parts)
-                .enumerate();
-            for (band, (((depth_buf, albedo_buf), normal_buf), position_buf)) in parts {
-                let first_row = band * chunk;
-                let rows = depth_buf.len() / width;
-                scope.spawn(move || {
-                    let mut draw = |mesh: &Mesh,
-                                    material: Option<&Material>,
-                                    transform: Mat4,
-                                    bone_palette: Option<&[Mat4]>| {
-                        // `base_color` is a public field, so a direct write can
-                        // bypass `Material::with_base_color`'s guard; the G-buffer
-                        // albedo must stay finite either way (qa-render R11).
-                        let base_color =
-                            material.map_or(Vec4::ONE, |m| finite_vec4_or(m.base_color, Vec4::ONE));
-                        // Resolve the detail/wrinkle/surface inputs once per
-                        // object: the per-fragment path must not hash property
-                        // names for every covered pixel.
-                        let detail = DetailBinding::resolve(material, textures);
-                        let surface = SurfaceBinding::resolve(material, textures);
-                        let mvp = view_proj * transform;
-                        let normal_model = normal_matrix(&transform);
-                        let vertices = &mesh.vertex_buffer.vertices;
-                        let indices = &mesh.index_buffer.indices;
-                        let triangles = if indices.is_empty() {
-                            vertices.len() / 3
-                        } else {
-                            indices.len() / 3
-                        };
-                        // Skinning happens in local space, before the object
-                        // transform, exactly like the GPU vertex shader.
-                        let local = |index: usize| -> Vertex {
-                            match bone_palette {
-                                Some(palette) => skin_vertex(&vertices[index], palette),
-                                None => vertices[index],
-                            }
-                        };
-
-                        for t in 0..triangles {
-                            let (i0, i1, i2) = if indices.is_empty() {
-                                (t * 3, t * 3 + 1, t * 3 + 2)
-                            } else {
-                                (
-                                    indices[t * 3] as usize,
-                                    indices[t * 3 + 1] as usize,
-                                    indices[t * 3 + 2] as usize,
-                                )
-                            };
-                            if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len()
-                            {
-                                continue;
-                            }
-                            let (Some(p0), Some(p1), Some(p2)) = (
-                                project_vertex(
-                                    &local(i0),
-                                    &mvp,
-                                    &transform,
-                                    &normal_model,
-                                    width as f32,
-                                    height as f32,
-                                ),
-                                project_vertex(
-                                    &local(i1),
-                                    &mvp,
-                                    &transform,
-                                    &normal_model,
-                                    width as f32,
-                                    height as f32,
-                                ),
-                                project_vertex(
-                                    &local(i2),
-                                    &mvp,
-                                    &transform,
-                                    &normal_model,
-                                    width as f32,
-                                    height as f32,
-                                ),
-                            ) else {
-                                continue;
-                            };
-
-                            raster_triangle(
-                                width,
-                                height,
-                                first_row..first_row + rows,
-                                &p0,
-                                &p1,
-                                &p2,
-                                |frag| {
-                                    let local = frag.y as usize - first_row;
-                                    let index = local * width + frag.x as usize;
-                                    if frag.depth >= depth_buf[index] {
-                                        return;
-                                    }
-                                    depth_buf[index] = frag.depth;
-                                    let detail = detail.sample(frag.uv);
-                                    let (roughness, metallic) = surface.sample(frag.uv);
-                                    albedo_buf[index] = Vec4::new(
-                                        finite_or(base_color.x * frag.color.x * detail.albedo.x, 0.0),
-                                        finite_or(base_color.y * frag.color.y * detail.albedo.y, 0.0),
-                                        finite_or(base_color.z * frag.color.z * detail.albedo.z, 0.0),
-                                        roughness,
-                                    );
-                                    let normal = perturb_normal(
-                                        frag.normal,
-                                        frag.tangent,
-                                        frag.bitangent,
-                                        detail.wrinkle,
-                                        detail.wrinkle_strength,
-                                    );
-                                    normal_buf[index] =
-                                        Vec4::new(normal.x, normal.y, normal.z, metallic);
-                                    position_buf[index] =
-                                        Vec4::new(frag.world.x, frag.world.y, frag.world.z, 1.0);
-                                },
-                            );
+        // The four targets split together: one band owns the same rows in
+        // every attachment, and the band list is the unit of pooled work.
+        let mut geometry_bands: Vec<GeometryBand<'_>> = gb
+            .depth
+            .depth
+            .chunks_mut(chunk * width)
+            .zip(gb.albedo.pixels.chunks_mut(chunk * width))
+            .zip(gb.normal.pixels.chunks_mut(chunk * width))
+            .zip(gb.position.pixels.chunks_mut(chunk * width))
+            .enumerate()
+            .map(|(band, (((depth, albedo), normal), position))| GeometryBand {
+                first_row: band * chunk,
+                depth,
+                albedo,
+                normal,
+                position,
+            })
+            .collect();
+        parallel_chunks(&mut geometry_bands, 1, |_, _, part| {
+            for band in part.iter_mut() {
+                let first_row = band.first_row;
+                let rows = band.depth.len() / width;
+                let depth_buf = &mut *band.depth;
+                let albedo_buf = &mut *band.albedo;
+                let normal_buf = &mut *band.normal;
+                let position_buf = &mut *band.position;
+                let mut draw = |mesh: &Mesh,
+                                material: Option<&Material>,
+                                transform: Mat4,
+                                bone_palette: Option<&[Mat4]>| {
+                    // `base_color` is a public field, so a direct write can
+                    // bypass `Material::with_base_color`'s guard; the G-buffer
+                    // albedo must stay finite either way (qa-render R11).
+                    let base_color =
+                        material.map_or(Vec4::ONE, |m| finite_vec4_or(m.base_color, Vec4::ONE));
+                    // Resolve the detail/wrinkle/surface inputs once per
+                    // object: the per-fragment path must not hash property
+                    // names for every covered pixel.
+                    let detail = DetailBinding::resolve(material, textures);
+                    let surface = SurfaceBinding::resolve(material, textures);
+                    let mvp = view_proj * transform;
+                    let normal_model = normal_matrix(&transform);
+                    let vertices = &mesh.vertex_buffer.vertices;
+                    let indices = &mesh.index_buffer.indices;
+                    let triangles = if indices.is_empty() {
+                        vertices.len() / 3
+                    } else {
+                        indices.len() / 3
+                    };
+                    // Skinning happens in local space, before the object
+                    // transform, exactly like the GPU vertex shader.
+                    let local = |index: usize| -> Vertex {
+                        match bone_palette {
+                            Some(palette) => skin_vertex(&vertices[index], palette),
+                            None => vertices[index],
                         }
                     };
-                    renderer.for_each_object(|mesh, material, transform| {
-                        let keep = match visible {
-                            Some(visible) => {
-                                visible.contains(&ObjectCullKey::new(mesh, &transform))
-                            }
-                            None => {
-                                let (center, radius) = world_bounding_sphere(mesh, &transform);
-                                frustum.intersects_sphere(center, radius)
-                            }
+
+                    for t in 0..triangles {
+                        let (i0, i1, i2) = if indices.is_empty() {
+                            (t * 3, t * 3 + 1, t * 3 + 2)
+                        } else {
+                            (
+                                indices[t * 3] as usize,
+                                indices[t * 3 + 1] as usize,
+                                indices[t * 3 + 2] as usize,
+                            )
                         };
-                        if keep {
-                            draw(mesh, material, transform, None);
+                        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len()
+                        {
+                            continue;
                         }
-                    });
-                    for object in skinned.iter().copied() {
-                        draw(
-                            &object.mesh,
-                            object.material.as_ref(),
-                            object.transform,
-                            Some(&object.bone_palette),
+                        let (Some(p0), Some(p1), Some(p2)) = (
+                            project_vertex(
+                                &local(i0),
+                                &mvp,
+                                &transform,
+                                &normal_model,
+                                width as f32,
+                                height as f32,
+                            ),
+                            project_vertex(
+                                &local(i1),
+                                &mvp,
+                                &transform,
+                                &normal_model,
+                                width as f32,
+                                height as f32,
+                            ),
+                            project_vertex(
+                                &local(i2),
+                                &mvp,
+                                &transform,
+                                &normal_model,
+                                width as f32,
+                                height as f32,
+                            ),
+                        ) else {
+                            continue;
+                        };
+
+                        raster_triangle(
+                            width,
+                            height,
+                            first_row..first_row + rows,
+                            &p0,
+                            &p1,
+                            &p2,
+                            |frag| {
+                                let local = frag.y as usize - first_row;
+                                let index = local * width + frag.x as usize;
+                                if frag.depth >= depth_buf[index] {
+                                    return;
+                                }
+                                depth_buf[index] = frag.depth;
+                                let detail = detail.sample(frag.uv);
+                                let (roughness, metallic) = surface.sample(frag.uv);
+                                albedo_buf[index] = Vec4::new(
+                                    finite_or(base_color.x * frag.color.x * detail.albedo.x, 0.0),
+                                    finite_or(base_color.y * frag.color.y * detail.albedo.y, 0.0),
+                                    finite_or(base_color.z * frag.color.z * detail.albedo.z, 0.0),
+                                    roughness,
+                                );
+                                let normal = perturb_normal(
+                                    frag.normal,
+                                    frag.tangent,
+                                    frag.bitangent,
+                                    detail.wrinkle,
+                                    detail.wrinkle_strength,
+                                );
+                                normal_buf[index] =
+                                    Vec4::new(normal.x, normal.y, normal.z, metallic);
+                                position_buf[index] =
+                                    Vec4::new(frag.world.x, frag.world.y, frag.world.z, 1.0);
+                            },
                         );
                     }
+                };
+                renderer.for_each_object(|mesh, material, transform| {
+                    let keep = match visible {
+                        Some(visible) => {
+                            visible.contains(&ObjectCullKey::new(mesh, &transform))
+                        }
+                        None => {
+                            let (center, radius) = world_bounding_sphere(mesh, &transform);
+                            frustum.intersects_sphere(center, radius)
+                        }
+                    };
+                    if keep {
+                        draw(mesh, material, transform, None);
+                    }
                 });
+                for object in skinned.iter().copied() {
+                    draw(
+                        &object.mesh,
+                        object.material.as_ref(),
+                        object.transform,
+                        Some(&object.bone_palette),
+                    );
+                }
             }
         });
     }
@@ -2482,13 +2764,10 @@ impl DeferredFrame {
         // to [0, 1] (and quantize to 8 bits; the software path keeps f32
         // precision).
         let chunk = height.div_ceil(worker_bands().min(height)) * width;
-        std::thread::scope(|scope| {
-            for (dst, src) in final_target.pixels.chunks_mut(chunk).zip(hdr.chunks(chunk)) {
-                scope.spawn(move || {
-                    for (d, s) in dst.iter_mut().zip(src.iter()) {
-                        *d = to_ldr(*s);
-                    }
-                });
+        parallel_chunks(final_target.pixels.as_mut_slice(), chunk, |_, offset, part| {
+            let src = hdr.get(offset..offset + part.len()).unwrap_or(&[]);
+            for (d, s) in part.iter_mut().zip(src.iter()) {
+                *d = to_ldr(*s);
             }
         });
     }
@@ -3592,25 +3871,33 @@ fn raster_triangle(
     }
 }
 
-/// Rasterises every triangle of `mesh` into one row band of a shadow map.
+/// One shadow-caster triangle after projection into a shadow map.
+#[derive(Clone, Copy)]
+struct ShadowTriangle {
+    screen: [Vec3; 3],
+    depths: [f32; 3],
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Triangles projected on this thread (test-only pin counter).
+    static PROJECTED_TRIANGLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Projects every triangle of `mesh` for one shadow map, appending to `out`.
 ///
-/// `bone_palette` applies the geometry pass's linear blend skinning in local
-/// space before the object transform, so a skinned caster writes the depth of
-/// its current pose exactly where the G-buffer draws it. Without a palette this
-/// is the plain `transform * vertex.position` path.
-///
-/// `depth_buffer` starts at `first_row` and holds `depth_buffer.len() / size`
-/// rows; each band owns disjoint rows, so bands can run concurrently.
+/// This is the projection half of the shadow rasteriser, run once per map
+/// instead of once per band: the banded rasteriser then shares the list. The
+/// per-triangle arithmetic is unchanged, so the produced texels are identical.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn rasterize_shadow_mesh(
-    depth_buffer: &mut [f32],
-    size: usize,
-    first_row: usize,
+fn project_shadow_mesh(
+    out: &mut Vec<ShadowTriangle>,
     mesh: &Mesh,
     transform: &Mat4,
     bone_palette: Option<&[Mat4]>,
     light_view_proj: &Mat4,
     clip_depth: bool,
+    size: usize,
 ) {
     let vertices = &mesh.vertex_buffer.vertices;
     let indices = &mesh.index_buffer.indices;
@@ -3663,8 +3950,70 @@ pub(crate) fn rasterize_shadow_mesh(
         ) else {
             continue;
         };
-        raster_depth_triangle(depth_buffer, size, first_row, s0, s1, s2, [d0, d1, d2]);
+        out.push(ShadowTriangle {
+            screen: [s0, s1, s2],
+            depths: [d0, d1, d2],
+        });
+        #[cfg(test)]
+        PROJECTED_TRIANGLES.with(|count| count.set(count.get() + 1));
     }
+}
+
+/// Rasterises a projected triangle list into one row band of a shadow map.
+fn rasterize_projected_shadow(
+    depth_buffer: &mut [f32],
+    size: usize,
+    first_row: usize,
+    triangles: &[ShadowTriangle],
+) {
+    for triangle in triangles {
+        raster_depth_triangle(
+            depth_buffer,
+            size,
+            first_row,
+            triangle.screen[0],
+            triangle.screen[1],
+            triangle.screen[2],
+            triangle.depths,
+        );
+    }
+}
+
+/// Rasterises every triangle of `mesh` into one row band of a shadow map.
+///
+/// `bone_palette` applies the geometry pass's linear blend skinning in local
+/// space before the object transform, so a skinned caster writes the depth of
+/// its current pose exactly where the G-buffer draws it. Without a palette this
+/// is the plain `transform * vertex.position` path.
+///
+/// `depth_buffer` starts at `first_row` and holds `depth_buffer.len() / size`
+/// rows; each band owns disjoint rows, so bands can run concurrently.
+///
+/// Only the GPU parity test in `gpu_deferred` still calls this single-mesh
+/// form; the deferred passes rasterise a projected list they share.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_shadow_mesh(
+    depth_buffer: &mut [f32],
+    size: usize,
+    first_row: usize,
+    mesh: &Mesh,
+    transform: &Mat4,
+    bone_palette: Option<&[Mat4]>,
+    light_view_proj: &Mat4,
+    clip_depth: bool,
+) {
+    let mut triangles = Vec::new();
+    project_shadow_mesh(
+        &mut triangles,
+        mesh,
+        transform,
+        bone_palette,
+        light_view_proj,
+        clip_depth,
+        size,
+    );
+    rasterize_projected_shadow(depth_buffer, size, first_row, &triangles);
 }
 
 /// Rasterises one triangle into a row band of a shadow map.
@@ -9427,5 +9776,96 @@ mod tests {
         system.advance(1.0e6);
         frame.submit_particle_system(&system);
         assert_eq!(frame.queued_particles(), 0);
+    }
+
+    // -- Band pool ---------------------------------------------------------
+
+    /// A warm pool spawns no thread for a whole frame: every banded stage
+    /// (shadow bands, geometry bands, lighting, each post stage and the
+    /// presentation copy) reuses the workers the first call created.
+    ///
+    /// The counter is process-wide, but a warm pool never spawns again, so a
+    /// concurrent test can only contribute while the pool is cold.
+    #[test]
+    fn one_frame_reuses_the_band_pool_instead_of_spawning_threads() {
+        let renderer = long_range_shadow_scene();
+        renderer.add_light(
+            Light::new("lamp", LightType::Point)
+                .with_position(Vec3::new(0.0, 2.0, 1.0))
+                .with_range(10.0)
+                .with_shadows(true),
+        );
+        renderer.add_light(
+            Light::new("torch", LightType::Spot)
+                .with_position(Vec3::new(1.0, 1.0, 2.0))
+                .with_direction(Vec3::new(-1.0, -1.0, -1.0))
+                .with_range(20.0)
+                .with_shadows(true),
+        );
+        let frame = renderer.deferred_frame();
+        let effects = [
+            PostProcessEffect::Bloom,
+            PostProcessEffect::ChromaticAberration,
+            PostProcessEffect::ToneMapping,
+            PostProcessEffect::FXAA,
+            PostProcessEffect::Vignette,
+            PostProcessEffect::FilmGrain,
+        ];
+        band_pool();
+        let before = band_threads_spawned();
+        frame.render_shadows(&renderer, 256);
+        frame.render_geometry(&renderer);
+        frame.render_lighting(&renderer, false);
+        frame.render_post(&effects);
+        assert_eq!(
+            band_threads_spawned() - before,
+            0,
+            "one frame spawned band threads after the pool was warm"
+        );
+        // The frame really went through the banded paths.
+        assert!(frame.gbuffer.read().occupied() > 0);
+        assert!(frame
+            .lighting
+            .read()
+            .pixels
+            .iter()
+            .any(|pixel| *pixel != Vec4::ZERO));
+    }
+
+    /// The band split is the documented one (band `i` starts at `i * chunk`)
+    /// and a warm pool adds no thread for it.
+    #[test]
+    fn parallel_bands_reuses_pool_workers_and_keeps_the_split() {
+        band_pool();
+        let mut data = vec![0u32; 10_000];
+        let before = band_threads_spawned();
+        parallel_bands(&mut data, 4, |band, offset, part| {
+            assert_eq!(offset, band * 2500);
+            assert_eq!(part.len(), 2500);
+            for (index, value) in part.iter_mut().enumerate() {
+                *value = (offset + index) as u32;
+            }
+        });
+        assert_eq!(
+            band_threads_spawned() - before,
+            0,
+            "a warm pool spawned threads"
+        );
+        assert_eq!(data, (0..10_000).collect::<Vec<u32>>());
+    }
+
+    /// A banded shadow map projects every caster triangle once, on the calling
+    /// thread, and shares the list with the bands: the bands only rasterise.
+    #[test]
+    fn shadow_bands_share_one_projection_per_triangle() {
+        let renderer = scene();
+        let frame = renderer.deferred_frame();
+        PROJECTED_TRIANGLES.with(|count| count.set(0));
+        frame.render_shadows(&renderer, 256);
+        let projected = PROJECTED_TRIANGLES.with(std::cell::Cell::get);
+        assert_eq!(
+            projected, 2,
+            "the quad's two triangles must be projected once per map, not once per band"
+        );
     }
 }
