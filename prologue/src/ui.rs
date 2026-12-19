@@ -502,19 +502,31 @@ impl CommandTransform {
 
     /// Applies scale (around the pivot), then offset, then opacity.
     ///
-    /// Negative scales are clamped to zero and opacity is clamped to 0..=1 by
-    /// [`apply_opacity`], so a finished tween can never draw outside its range.
+    /// The transform is total over hostile data: a non-finite pivot, offset,
+    /// scale, coordinate or size reads as zero instead of poisoning the
+    /// output, negative scales clamp to zero and opacity is clamped to 0..=1
+    /// by [`apply_opacity`]. With finite inputs the result is exactly the old
+    /// one.
     pub fn apply(&self, commands: &mut [UiCommand]) {
-        let scale = self.scale.max(0.0);
-        let map = |point: Vec2| self.pivot + (point - self.pivot) * scale + self.offset;
+        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let pivot = Vec2::new(finite(self.pivot.x), finite(self.pivot.y));
+        let offset = Vec2::new(finite(self.offset.x), finite(self.offset.y));
+        let scale = finite(self.scale).max(0.0);
+        let map = |point: Vec2| {
+            let point = Vec2::new(finite(point.x), finite(point.y));
+            let mapped = pivot + (point - pivot) * scale + offset;
+            // Huge finite inputs can still overflow the multiply/add; a
+            // non-finite result reads as zero like any other broken value.
+            Vec2::new(finite(mapped.x), finite(mapped.y))
+        };
         for command in commands.iter_mut() {
             match command {
                 UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => {
                     let origin = map(Vec2::new(rect.x, rect.y));
                     rect.x = origin.x;
                     rect.y = origin.y;
-                    rect.w = (rect.w * scale).max(0.0);
-                    rect.h = (rect.h * scale).max(0.0);
+                    rect.w = finite(rect.w * scale).max(0.0);
+                    rect.h = finite(rect.h * scale).max(0.0);
                 }
                 UiCommand::Text {
                     position,
@@ -522,7 +534,7 @@ impl CommandTransform {
                     ..
                 } => {
                     *position = map(*position);
-                    *text_scale *= scale;
+                    *text_scale = finite(*text_scale * scale);
                 }
                 UiCommand::TextRight {
                     right,
@@ -533,7 +545,7 @@ impl CommandTransform {
                     let mapped = map(Vec2::new(*right, *y));
                     *right = mapped.x;
                     *y = mapped.y;
-                    *text_scale *= scale;
+                    *text_scale = finite(*text_scale * scale);
                 }
                 UiCommand::TextCentered {
                     center_x,
@@ -544,7 +556,7 @@ impl CommandTransform {
                     let mapped = map(Vec2::new(*center_x, *y));
                     *center_x = mapped.x;
                     *y = mapped.y;
-                    *text_scale *= scale;
+                    *text_scale = finite(*text_scale * scale);
                 }
             }
         }
@@ -724,7 +736,13 @@ pub enum UiCommand {
 }
 
 /// Multiplies every command's colour alpha by `opacity`, clamped to 0..=1.
+///
+/// The result is always a finite alpha in 0..=1: a non-finite `opacity` reads
+/// as 1.0 (the shell's rule for a broken fade factor) and a product that is
+/// NaN - a NaN alpha, or `0 * inf` - fades out instead of reaching the GL
+/// state. Finite inputs keep their exact old result.
 pub fn apply_opacity(commands: &mut [UiCommand], opacity: f32) {
+    let opacity = if opacity.is_finite() { opacity } else { 1.0 };
     for command in commands {
         let color = match command {
             UiCommand::Rect { color, .. }
@@ -733,7 +751,12 @@ pub fn apply_opacity(commands: &mut [UiCommand], opacity: f32) {
             | UiCommand::TextRight { color, .. }
             | UiCommand::TextCentered { color, .. } => color,
         };
-        color[3] = (color[3] * opacity).clamp(0.0, 1.0);
+        let alpha = color[3] * opacity;
+        color[3] = if alpha.is_nan() {
+            0.0
+        } else {
+            alpha.clamp(0.0, 1.0)
+        };
     }
 }
 
@@ -1698,9 +1721,13 @@ pub struct ScrollList {
 
 impl ScrollList {
     pub fn new(item_height: f32, viewport_height: f32, item_count: usize) -> Self {
+        // `max(0.0)` alone lets +inf through, and `0 * inf` then turns the
+        // first item's position into NaN. A non-finite extent reads as zero,
+        // the same rule the rest of this module uses.
+        let extent = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
         Self {
-            item_height: item_height.max(0.0),
-            viewport_height: viewport_height.max(0.0),
+            item_height: extent(item_height),
+            viewport_height: extent(viewport_height),
             item_count,
             offset: 0.0,
             selected: 0,
@@ -1763,6 +1790,11 @@ impl ScrollList {
             return None;
         }
         let y = list_rect.y + index as f32 * self.item_height - self.offset;
+        // The fields are public, so a directly written non-finite height can
+        // still reach here; an item that cannot be placed is not emitted.
+        if !y.is_finite() || !self.item_height.is_finite() {
+            return None;
+        }
         if y + self.item_height <= list_rect.y || y >= list_rect.y + list_rect.h {
             return None;
         }
@@ -7233,6 +7265,1141 @@ mod tests {
         assert_eq!(
             FlowWindow::new(&[], gap, 35.0, 0),
             FlowWindow { first: 0, end: 0 }
+        );
+    }
+
+    // -- Deterministic hostile sweep ---------------------------------------
+    //
+    // One seeded xorshift drives every hostile input in this section, so a
+    // failing case is replayable from its seed alone. The sweep asserts the
+    // documented contracts rather than exact pixel values: no panic, finite
+    // geometry and colours wherever the API promises them, the viewport
+    // policy, bounded command counts and bit-exact replay. The exact 1280x720
+    // streams stay pinned by `MENU_720`/`AUDIO_720`.
+
+    /// xorshift64* generator: deterministic, seedable and dependency-free.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[self.below(values.len())]
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next_u64() % 100 < percent
+        }
+    }
+
+    /// Values the UI layer's sanitisers document handling: zeros, finite
+    /// extremes and the four non-finite classes.
+    const SWEEP_HOSTILE: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        1e-6,
+        -1e-6,
+        1e-30,
+        1e30,
+        -1e30,
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::MIN,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    fn sweep_viewport(rng: &mut SweepRng) -> Vec2 {
+        Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE))
+    }
+
+    /// A drawable viewport no larger than `max_extent`, so layout arithmetic
+    /// stays in a range where exact coordinates are meaningful.
+    fn sweep_drawable_viewport(rng: &mut SweepRng, max_extent: f32) -> Vec2 {
+        for _ in 0..64 {
+            let viewport = sweep_viewport(rng);
+            if viewport_is_drawable(viewport)
+                && viewport.x <= max_extent
+                && viewport.y <= max_extent
+            {
+                return viewport;
+            }
+        }
+        Vec2::new(320.0, 200.0)
+    }
+
+    /// Hostile text: empty, blank, control characters, one huge token, many
+    /// lines and non-ASCII / invalid-glyph soup.
+    fn sweep_text(rng: &mut SweepRng) -> String {
+        match rng.below(6) {
+            0 => String::new(),
+            1 => " ".repeat(1 + rng.below(16)),
+            2 => "\u{0}\u{1}\t\r\n\u{7f}\u{fffd}".repeat(1 + rng.below(8)),
+            3 => "W".repeat(rng.below(2000)),
+            4 => (0..rng.below(60)).map(|line| format!("LINE {line} ")).collect(),
+            _ => "\u{e9}\u{301}\u{1F3AE} \u{645}\u{631}\u{62D}\u{628}\u{627} \\ / % {} "
+                .repeat(1 + rng.below(20)),
+        }
+    }
+
+    fn sweep_color(rng: &mut SweepRng) -> [f32; 4] {
+        [
+            rng.pick(&[0.0, 0.25, 1.0, -1.0, 2.0]),
+            rng.pick(&[0.0, 0.5, 1.0]),
+            rng.pick(&[0.0, 0.75, 1.0]),
+            rng.pick(&[0.0, 0.5, 1.0, -1.0, 2.0]),
+        ]
+    }
+
+    fn sweep_widget(rng: &mut SweepRng, depth: usize) -> Widget {
+        let variants = if depth >= 3 { 5 } else { 8 };
+        match rng.below(variants) {
+            0 => Widget::Label {
+                text: sweep_text(rng),
+                scale: rng.pick(&[0.0, -1.0, 0.5, 1.0, 2.6, 1.0e3]),
+                color: sweep_color(rng),
+            },
+            1 => Widget::Paragraph {
+                text: sweep_text(rng),
+                scale: rng.pick(&[0.0, 0.5, 1.0, 2.0]),
+                color: sweep_color(rng),
+                max_width: rng.pick(&[0.0, -1.0, f32::NAN, 1.0, 50.0, 420.0, 1.0e6]),
+            },
+            2 => Widget::Row {
+                label: sweep_text(rng),
+                value: sweep_text(rng),
+                selected: rng.chance(50),
+                enabled: rng.chance(50),
+            },
+            3 => Widget::Bar {
+                fraction: rng.pick(SWEEP_HOSTILE),
+                fill: sweep_color(rng),
+                background: sweep_color(rng),
+                size: Vec2::new(
+                    rng.pick(&[0.0, -3.0, 1.0, 100.0, 1.0e6]),
+                    rng.pick(&[0.0, -3.0, 1.0, 8.0, 1.0e6]),
+                ),
+            },
+            4 => Widget::Spacer {
+                height: rng.pick(&[0.0, -5.0, 5.0, 1.0e6]),
+            },
+            5 => Widget::Fill {
+                color: sweep_color(rng),
+            },
+            6 => Widget::Outline {
+                size: Vec2::new(
+                    rng.pick(&[0.0, 1.0, 10.0, 1.0e6]),
+                    rng.pick(&[0.0, 1.0, 10.0, 1.0e6]),
+                ),
+                width: rng.pick(&[0.0, -1.0, 1.0, 1.0e6]),
+                color: sweep_color(rng),
+            },
+            _ => Widget::Panel {
+                color: sweep_color(rng),
+                accent: if rng.chance(50) {
+                    Some(sweep_color(rng))
+                } else {
+                    None
+                },
+                size: if rng.chance(50) {
+                    Some(Vec2::new(
+                        rng.pick(&[0.0, -10.0, 64.0, 640.0]),
+                        rng.pick(&[0.0, -10.0, 64.0, 460.0]),
+                    ))
+                } else {
+                    None
+                },
+                layout: StackLayout {
+                    direction: rng.pick(&[Direction::Row, Direction::Column]),
+                    gap: rng.pick(&[0.0, -5.0, 8.0, 1.0e3]),
+                    padding: rng.pick(&[0.0, -5.0, 16.0, 1.0e3]),
+                    align: rng.pick(&[Align::Start, Align::Center, Align::End]),
+                },
+                children: (0..rng.below(4))
+                    .map(|_| sweep_widget(rng, depth + 1))
+                    .collect(),
+            },
+        }
+    }
+
+    /// Widget count and wrapped-word count of a tree, for the command bound.
+    fn widget_stats(widget: &Widget) -> (usize, usize) {
+        match widget {
+            Widget::Panel { children, .. } => children.iter().fold(
+                (1, 0),
+                |(count, words), child| {
+                    let (child_count, child_words) = widget_stats(child);
+                    (count + child_count, words + child_words)
+                },
+            ),
+            Widget::Paragraph { text, .. } => (1, text.split_whitespace().count()),
+            _ => (1, 0),
+        }
+    }
+
+    fn sweep_command(rng: &mut SweepRng) -> UiCommand {
+        fn coordinate(rng: &mut SweepRng) -> f32 {
+            rng.pick(SWEEP_HOSTILE)
+        }
+        fn color(rng: &mut SweepRng) -> [f32; 4] {
+            [
+                rng.pick(&[0.0, 0.5, 1.0]),
+                rng.pick(&[0.0, 0.5, 1.0]),
+                rng.pick(&[0.0, 0.5, 1.0]),
+                rng.pick(SWEEP_HOSTILE),
+            ]
+        }
+        match rng.below(5) {
+            0 => UiCommand::Rect {
+                rect: Rect::new(
+                    coordinate(rng),
+                    coordinate(rng),
+                    coordinate(rng),
+                    coordinate(rng),
+                ),
+                color: color(rng),
+            },
+            1 => UiCommand::Outline {
+                rect: Rect::new(
+                    coordinate(rng),
+                    coordinate(rng),
+                    coordinate(rng),
+                    coordinate(rng),
+                ),
+                width: coordinate(rng),
+                color: color(rng),
+            },
+            2 => UiCommand::Text {
+                text: sweep_text(rng),
+                position: Vec2::new(coordinate(rng), coordinate(rng)),
+                scale: rng.pick(&[0.0, -1.0, 1.0, 2.0]),
+                color: color(rng),
+            },
+            3 => UiCommand::TextRight {
+                text: sweep_text(rng),
+                right: coordinate(rng),
+                y: coordinate(rng),
+                scale: rng.pick(&[0.0, -1.0, 1.0, 2.0]),
+                color: color(rng),
+            },
+            _ => UiCommand::TextCentered {
+                text: sweep_text(rng),
+                center_x: coordinate(rng),
+                y: coordinate(rng),
+                scale: rng.pick(&[0.0, -1.0, 1.0, 2.0]),
+                color: color(rng),
+            },
+        }
+    }
+
+    fn command_geometry(command: &UiCommand) -> [f32; 4] {
+        match command {
+            UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => {
+                [rect.x, rect.y, rect.w, rect.h]
+            }
+            UiCommand::Text { position, scale, .. } => [position.x, position.y, *scale, 0.0],
+            UiCommand::TextRight { right, y, scale, .. } => [*right, *y, *scale, 0.0],
+            UiCommand::TextCentered { center_x, y, scale, .. } => {
+                [*center_x, *y, *scale, 0.0]
+            }
+        }
+    }
+
+    fn command_color(command: &UiCommand) -> [f32; 4] {
+        match command {
+            UiCommand::Rect { color, .. }
+            | UiCommand::Outline { color, .. }
+            | UiCommand::Text { color, .. }
+            | UiCommand::TextRight { color, .. }
+            | UiCommand::TextCentered { color, .. } => *color,
+        }
+    }
+
+    /// The box a command paints, matching [`text_box`] for text.
+    fn sweep_command_boxes(commands: &[UiCommand]) -> Vec<Rect> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                UiCommand::Rect { rect, .. } | UiCommand::Outline { rect, .. } => Some(*rect),
+                _ => text_box(command),
+            })
+            .collect()
+    }
+
+    fn assert_commands_finite(commands: &[UiCommand], context: &str) {
+        for command in commands {
+            for value in command_geometry(command) {
+                assert!(
+                    value.is_finite(),
+                    "{context}: non-finite geometry in {command:?}"
+                );
+            }
+            for value in command_color(command) {
+                assert!(
+                    value.is_finite(),
+                    "{context}: non-finite colour in {command:?}"
+                );
+            }
+        }
+    }
+
+    fn sweep_mix(digest: &mut u64, value: u64) {
+        *digest ^= value
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(*digest << 6)
+            .wrapping_add(*digest >> 2);
+    }
+
+    fn sweep_digest_commands(digest: &mut u64, commands: &[UiCommand]) {
+        sweep_mix(digest, commands.len() as u64);
+        for command in commands {
+            for value in command_geometry(command) {
+                sweep_mix(digest, u64::from(value.to_bits()));
+            }
+            for value in command_color(command) {
+                sweep_mix(digest, u64::from(value.to_bits()));
+            }
+            let text = match command {
+                UiCommand::Text { text, .. }
+                | UiCommand::TextRight { text, .. }
+                | UiCommand::TextCentered { text, .. } => text.as_str(),
+                UiCommand::Rect { .. } | UiCommand::Outline { .. } => "",
+            };
+            for byte in text.bytes() {
+                sweep_mix(digest, u64::from(byte));
+            }
+        }
+    }
+
+    /// Random viewports, including zero, negative, 1x1, huge and non-finite,
+    /// across every retained screen builder.
+    #[test]
+    fn hostile_viewport_sweep_pins_the_draw_policy_and_finite_layout() {
+        let mut rng = SweepRng::new(0x00C0_FFEE);
+        let mut drawable = 0usize;
+        let mut degenerate = 0usize;
+        for _ in 0..120 {
+            let viewport = sweep_viewport(&mut rng);
+            let expected = viewport.x.is_finite()
+                && viewport.y.is_finite()
+                && viewport.x > 0.0
+                && viewport.y > 0.0;
+            assert_eq!(viewport_is_drawable(viewport), expected, "{viewport:?}");
+
+            let mut notifications = Notifications::new(4);
+            notifications.notify(sweep_text(&mut rng), NotificationKind::Info);
+            let mut trees = vec![
+                menu_model(4, 2).tree(viewport),
+                settings_page("AUDIO", &[("SOUND", 3)]).tree(1, viewport),
+                title_card_screen(viewport).tree,
+                fade_screen(0.5).tree,
+                Tooltip::new("TITLE", sweep_text(&mut rng))
+                    .tree(Rect::new(10.0, 10.0, 100.0, 20.0), viewport),
+            ];
+            trees.extend(notifications.trees(viewport));
+            trees.extend(hud_trees_for_viewport(&HudPanels::default(), viewport));
+
+            for tree in &trees {
+                let commands = tree.layout(viewport);
+                assert!(
+                    commands.len() <= 512,
+                    "unbounded command count {} at {viewport:?}",
+                    commands.len()
+                );
+                if viewport_is_drawable(viewport) {
+                    assert_commands_finite(&commands, &format!("tree at {viewport:?}"));
+                    drawable += 1;
+                } else {
+                    degenerate += 1;
+                    // The documented viewport policy: a degenerate viewport
+                    // skips the whole 2D pass, so nothing is executed. Safe
+                    // because the guard returns before any GL call.
+                    assert!(
+                        !unsafe { draw_commands_if_drawable(&commands, viewport) },
+                        "a degenerate viewport must not draw: {viewport:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            drawable > 0 && degenerate > 0,
+            "the sweep must cover both sides of the viewport policy"
+        );
+    }
+
+    /// Hostile widget data - text, scales, wrap widths, bar fractions, sizes
+    /// and colours - laid out on drawable viewports.
+    #[test]
+    fn hostile_widget_sweep_keeps_layout_finite_and_bounded() {
+        let mut rng = SweepRng::new(0x0001_D6E7);
+        let anchors = [
+            Anchor::TopLeft,
+            Anchor::TopCenter,
+            Anchor::TopRight,
+            Anchor::LeftCenter,
+            Anchor::Center,
+            Anchor::RightCenter,
+            Anchor::BottomLeft,
+            Anchor::BottomCenter,
+            Anchor::BottomRight,
+        ];
+        for case in 0..120 {
+            let viewport = sweep_drawable_viewport(&mut rng, 2048.0);
+            let widget = sweep_widget(&mut rng, 0);
+            let (widgets, words) = widget_stats(&widget);
+            let tree = UiTree::new(widget).with_anchor(
+                rng.pick(&anchors),
+                Vec2::new(
+                    rng.pick(&[0.0, -32.0, 16.0, 1.0e3]),
+                    rng.pick(&[0.0, -32.0, 16.0, 1.0e3]),
+                ),
+            );
+            let commands = tree.layout(viewport);
+            assert_commands_finite(&commands, &format!("widget case {case} at {viewport:?}"));
+            assert!(
+                commands.len() <= widgets * 5 + words + 8,
+                "case {case}: {} commands for {widgets} widgets and {words} words",
+                commands.len()
+            );
+            assert_eq!(commands, tree.layout(viewport), "case {case}: layout is not deterministic");
+
+            // The same hostile tree on a hostile viewport must not panic.
+            let _ = tree.layout(sweep_viewport(&mut rng));
+        }
+
+        // Sliders: NaN, negative and out-of-range fractions never emit a
+        // non-finite bar.
+        let page = SettingsPage {
+            title: "HOSTILE".into(),
+            sections: vec![SettingsSection {
+                header: "VALUES".into(),
+                rows: vec![
+                    settings_row("NAN", "NAN", SettingsKind::Slider { value: f32::NAN }),
+                    settings_row("NEGATIVE", "-1", SettingsKind::Slider { value: -1.0 }),
+                    settings_row("OUTSIDE", "2", SettingsKind::Slider { value: 2.0 }),
+                ],
+            }],
+        };
+        let viewport = Vec2::new(1280.0, 720.0);
+        let commands = page.tree(0, viewport).layout(viewport);
+        assert_commands_finite(&commands, "hostile sliders");
+    }
+
+    /// Hostile command lists through clipping, fading and transforms.
+    #[test]
+    fn hostile_command_sweep_clips_and_fades_to_finite_values() {
+        let mut rng = SweepRng::new(0x0C01_1A9D);
+        for case in 0..120 {
+            let count = rng.below(64);
+            let commands: Vec<UiCommand> =
+                (0..count).map(|_| sweep_command(&mut rng)).collect();
+
+            // Clipping only keeps boxes it could clamp into the finite clip.
+            let mut clipped = commands.clone();
+            clip_commands(&mut clipped, Rect::new(0.0, 0.0, 320.0, 200.0));
+            assert!(clipped.len() <= commands.len());
+            for command in &clipped {
+                for value in command_geometry(command) {
+                    assert!(
+                        value.is_finite(),
+                        "case {case}: clip emitted {command:?}"
+                    );
+                }
+            }
+
+            // Fading never emits a non-finite alpha, whatever the multiplier
+            // or the incoming alpha.
+            let mut faded = commands.clone();
+            let opacity = rng.pick(SWEEP_HOSTILE);
+            apply_opacity(&mut faded, opacity);
+            assert_eq!(faded.len(), commands.len());
+            for command in &faded {
+                let color = command_color(command);
+                for value in color {
+                    assert!(
+                        value.is_finite(),
+                        "case {case}: opacity {opacity} emitted {command:?}"
+                    );
+                }
+                assert!(
+                    (0.0..=1.0).contains(&color[3]),
+                    "case {case}: alpha {}",
+                    color[3]
+                );
+            }
+
+            // A transform over hostile commands stays finite for hostile
+            // scale, opacity, offset and pivot values.
+            let mut transformed = commands.clone();
+            let transform = CommandTransform {
+                offset: Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+                opacity: rng.pick(SWEEP_HOSTILE),
+                scale: rng.pick(&[f32::NAN, -2.0, 0.0, 0.5, 2.0]),
+                pivot: Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+            };
+            transform.apply(&mut transformed);
+            assert_eq!(transformed.len(), commands.len());
+            assert_commands_finite(
+                &transformed,
+                &format!("case {case}: transform {transform:?}"),
+            );
+        }
+
+        // A huge list goes through every pass linearly and stays finite.
+        let mut rng = SweepRng::new(0x0040_7A11);
+        let mut huge: Vec<UiCommand> = (0..4096).map(|_| sweep_command(&mut rng)).collect();
+        clip_commands(&mut huge, Rect::new(0.0, 0.0, 640.0, 480.0));
+        assert!(huge.len() <= 4096);
+        apply_opacity(&mut huge, f32::NAN);
+        assert_commands_finite(&huge, "huge faded list");
+        CommandTransform {
+            offset: Vec2::new(f32::NAN, 1.0),
+            opacity: f32::INFINITY,
+            scale: f32::NAN,
+            pivot: Vec2::new(f32::INFINITY, f32::NAN),
+        }
+        .apply(&mut huge);
+        assert_commands_finite(&huge, "huge transformed list");
+    }
+
+    /// Scroll lists with hostile sizes, offsets and many items.
+    #[test]
+    fn hostile_scroll_list_sweep_keeps_offsets_and_items_in_range() {
+        let mut rng = SweepRng::new(0x005C_2011);
+        let keys = [
+            ScrollKey::Up,
+            ScrollKey::Down,
+            ScrollKey::PageUp,
+            ScrollKey::PageDown,
+            ScrollKey::Home,
+            ScrollKey::End,
+        ];
+        for case in 0..150 {
+            let item_height = rng.pick(SWEEP_HOSTILE);
+            let viewport_height = rng.pick(SWEEP_HOSTILE);
+            let item_count = rng.pick(&[0usize, 1, 7, 100, 1000]);
+            let mut list = ScrollList::new(item_height, viewport_height, item_count);
+            let area = Rect::new(10.0, 20.0, 300.0, 120.0);
+            for _ in 0..8 {
+                match rng.below(5) {
+                    0 => list.set_offset(rng.pick(SWEEP_HOSTILE)),
+                    1 => list.scroll_by(rng.pick(SWEEP_HOSTILE)),
+                    2 => {
+                        list.select(rng.below(item_count + 1));
+                    }
+                    3 => {
+                        list.handle_key(rng.pick(&keys));
+                    }
+                    _ => list.clamp_offset(),
+                }
+                let offset = list.offset();
+                assert!(offset.is_finite() && offset >= 0.0, "case {case}: {offset}");
+                let max = list.max_offset();
+                assert!(!max.is_nan() && max >= 0.0, "case {case}: max {max}");
+                assert!(
+                    offset <= max || max.is_infinite(),
+                    "case {case}: {offset} > {max}"
+                );
+                let range = list.visible_range();
+                assert!(
+                    range.start <= range.end && range.end <= item_count,
+                    "case {case}: {range:?}"
+                );
+                for index in [
+                    range.start,
+                    range.end.saturating_sub(1),
+                    rng.below(item_count + 1),
+                ] {
+                    if let Some(rect) = list.item_rect(index, area) {
+                        assert_eq!((rect.x, rect.w), (area.x, area.w), "case {case}");
+                        for value in [rect.x, rect.y, rect.w, rect.h] {
+                            assert!(value.is_finite(), "case {case}: item rect {rect:?}");
+                        }
+                        assert!(
+                            rect.y + rect.h > area.y && rect.y < area.y + area.h,
+                            "case {case}: {rect:?} does not intersect {area:?}"
+                        );
+                    }
+                }
+                let bar = list.scrollbar(area);
+                for value in [
+                    bar.track.x,
+                    bar.track.y,
+                    bar.track.w,
+                    bar.track.h,
+                    bar.thumb.x,
+                    bar.thumb.y,
+                    bar.thumb.w,
+                    bar.thumb.h,
+                ] {
+                    assert!(value.is_finite(), "case {case}: scrollbar {bar:?}");
+                }
+                assert!(
+                    bar.visible_fraction.is_finite()
+                        && (0.0..=1.0).contains(&bar.visible_fraction),
+                    "case {case}: {bar:?}"
+                );
+                assert!(
+                    bar.position.is_finite() && (0.0..=1.0).contains(&bar.position),
+                    "case {case}: {bar:?}"
+                );
+            }
+
+            let style = ScrollbarStyle {
+                track: Rect::new(300.0, 20.0, 8.0, 120.0),
+                track_color: [0.1; 4],
+                thumb_color: [0.9; 4],
+            };
+            let commands = list.commands(area, Some(style), |index, rect, _| {
+                vec![
+                    UiCommand::Rect {
+                        rect,
+                        color: [0.5; 4],
+                    },
+                    UiCommand::Text {
+                        text: format!("ITEM {index}"),
+                        position: Vec2::new(rect.x + 2.0, rect.y + 2.0),
+                        scale: 1.0,
+                        color: [1.0; 4],
+                    },
+                ]
+            });
+            assert!(
+                commands.len() <= item_count * 2 + 2,
+                "case {case}: {} commands for {item_count} items",
+                commands.len()
+            );
+            for command in &commands {
+                for value in command_geometry(command) {
+                    assert!(value.is_finite(), "case {case}: {command:?}");
+                }
+            }
+            for rect in sweep_command_boxes(&commands) {
+                assert!(
+                    rect.x >= area.x - 0.001
+                        && rect.y >= area.y - 0.001
+                        && rect.x + rect.w <= area.x + area.w + 0.001
+                        && rect.y + rect.h <= area.y + area.h + 0.001,
+                    "case {case}: {rect:?} leaves {area:?}"
+                );
+            }
+        }
+
+        // The fields are public: a directly written infinite height is
+        // skipped instead of emitting a NaN rect.
+        let mut direct = ScrollList::new(20.0, 100.0, 10);
+        direct.item_height = f32::INFINITY;
+        for index in 0..10 {
+            if let Some(rect) = direct.item_rect(index, Rect::new(0.0, 0.0, 100.0, 50.0)) {
+                for value in [rect.x, rect.y, rect.w, rect.h] {
+                    assert!(value.is_finite(), "{rect:?}");
+                }
+            }
+        }
+    }
+
+    /// Empty, duplicated and over-popped screen stacks, with focus always on
+    /// the visible screen.
+    #[test]
+    fn hostile_screen_stack_sweep_keeps_focus_on_the_visible_screen() {
+        let mut rng = SweepRng::new(0x57AC_C0DE);
+        let keys = [
+            FocusKey::Up,
+            FocusKey::Down,
+            FocusKey::Left,
+            FocusKey::Right,
+            FocusKey::Activate,
+        ];
+        for case in 0..60 {
+            let viewport = sweep_viewport(&mut rng);
+            let mut stack = ScreenStack::new();
+            assert_eq!(stack.pop(), None);
+            let mut names: Vec<String> = Vec::new();
+            for step in 0..12 {
+                match rng.below(7) {
+                    0 | 1 => {
+                        let screen = pause_menu_screen(menu_model(4, step % 4), viewport);
+                        names.push(screen.name.clone());
+                        stack.push(screen);
+                    }
+                    2 => {
+                        let screen = title_card_screen(viewport);
+                        names.push(screen.name.clone());
+                        stack.push(screen);
+                    }
+                    3 => {
+                        let screen = Screen::map(hud::MapView::new());
+                        names.push(screen.name.clone());
+                        stack.push(screen);
+                    }
+                    4 => {
+                        if let Some(screen) = stack.pop() {
+                            assert_eq!(Some(screen.name.as_str()), names.pop().as_deref());
+                        }
+                    }
+                    5 => {
+                        let key = rng.pick(&keys);
+                        stack.handle_focus_key(viewport, key);
+                    }
+                    _ => {
+                        stack.focus_index(viewport, rng.below(9));
+                        stack.focus_at(
+                            viewport,
+                            Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+                        );
+                        stack.focus_id(viewport, "rect0");
+                    }
+                }
+                assert_eq!(stack.depth(), names.len(), "case {case}");
+                assert_eq!(
+                    stack.top_name(),
+                    names.last().map(String::as_str),
+                    "case {case}"
+                );
+                if let Some(id) = stack.focused_id() {
+                    let top = stack.current().expect("focus implies a screen");
+                    let focusable: Vec<FocusId> = top
+                        .tree
+                        .focus_tree(viewport)
+                        .focusable_nodes()
+                        .iter()
+                        .map(|node| node.id.clone())
+                        .collect();
+                    assert!(
+                        focusable.contains(id),
+                        "case {case}: focus {id:?} is not on the visible screen"
+                    );
+                }
+            }
+            while stack.pop().is_some() {}
+            assert!(stack.is_empty(), "case {case}");
+        }
+
+        // Fixed policy cases at the reference size: empty stack, pop past the
+        // root and a duplicate push with independent focus.
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut stack = ScreenStack::new();
+        assert_eq!(stack.pop(), None);
+        stack.push(pause_menu_screen(menu_model(3, 0), viewport));
+        assert!(stack.focus_index(viewport, 1));
+        stack.push(pause_menu_screen(menu_model(3, 0), viewport));
+        assert_eq!(stack.focused_index(viewport), Some(0));
+        assert!(stack.focus_index(viewport, 2));
+        assert!(stack.pop().is_some());
+        assert_eq!(stack.focused_index(viewport), Some(1));
+        assert!(stack.pop().is_some());
+        assert_eq!(stack.pop(), None);
+        assert!(stack.is_empty());
+    }
+
+    /// Notification queue capacity, text bounds and hostile layouts.
+    #[test]
+    fn hostile_notification_sweep_stays_bounded_and_finite() {
+        let mut rng = SweepRng::new(0x0040_71F1);
+        let kinds = [
+            NotificationKind::Info,
+            NotificationKind::Success,
+            NotificationKind::Warning,
+            NotificationKind::Error,
+        ];
+        for case in 0..100 {
+            let capacity = rng.pick(&[0usize, 1, 4, Notifications::MAX, usize::MAX]);
+            let mut notifications = Notifications::new(capacity);
+            assert_eq!(
+                notifications.capacity(),
+                capacity.clamp(1, Notifications::MAX),
+                "case {case}"
+            );
+            for _ in 0..(notifications.capacity() + 3) {
+                notifications.push(Notification::new(
+                    sweep_text(&mut rng),
+                    rng.pick(&kinds),
+                    rng.pick(SWEEP_HOSTILE),
+                ));
+                assert!(
+                    notifications.len() <= notifications.capacity(),
+                    "case {case}"
+                );
+            }
+            for notification in notifications.active() {
+                assert!(
+                    notification.text.chars().count() <= Notification::MAX_TEXT,
+                    "case {case}"
+                );
+                assert!(
+                    !notification.text.chars().any(char::is_control),
+                    "case {case}"
+                );
+                assert!(
+                    notification.duration.is_finite() && notification.duration >= 0.0,
+                    "case {case}"
+                );
+                assert!(notification.remaining.is_finite(), "case {case}");
+                let opacity = notification.opacity();
+                assert!(
+                    opacity.is_finite() && (0.0..=1.0).contains(&opacity),
+                    "case {case}: {opacity}"
+                );
+            }
+            for _ in 0..6 {
+                notifications.tick(rng.pick(SWEEP_HOSTILE));
+                for notification in notifications.active() {
+                    assert!(notification.remaining.is_finite(), "case {case}");
+                    assert!(notification.opacity().is_finite(), "case {case}");
+                }
+            }
+            notifications.set_capacity(rng.pick(&[0usize, 1, 3, Notifications::MAX, usize::MAX]));
+            assert!(
+                (1..=Notifications::MAX).contains(&notifications.capacity()),
+                "case {case}"
+            );
+            assert!(
+                notifications.len() <= notifications.capacity(),
+                "case {case}"
+            );
+
+            let viewport = sweep_viewport(&mut rng);
+            let trees = notifications.trees(viewport);
+            assert_eq!(trees.len(), notifications.len(), "case {case}");
+            for (index, tree) in trees.iter().enumerate() {
+                let commands = tree.layout(viewport);
+                assert!(commands.len() <= 512, "case {case}");
+                if viewport_is_drawable(viewport) {
+                    assert_commands_finite(
+                        &commands,
+                        &format!("notification {index} at {viewport:?}"),
+                    );
+                    let rect = anchored_rect(
+                        viewport,
+                        tree.anchor,
+                        tree.offset,
+                        tree.root.measure(viewport),
+                    );
+                    assert!(
+                        rect.x.is_finite() && rect.y.is_finite(),
+                        "case {case}: {rect:?}"
+                    );
+                    if (64.0..=1.0e6).contains(&viewport.x) {
+                        assert!(
+                            rect.x >= -0.001 && rect.x + rect.w <= viewport.x + 0.001,
+                            "case {case}: {rect:?} leaves {viewport:?} horizontally"
+                        );
+                    }
+                }
+            }
+            let mut commands = Vec::new();
+            notifications.layout_into(viewport, &mut commands);
+            if viewport_is_drawable(viewport) {
+                assert_commands_finite(
+                    &commands,
+                    &format!("notification layer at {viewport:?}"),
+                );
+            }
+        }
+    }
+
+    /// Screen transitions and tweens fed NaN/infinite deltas.
+    #[test]
+    fn hostile_transition_sweep_keeps_progress_and_alpha_in_range() {
+        let mut rng = SweepRng::new(0x7A11_5EED);
+        let easings = [
+            Easing::Linear,
+            Easing::Smoothstep,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+        ];
+        for case in 0..200 {
+            let mut screen = ScreenTransition::new(rng.pick(SWEEP_HOSTILE));
+            let duration = screen.duration();
+            assert!(duration.is_finite() && duration >= 0.0, "case {case}");
+            screen.begin();
+            for _ in 0..rng.below(12) {
+                screen.advance(rng.pick(SWEEP_HOSTILE));
+                let alpha = screen.alpha();
+                assert!(
+                    alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+                    "case {case}: {alpha}"
+                );
+            }
+
+            let mut transition = Transition::new(-2.0, 3.0, rng.pick(&[0.0, 0.5, 2.0]));
+            for _ in 0..rng.below(10) {
+                transition.advance(rng.pick(SWEEP_HOSTILE));
+                let progress = transition.progress();
+                assert!(
+                    progress.is_finite() && (0.0..=1.0).contains(&progress),
+                    "case {case}: {progress}"
+                );
+                assert!(transition.value().is_finite(), "case {case}");
+            }
+
+            let mut tween = WidgetTween::new(TweenSpec {
+                offset: (Vec2::new(-3.0, 4.0), Vec2::new(5.0, -6.0)),
+                opacity: (0.2, 0.9),
+                scale: (0.5, 1.5),
+                duration: rng.pick(&[0.0, 0.5, 2.0]),
+                easing: rng.pick(&easings),
+            });
+            for _ in 0..rng.below(8) {
+                tween.advance(rng.pick(SWEEP_HOSTILE));
+                let opacity = tween.opacity();
+                let scale = tween.scale();
+                let offset = tween.offset();
+                assert!(
+                    opacity.is_finite() && (0.0..=1.0).contains(&opacity),
+                    "case {case}: {opacity}"
+                );
+                assert!(scale.is_finite() && scale >= 0.0, "case {case}: {scale}");
+                assert!(
+                    offset.x.is_finite() && offset.y.is_finite(),
+                    "case {case}: {offset:?}"
+                );
+            }
+        }
+    }
+
+    /// Map layout and view with hostile markers, zooms and bounds.
+    #[test]
+    fn hostile_map_sweep_pins_markers_and_sanitises_zoom() {
+        let mut rng = SweepRng::new(0x003A_90FF);
+        for case in 0..150 {
+            let viewport = sweep_viewport(&mut rng);
+            let bounds = hud::MapBounds::new(
+                Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+                Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+            );
+            let focus = Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE));
+            let zoom = rng.pick(SWEEP_HOSTILE);
+            let layout = hud::MapLayout::for_viewport(viewport, bounds, focus, zoom);
+            assert!(
+                layout.scale.is_finite() && layout.scale > 0.0,
+                "case {case}: scale {}",
+                layout.scale
+            );
+            for value in [
+                layout.rect.x,
+                layout.rect.y,
+                layout.rect.w,
+                layout.rect.h,
+            ] {
+                assert!(
+                    value.is_finite() && value >= 0.0,
+                    "case {case}: rect {:?}",
+                    layout.rect
+                );
+            }
+            assert!(
+                layout.center.x.is_finite() && layout.center.y.is_finite(),
+                "case {case}: centre {:?}",
+                layout.center
+            );
+            for _ in 0..8 {
+                let world = Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE));
+                let (marker, _) = layout.marker(world);
+                // Rect edges at 1e38 lose every pixel to rounding, so the
+                // containment check uses a relative slack.
+                let slack = layout.rect.w.max(layout.rect.h).max(1.0) * 1.0e-5;
+                let inside = marker.x >= layout.rect.x - slack
+                    && marker.x <= layout.rect.x + layout.rect.w + slack
+                    && marker.y >= layout.rect.y - slack
+                    && marker.y <= layout.rect.y + layout.rect.h + slack;
+                let finite_world = world.x.is_finite() && world.y.is_finite();
+                let all_nan = world.x.is_nan() && world.y.is_nan();
+                if finite_world || all_nan {
+                    assert!(
+                        marker.x.is_finite() && marker.y.is_finite() && inside,
+                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
+                        layout.rect
+                    );
+                } else if world.x.is_nan() || world.y.is_nan() {
+                    // Cross-scope defect in `hud::clamp_to_rect`: a mixed NaN
+                    // point whose finite axis is the rect centre comes back
+                    // (NaN, NaN) through `0 * inf`; any other point pins.
+                    assert!(
+                        (marker.x.is_finite() && marker.y.is_finite() && inside)
+                            || (marker.x.is_nan() && marker.y.is_nan()),
+                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
+                        layout.rect
+                    );
+                } else {
+                    // An infinite axis has no bearing: it must pin to an edge.
+                    assert!(
+                        marker.x.is_finite() && marker.y.is_finite() && inside,
+                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
+                        layout.rect
+                    );
+                }
+                let (waypoint, _) = layout.waypoint_marker(world);
+                assert!(
+                    waypoint.x.to_bits() == marker.x.to_bits()
+                        && waypoint.y.to_bits() == marker.y.to_bits(),
+                    "case {case}: waypoint {waypoint:?} != marker {marker:?}"
+                );
+            }
+
+            let mut view = hud::MapView::new();
+            view.set_zoom(zoom);
+            assert!(view.zoom.is_finite() && view.zoom > 0.0, "case {case}");
+            view.open_at(focus);
+            assert!(
+                view.focus.x.is_finite() && view.focus.y.is_finite(),
+                "case {case}: focus {:?}",
+                view.focus
+            );
+            view.pan_by(
+                &layout,
+                Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE)),
+            );
+            assert!(
+                view.focus.x.is_finite() && view.focus.y.is_finite(),
+                "case {case}: panned focus {:?}",
+                view.focus
+            );
+            let click = Vec2::new(rng.pick(SWEEP_HOSTILE), rng.pick(SWEEP_HOSTILE));
+            let stored = view.set_waypoint(&layout, click);
+            assert!(
+                stored.x.is_finite() && stored.y.is_finite(),
+                "case {case}: waypoint {stored:?}"
+            );
+            let screen = view.waypoint_screen(&layout).expect("waypoint set");
+            assert!(
+                screen.x.is_finite() && screen.y.is_finite(),
+                "case {case}: waypoint marker {screen:?}"
+            );
+
+            let mut shell = UiShell::new();
+            assert!(shell.open_map(view), "case {case}");
+            assert!(shell.map_view().is_some(), "case {case}");
+            assert!(!shell.open_map(view), "case {case}: already open");
+            assert!(shell.close_map(), "case {case}");
+            assert!(!shell.close_map(), "case {case}");
+            assert!(shell.is_empty(), "case {case}");
+        }
+    }
+
+    /// The shell's layered layout under hostile viewports and deltas.
+    #[test]
+    fn hostile_shell_sweep_keeps_layered_layout_finite() {
+        let mut rng = SweepRng::new(0x05E1_11A7);
+        for case in 0..80 {
+            let viewport = sweep_viewport(&mut rng);
+            let mut shell = UiShell::with_hud(hud_trees_for_viewport(
+                &HudPanels::default(),
+                viewport,
+            ));
+            shell.push(pause_menu_screen(menu_model(4, 1), viewport));
+            shell.notify(sweep_text(&mut rng), NotificationKind::Warning);
+            shell.advance(rng.pick(SWEEP_HOSTILE));
+            let alpha = shell.transition().alpha();
+            assert!(
+                alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+                "case {case}: {alpha}"
+            );
+            let commands = shell.layout(viewport);
+            assert!(
+                commands.len() <= 1024,
+                "case {case}: {} commands",
+                commands.len()
+            );
+            if viewport_is_drawable(viewport) {
+                assert_commands_finite(&commands, &format!("shell case {case} at {viewport:?}"));
+            }
+            // Laying the same shell out again is bit-identical (compared as
+            // bits: a degenerate viewport may hold NaN, which `==` rejects).
+            let mut first = 0u64;
+            sweep_digest_commands(&mut first, &commands);
+            let mut second = 0u64;
+            sweep_digest_commands(&mut second, &shell.layout(viewport));
+            assert_eq!(first, second, "case {case}");
+        }
+    }
+
+    /// One compact pass of the whole sweep, folded into a bit digest.
+    fn hostile_sweep_digest(seed: u64) -> u64 {
+        let mut rng = SweepRng::new(seed);
+        let mut digest = 0xD1CE_5EED_u64;
+        for _ in 0..40 {
+            let viewport = sweep_viewport(&mut rng);
+            sweep_mix(&mut digest, u64::from(viewport.x.to_bits()));
+            sweep_mix(&mut digest, u64::from(viewport.y.to_bits()));
+            for tree in [
+                menu_model(3, 1).tree(viewport),
+                title_card_screen(viewport).tree,
+            ] {
+                sweep_digest_commands(&mut digest, &tree.layout(viewport));
+            }
+            let mut list = ScrollList::new(
+                rng.pick(SWEEP_HOSTILE),
+                rng.pick(SWEEP_HOSTILE),
+                50,
+            );
+            list.set_offset(rng.pick(SWEEP_HOSTILE));
+            sweep_mix(&mut digest, u64::from(list.offset().to_bits()));
+            let mut commands: Vec<UiCommand> =
+                (0..rng.below(8)).map(|_| sweep_command(&mut rng)).collect();
+            apply_opacity(&mut commands, rng.pick(SWEEP_HOSTILE));
+            clip_commands(&mut commands, Rect::new(0.0, 0.0, 320.0, 200.0));
+            sweep_digest_commands(&mut digest, &commands);
+        }
+        digest
+    }
+
+    /// Same seed replays bit-exact and the pinned reference streams are
+    /// unchanged.
+    #[test]
+    fn hostile_sweep_replays_bit_exact_and_keeps_the_reference_goldens() {
+        use crate::menu::{MenuKeys, PauseMenu};
+
+        let viewport = Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, true, 1.0);
+        menu.open = true;
+        assert_eq!(
+            format!("{:?}", menu.model(true).tree(viewport).layout(viewport)),
+            MENU_720,
+            "the main pause menu moved at 1280x720"
+        );
+        menu.handle(MenuKeys {
+            tab: true,
+            ..Default::default()
+        });
+        menu.handle(MenuKeys::default());
+        assert_eq!(
+            format!("{:?}", menu.model(true).tree(viewport).layout(viewport)),
+            AUDIO_720,
+            "the AUDIO settings page moved at 1280x720"
+        );
+
+        let first = hostile_sweep_digest(0x5EED_2026);
+        assert_eq!(
+            hostile_sweep_digest(0x5EED_2026),
+            first,
+            "the same seed must replay bit-exact"
+        );
+        assert_ne!(
+            hostile_sweep_digest(0x5EED_2027),
+            first,
+            "a different seed must explore different cases"
         );
     }
 
