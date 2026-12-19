@@ -317,6 +317,18 @@ pub struct StreamingManager {
     last_focus_point: Vec3,
     /// Load/unload/LOD work produced for the caller to drain.
     requests: VecDeque<StreamRequest>,
+    /// Reused scratch map for the desired set of the current update.
+    desired_scratch: HashMap<SectorId, (ChunkLod, f32)>,
+    /// The desired set `sorted_requests` was last sorted from. When the new
+    /// scratch map equals it, the previous order is still exact and the sort
+    /// is skipped.
+    desired_sorted_input: HashMap<SectorId, (ChunkLod, f32)>,
+    /// Desired sectors in load priority order, reused across updates.
+    sorted_requests: Vec<(SectorId, ChunkLod, f32)>,
+    /// Reused list of chunks that left the desired set.
+    stale_scratch: Vec<SectorId>,
+    /// Reused eviction ordering.
+    eviction_candidates: Vec<(SectorId, u64, f32, u8)>,
     loads: u64,
     unloads: u64,
     evictions: u64,
@@ -369,6 +381,30 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// The documented LOD ladder, evaluated from a config snapshot.
+///
+/// Non-finite distances select no LOD (treated as out of range) and negative
+/// distances are treated as zero, so hostile input cannot select an arbitrary
+/// tier through a NaN comparison. Taking the config by reference keeps the
+/// update loop able to borrow its scratch storage at the same time.
+fn lod_for_distance(config: &StreamingConfig, distance: f32) -> Option<ChunkLod> {
+    if !distance.is_finite() {
+        return None;
+    }
+    let distance = distance.max(0.0);
+    if distance <= config.high_lod_radius {
+        Some(ChunkLod::High)
+    } else if distance <= config.medium_lod_radius {
+        Some(ChunkLod::Medium)
+    } else if distance <= config.low_lod_radius {
+        Some(ChunkLod::Low)
+    } else if distance <= config.max_streaming_radius {
+        Some(ChunkLod::Impostor)
+    } else {
+        None
+    }
+}
+
 impl StreamingManager {
     pub fn new(config: StreamingConfig, budget: StreamingBudget) -> Self {
         Self {
@@ -382,6 +418,11 @@ impl StreamingManager {
             last_camera_point: Vec3::ZERO,
             last_focus_point: Vec3::ZERO,
             requests: VecDeque::new(),
+            desired_scratch: HashMap::new(),
+            desired_sorted_input: HashMap::new(),
+            sorted_requests: Vec::new(),
+            stale_scratch: Vec::new(),
+            eviction_candidates: Vec::new(),
             loads: 0,
             unloads: 0,
             evictions: 0,
@@ -517,21 +558,7 @@ impl StreamingManager {
     /// negative distances are treated as zero, so hostile input cannot select
     /// an arbitrary tier through a NaN comparison.
     pub fn determine_lod(&self, distance: f32) -> Option<ChunkLod> {
-        if !distance.is_finite() {
-            return None;
-        }
-        let distance = distance.max(0.0);
-        if distance <= self.config.high_lod_radius {
-            Some(ChunkLod::High)
-        } else if distance <= self.config.medium_lod_radius {
-            Some(ChunkLod::Medium)
-        } else if distance <= self.config.low_lod_radius {
-            Some(ChunkLod::Low)
-        } else if distance <= self.config.max_streaming_radius {
-            Some(ChunkLod::Impostor)
-        } else {
-            None
-        }
+        lod_for_distance(&self.config, distance)
     }
 
     /// The LOD tier the camera alone selects for a registered chunk.
@@ -558,40 +585,57 @@ impl StreamingManager {
         let focus_point = self.predict_focus_point(camera_pos, velocity);
         self.last_focus_point = focus_point;
 
-        let mut desired_sectors: HashMap<SectorId, (ChunkLod, f32)> = HashMap::new();
-
         // Evaluate all registered chunks against their actual bounds, so a
         // chunk containing the camera is desired even when its centre is far
-        // outside the streaming radius.
-        for (&id, chunk) in &self.chunks {
-            let dist_camera = distance_to_bounds(&chunk.bounds, camera_pos);
-            let dist_focus = distance_to_bounds(&chunk.bounds, focus_point);
-            let effective_dist = dist_camera.min(dist_focus);
+        // outside the streaming radius. The map is rebuilt in reused scratch
+        // storage: a steady-state update must not allocate.
+        {
+            let config = &self.config;
+            let scratch = &mut self.desired_scratch;
+            scratch.clear();
+            for (&id, chunk) in &self.chunks {
+                let dist_camera = distance_to_bounds(&chunk.bounds, camera_pos);
+                let dist_focus = distance_to_bounds(&chunk.bounds, focus_point);
+                let effective_dist = dist_camera.min(dist_focus);
 
-            if let Some(target_lod) = self.determine_lod(effective_dist) {
-                desired_sectors.insert(id, (target_lod, effective_dist));
+                if let Some(target_lod) = lod_for_distance(config, effective_dist) {
+                    scratch.insert(id, (target_lod, effective_dist));
+                }
             }
         }
 
-        self.desired_sectors = desired_sectors.keys().copied().collect();
+        self.desired_sectors.clear();
+        self.desired_sectors
+            .extend(self.desired_scratch.keys().copied());
+
+        // Re-sort only when the sort input changed: with a static focus and an
+        // unchanged world the previous order is still exact, so a steady-state
+        // update skips the work entirely. `sort_unstable_by` is safe here and
+        // in the eviction ordering because both comparators are total orders
+        // (every tie ends on the unique sector id), and it needs no temporary
+        // buffer.
+        if self.desired_scratch != self.desired_sorted_input {
+            std::mem::swap(&mut self.desired_scratch, &mut self.desired_sorted_input);
+            let sorted = &mut self.sorted_requests;
+            sorted.clear();
+            sorted.extend(
+                self.desired_sorted_input
+                    .iter()
+                    .map(|(&id, &(lod, dist))| (id, lod, dist)),
+            );
+            // Sort by distance ascending so closer chunks load first. Equal
+            // distances break on the sector id: the requests come from a
+            // `HashMap`, so without the tiebreak the load order would change
+            // from one manager instance to the next.
+            sorted.sort_unstable_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
+        }
 
         // Process newly requested or LOD-changed chunks
-        let mut sorted_requests: Vec<(SectorId, ChunkLod, f32)> = desired_sectors
-            .iter()
-            .map(|(&id, &(lod, dist))| (id, lod, dist))
-            .collect();
-
-        // Sort by distance ascending so closer chunks load first. Equal
-        // distances break on the sector id: the requests come from a
-        // `HashMap`, so without the tiebreak the load order would change from
-        // one manager instance to the next.
-        sorted_requests.sort_by(|a, b| {
-            a.2.partial_cmp(&b.2)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-
-        for (id, target_lod, _) in sorted_requests {
+        for &(id, target_lod, _) in &self.sorted_requests {
             if let Some(chunk) = self.chunks.get_mut(&id) {
                 chunk.target_lod = target_lod;
                 chunk.last_accessed_frame = frame;
@@ -628,13 +672,14 @@ impl StreamingManager {
 
         // Cancel anything that left the desired set: active chunks, but also
         // chunks still queued or loading after a teleport.
-        let mut stale = Vec::new();
+        self.stale_scratch.clear();
         for (&id, chunk) in &self.chunks {
-            if chunk.state != ChunkState::Unloaded && !desired_sectors.contains_key(&id) {
-                stale.push(id);
+            if chunk.state != ChunkState::Unloaded && !self.desired_sectors.contains(&id) {
+                self.stale_scratch.push(id);
             }
         }
-        for id in stale {
+        for index in 0..self.stale_scratch.len() {
+            let id = self.stale_scratch[index];
             self.unload_chunk(id);
         }
 
@@ -730,12 +775,14 @@ impl StreamingManager {
     /// at the top of each update keeps the budget equal to the resident sum
     /// and makes every resident chunk evictable.
     fn reconcile_accounting(&mut self) {
-        self.active_sectors = self
-            .chunks
-            .values()
-            .filter(|chunk| chunk.is_resident())
-            .map(|chunk| chunk.id)
-            .collect();
+        // Reuse the set's capacity: a steady-state update must not allocate.
+        self.active_sectors.clear();
+        self.active_sectors.extend(
+            self.chunks
+                .values()
+                .filter(|chunk| chunk.is_resident())
+                .map(|chunk| chunk.id),
+        );
         self.budget.current_memory_bytes = self.resident_memory_bytes();
     }
 
@@ -749,39 +796,39 @@ impl StreamingManager {
             return;
         }
 
-        let mut candidates: Vec<(SectorId, u64, f32, u8)> = self
-            .active_sectors
-            .iter()
-            .filter_map(|&id| {
-                self.chunks.get(&id).map(|c| {
-                    let protection = if bounds_contain_xz(&c.bounds, self.last_camera_point) {
-                        2
-                    } else if bounds_contain_xz(&c.bounds, self.last_focus_point) {
-                        1
-                    } else {
-                        0
-                    };
-                    (
-                        id,
-                        c.last_accessed_frame,
-                        distance_to_bounds(&c.bounds, self.last_camera_point),
-                        protection,
-                    )
-                })
-            })
-            .collect();
+        // Reuse the candidate buffer: over-budget frames must not allocate
+        // either.
+        self.eviction_candidates.clear();
+        for &id in &self.active_sectors {
+            if let Some(c) = self.chunks.get(&id) {
+                let protection = if bounds_contain_xz(&c.bounds, self.last_camera_point) {
+                    2
+                } else if bounds_contain_xz(&c.bounds, self.last_focus_point) {
+                    1
+                } else {
+                    0
+                };
+                self.eviction_candidates.push((
+                    id,
+                    c.last_accessed_frame,
+                    distance_to_bounds(&c.bounds, self.last_camera_point),
+                    protection,
+                ));
+            }
+        }
 
-        candidates.sort_by(|a, b| {
+        self.eviction_candidates.sort_unstable_by(|a, b| {
             a.3.cmp(&b.3)
                 .then(a.1.cmp(&b.1))
                 .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
                 .then(a.0.cmp(&b.0))
         });
 
-        for (id, _, _, _) in candidates {
+        for index in 0..self.eviction_candidates.len() {
             if self.budget.current_memory_bytes <= self.budget.max_memory_bytes {
                 break;
             }
+            let id = self.eviction_candidates[index].0;
             self.unload_chunk(id);
             self.evictions = self.evictions.saturating_add(1);
         }
@@ -1524,6 +1571,116 @@ mod tests {
         );
         m.unregister_chunk(SectorId::new(1, 0));
         assert_eq!(m.budget.current_memory_bytes, 0);
+    }
+
+    // ------------------------------------------------------------------
+    // streaming-perf: steady-state updates must not allocate.
+    // ------------------------------------------------------------------
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Allocator that counts allocations per thread. Counting is off until a
+    /// test enables it, so the other tests running in parallel in the same
+    /// process are unaffected.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
+        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn note_allocation() {
+        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_allocation();
+            System.realloc(pointer, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Runs `work` and returns its value with the number of heap allocations
+    /// it made on this thread.
+    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATION_COUNT.with(|count| count.set(0));
+        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
+        let value = work();
+        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
+        let count = ALLOCATION_COUNT.with(Cell::get);
+        (value, count)
+    }
+
+    /// Residency snapshot without the frame stamp, which legitimately moves
+    /// on every update.
+    fn residency(m: &StreamingManager) -> Vec<(SectorId, ChunkState, ChunkLod, ChunkLod)> {
+        let mut rows: Vec<_> = m
+            .chunks
+            .values()
+            .map(|chunk| (chunk.id, chunk.state, chunk.current_lod, chunk.target_lod))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    }
+
+    /// Once the world is loaded and nothing moves, repeated `update` calls must
+    /// not touch the heap: the desired set, its ordering, the stale list and
+    /// the eviction ordering are all rebuilt in reused scratch storage.
+    #[test]
+    fn steady_state_updates_do_not_allocate() {
+        let mut m = manager(10_000.0, usize::MAX);
+        m.budget.max_loading_per_frame = 128;
+        for x in -3..=3 {
+            for z in -3..=3 {
+                m.register_chunk(WorldChunk::new(SectorId::new(x, z), 100.0, -10.0, 10.0, 100));
+            }
+        }
+        let camera = Vec3::new(35.0, 5.0, -20.0);
+
+        // Warm up: these updates grow every scratch structure, load the
+        // chunks and fill then drain the request queue.
+        m.update(camera, Vec3::ZERO, 0);
+        m.drain_requests();
+        m.update(camera, Vec3::ZERO, 1);
+        m.drain_requests();
+        assert_eq!(m.active_chunk_count(), 49);
+        assert_eq!(m.pending_requests(), 0);
+        let before = residency(&m);
+
+        let ((), allocations) = measure_allocations(|| {
+            for frame in 2..6 {
+                m.update(camera, Vec3::ZERO, frame);
+            }
+        });
+
+        assert_eq!(
+            allocations, 0,
+            "steady-state updates must not allocate, counted {allocations}"
+        );
+        assert_eq!(residency(&m), before, "steady-state updates change nothing");
+        assert!(m.drain_requests().is_empty());
     }
 
     // ------------------------------------------------------------------
