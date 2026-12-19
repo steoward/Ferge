@@ -626,3 +626,27 @@ All 21 `#[ignore]` attributes present at the final HEAD have a row above, and ev
 passed on the desktop. No failure needed routing. The long runs were the mission smoke
 (702.40 s), the parity bench (168.16 s) and the frame smoke (56.78 s); the rest finished
 in seconds.
+
+## Sky-dome HLSL arm oracle (added 2026-12-20, HEAD `de4f136`)
+
+`HLSL_SKY_DOME_ARM_ENABLED = true` only after the pass-level oracle
+`render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass`
+(`cargo test -p ferge-prologue --lib -j 2 -- --ignored --exact render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass --nocapture`).
+Machine: Radeon RX 580 Series, driver 31.0.21924.61, GL 4.6.0 Compatibility Profile Context 26.1.1.251211.
+
+```
+[BlizzardDusk] sky-dome pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 65536
+[BlizzardDusk] [VaultInterior control] sky vs Rust: MAE 102.357691 | differing pixels 36781 / 65536
+[BlizzardDusk] [narrow projection control] sky vs Rust: MAE 19.509374 | differing pixels 39991 / 65536
+[BlizzardDay] sky-dome pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 65536
+[BlizzardDay] [BlizzardDusk control] sky vs Rust: MAE 18.252843 | differing pixels 36781 / 65536
+[BlizzardDay] [narrow projection control] sky vs Rust: MAE 15.291122 | differing pixels 35330 / 65536
+[VaultInterior] sky-dome pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 65536
+[VaultInterior] [BlizzardDusk control] sky vs Rust: MAE 102.357691 | differing pixels 36781 / 65536
+```
+
+Coverage is full-frame on both arms (65536/65536, 0 missing, 0 extra) for each of the
+three environment modes. The wrong-environment and narrow-projection controls move the
+image, so the pin is not vacuous. The first oracle run failed on a real layout error -
+std140 places `SkyParams`' int at offset 28 (a `vec3` is 16-byte aligned but 12 bytes
+long), not 32 - which the packer now matches; the run above is after that fix.
