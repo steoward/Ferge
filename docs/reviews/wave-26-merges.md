@@ -465,3 +465,58 @@ scope, art direction, platform targets, audio/localisation, tone/rating,
 scripting strategy, performance target, legal posture, material semantics, HLSL
 strategy, TAA budget/default, GPU gate policy, skinning weight policy, software
 deferred path status, half-float TAA history, and how much untraced QA to fund.
+
+---
+
+## Addendum - 2026-12-20 (HEAD `41298f9`)
+
+The historical entries above are kept as written. This addendum records what
+moved since `48d9149`; every locator below was re-grepped at `41298f9`, and no
+GPU result is claimed.
+
+### Routed follow-ups - three now closed
+
+- **Context-gated `Drop`s - closed by `48d9149`** ("render/platform: gate the
+  last two Drops on a current GL context"). At this HEAD the owner types gate on
+  `gl::context_is_current()`: `GlResources::drop`
+  (`gpu_deferred.rs:7058-7062`), `GpuDeferred::drop` (`:14464-14471`),
+  `GlProgram::drop` (`window.rs:3547-3562`) and `GlDisplayList::drop`
+  (`:3758-3764`). The one exception is the scope guard `ListEndGuard`
+  (`window.rs:3599`), whose `Drop` (`:3602-3607`) calls `glEndList` (`:3605`)
+  unconditionally. The sentence at `:445-448` that "every GL `Drop` ... in
+  `gpu_deferred.rs` and `window.rs` checks `gl::context_is_current`" therefore
+  holds for the owner types but not for it; routed as W27-13
+  (`docs/reviews/wave-27-triage.md`).
+- **Ortho `view_depth` reconstruction - closed by `45f72cd`** ("render:
+  reconstruct ortho view depth from the clip and the projection scale") **and
+  `b24408e`** (the TAA HLSL port). `view_depth` (`gpu_deferred.rs:6471`)
+  reconstructs ortho depth from the clip and the projection scale,
+  `view_depth_in_projection` (`:6489`) returns the true camera distance, and
+  the pins `ortho_view_depth_is_exact_up_to_the_near_plane` (`:8180`) and
+  `view_depth_in_projection_is_the_true_camera_distance` (`:8245`) exist in
+  the tree. The "work on the reconstruction itself remains routed" sentence at
+  `:449-453` is superseded.
+- **Nearest-first light culling - implemented by `292a2be`/`64ba77a`; owner
+  confirmation still pending.** `SelectionPolicy`'s doc now reads "Only
+  [`Self::NearestFirst`] is the shipped contract" (`deferred.rs:5934`), with
+  `sort_lights_nearest_first` (`:2555`) and `capped_lights` (`:2578`); the GPU
+  pin is `nearest_first_order_keeps_the_nearest_lights_and_their_owner`
+  (`gpu_deferred.rs:9297`). The statement at `:454-459` that submission order
+  ships and `NearestFirst` is a rejected mutant is history at `48d9149`. Owner
+  decision #19 (`docs/reviews/wave-27-triage.md:537`) still asks for
+  confirmation; this addendum does not answer it.
+
+### The GPU halves remain unrun
+
+No GPU result is claimed. At `41298f9` there are still 20 `#[ignore]`
+attributes (22 raw `git grep '#\[ignore' HEAD -- '*.rs'` matches; two are prose,
+`crates/shader/tests/pipeline.rs:7` and `prologue/tests/smoke_render.rs:4`).
+They include the supersampled output-resolve pin
+(`gpu_deferred.rs:14131`, ignored at `:14130`), the presenter-failure pin
+(`prologue/src/render.rs:7117`, ignored at `:7116`), the parity entry point
+`gpu_deferred_parity` (`src/bin/benchmark.rs:4076`, ignored at `:4075`) with
+its focused scenes (`:6842-6852`; ortho `:6135`, moving `:6610`), and the
+overlay probe (`gpu_deferred.rs:10916`, ignored at `:10915`). The record's "No
+GPU results per package" (`:401-404`) still holds; W27-18 in
+`docs/reviews/wave-27-triage.md` is the run, and until its record is committed
+every GPU number in this record stays a doc-comment claim.
