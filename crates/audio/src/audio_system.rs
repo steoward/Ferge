@@ -10,6 +10,15 @@
 //! - At a full voice cap, a newcomer less audible than the least audible
 //!   incumbent is refused (`play_sound*` returns `false`) instead of
 //!   evicting it.
+//!
+//! # Lock order
+//!
+//! Shared snapshot locks are always taken before the voice lock:
+//! `sounds`/`listener`/`groups` -> `voices`. `start_voice` builds its steal
+//! snapshot first, `mix_interleaved` holds `groups` across its `voices`
+//! acquisition, and only leaf counters are locked while `voices` is held.
+//! `lock_acquisition_order_is_pinned` and
+//! `start_voice_never_holds_the_voice_lock_while_snapshotting` enforce this.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2146,6 +2155,157 @@ mod tests {
             other.audibility_snapshots.load(Ordering::SeqCst),
             0,
             "a sibling system must not share the snapshot counter"
+        );
+    }
+
+    /// Waits up to `timeout` for `condition`, returning whether it became true.
+    fn wait_until(timeout: std::time::Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        condition()
+    }
+
+    /// Holds `hold`'s write lock, starts a real steal-path `play_sound`, and
+    /// checks the voice lock stays free while that thread waits for the held
+    /// lock. The pre-AV2-2 order (`voices.write()` before the snapshot) fails
+    /// here; the waits are bounded so a regression cannot hang the suite.
+    fn probe_snapshot_lock_order<G>(
+        system: &std::sync::Arc<AudioSystem>,
+        id: u32,
+        lock_name: &str,
+        guard: G,
+    ) {
+        let baseline = system.audibility_snapshots.load(Ordering::SeqCst);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_done = std::sync::Arc::clone(&done);
+        let worker_system = std::sync::Arc::clone(system);
+        let worker = std::thread::spawn(move || {
+            let _ = worker_system.play_sound(id, None);
+            worker_done.store(true, Ordering::SeqCst);
+        });
+
+        assert!(
+            wait_until(std::time::Duration::from_secs(5), || {
+                system.audibility_snapshots.load(Ordering::SeqCst) > baseline
+            }),
+            "{lock_name}: the steal snapshot was never built"
+        );
+        // The snapshot thread is now waiting for the held lock. If it took
+        // `voices` first, `try_write` fails; poll briefly to close the gap
+        // between the counter and the lock acquisition.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                system.voices.try_write().is_some(),
+                "{lock_name}: start_voice holds the voice lock while waiting for it \
+                 (inverted lock order)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        drop(guard);
+        assert!(
+            wait_until(std::time::Duration::from_secs(5), || {
+                done.load(Ordering::SeqCst)
+            }),
+            "{lock_name}: the steal path never finished after the lock was released"
+        );
+        worker.join().expect("the steal-path thread panicked");
+    }
+
+    /// AV2-2 / W26-16: regression pin for the inverted lock order. `start_voice`
+    /// must take `sounds`/`listener`/`groups` before `voices.write()`, so a
+    /// thread waiting for one of those locks never holds the voice lock.
+    #[test]
+    fn start_voice_never_holds_the_voice_lock_while_snapshotting() {
+        use std::sync::Arc;
+
+        let system = Arc::new(AudioSystem::new(AudioConfig {
+            max_voices: 1,
+            ..Default::default()
+        }));
+        let id = system.register_sound(tone(48_000, 1.0, 440.0));
+        assert!(system.play_sound(id, None), "fill the cap with one voice");
+
+        probe_snapshot_lock_order(&system, id, "listener", system.listener.write());
+        probe_snapshot_lock_order(&system, id, "groups", system.groups.write());
+    }
+
+    /// Returns the body of the first function whose signature starts with
+    /// `signature`, brace-matched. Only used to pin lock order in this file.
+    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} is present"));
+        let open = start + source[start..].find('{').expect("a function body");
+        let mut depth = 0usize;
+        for (offset, character) in source[open..].char_indices() {
+            match character {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &source[open..open + offset + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced body for {signature}");
+    }
+
+    /// AV2-2 / W26-16: documents the required order in one place and enforces
+    /// it on the source text, so a reorder cannot quietly return.
+    ///
+    /// Canonical order: `sounds`/`listener`/`groups` -> `voices` (-> leaf
+    /// counters only). `start_voice` snapshots before locking voices;
+    /// `mix_interleaved` holds `groups` across `voices` and then `sounds`.
+    #[test]
+    fn lock_acquisition_order_is_pinned() {
+        const CANONICAL: &str = "sounds/listener/groups -> voices";
+        let source = include_str!("audio_system.rs");
+
+        let start_voice = function_body(source, "fn start_voice(");
+        let voice_write = start_voice
+            .find("self.voices.write()")
+            .expect("start_voice takes the voice write lock");
+        for snapshot in [
+            "self.sounds.read()",
+            "self.listener.read()",
+            "self.groups.read()",
+        ] {
+            let last = start_voice
+                .rfind(snapshot)
+                .unwrap_or_else(|| panic!("start_voice reads {snapshot}"));
+            assert!(
+                last < voice_write,
+                "{CANONICAL} is violated: start_voice takes {snapshot} after self.voices.write()"
+            );
+        }
+        let while_locked = &start_voice[voice_write + "self.voices.write()".len()..];
+        for lock in [".read()", ".write()"] {
+            assert!(
+                !while_locked.contains(lock),
+                "{CANONICAL} is violated: start_voice calls {lock} while holding voices"
+            );
+        }
+
+        let mix = function_body(source, "pub fn mix_interleaved(");
+        let groups = mix.find("self.groups.read()").expect("mix reads groups");
+        let voices = mix.find("self.voices.write()").expect("mix locks voices");
+        let sounds = mix.find("self.sounds.read()").expect("mix reads sounds");
+        assert!(
+            groups < voices,
+            "{CANONICAL} is violated: mix_interleaved locks voices before reading groups"
+        );
+        assert!(
+            voices < sounds,
+            "{CANONICAL} is violated: mix_interleaved reads sounds before locking voices"
         );
     }
 
