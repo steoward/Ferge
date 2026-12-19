@@ -1992,13 +1992,14 @@ pub struct Renderer {
     /// Temporal anti-aliasing requested for the deferred path.
     taa: bool,
     /// Draw the blended overlays into the HDR target before the TAA resolve
-    /// instead of after the post composite.
+    /// instead of after the post composite, and the history drops that policy
+    /// changes requested.
     ///
     /// On by default, and only honoured while TAA is on: the overlays then
     /// accumulate, bloom and tone-map with the scene. Off reproduces the
     /// pre-TAA-05 chain exactly and is the legacy arm the overlay crawl
     /// measurement compares against.
-    overlay_in_hdr: bool,
+    overlay_policy: OverlayPolicy,
     /// Per-frame cascaded shadow fitting for the GPU deferred path.
     shadow_pass: ShadowPass,
     /// World bounds of the loaded level, used to fit the GPU light volume.
@@ -2100,8 +2101,51 @@ fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
 /// only correct while a resolve will run. Without TAA there is no history to
 /// join, and the legacy chain (complete the post stack, then draw the overlays
 /// over the composite) stays the exact pre-TAA-05 image.
+///
+/// Moving overlays keep the join too (the W26-20 policy): the committed
+/// motion measurement in `ow_render::gpu_deferred` clears a vacated overlay's
+/// ghost in one frame against a four-frame bound, so a split chain, a reduced
+/// history weight or an overlay velocity attachment would cost more than the
+/// measured defect. The post arm remains the negative control.
 fn overlays_join_hdr(taa: bool, overlay_in_hdr: bool) -> bool {
     taa && overlay_in_hdr
+}
+
+/// Overlay-in-HDR policy and the TAA history drops it requested.
+///
+/// The real drop needs the GL-backed deferred pipeline, so the request count
+/// is the headless observable: changing the policy requests exactly one drop,
+/// while re-applying the same value requests none. The history holds overlay
+/// colours from the other chain, so a change without a drop would ghost them
+/// into the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayPolicy {
+    /// Draw the blended overlays into the HDR target before the TAA resolve.
+    in_hdr: bool,
+    /// History drops requested so far.
+    resets: u32,
+}
+
+impl Default for OverlayPolicy {
+    fn default() -> Self {
+        // On reproduces the pre-setting image.
+        Self {
+            in_hdr: true,
+            resets: 0,
+        }
+    }
+}
+
+impl OverlayPolicy {
+    /// Applies `in_hdr`; returns whether it changed and so needs one drop.
+    fn set(&mut self, in_hdr: bool) -> bool {
+        if self.in_hdr == in_hdr {
+            return false;
+        }
+        self.in_hdr = in_hdr;
+        self.resets = self.resets.saturating_add(1);
+        true
+    }
 }
 
 /// Simulated seconds one presented frame represents: its fixed steps.
@@ -2420,7 +2464,7 @@ impl Renderer {
             use_gpu_deferred: false,
             use_gpu_skinning: false,
             taa: false,
-            overlay_in_hdr: true,
+            overlay_policy: OverlayPolicy::default(),
             shadow_pass: ShadowPass::new(SHADOW_MAP_SIZE, SHADOW_CASCADE_COUNT),
             scene_bounds: (Vec3::splat(-100.0), Vec3::splat(100.0)),
             water,
@@ -2717,6 +2761,24 @@ impl Renderer {
     /// Whether TAA can take effect on the current rendering path.
     pub fn taa_supported(&self) -> bool {
         taa_available(self.use_gpu_deferred, self.gpu_deferred.is_some())
+    }
+
+    /// Sets whether blended overlays join the HDR image before the TAA
+    /// resolve.
+    ///
+    /// A change drops the TAA history exactly once: the history holds overlay
+    /// colours from the other chain, so keeping it would ghost the old
+    /// placement into the new one. Re-applying the current value (startup, an
+    /// unrelated settings save) is a no-op. Returns whether the value changed.
+    pub fn set_overlay_in_hdr(&mut self, enabled: bool) -> bool {
+        let changed = self.overlay_policy.set(enabled);
+        if !changed {
+            return false;
+        }
+        if let Some(gpu) = self.gpu_deferred.as_ref() {
+            gpu.reset_taa_history();
+        }
+        true
     }
 
     pub fn aspect(&self) -> f32 {
@@ -3149,7 +3211,8 @@ impl Renderer {
                     // `finish_overlay_frame` below. Without TAA there is no
                     // history to join and the legacy chain keeps the exact
                     // pre-TAA-05 image.
-                    let temporal_overlays = overlays_join_hdr(self.taa, self.overlay_in_hdr);
+                    let temporal_overlays =
+                        overlays_join_hdr(self.taa, self.overlay_policy.in_hdr);
                     let projection = if temporal_overlays {
                         gpu.render_instanced_for_overlays_with_history_into_hdr(
                             self.history_batch.as_slice(),
@@ -8220,6 +8283,44 @@ mod tests {
             "there is no history to join without TAA"
         );
         assert!(!overlays_join_hdr(false, false));
+    }
+
+    /// The overlay policy is a setting now, but its history contract is not
+    /// optional: a change moves the overlays to the other chain, whose colours
+    /// the history still holds, so exactly one drop is requested per change -
+    /// and none for re-applying the same value (startup, unrelated saves).
+    #[test]
+    fn changing_the_overlay_policy_requests_exactly_one_history_drop() {
+        let mut policy = OverlayPolicy::default();
+        assert!(policy.in_hdr, "the default must reproduce today's image");
+        assert!(overlays_join_hdr(true, policy.in_hdr));
+
+        assert!(!policy.set(true), "re-applying the default is a no-op");
+        assert_eq!(policy.resets, 0, "a no-op must not drop history");
+
+        assert!(policy.set(false), "a toggle changes the policy");
+        assert_eq!(policy.resets, 1, "one change requests exactly one drop");
+        assert!(
+            !overlays_join_hdr(true, policy.in_hdr),
+            "the toggle must change the routing"
+        );
+
+        assert!(!policy.set(false));
+        assert_eq!(policy.resets, 1, "the same value must not drop again");
+
+        assert!(policy.set(true));
+        assert_eq!(policy.resets, 2);
+        assert!(overlays_join_hdr(true, policy.in_hdr));
+
+        // Pin the single production call site: a second unguarded reset in
+        // the setter (or elsewhere in the renderer) would throw history away.
+        let source = include_str!("render.rs");
+        let production = &source[..source.find("mod tests {").expect("the test module")];
+        assert_eq!(
+            production.matches("reset_taa_history()").count(),
+            1,
+            "only the overlay policy setter may request a TAA history drop"
+        );
     }
 
     /// Presented frames before the settled TAA decay starts: the first jitter

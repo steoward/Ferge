@@ -9826,6 +9826,18 @@ mod tests {
     /// [`OVERLAY_MOTION_PERSISTENCE_BOUND`]. The post arm is the negative
     /// control there - it draws after the resolve, so its vacated pixels are
     /// clean on the first frame.
+    ///
+    /// # Moving-overlay policy (W26-20)
+    ///
+    /// Keep the HDR join. A moving overlay's ghost clears in one frame, well
+    /// inside [`OVERLAY_MOTION_PERSISTENCE_BOUND`], so the join that removes
+    /// the static overlay's crawl stays for moving ones too. The policy
+    /// alternatives cost more than the measured defect: splitting short-lived
+    /// particles out of the HDR chain changes the `draw_overlays` order
+    /// contract, scaling overlay pixels' history weight down spends the crawl
+    /// improvement, and an overlay velocity attachment is a new per-overlay
+    /// input the blend passes do not write. Re-open the policy only with a
+    /// measurement beyond the bound.
     #[test]
     #[ignore = "requires a GPU and a desktop session"]
     fn overlays_join_the_taa_history_instead_of_crawling() {
@@ -10258,7 +10270,7 @@ mod tests {
         let (hdr_peak, hdr_persistence, hdr_never, hdr_ages) =
             measure(&hdr_motion, &hdr_background);
         println!(
-            "  [overlay motion] {move_texels} texels/frame, {move_frames} moving + {settle_frames} parked frames, threshold {OVERLAY_MOTION_THRESHOLD}: post peak {post_peak} persistence {post_persistence} ({post_never} never) || HDR peak {hdr_peak} persistence {hdr_persistence} ({hdr_never} never) (byte diff vs overlay-free background)"
+            "  [overlay motion] {move_texels} texels/frame, {move_frames} moving + {settle_frames} parked frames, threshold {OVERLAY_MOTION_THRESHOLD}: post peak {post_peak} persistence {post_persistence} ({post_never} never) || HDR peak {hdr_peak} persistence {hdr_persistence} ({hdr_never} never) (byte diff vs overlay-free background; sensitivity bound {OVERLAY_MOTION_PEAK_BOUND}, persistence bound {OVERLAY_MOTION_PERSISTENCE_BOUND})"
         );
         let ages: Vec<u32> = hdr_ages.iter().take(12).copied().collect();
         println!("  [overlay motion] HDR max residual by frames since vacation: {ages:?}");
