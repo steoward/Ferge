@@ -221,3 +221,28 @@ cross-scope note for the ROADMAP owner, not this package's edit.
   (`crates/asset/src/ycd.rs:63-64`).
 - HEAD can move again; every finding names its symbol or test name next to the
   line range so it can be re-located.
+
+---
+
+## Observed library run (wave 27, W27-15) - the static pins turned into observed passes
+
+The Method section promised a future `cargo test -p ow-asset --lib` run with the two
+local-population tests skipped. That run is now recorded:
+
+- **Command:** `cargo test -p ow-asset --lib -j 2 -- --skip parses_local_vehicle_clip_dictionaries --skip test_local_gta5_rpf_inspection_if_available`
+- **HEAD at run:** `2bac2e798a57da4f86ff8c6bf8efb25bdb5aa2df` (verified before the runs;
+  `crates/asset` was clean). HEAD was `6d41206` when this was written; that commit
+  touches only `crates/platform/src/window.rs`, and
+  `crates/asset/src/async_streamer.rs` is blob `f395ad4` at both, so the result
+  applies to both.
+- **Date:** 2026-12-20, Windows, rustc/cargo 1.100.1.
+- **Summary (verbatim):** `test result: ok. 483 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 22.56s`
+  (a first run before it: `test result: ok. 483 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 21.92s`).
+- The two filtered tests are exactly the ones that read the local GTA V install
+  (`parses_local_vehicle_clip_dictionaries`, `test_local_gta5_rpf_inspection_if_available`);
+  **no GTA V asset was read**.
+- **Caveat:** shared host - the rest of the wave-27 swarm was building at `-j 2` at the
+  same time, so the durations are one sample, not a baseline.
+
+This makes the pins observed passes for what the library suite covers; the by-design
+and "could not verify" limits above still stand.
