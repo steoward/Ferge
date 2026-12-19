@@ -5680,6 +5680,15 @@ unsafe fn gl_get_active_uniform_blockiv(
 /// program's block there. Values are written with [`UniformBlock::upload`];
 /// once the buffer is bound, `glUniform*` on the block's members no longer
 /// reaches the shader.
+///
+/// # Context contract
+/// The buffer belongs to the context that created it. [`Drop`] deletes it only
+/// while a context is current on the dropping thread
+/// ([`gl::context_is_current`]); without one it skips the delete instead of
+/// issuing an undefined GL call, and the buffer dies with its context. The
+/// check is necessary, not sufficient: the current context must own the buffer
+/// (or share its name). Keep the window/context alive until the block is
+/// dropped to reclaim its GPU memory.
 pub struct UniformBlock {
     binding: u32,
     buffer: u32,
@@ -5795,16 +5804,32 @@ impl UniformBlock {
         gl::glBindBuffer(GL_UNIFORM_BUFFER, previous as u32);
         Ok(())
     }
+
+    /// Deletes the owned buffer through `deleter` only when a context is
+    /// current, clearing the handle so a second release deletes nothing.
+    ///
+    /// Returns whether the delete was issued. Without a current context the
+    /// handle is kept: the buffer still belongs to the context that created
+    /// it, and a later release on that context may still reclaim it.
+    fn release_if_current(
+        &mut self,
+        context_is_current: bool,
+        deleter: &mut impl GlObjectDeleter,
+    ) -> bool {
+        if self.buffer == 0 || !context_is_current {
+            return false;
+        }
+        deleter.delete_buffer(self.buffer);
+        self.buffer = 0;
+        true
+    }
 }
 
 impl Drop for UniformBlock {
     fn drop(&mut self) {
-        unsafe {
-            if self.buffer != 0 {
-                gl::glDeleteBuffers(1, &self.buffer);
-                self.buffer = 0;
-            }
-        }
+        // Context contract (see the type docs): never call GL without a
+        // current context; the buffer dies with the context that owns it.
+        self.release_if_current(gl::context_is_current(), &mut CurrentGlContext);
     }
 }
 
@@ -6976,6 +7001,41 @@ mod tests {
             deleter.textures,
             vec![3],
             "disarmed resources belong to the caller"
+        );
+    }
+
+    /// A uniform block owns one buffer: the context-gated release deletes it
+    /// exactly once, keeps the handle when no context is current, and a
+    /// second release is a no-op.
+    #[test]
+    fn uniform_block_releases_its_buffer_only_once_and_only_with_a_context() {
+        let mut block = UniformBlock {
+            binding: 2,
+            buffer: 11,
+            allocation: 64,
+            packed: 48,
+        };
+        let mut deleter = CountingGlDeleter::default();
+
+        assert!(!block.release_if_current(false, &mut deleter));
+        assert!(
+            deleter.buffers.is_empty(),
+            "no GL call may be issued without a current context"
+        );
+        assert_eq!(
+            block.buffer, 11,
+            "a skipped delete keeps the handle for the context that owns it"
+        );
+
+        assert!(block.release_if_current(true, &mut deleter));
+        assert_eq!(deleter.buffers, vec![11], "exactly one delete per owned name");
+        assert_eq!(block.buffer, 0);
+
+        assert!(!block.release_if_current(true, &mut deleter));
+        assert_eq!(
+            deleter.buffers,
+            vec![11],
+            "a double release must not delete again"
         );
     }
 
