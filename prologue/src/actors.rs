@@ -512,7 +512,7 @@ impl Actor {
             let rot = Quat::from_axis_angle(Vec3::UP, self.yaw)
                 * Quat::from_axis_angle(Vec3::RIGHT, pitch);
             let center = self.feet + Vec3::new(0.0, 0.30 * (1.0 - fall * 0.55), 0.0);
-            let body = crate::geom::build_fallback_humanoid([
+            let body = fallback_body([
                 tint,
                 tint * 0.75,
                 Vec4::new(0.76, 0.60, 0.48, 1.0),
@@ -522,7 +522,7 @@ impl Actor {
                 .translate(center)
                 .rotate(rot)
                 .scale(Vec3::new(1.0, 1.0, 1.0));
-            out.append_transformed(&body, &mat, Vec4::ONE);
+            out.append_transformed(body, &mat, Vec4::ONE);
             return;
         }
 
@@ -608,7 +608,7 @@ impl Actor {
                 .translate(hand)
                 .rotate(rot)
                 .scale(Vec3::ONE);
-            out.append_transformed(&gun, &mat, Vec4::ONE);
+            out.append_transformed(gun, &mat, Vec4::ONE);
         }
 
         // Muzzle flash
@@ -628,7 +628,23 @@ fn limb(out: &mut MeshBuf, a: Vec3, b: Vec3, r: f32, color: Vec4) {
     out.cylinder(a, b, r, r * 0.88, 6, color);
 }
 
-fn gun_mesh() -> MeshBuf {
+/// The shared sidearm silhouette.
+///
+/// Rebuild key: none - the gun has no per-actor inputs. Every aiming actor
+/// draws the same three boxes, and only the placement (hand position + yaw)
+/// differs, so one template serves the whole process. Should the silhouette
+/// ever depend on the weapon model, key the cache by that model instead of
+/// dropping this one.
+fn gun_mesh() -> &'static MeshBuf {
+    use std::sync::OnceLock;
+
+    static GUN: OnceLock<MeshBuf> = OnceLock::new();
+    GUN.get_or_init(build_gun_mesh)
+}
+
+fn build_gun_mesh() -> MeshBuf {
+    #[cfg(test)]
+    GUN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut m = MeshBuf::new();
     let dark = Vec4::new(0.10, 0.10, 0.11, 1.0);
     let metal = Vec4::new(0.22, 0.22, 0.24, 1.0);
@@ -636,6 +652,40 @@ fn gun_mesh() -> MeshBuf {
     m.aabb(Vec3::new(0.0, -0.07, 0.02), Vec3::new(0.030, 0.075, 0.05), metal, 1.0);
     m.aabb(Vec3::new(0.0, 0.03, 0.42), Vec3::new(0.018, 0.018, 0.10), metal, 1.0);
     m
+}
+
+/// Test-only build counter: a steady frame must not rebuild the gun template.
+#[cfg(test)]
+static GUN_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The fallback humanoid for one palette, built once per distinct palette.
+///
+/// Rebuild key: the 16 exact `f32` bit patterns of the four palette colours
+/// (`[coat, trousers, skin, hair]`). The dead pose's position and fall
+/// rotation are applied as the draw transform and are not baked into the
+/// mesh, so they are deliberately not part of the key. Any changed colour bit
+/// is a new key and regenerates; equal colours share one template. Entries are
+/// leaked on purpose - there is one per distinct actor palette for the life of
+/// the process, exactly like the vehicle wheel cache.
+fn fallback_body(palette: [Vec4; 4]) -> &'static MeshBuf {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<[u32; 16], &'static MeshBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut key = [0u32; 16];
+    for (i, color) in palette.iter().enumerate() {
+        key[i * 4] = color.x.to_bits();
+        key[i * 4 + 1] = color.y.to_bits();
+        key[i * 4 + 2] = color.z.to_bits();
+        key[i * 4 + 3] = color.w.to_bits();
+    }
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.entry(key).or_insert_with(|| -> &'static MeshBuf {
+        Box::leak(Box::new(crate::geom::build_fallback_humanoid(palette)))
+    })
 }
 
 /// Steps `current` toward `target` by at most `max_step`, wrapped to `-π..=π`.
@@ -3500,5 +3550,309 @@ mod tests {
             assert!(feet.x.is_finite() && feet.y.is_finite() && feet.z.is_finite());
             assert_eq!(gangster.actor.faction, Faction::Gang);
         }
+    }
+
+    // -- Cached actor geometry ---------------------------------------------
+
+    /// FNV-1a over the exact bits of one mesh: every vertex field and every
+    /// index. Any changed bit changes the digest.
+    fn mesh_digest(mesh: &MeshBuf) -> u64 {
+        fn mix(hash: &mut u64, bits: u32) {
+            *hash ^= u64::from(bits);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fn fold_vec2(hash: &mut u64, v: ow_math::Vec2) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+        }
+        fn fold_vec3(hash: &mut u64, v: Vec3) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+            mix(hash, v.z.to_bits());
+        }
+        fn fold_vec4(hash: &mut u64, v: Vec4) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+            mix(hash, v.z.to_bits());
+            mix(hash, v.w.to_bits());
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for v in &mesh.verts {
+            fold_vec3(&mut hash, v.position);
+            fold_vec3(&mut hash, v.normal);
+            fold_vec3(&mut hash, v.tangent);
+            fold_vec3(&mut hash, v.bitangent);
+            fold_vec4(&mut hash, v.color);
+            fold_vec2(&mut hash, v.uv0);
+            fold_vec2(&mut hash, v.uv1);
+            fold_vec4(&mut hash, v.bone_weights);
+            for i in v.bone_indices {
+                mix(&mut hash, i);
+            }
+        }
+        for i in &mesh.indices {
+            mix(&mut hash, *i);
+        }
+        hash
+    }
+
+    /// Order-sensitive fold of one frame digest into a running digest.
+    fn fold_digest(running: u64, frame: u64) -> u64 {
+        running.rotate_left(9) ^ frame
+    }
+
+    const DIGEST_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+    fn posed(
+        name: &'static str,
+        faction: Faction,
+        feet: Vec3,
+        yaw: f32,
+        state: ActorState,
+        tint: Vec4,
+    ) -> Actor {
+        let mut actor = Actor::new(name, faction, feet, yaw, "frame");
+        actor.state = state;
+        actor.tint = tint;
+        actor
+    }
+
+    /// The complete actor draw buffer of one reference frame: every actor
+    /// class and draw state the mission puts on screen at once, at fixed
+    /// poses.
+    ///
+    /// Actor geometry is resolution independent, so this is the full buffer
+    /// the 1280x720 rasterizer consumes; the digest pins every vertex bit
+    /// rather than pixels.
+    fn reference_frame() -> MeshBuf {
+        let player_tint = Vec4::new(0.24, 0.26, 0.30, 1.0);
+        let cop_tint = Vec4::new(0.11, 0.15, 0.32, 1.0);
+        let mut actors = Vec::new();
+
+        // Player aiming: the gun template is drawn.
+        let mut player = posed(
+            "MICHAEL",
+            Faction::Player,
+            Vec3::new(0.5, 0.0, 1.5),
+            0.4,
+            ActorState::Aim,
+            player_tint,
+        );
+        player.phase = 1.2;
+        actors.push(player);
+
+        // Companion walking: swinging limbs.
+        let mut companion = posed(
+            "TREVOR",
+            Faction::Companion,
+            Vec3::new(-2.0, 0.0, 3.0),
+            -0.8,
+            ActorState::Walk,
+            Vec4::new(0.55, 0.29, 0.18, 1.0),
+        );
+        companion.vel = Vec3::new(2.6, 0.0, 0.7);
+        companion.phase = 2.1;
+        actors.push(companion);
+
+        // Hostage with hands up.
+        let mut hostage = posed(
+            "HOSTAGE",
+            Faction::Hostage,
+            Vec3::new(1.0, 0.0, -1.0),
+            2.4,
+            ActorState::Idle,
+            Vec4::new(0.62, 0.60, 0.55, 1.0),
+        );
+        hostage.surrender = 0.8;
+        hostage.phase = 0.5;
+        actors.push(hostage);
+
+        // Cop firing: gun drawn, muzzle flash.
+        let mut cop = posed(
+            "N.Y.S.P.",
+            Faction::Police,
+            Vec3::new(-1.0, 0.0, -2.5),
+            1.1,
+            ActorState::Shoot,
+            cop_tint,
+        );
+        cop.flash = 0.06;
+        cop.phase = 3.3;
+        actors.push(cop);
+
+        // Civilian crouched, and a gangster running.
+        let mut civilian = posed(
+            "CIVILIAN",
+            Faction::Civilian,
+            Vec3::new(4.0, 0.0, 0.0),
+            -1.3,
+            ActorState::Crouch,
+            Vec4::new(0.55, 0.52, 0.47, 1.0),
+        );
+        civilian.phase = 4.0;
+        actors.push(civilian);
+        let mut gang = posed(
+            "GANGSTER",
+            Faction::Gang,
+            Vec3::new(-4.0, 0.0, 2.5),
+            2.0,
+            ActorState::Run,
+            Vec4::new(0.35, 0.30, 0.18, 1.0),
+        );
+        gang.vel = Vec3::new(0.0, 0.0, 5.0);
+        gang.phase = 5.1;
+        actors.push(gang);
+
+        // Two fallen actors sharing one palette (one template) and a third on
+        // a different palette (a second key), each at its own fall angle.
+        for (feet, fall, yaw) in [
+            (Vec3::new(2.5, 0.0, 2.0), 0.65f32, 0.9f32),
+            (Vec3::new(-2.8, 0.0, -3.0), 0.25, -0.4),
+        ] {
+            let mut fallen = posed("COP", Faction::Police, feet, yaw, ActorState::Dead, cop_tint);
+            fallen.fall = fall;
+            actors.push(fallen);
+        }
+        let mut down = posed(
+            "GANG",
+            Faction::Gang,
+            Vec3::new(-3.0, 0.0, -1.5),
+            -2.2,
+            ActorState::Dead,
+            Vec4::new(0.35, 0.30, 0.18, 1.0),
+        );
+        down.fall = 0.3;
+        actors.push(down);
+
+        let mut out = MeshBuf::new();
+        for actor in &actors {
+            actor.build_body(&mut out, 1.8);
+        }
+        out
+    }
+
+    /// The templates served from the caches are bit-for-bit the meshes the
+    /// uncached builders produce, for every vertex field and index.
+    #[test]
+    fn cached_actor_templates_are_bit_identical_to_fresh_builds() {
+        assert_eq!(
+            mesh_digest(gun_mesh()),
+            mesh_digest(&build_gun_mesh()),
+            "the cached gun differs from a fresh build"
+        );
+        for palette in [
+            [
+                Vec4::new(0.24, 0.26, 0.30, 1.0),
+                Vec4::new(0.18, 0.195, 0.225, 1.0),
+                Vec4::new(0.76, 0.60, 0.48, 1.0),
+                Vec4::new(0.18, 0.14, 0.11, 1.0),
+            ],
+            [
+                Vec4::new(0.11, 0.15, 0.32, 1.0),
+                Vec4::new(0.0825, 0.1125, 0.24, 1.0),
+                Vec4::new(0.76, 0.60, 0.48, 1.0),
+                Vec4::new(0.18, 0.14, 0.11, 1.0),
+            ],
+        ] {
+            assert_eq!(
+                mesh_digest(fallback_body(palette)),
+                mesh_digest(&crate::geom::build_fallback_humanoid(palette)),
+                "the cached humanoid differs from a fresh build for {palette:?}"
+            );
+        }
+    }
+
+    /// A steady frame hits the cache: the gun is one allocation for the whole
+    /// process, and the humanoid is one per exact palette while any changed
+    /// colour bit is a new key.
+    #[test]
+    fn steady_actor_frames_reuse_one_template_per_key() {
+        // The gun: every aiming actor shares one allocation, and 120 steady
+        // aiming frames rebuild nothing.
+        assert!(std::ptr::eq(gun_mesh(), gun_mesh()));
+        let builds = GUN_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut aimer = Actor::new("AIM", Faction::Police, Vec3::ZERO, 0.3, "frame");
+        aimer.state = ActorState::Aim;
+        let mut out = MeshBuf::new();
+        for _ in 0..120 {
+            out.clear();
+            aimer.build_body(&mut out, 1.8);
+        }
+        assert_eq!(
+            GUN_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            builds,
+            "120 steady aiming frames rebuilt the gun"
+        );
+
+        // The humanoid: equal palettes share one allocation...
+        let palette = [
+            Vec4::new(0.3, 0.2, 0.1, 1.0),
+            Vec4::new(0.1, 0.2, 0.3, 1.0),
+            Vec4::new(0.76, 0.60, 0.48, 1.0),
+            Vec4::new(0.18, 0.14, 0.11, 1.0),
+        ];
+        let first = fallback_body(palette);
+        for _ in 0..64 {
+            assert!(
+                std::ptr::eq(first, fallback_body(palette)),
+                "an equal palette rebuilt the humanoid"
+            );
+        }
+        // ...and one changed bit is a different key with its own mesh.
+        let mut changed = palette;
+        changed[1].w = f32::from_bits(changed[1].w.to_bits() ^ 1);
+        let second = fallback_body(changed);
+        assert!(!std::ptr::eq(first, second), "a changed palette reused the old mesh");
+        assert_ne!(mesh_digest(first), mesh_digest(second));
+    }
+
+    /// Full actor buffer digest of the reference frame, captured from the
+    /// uncached HEAD code before the template caches were added. The cache
+    /// must return exactly the same bits for the whole 1280x720 frame.
+    const REFERENCE_FRAME_DIGEST: u64 = 10429967077001203201;
+
+    #[test]
+    fn the_reference_frame_at_1280x720_is_bit_identical() {
+        assert_eq!(
+            mesh_digest(&reference_frame()),
+            REFERENCE_FRAME_DIGEST,
+            "the reference frame changed"
+        );
+    }
+
+    /// Running digest of 120 one-sixtieth frames of a moving pose (a walking
+    /// aimer plus a falling actor), captured from the uncached HEAD code: the
+    /// cache must not freeze or alter any frame.
+    const MOVING_POSE_DIGEST: u64 = 8423601154363447047;
+
+    #[test]
+    fn a_moving_pose_is_bit_identical_frame_by_frame() {
+        let mut aimer = Actor::new("MOVER", Faction::Police, Vec3::new(1.0, 0.0, 2.0), 0.7, "frame");
+        aimer.state = ActorState::Aim;
+        aimer.tint = Vec4::new(0.11, 0.15, 0.32, 1.0);
+        aimer.vel = Vec3::new(3.2, 0.0, 1.1);
+        let mut dying = Actor::new("DYING", Faction::Gang, Vec3::new(-2.0, 0.0, 1.0), -1.0, "frame");
+        dying.tint = Vec4::new(0.35, 0.30, 0.18, 1.0);
+        dying.state = ActorState::Dead;
+
+        let mut running = DIGEST_SEED;
+        let mut previous: Option<u64> = None;
+        let mut frames = 0;
+        for _ in 0..120 {
+            aimer.tick(1.0 / 60.0);
+            dying.tick(1.0 / 60.0);
+            let mut out = MeshBuf::new();
+            aimer.build_body(&mut out, 1.8);
+            dying.build_body(&mut out, 1.8);
+            let digest = mesh_digest(&out);
+            if let Some(last) = previous {
+                assert_ne!(digest, last, "a moving pose repeated a frame");
+            }
+            previous = Some(digest);
+            frames += 1;
+            running = fold_digest(running, digest);
+        }
+        assert_eq!(frames, 120);
+        assert_eq!(running, MOVING_POSE_DIGEST, "the moving pose changed");
     }
 }
