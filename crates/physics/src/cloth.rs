@@ -79,6 +79,303 @@ impl ScanGroup {
     }
 }
 
+/// Largest number of grid cells one collider may cover before the grid is
+/// abandoned for that step. An oversized collider (a ground plane, a wall)
+/// would otherwise register in millions of cells; the full lane scan is exact
+/// and only costs what it cost before the index existed.
+const GRID_MAX_CELLS_PER_COLLIDER: i128 = 1024;
+
+/// Largest total number of cell entries (collider registrations) the grid may
+/// hold. Beyond this the build and memory cost outweigh the scan it saves.
+const GRID_MAX_ENTRIES: usize = 1 << 18;
+
+/// Maps a world coordinate to a grid cell coordinate. Non-finite values map to
+/// zero (NaN positions never match a collider anyway); extreme finite values
+/// saturate instead of overflowing.
+fn grid_axis(value: f32, inverse_cell_size: f32) -> i64 {
+    if !value.is_finite() {
+        return 0;
+    }
+    let scaled = value as f64 * inverse_cell_size as f64;
+    if scaled <= i64::MIN as f64 {
+        i64::MIN
+    } else if scaled >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        scaled.floor() as i64
+    }
+}
+
+/// Number of cells in `[lo, hi]`, saturating. An inverted axis spans no cells.
+fn cell_span(lo: (i64, i64, i64), hi: (i64, i64, i64)) -> i128 {
+    let axis = |a: i64, b: i64| -> i128 { (b as i128 - a as i128 + 1).max(0) };
+    axis(lo.0, hi.0)
+        .saturating_mul(axis(lo.1, hi.1))
+        .saturating_mul(axis(lo.2, hi.2))
+}
+
+/// Hash of a cell coordinate for the open-addressing table.
+fn grid_hash(key: (i64, i64, i64), mask: usize) -> usize {
+    let mut h = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (key.1 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= (key.2 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & mask
+}
+
+/// Allocation-free uniform hash grid over the expanded collider AABBs.
+///
+/// Each collider registers in every cell its expanded box overlaps, so a
+/// particle is only ever tested against colliders registered in its own cell -
+/// a superset of the colliders that can contain it. Cell entries keep the
+/// original collider order and are packed into [`ScanGroup`]s per cell, so the
+/// lane-mask kernel and the correction order are exactly the ones the full scan
+/// uses. Every buffer is cleared, never freed, on rebuild: a steady-state
+/// simulation does not allocate.
+#[derive(Debug, Clone, Default)]
+struct ColliderGrid {
+    inverse_cell_size: f32,
+    /// Coordinates of each occupied cell, indexed by cell id.
+    keys: Vec<(i64, i64, i64)>,
+    /// Open-addressing table holding cell id + 1; zero marks an empty slot.
+    /// The length is a power of two and at most half full.
+    table: Vec<u32>,
+    /// Range of `entries` for each cell (len cells + 1).
+    cell_start: Vec<u32>,
+    /// Collider indices grouped by cell, sorted inside each cell.
+    entries: Vec<u32>,
+    /// Range of `groups` for each cell (len cells + 1).
+    group_start: Vec<u32>,
+    /// Lane groups packed from each cell's entries.
+    groups: Vec<ScanGroup>,
+    /// Scratch: per-cell counts during the build, then fill cursors.
+    counts: Vec<u32>,
+    /// Set when the collider set cannot be indexed cheaply this step.
+    disabled: bool,
+    /// Whether `rebuild` has run at least once.
+    built: bool,
+    /// Inputs the current index was built from, so it is only rebuilt when
+    /// one of them actually changes.
+    built_generation: u64,
+    built_radius: f32,
+    built_spacing_bits: u32,
+}
+
+impl ColliderGrid {
+    fn cell_of(&self, position: Vec3) -> (i64, i64, i64) {
+        (
+            grid_axis(position.x, self.inverse_cell_size),
+            grid_axis(position.y, self.inverse_cell_size),
+            grid_axis(position.z, self.inverse_cell_size),
+        )
+    }
+
+    /// Cell range covered by an AABB, or `None` when the box covers too many
+    /// cells to enumerate.
+    fn cell_range(&self, min: Vec3, max: Vec3) -> Option<((i64, i64, i64), (i64, i64, i64))> {
+        let lo = self.cell_of(min);
+        let hi = self.cell_of(max);
+        if cell_span(lo, hi) > GRID_MAX_CELLS_PER_COLLIDER {
+            None
+        } else {
+            Some((lo, hi))
+        }
+    }
+
+    /// Grows and rehashes the table so `needed` entries stay at most half full.
+    fn ensure_table(&mut self, needed: usize) {
+        if self.table.len() >= needed.saturating_mul(2).max(16) {
+            return;
+        }
+        let mut size = self.table.len().max(16);
+        while size < needed.saturating_mul(2) {
+            size *= 2;
+        }
+        self.table.clear();
+        self.table.resize(size, 0);
+        let mask = size - 1;
+        for (id, &key) in self.keys.iter().enumerate() {
+            let mut slot = grid_hash(key, mask);
+            while self.table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = id as u32 + 1;
+        }
+    }
+
+    /// Returns the id of `key`, creating it when absent. The caller must have
+    /// reserved table space with [`Self::ensure_table`].
+    fn intern(&mut self, key: (i64, i64, i64)) -> u32 {
+        let mask = self.table.len() - 1;
+        let mut slot = grid_hash(key, mask);
+        loop {
+            let entry = self.table[slot];
+            if entry == 0 {
+                let id = self.keys.len() as u32;
+                self.keys.push(key);
+                self.table[slot] = id + 1;
+                return id;
+            }
+            if self.keys[(entry - 1) as usize] == key {
+                return entry - 1;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn find(&self, key: (i64, i64, i64)) -> Option<u32> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = grid_hash(key, mask);
+        loop {
+            let entry = self.table[slot];
+            if entry == 0 {
+                return None;
+            }
+            if self.keys[(entry - 1) as usize] == key {
+                return Some(entry - 1);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Cell containing `position`, if any collider registered there.
+    fn lookup(&self, position: Vec3) -> Option<u32> {
+        self.find(self.cell_of(position))
+    }
+
+    /// Rebuilds the index from this step's expanded colliders.
+    fn rebuild(&mut self, expanded: &[(Vec3, Vec3)], spacing: f32) {
+        self.keys.clear();
+        self.table.fill(0);
+        self.cell_start.clear();
+        self.entries.clear();
+        self.group_start.clear();
+        self.groups.clear();
+        self.counts.clear();
+        self.disabled = false;
+        if expanded.is_empty() {
+            return;
+        }
+
+        // Cell size: a typical collider should cover a handful of cells, and a
+        // cell should never be smaller than the cloth spacing, or a tightly
+        // packed sheet would touch every collider's cells.
+        let mut extent_sum = 0.0f64;
+        for &(min, max) in expanded {
+            let d = max - min;
+            let volume =
+                (d.x.max(0.0) as f64) * (d.y.max(0.0) as f64) * (d.z.max(0.0) as f64);
+            extent_sum += volume.cbrt();
+        }
+        let mean_extent = (extent_sum / expanded.len() as f64) as f32;
+        let spacing = if spacing.is_finite() { spacing.abs() } else { 0.0 };
+        let cell_size = mean_extent.max(spacing).max(1.0e-3);
+        self.inverse_cell_size = 1.0 / cell_size;
+
+        // Counting pass: intern every overlapped cell and count its entries.
+        let mut total = 0usize;
+        for &(min, max) in expanded {
+            let Some((lo, hi)) = self.cell_range(min, max) else {
+                self.disabled = true;
+                break;
+            };
+            let span = cell_span(lo, hi) as usize;
+            if total + span > GRID_MAX_ENTRIES {
+                self.disabled = true;
+                break;
+            }
+            total += span;
+            self.ensure_table(self.keys.len() + span);
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    for z in lo.2..=hi.2 {
+                        let cell = self.intern((x, y, z));
+                        if cell as usize >= self.counts.len() {
+                            self.counts.push(0);
+                        }
+                        self.counts[cell as usize] += 1;
+                    }
+                }
+            }
+        }
+        if self.disabled {
+            self.keys.clear();
+            self.table.fill(0);
+            self.counts.clear();
+            return;
+        }
+
+        // Prefix sums; `counts` then becomes the per-cell fill cursor.
+        let cells = self.keys.len();
+        self.cell_start.reserve(cells + 1);
+        let mut running = 0u32;
+        for &count in &self.counts {
+            self.cell_start.push(running);
+            running += count;
+        }
+        self.cell_start.push(running);
+        self.entries.resize(running as usize, 0);
+        for (cursor, &start) in self.counts.iter_mut().zip(&self.cell_start) {
+            *cursor = start;
+        }
+
+        // Fill pass in collider order: each cell's entries end up sorted.
+        for (collider, &(min, max)) in expanded.iter().enumerate() {
+            let (lo, hi) = self
+                .cell_range(min, max)
+                .expect("the counting pass accepted this collider");
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    for z in lo.2..=hi.2 {
+                        let cell = self
+                            .find((x, y, z))
+                            .expect("the counting pass interned this cell");
+                        let slot = self.counts[cell as usize] as usize;
+                        self.entries[slot] = collider as u32;
+                        self.counts[cell as usize] += 1;
+                    }
+                }
+            }
+        }
+
+        // Pack each cell's entries into padded lane groups.
+        let mut group_total = 0u32;
+        self.group_start.reserve(cells + 1);
+        for cell in 0..cells {
+            self.group_start.push(group_total);
+            let len = (self.cell_start[cell + 1] - self.cell_start[cell]) as usize;
+            group_total += len.div_ceil(SCAN_LANES) as u32;
+        }
+        self.group_start.push(group_total);
+        self.groups.reserve(group_total as usize);
+        for cell in 0..cells {
+            let start = self.cell_start[cell] as usize;
+            let end = self.cell_start[cell + 1] as usize;
+            let mut base = start;
+            while base < end {
+                let stop = (base + SCAN_LANES).min(end);
+                let mut group = ScanGroup::new();
+                for (lane, slot) in (base..stop).enumerate() {
+                    let (min, max) = expanded[self.entries[slot] as usize];
+                    group.min_x[lane] = min.x;
+                    group.min_y[lane] = min.y;
+                    group.min_z[lane] = min.z;
+                    group.max_x[lane] = max.x;
+                    group.max_y[lane] = max.y;
+                    group.max_z[lane] = max.z;
+                }
+                self.groups.push(group);
+                base = stop;
+            }
+        }
+    }
+}
+
 fn vec3_is_finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
@@ -160,6 +457,13 @@ pub struct Cloth {
     /// scan. Rebuilt in place every `collide()` so it never reallocates once
     /// grown.
     scan_groups: Vec<ScanGroup>,
+    /// Per-collider spatial index used to skip lane groups no collider near the
+    /// particle could correct. Rebuilt only when the colliders, collision
+    /// radius or spacing change.
+    grid: ColliderGrid,
+    /// Bumped whenever the collider list changes, so `grid` knows when it is
+    /// stale.
+    collider_generation: u64,
     width: usize,
     height: usize,
 }
@@ -238,6 +542,8 @@ impl Cloth {
             colliders: Vec::new(),
             expanded_colliders: Vec::new(),
             scan_groups: Vec::new(),
+            grid: ColliderGrid::default(),
+            collider_generation: 0,
             width,
             height,
         }
@@ -319,10 +625,12 @@ impl Cloth {
 
     pub fn add_collider(&mut self, aabb: AABB) {
         self.colliders.push(aabb);
+        self.collider_generation = self.collider_generation.wrapping_add(1);
     }
 
     pub fn clear_colliders(&mut self) {
         self.colliders.clear();
+        self.collider_generation = self.collider_generation.wrapping_add(1);
     }
 
     /// Advances the simulation, splitting large frame deltas into stable
@@ -377,6 +685,14 @@ impl Cloth {
     }
 
     fn collide(&mut self) {
+        let _ = self.collide_inner(true);
+    }
+
+    /// Runs one collision pass and returns the number of lane containment
+    /// tests it performed. `use_index` switches the per-collider grid on; the
+    /// unindexed path is the pre-index lane scan, kept so tests can compare
+    /// the two on identical state.
+    fn collide_inner(&mut self, use_index: bool) -> usize {
         // An infinite radius would push every particle to infinity.
         let radius = if self.config.collision_radius.is_finite() {
             self.config.collision_radius.max(0.0)
@@ -417,7 +733,7 @@ impl Cloth {
         }
         if expanded.is_empty() {
             self.scan_groups.clear();
-            return;
+            return 0;
         }
         let collider_count = expanded.len();
 
@@ -428,7 +744,7 @@ impl Cloth {
         // They are separate functions so each hot loop is optimized on its own.
         if collider_count < SCAN_MIN_COLLIDERS {
             scan_colliders_scalar(&mut self.particles, expanded, union_min, union_max);
-            return;
+            return 0;
         }
 
         // Repack the surviving colliders into lane groups so the per-particle
@@ -451,13 +767,41 @@ impl Cloth {
             }
             scan_groups.push(group);
         }
+
+        if use_index {
+            // The index depends only on the colliders, the collision radius and
+            // the spacing, so it survives the many collision passes of a step
+            // and is rebuilt only when one of them changes. A collider set the
+            // grid cannot cover cheaply falls back to the full lane scan, which
+            // is exact by construction.
+            let spacing = self.config.spacing;
+            let stale = !self.grid.built
+                || self.grid.built_generation != self.collider_generation
+                || self.grid.built_radius != radius
+                || self.grid.built_spacing_bits != spacing.to_bits();
+            if stale {
+                self.grid.rebuild(&self.expanded_colliders, spacing);
+                self.grid.built = true;
+                self.grid.built_generation = self.collider_generation;
+                self.grid.built_radius = radius;
+                self.grid.built_spacing_bits = spacing.to_bits();
+            }
+            if !self.grid.disabled {
+                return scan_colliders_indexed(
+                    &mut self.particles,
+                    &self.grid,
+                    union_min,
+                    union_max,
+                );
+            }
+        }
         scan_colliders_lanes(
             &mut self.particles,
             &self.scan_groups,
             collider_count,
             union_min,
             union_max,
-        );
+        )
     }
 
     /// Longest structural spring error, useful for tests and diagnostics.
@@ -567,13 +911,17 @@ fn scan_colliders_scalar(
 /// exactly the same order as testing every collider one by one: a clear bit
 /// proves that lane was outside at that point in the sequence, so skipping it
 /// changes nothing.
+///
+/// Returns the number of lane containment tests performed, so tests can pin
+/// how much work the scan does without timing it.
 fn scan_colliders_lanes(
     particles: &mut [ClothParticle],
     scan_groups: &[ScanGroup],
     collider_count: usize,
     union_min: Vec3,
     union_max: Vec3,
-) {
+) -> usize {
+    let mut lane_tests = 0usize;
     for p in particles {
         if p.pinned {
             continue;
@@ -591,6 +939,7 @@ fn scan_colliders_lanes(
             let lane = index % SCAN_LANES;
             let group = &scan_groups[group_index];
             let mut mask = group.mask(p.position);
+            lane_tests += SCAN_LANES;
             // Lanes before `index` were already handled; ignore them.
             mask &= !((1u32 << lane) - 1);
             if mask == 0 {
@@ -605,6 +954,83 @@ fn scan_colliders_lanes(
             index += 1;
         }
     }
+    lane_tests
+}
+
+/// Lane-mask collider scan restricted to the colliders registered in the
+/// particle's grid cell.
+///
+/// Exactness argument: the cell list is sorted by collider index and contains
+/// every collider whose expanded box overlaps the cell, which includes every
+/// collider that can contain the particle at its current position. Groups are
+/// processed in index order and, inside a group, only the lowest containing
+/// lane is applied before the particle is re-queried - a correction can move
+/// it into another collider, so the candidate set is recomputed from the new
+/// position and the scan resumes after the collider just applied. That is the
+/// same sequence of corrections, in the same order, as
+/// [`scan_colliders_lanes`] and the brute-force loop.
+fn scan_colliders_indexed(
+    particles: &mut [ClothParticle],
+    grid: &ColliderGrid,
+    union_min: Vec3,
+    union_max: Vec3,
+) -> usize {
+    let mut lane_tests = 0usize;
+    for p in particles {
+        if p.pinned {
+            continue;
+        }
+        if outside_union(p.position, union_min, union_max) {
+            continue;
+        }
+        let mut min_index = 0usize;
+        loop {
+            let Some(cell) = grid.lookup(p.position) else {
+                break;
+            };
+            let cell = cell as usize;
+            let entry_start = grid.cell_start[cell] as usize;
+            let entry_end = grid.cell_start[cell + 1] as usize;
+            if entry_start == entry_end {
+                break;
+            }
+            let group_start = grid.group_start[cell] as usize;
+            let group_end = grid.group_start[cell + 1] as usize;
+            let mut corrected = false;
+            for group_index in group_start..group_end {
+                let base = entry_start + (group_index - group_start) * SCAN_LANES;
+                // Colliders before `min_index` were already applied, in order.
+                let mut first = 0usize;
+                while base + first < entry_end
+                    && (grid.entries[base + first] as usize) < min_index
+                {
+                    first += 1;
+                }
+                if base + first >= entry_end {
+                    continue;
+                }
+                let group = &grid.groups[group_index];
+                let mut mask = group.mask(p.position);
+                lane_tests += SCAN_LANES;
+                mask &= !((1u32 << first) - 1);
+                if mask == 0 {
+                    continue;
+                }
+                let k = mask.trailing_zeros() as usize;
+                let collider = grid.entries[base + k] as usize;
+                let min = Vec3::new(group.min_x[k], group.min_y[k], group.min_z[k]);
+                let max = Vec3::new(group.max_x[k], group.max_y[k], group.max_z[k]);
+                resolve_collision(p, min, max);
+                min_index = collider + 1;
+                corrected = true;
+                break;
+            }
+            if !corrected {
+                break;
+            }
+        }
+    }
+    lane_tests
 }
 
 fn solve_distance(particles: &mut [ClothParticle], c: &DistanceConstraint) {
@@ -769,6 +1195,30 @@ mod tests {
             ..ClothConfig::default()
         });
         c.pin_row(0);
+        c
+    }
+
+    /// Wide, sparse collider field used by the index pins: a sheet spanning
+    /// 40x40 units and 81 small boxes on a 5-unit lattice in its plane, so a
+    /// particle is far from almost every collider while the union AABB (and
+    /// therefore the old broadphase) still covers them all.
+    fn wide_sparse_cloth() -> Cloth {
+        let mut c = Cloth::new(Vec3::new(-20.0, 20.0, 0.0), ClothConfig {
+            width: 41,
+            height: 41,
+            spacing: 1.0,
+            ..ClothConfig::default()
+        });
+        c.pin_row(0);
+        for ix in 0..9 {
+            for iy in 0..9 {
+                let center = Vec3::new(-20.0 + ix as f32 * 5.0, 20.0 - iy as f32 * 5.0, 0.0);
+                c.add_collider(AABB::new(
+                    center - Vec3::splat(0.2),
+                    center + Vec3::splat(0.2),
+                ));
+            }
+        }
         c
     }
 
@@ -1350,6 +1800,48 @@ mod tests {
         }
     }
 
+    /// Times the grid-indexed scan against the same lane scan without the
+    /// index on the wide sparse set. Run in release with:
+    /// `cargo test -p ow-physics --release -j 2 collider_index_before_after -- --ignored --nocapture`
+    /// It asserts nothing about time (shared hosts are noisy).
+    #[test]
+    #[ignore = "timing measurement: run with --release -- --ignored --nocapture"]
+    fn collider_index_before_after() {
+        use std::time::Instant;
+
+        let c = wide_sparse_cloth();
+        let mut indexed = c.clone();
+        let mut unindexed = c.clone();
+        // Settle both sides identically before timing.
+        for _ in 0..200 {
+            indexed.collide_inner(true);
+            unindexed.collide_inner(false);
+        }
+
+        const REPS: usize = 2_000;
+        let mut indexed_samples = Vec::new();
+        let mut unindexed_samples = Vec::new();
+        for _ in 0..3 {
+            let start = Instant::now();
+            for _ in 0..REPS {
+                indexed.collide_inner(true);
+            }
+            indexed_samples.push(start.elapsed().as_nanos() as f64 / REPS as f64);
+
+            let start = Instant::now();
+            for _ in 0..REPS {
+                unindexed.collide_inner(false);
+            }
+            unindexed_samples.push(start.elapsed().as_nanos() as f64 / REPS as f64);
+        }
+        let indexed_ns = median3(indexed_samples);
+        let unindexed_ns = median3(unindexed_samples);
+        println!(
+            "collider index: {unindexed_ns:.0} -> {indexed_ns:.0} ns per collide ({:.2}x)",
+            unindexed_ns / indexed_ns,
+        );
+    }
+
     #[test]
     fn lane_mask_scan_preserves_the_exact_collision_result() {
         // Same bit-exact comparison as the broadphase pin, but with enough
@@ -1383,6 +1875,33 @@ mod tests {
                 assert_eq!(optimized.previous, expected.previous);
             }
         }
+    }
+
+    #[test]
+    fn collider_index_reduces_candidate_tests_on_a_wide_sparse_set() {
+        let c = wide_sparse_cloth();
+        let mut indexed = c.clone();
+        let mut unindexed = c.clone();
+        let indexed_tests = indexed.collide_inner(true);
+        let unindexed_tests = unindexed.collide_inner(false);
+
+        // The index must not change a single bit of the result.
+        for (a, b) in indexed.positions().zip(unindexed.positions()) {
+            assert_eq!(a, b, "the indexed scan changed the result");
+        }
+        assert!(!indexed.grid.disabled, "the pin must exercise the grid");
+        assert!(indexed_tests > 0, "the index tested nothing at all");
+        // Non-vacuity: without the index every particle in the union pays for
+        // every collider (the union covers the whole sheet here).
+        assert!(
+            unindexed_tests >= indexed.particles.len() * indexed.colliders.len(),
+            "the unindexed baseline did not test every collider per particle: \
+             {unindexed_tests}"
+        );
+        assert!(
+            indexed_tests * 8 < unindexed_tests,
+            "the index only reduced {unindexed_tests} lane tests to {indexed_tests}"
+        );
     }
 
     #[test]
