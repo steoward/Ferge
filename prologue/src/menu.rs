@@ -31,6 +31,10 @@ use ow_platform::settings::BindingOverrides;
 use ow_platform::NativeWindow;
 
 use crate::audio::{MasterChainSettings, DEFAULT_LIMITER_THRESHOLD};
+use crate::render::{
+    sanitize_render_scale, stepped_render_scale, RENDER_SCALE_MAX, RENDER_SCALE_MIN,
+    RENDER_SCALE_STEP,
+};
 use crate::ui::{
     Easing, SettingsKind, SettingsPage, SettingsRouter, SettingsRow, SettingsSection, Tween,
 };
@@ -366,6 +370,8 @@ pub enum MenuItem {
     Quit,
     /// Settings-page-only toggle; never part of the main item list.
     TemporalAa,
+    /// Settings-page-only render-scale slider.
+    RenderScale,
     /// Settings-page-only toggle for the overlay-in-HDR policy.
     OverlayInHdr,
     /// Settings-page-only toggle for the persisted Y-axis inversion.
@@ -402,6 +408,7 @@ impl MenuItem {
             MenuItem::Restart => "RESTART CHECKPOINT",
             MenuItem::Quit => "QUIT TO DESKTOP",
             MenuItem::TemporalAa => "TEMPORAL AA",
+            MenuItem::RenderScale => "RENDER SCALE",
             MenuItem::OverlayInHdr => "OVERLAYS IN HDR",
             MenuItem::InvertY => "INVERT Y",
             MenuItem::Bindings => "BINDINGS",
@@ -900,6 +907,15 @@ fn slider_fraction(value: f32) -> f32 {
     finite_clamp(value, 0.0, 1.0, 0.0)
 }
 
+/// Slider fraction (`0..=1`) for a render scale.
+///
+/// The scale is sanitised first, so a hostile INI value cannot push the bar out
+/// of its track, and the range is the same schema range the renderer clamps to.
+pub fn render_scale_fraction(scale: f32) -> f32 {
+    let scale = sanitize_render_scale(scale);
+    (scale - RENDER_SCALE_MIN) / (RENDER_SCALE_MAX - RENDER_SCALE_MIN)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuKeys {
     pub esc: bool,
@@ -964,6 +980,10 @@ pub struct PauseMenu {
     pub sensitivity: f32,
     /// Temporal anti-aliasing toggle, mirrored into the engine settings.
     pub taa: bool,
+    /// Render scale, mirrored into the engine settings. 1.0 renders at the
+    /// window size; below it the deferred targets shrink and the presenter
+    /// stretches the result.
+    pub render_scale: f32,
     /// Overlay-in-HDR policy toggle, mirrored into the engine settings.
     pub overlay_in_hdr: bool,
     /// Inverted Y-axis toggle, mirrored into the engine settings.
@@ -1036,6 +1056,7 @@ pub struct MenuFingerprint {
     muted: bool,
     sensitivity: u32,
     taa: bool,
+    render_scale: u32,
     overlay_in_hdr: bool,
     invert_y: bool,
     master_bus: bool,
@@ -1095,6 +1116,7 @@ impl PauseMenu {
             muted,
             sensitivity: finite_clamp(sensitivity, 0.25, 3.0, 1.0),
             taa: false,
+            render_scale: 1.0,
             overlay_in_hdr: true,
             invert_y: false,
             master_bus: MasterBusOptions::default(),
@@ -1325,6 +1347,15 @@ impl PauseMenu {
                             },
                             kind: SettingsKind::Toggle,
                         },
+                        SettingsRow {
+                            label: "RENDER SCALE".to_string(),
+                            value: format!("{:.2}X", sanitize_render_scale(self.render_scale)),
+                            kind: SettingsKind::Slider {
+                                value: slider_fraction(render_scale_fraction(
+                                    self.render_scale,
+                                )),
+                            },
+                        },
                     ],
                 }],
             },
@@ -1411,6 +1442,7 @@ impl PauseMenu {
             .copied()
             .chain([
                 MenuItem::TemporalAa,
+                MenuItem::RenderScale,
                 MenuItem::OverlayInHdr,
                 MenuItem::InvertY,
                 MenuItem::Bindings,
@@ -2032,6 +2064,7 @@ impl PauseMenu {
             muted: self.muted,
             sensitivity: self.sensitivity.to_bits(),
             taa: self.taa,
+            render_scale: self.render_scale.to_bits(),
             overlay_in_hdr: self.overlay_in_hdr,
             invert_y: self.invert_y,
             master_bus: self.master_bus.enabled,
@@ -2259,6 +2292,17 @@ impl PauseMenu {
             MenuItem::TemporalAa => {
                 if enter || left || right {
                     self.taa = !self.taa;
+                    self.dirty = true;
+                }
+            }
+            MenuItem::RenderScale => {
+                if left || right {
+                    let delta = if right {
+                        RENDER_SCALE_STEP
+                    } else {
+                        -RENDER_SCALE_STEP
+                    };
+                    self.render_scale = stepped_render_scale(self.render_scale, delta);
                     self.dirty = true;
                 }
             }
@@ -3238,6 +3282,52 @@ limiter=yes
     }
 
     #[test]
+    fn video_settings_page_edits_render_scale() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false)); // open settings on AUDIO
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false)); // AUDIO -> VIDEO
+        menu.handle(MenuKeys::default());
+
+        let page = texts(&menu, viewport);
+        for expected in ["RENDERING", "RENDER SCALE", "1.00X"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+
+        // Row 2 is RENDER SCALE (rows 0/1 are the two toggles).
+        for _ in 0..2 {
+            menu.handle(keys(false, false, true, false, false, false));
+            menu.handle(MenuKeys::default());
+        }
+        let before = menu.fingerprint(true);
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.render_scale, 1.05, "Right steps the scale up");
+        assert!(menu.take_dirty(), "editing the scale must flag settings dirty");
+        assert_ne!(
+            before,
+            menu.fingerprint(true),
+            "fingerprint tracks render scale"
+        );
+
+        // Left walks it back and the row clamps at the schema minimum.
+        menu.render_scale = RENDER_SCALE_MIN;
+        menu.handle(keys(false, false, false, true, false, false));
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.render_scale, RENDER_SCALE_MIN);
+        let page = texts(&menu, viewport);
+        assert!(
+            page.iter().any(|text| text == "0.25X"),
+            "missing 0.25X: {page:?}"
+        );
+    }
+
+    #[test]
     fn input_settings_page_reflects_and_toggles_invert_y() {
         let viewport = ow_math::Vec2::new(1280.0, 720.0);
         let mut menu = PauseMenu::new(0.8, false, 1.0);
@@ -3351,6 +3441,10 @@ limiter=yes
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.taa = true;
         assert_ne!(base, menu.fingerprint(true), "taa");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.render_scale = 0.5;
+        assert_ne!(base, menu.fingerprint(true), "render_scale");
 
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.overlay_in_hdr = false;

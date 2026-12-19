@@ -1797,6 +1797,7 @@ impl App {
             settings.input.mouse_sensitivity,
         );
         menu.taa = settings.video.taa;
+        menu.render_scale = render::sanitize_render_scale(settings.video.render_scale);
         menu.overlay_in_hdr = settings.video.overlay_in_hdr;
         menu.invert_y = settings.input.invert_y;
         menu.master_bus = MasterBusOptions::from_ini(&settings_text);
@@ -1813,6 +1814,10 @@ impl App {
         // unless it differs from the renderer default, so startup never drops
         // history it does not have to.
         renderer.set_overlay_in_hdr(settings.video.overlay_in_hdr);
+        // The render scale sizes the deferred targets and the 3D viewport;
+        // the menu row and the persisted value keep the sanitised request.
+        renderer.set_render_scale(menu.render_scale);
+        menu.render_scale = renderer.render_scale();
         if let Some(message) = taa_refusal {
             // The forward/fallback path has no TAA consumer: keep the menu
             // honest for this run instead of showing an ON row that does
@@ -2132,6 +2137,12 @@ impl App {
             // same value none.
             self.renderer.set_overlay_in_hdr(self.menu.overlay_in_hdr);
             self.settings.video.overlay_in_hdr = self.menu.overlay_in_hdr;
+            // A rebuild can be refused (out of memory); the row reads back the
+            // effective scale so the menu and the INI never promise one the
+            // frame is not rendered at.
+            self.renderer.set_render_scale(self.menu.render_scale);
+            self.menu.render_scale = self.renderer.render_scale();
+            self.settings.video.render_scale = self.menu.render_scale;
             self.input.set_invert_y(self.menu.invert_y);
             self.persist_settings();
         }

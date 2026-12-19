@@ -2022,7 +2022,125 @@ pub struct Renderer {
     /// Kept in `f64`: an `f32` clock stops advancing a 1/60 s step after
     /// about three days of play and freezes the water.
     elapsed: f64,
+
+    /// Requested render scale, already sanitised ([`sanitize_render_scale`]).
+    ///
+    /// The deferred targets and the 3D viewport are `window x scale` and the
+    /// presenter stretches the result back to the window. 1.0 is the identity:
+    /// the target is the window and the presenter is bypassed, so the
+    /// reference image stays byte-identical.
+    render_scale: f32,
+    /// Off-screen colour copy the presenter stretches through.
+    ///
+    /// Allocated lazily on the first frame that renders below the window and
+    /// resized with the target; `None` until then (and after a failed
+    /// allocation, which falls that frame back to native).
+    present_target: Option<PresentTarget>,
 }
+
+/// Colour copy the presenter stretches the scaled image through.
+///
+/// The deferred pipeline composites into the default framebuffer at the target
+/// size, so the only way to reach the whole window from Prologue code is to
+/// copy that region out and draw it back scaled. A texture-backed framebuffer
+/// is that copy surface; it is colour-only because the 2D pass that follows the
+/// upscale owns no depth.
+struct PresentTarget {
+    framebuffer: u32,
+    texture: u32,
+    width: u32,
+    height: u32,
+}
+
+impl PresentTarget {
+    /// Allocates the copy surface.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn new(width: u32, height: u32) -> Result<Self, String> {
+        let (width, height) = (width.max(1), height.max(1));
+        let mut texture = 0;
+        gl::glGenTextures(1, &mut texture);
+        if texture == 0 {
+            return Err("present texture allocation failed".to_string());
+        }
+        gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+        gl::glTexImage2D(
+            gl::GL_TEXTURE_2D,
+            0,
+            gl::GL_RGBA as i32,
+            width as i32,
+            height as i32,
+            0,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            std::ptr::null(),
+        );
+        gl::glTexParameteri(
+            gl::GL_TEXTURE_2D,
+            gl::GL_TEXTURE_MIN_FILTER,
+            gl::GL_LINEAR as i32,
+        );
+        gl::glTexParameteri(
+            gl::GL_TEXTURE_2D,
+            gl::GL_TEXTURE_MAG_FILTER,
+            gl::GL_LINEAR as i32,
+        );
+        gl::glTexParameteri(
+            gl::GL_TEXTURE_2D,
+            gl::GL_TEXTURE_WRAP_S,
+            gl::GL_CLAMP_TO_EDGE as i32,
+        );
+        gl::glTexParameteri(
+            gl::GL_TEXTURE_2D,
+            gl::GL_TEXTURE_WRAP_T,
+            gl::GL_CLAMP_TO_EDGE as i32,
+        );
+        let mut framebuffer = 0;
+        gl::glGenFramebuffers(1, &mut framebuffer);
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        gl::glFramebufferTexture2D(
+            gl::GL_FRAMEBUFFER,
+            gl::GL_COLOR_ATTACHMENT0,
+            gl::GL_TEXTURE_2D,
+            texture,
+            0,
+        );
+        let complete =
+            gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER) == gl::GL_FRAMEBUFFER_COMPLETE;
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+        gl::glBindTexture(gl::GL_TEXTURE_2D, 0);
+        if !complete {
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &texture);
+            return Err("present framebuffer is incomplete".to_string());
+        }
+        Ok(Self {
+            framebuffer,
+            texture,
+            width,
+            height,
+        })
+    }
+
+    /// Deletes the GL objects; idempotent like the renderer's other releases.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn release(&mut self) {
+        if self.framebuffer != 0 {
+            gl::glDeleteFramebuffers(1, &self.framebuffer);
+            self.framebuffer = 0;
+        }
+        release_texture(&mut self.texture, &mut |id| gl::glDeleteTextures(1, &id));
+    }
+}
+
+/// `GL_READ_FRAMEBUFFER`/`GL_DRAW_FRAMEBUFFER` are not re-exported by
+/// `ow_platform::gl` (it wraps only what it uses), so the two binding targets
+/// are named here like `ow_render::gpu_deferred` does.
+const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
 
 /// Period at which the water clock wraps without a visible jump.
 ///
@@ -2052,15 +2170,99 @@ fn advance_water_clock_steps(elapsed: &mut f64, steps: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Render scale
+// ---------------------------------------------------------------------------
+
+/// Smallest render scale the settings schema accepts.
+///
+/// Mirrors the `0.25..=2.0` clamp `VideoSettings` applies in
+/// `ow_platform::settings`. The renderer re-clamps instead of trusting the
+/// caller: [`Renderer::set_render_scale`] is a public entry point a hostile
+/// value (or a hand-edited INI, which the parser does not clamp) can reach.
+pub const RENDER_SCALE_MIN: f32 = 0.25;
+/// Largest render scale the settings schema accepts.
+pub const RENDER_SCALE_MAX: f32 = 2.0;
+/// Step of one RENDER SCALE slider edit in the menu.
+pub const RENDER_SCALE_STEP: f32 = 0.05;
+
+/// Clamps a requested render scale into the range the settings schema accepts.
+///
+/// One policy for every degenerate value, matching
+/// `EngineSettings::sanitized`: a non-finite request (NaN or an infinity)
+/// falls back to 1.0, and a finite one clamps to
+/// [`RENDER_SCALE_MIN`]..=[`RENDER_SCALE_MAX`]. The value is deliberately not
+/// snapped here, so a hand-edited `render_scale=0.37` keeps its meaning.
+pub fn sanitize_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Steps a render scale by `delta` and snaps it onto the menu's hundredth grid.
+///
+/// Only the menu uses this: without the snap, repeated float additions drift
+/// (1.0000001) and two paths to the same value stop comparing equal.
+pub fn stepped_render_scale(scale: f32, delta: f32) -> f32 {
+    let scale = sanitize_render_scale(scale + delta);
+    let hundredths = (f64::from(scale) * 100.0).round() / 100.0;
+    (hundredths as f32).clamp(RENDER_SCALE_MIN, RENDER_SCALE_MAX)
+}
+
+/// Deferred-target size for a window rendered at `scale`: `window x scale`,
+/// rounded per axis and never zero.
+///
+/// Rounding is to nearest, so the common factors land on exact halves
+/// (`1280x720` at `0.5` is `640x360`) and an odd size only loses the half
+/// pixel. A product below one pixel still gets a 1x1 target: GL accepts it and
+/// the presenter stretches it back, which is better than a zero-sized
+/// framebuffer.
+fn scaled_target_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let scale = f64::from(sanitize_render_scale(scale));
+    let axis = |extent: u32| ((f64::from(extent) * scale).round() as u32).max(1);
+    (axis(width), axis(height))
+}
+
+/// Target size actually used for a window at `scale`.
+///
+/// The scaled size is capped at the window because the presenter can only
+/// *enlarge* an image: the deferred pipeline composites straight into the
+/// default framebuffer, so a target larger than the window would be clipped to
+/// its lower-left corner rather than downsampled. Above 1.0 the scale
+/// therefore renders at native size until `GpuDeferred` exposes an output size
+/// distinct from its targets.
+fn effective_target_size(window: (u32, u32), scale: f32) -> (u32, u32) {
+    let target = scaled_target_size(window.0, window.1, scale);
+    if target.0 <= window.0 && target.1 <= window.1 {
+        target
+    } else {
+        (window.0.max(1), window.1.max(1))
+    }
+}
+
+/// Whether the presenter has to stretch the 3D image this frame.
+///
+/// `false` exactly when the target already is the window (scale 1.0, or a
+/// capped supersample). The 1.0 arm adds no pass at all, which is what keeps
+/// the 1280x720 reference image byte-identical to the pre-setting frame.
+fn needs_present(window: (u32, u32), target: (u32, u32)) -> bool {
+    target != window
+}
+
 /// Applies a resize request to the renderer's tracked size.
 ///
-/// Returns the size to commit, or `None` when the request is a no-op (same
-/// size or a minimised window). `rebuild` runs only when the deferred targets
-/// must be recreated for the new size; its error is propagated *before* any
-/// size is committed, so the renderer stays consistent and the app retries.
+/// `target` is the size the deferred targets must have for the requested
+/// window (window x render scale, see [`effective_target_size`]). Returns the
+/// window size to commit, or `None` when the request is a no-op (same size or
+/// a minimised window). `rebuild` runs only when the deferred targets must be
+/// recreated; its error is propagated *before* any size is committed, so the
+/// renderer stays consistent and the app retries.
 fn commit_resize(
     current: (i32, i32),
     requested: (u32, u32),
+    target: (u32, u32),
     use_deferred: bool,
     gpu_size: Option<(u32, u32)>,
     rebuild: impl FnOnce(u32, u32) -> Result<(), String>,
@@ -2078,12 +2280,12 @@ fn commit_resize(
     // tracked size already matches (e.g. the deferred path was toggled on
     // after a resize committed while it was disabled), but a matching size
     // still commits nothing.
-    let targets_stale = use_deferred && gpu_size != Some((width, height));
+    let targets_stale = use_deferred && gpu_size != Some(target);
     if !size_changed && !targets_stale {
         return Ok(None);
     }
     if targets_stale {
-        rebuild(width, height)?;
+        rebuild(target.0, target.1)?;
     }
     Ok(size_changed.then_some(requested))
 }
@@ -2471,6 +2673,8 @@ impl Renderer {
             water_batch: MeshBatch::new(),
             water_normal_tex,
             elapsed: 0.0,
+            render_scale: 1.0,
+            present_target: None,
         };
         r.upload_level(level);
 
@@ -2506,6 +2710,13 @@ impl Renderer {
         // they are released here rather than at field drop after the window.
         drop(self.pbr_instanced.take());
         self.district_batches.clear();
+        // The presenter's copy surface is a framebuffer plus a texture; both
+        // are deleted now, while the context is still current.
+        if let Some(mut present) = self.present_target.take() {
+            // SAFETY: called from a `&mut self` context owner, and the caller
+            // guarantees the GL context (documented on this method).
+            unsafe { present.release() };
+        }
     }
 
     pub fn upload_level(&mut self, level: &Level) {
@@ -2697,12 +2908,13 @@ impl Renderer {
 
     /// Resizes the viewport and rebuilds the size-dependent deferred targets.
     ///
-    /// The new size is committed only after the deferred pipeline has been
-    /// recreated successfully: a failed recreation keeps the working pipeline
-    /// *and* the old dimensions, so `app::present` sees the mismatch again on
-    /// the next frame and retries instead of leaving the viewport and the
-    /// targets permanently out of sync.
+    /// The window size is committed only after the deferred pipeline (sized to
+    /// `window x render_scale`) has been recreated successfully: a failed
+    /// recreation keeps the working pipeline *and* the old dimensions, so
+    /// `app::present` sees the mismatch again on the next frame and retries
+    /// instead of leaving the viewport and the targets permanently out of sync.
     pub fn resize(&mut self, width: u32, height: u32) {
+        let target = effective_target_size((width, height), self.render_scale);
         let gpu_size = self
             .gpu_deferred
             .as_ref()
@@ -2711,6 +2923,7 @@ impl Renderer {
         let result = commit_resize(
             (self.width, self.height),
             (width, height),
+            target,
             self.use_gpu_deferred,
             gpu_size,
             |width, height| match GpuDeferred::new(width, height) {
@@ -2730,13 +2943,151 @@ impl Renderer {
             Ok(Some((width, height))) => {
                 self.width = width;
                 self.height = height;
-                unsafe { gl::glViewport(0, 0, width, height) };
+                let (tw, th) =
+                    effective_target_size((width as u32, height as u32), self.render_scale);
+                unsafe { gl::glViewport(0, 0, tw as i32, th as i32) };
             }
             Ok(None) => {}
             Err(e) => eprintln!(
                 "[RENDER] GPU deferred resize failed, keeping the old pipeline: {e}"
             ),
         }
+    }
+
+    /// Applies a render scale: the deferred targets and the 3D viewport become
+    /// `window x scale`, and the presenter stretches the result back.
+    ///
+    /// The request is sanitised ([`sanitize_render_scale`]) and capped at the
+    /// window ([`effective_target_size`]); a request above native warns,
+    /// because the presenter can only enlarge an image. Rebuilding the
+    /// deferred pipeline is transactional: on failure the old pipeline and the
+    /// old scale stay, and the menu reads the effective value back through
+    /// [`Self::render_scale`]. Returns whether the scale changed.
+    pub fn set_render_scale(&mut self, scale: f32) -> bool {
+        let scale = sanitize_render_scale(scale);
+        if scale == self.render_scale {
+            return false;
+        }
+        let window = (self.width.max(1) as u32, self.height.max(1) as u32);
+        let target = effective_target_size(window, scale);
+        if let Some(gpu) = self.gpu_deferred.as_ref() {
+            if (gpu.width(), gpu.height()) != target {
+                match GpuDeferred::new(target.0, target.1) {
+                    Ok(fresh) => self.gpu_deferred = Some(fresh),
+                    Err(e) => {
+                        eprintln!(
+                            "[RENDER] render scale {scale:.2} refused, keeping {:.2}: {e}",
+                            self.render_scale
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        if target != scaled_target_size(window.0, window.1, scale) {
+            eprintln!(
+                "[RENDER] render scale {scale:.2} capped at the window; \
+                 supersampling needs an off-screen composite"
+            );
+        }
+        self.render_scale = scale;
+        true
+    }
+
+    /// The render scale in effect (sanitised).
+    pub fn render_scale(&self) -> f32 {
+        self.render_scale
+    }
+
+    /// Makes sure the presenter's copy surface matches `target`.
+    ///
+    /// Returns `false` when allocation fails; the frame then renders at native
+    /// size instead of leaving a small image in the corner.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn ensure_present_target(&mut self, target: (u32, u32)) -> bool {
+        if let Some(present) = self.present_target.as_ref() {
+            if (present.width, present.height) == target {
+                return true;
+            }
+        }
+        if let Some(mut old) = self.present_target.take() {
+            old.release();
+        }
+        match PresentTarget::new(target.0, target.1) {
+            Ok(present) => {
+                self.present_target = Some(present);
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "[RENDER] render-scale presenter unavailable, drawing at native size: {e}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Stretches the 3D image from the target viewport over the whole window.
+    ///
+    /// Two blits: the target-sized region of the back buffer is copied into
+    /// the presenter texture, then that texture is blitted over the window with
+    /// `GL_LINEAR`. Bilinear is the documented filter: the 3D image is
+    /// continuous shading with no readable pixel grid, so nearest would alias
+    /// every edge and shimmer under motion, while the UI is drawn afterwards at
+    /// native resolution and stays crisp either way.
+    ///
+    /// A no-op when the target already is the window: that identity arm is
+    /// what keeps the 1.0 reference image byte-identical.
+    ///
+    /// # Safety
+    /// Requires the GL context documented at the top of the module.
+    unsafe fn present_scaled(&mut self, target: (u32, u32)) {
+        let window = (self.width.max(1) as u32, self.height.max(1) as u32);
+        if !needs_present(window, target) {
+            return;
+        }
+        let Some(present) = self.present_target.as_ref() else {
+            return;
+        };
+        let (tw, th) = (target.0 as i32, target.1 as i32);
+        let (ww, wh) = (window.0 as i32, window.1 as i32);
+        // 1. Copy the rendered region out of the back buffer. Both framebuffer
+        //    objects keep their default read/draw buffer (GL_BACK / attachment
+        //    0), which the deferred frame's state restore leaves untouched.
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, present.framebuffer);
+        gl::glBlitFramebuffer(
+            0,
+            0,
+            tw,
+            th,
+            0,
+            0,
+            tw,
+            th,
+            gl::GL_COLOR_BUFFER_BIT,
+            gl::GL_NEAREST,
+        );
+        // 2. Stretch it over the window.
+        gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, present.framebuffer);
+        gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        gl::glBlitFramebuffer(
+            0,
+            0,
+            tw,
+            th,
+            0,
+            0,
+            ww,
+            wh,
+            gl::GL_COLOR_BUFFER_BIT,
+            gl::GL_LINEAR,
+        );
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+        // Later 2D passes draw in window pixels again.
+        gl::glViewport(0, 0, ww, wh);
     }
 
     /// Enables temporal anti-aliasing on the deferred path.
@@ -2895,6 +3246,20 @@ impl Renderer {
         // the camera once and use only the finite copy below.
         let camera = sanitized_camera_view(camera);
 
+        // The 3D viewport: window x render_scale, capped at the window. The
+        // presenter only exists when the target is smaller than the window; a
+        // failed copy surface falls the frame back to native instead of
+        // drawing a corner image.
+        let window_size = (self.width.max(1) as u32, self.height.max(1) as u32);
+        let mut target = effective_target_size(window_size, self.render_scale);
+        if needs_present(window_size, target)
+            // SAFETY: `render` runs under the GL context documented at the top
+            // of the module.
+            && !unsafe { self.ensure_present_target(target) }
+        {
+            target = window_size;
+        }
+
         // Keep the deferred pipeline in sync with the TAA setting. The setter
         // is idempotent and only drops history when the value actually
         // changes, so applying it every frame is cheap. The forward path has
@@ -2939,7 +3304,7 @@ impl Renderer {
                 camera.pos,
                 proj * view,
                 camera.fov_deg.to_radians(),
-                self.height as f32,
+                target.1 as f32,
             );
             let plan = self.district.plan(&district_camera);
             self.last_district_stats = plan.stats;
@@ -2955,7 +3320,7 @@ impl Renderer {
         // G-buffer/lighting/post pipeline in `ow-render::gpu_deferred`.
         if self.use_gpu_deferred {
             unsafe {
-                gl::glViewport(0, 0, self.width, self.height);
+                gl::glViewport(0, 0, target.0 as i32, target.1 as i32);
                 gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
                 gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
                 self.draw_sky(&proj, &view, env);
@@ -3263,12 +3628,16 @@ impl Renderer {
                         gpu.finish_overlay_frame(&view, &proj);
                     }
                 }
+                // Everything 3D (scene, overlays and their post stack) is now
+                // in the target-sized corner of the back buffer; stretch it
+                // before the 2D pass draws at native resolution.
+                unsafe { self.present_scaled(target) };
                 return;
             }
         }
 
         unsafe {
-            gl::glViewport(0, 0, self.width, self.height);
+            gl::glViewport(0, 0, target.0 as i32, target.1 as i32);
             gl::glClearColor(p.clear_color.x, p.clear_color.y, p.clear_color.z, 1.0);
             gl::glClear(gl::GL_COLOR_BUFFER_BIT | gl::GL_DEPTH_BUFFER_BIT);
 
@@ -3380,6 +3749,9 @@ impl Renderer {
 
             gl::glDepthMask(1);
             GlProgram::unbind();
+            // The forward path has no deferred targets, but its 3D viewport is
+            // scaled too; stretch it before the 2D pass.
+            self.present_scaled(target);
         }
     }
 
@@ -6579,61 +6951,174 @@ mod tests {
     fn resize_commits_the_new_size_only_after_the_deferred_rebuild() {
         // A minimised window is skipped: no rebuild, no commit.
         let mut rebuilt = false;
-        let result =
-            commit_resize((1280, 720), (0, 0), true, Some((1280, 720)), |_, _| {
+        let result = commit_resize(
+            (1280, 720),
+            (0, 0),
+            (0, 0),
+            true,
+            Some((1280, 720)),
+            |_, _| {
                 rebuilt = true;
                 Ok(())
-            });
+            },
+        );
         assert_eq!(result, Ok(None));
         assert!(!rebuilt);
 
         // An unchanged size is a no-op.
-        let result =
-            commit_resize((1280, 720), (1280, 720), true, Some((1280, 720)), |_, _| {
-                panic!("unchanged size must not rebuild")
-            });
+        let result = commit_resize(
+            (1280, 720),
+            (1280, 720),
+            (1280, 720),
+            true,
+            Some((1280, 720)),
+            |_, _| panic!("unchanged size must not rebuild"),
+        );
         assert_eq!(result, Ok(None));
 
         // A failed recreation keeps the old size, so the app retries.
         let mut attempts = 0;
-        let result =
-            commit_resize((1280, 720), (1920, 1080), true, Some((1280, 720)), |w, h| {
+        let result = commit_resize(
+            (1280, 720),
+            (1920, 1080),
+            (1920, 1080),
+            true,
+            Some((1280, 720)),
+            |w, h| {
                 attempts += 1;
                 assert_eq!((w, h), (1920, 1080));
                 Err("out of memory".to_string())
-            });
+            },
+        );
         assert_eq!(attempts, 1);
         assert_eq!(result, Err("out of memory".to_string()));
 
         // A successful recreation commits the new size.
-        let result =
-            commit_resize((1280, 720), (1920, 1080), true, Some((1280, 720)), |_, _| Ok(()));
+        let result = commit_resize(
+            (1280, 720),
+            (1920, 1080),
+            (1920, 1080),
+            true,
+            Some((1280, 720)),
+            |_, _| Ok(()),
+        );
         assert_eq!(result, Ok(Some((1920, 1080))));
 
         // Targets already sized correctly: commit without rebuilding.
-        let result =
-            commit_resize((1280, 720), (1600, 900), true, Some((1600, 900)), |_, _| {
-                panic!("targets already have the requested size")
-            });
+        let result = commit_resize(
+            (1280, 720),
+            (1600, 900),
+            (1600, 900),
+            true,
+            Some((1600, 900)),
+            |_, _| panic!("targets already have the requested size"),
+        );
         assert_eq!(result, Ok(Some((1600, 900))));
 
         // Deferred disabled: the viewport follows without touching the
         // unused pipeline.
-        let result = commit_resize((1280, 720), (1600, 900), false, None, |_, _| {
-            panic!("the unused deferred path must not be rebuilt")
-        });
+        let result = commit_resize(
+            (1280, 720),
+            (1600, 900),
+            (1600, 900),
+            false,
+            None,
+            |_, _| panic!("the unused deferred path must not be rebuilt"),
+        );
         assert_eq!(result, Ok(Some((1600, 900))));
 
         // A stale pipeline is rebuilt even when the tracked size already
         // matches, but the size is not re-committed.
         let mut stale_rebuilt = false;
-        let result = commit_resize((1280, 720), (1280, 720), true, Some((640, 360)), |w, h| {
-            stale_rebuilt = true;
-            assert_eq!((w, h), (1280, 720));
-            Ok(())
-        });
+        let result = commit_resize(
+            (1280, 720),
+            (1280, 720),
+            (1280, 720),
+            true,
+            Some((640, 360)),
+            |w, h| {
+                stale_rebuilt = true;
+                assert_eq!((w, h), (1280, 720));
+                Ok(())
+            },
+        );
         assert!(stale_rebuilt, "a mismatched pipeline must be rebuilt");
         assert_eq!(result, Ok(None));
+
+        // At render scale 0.5 the targets are half the window: a pipeline
+        // still at window size is stale and is rebuilt to 640x360 while the
+        // committed window size stays 1280x720.
+        let mut scaled = None;
+        let result = commit_resize(
+            (1280, 720),
+            (1280, 720),
+            (640, 360),
+            true,
+            Some((1280, 720)),
+            |w, h| {
+                scaled = Some((w, h));
+                Ok(())
+            },
+        );
+        assert_eq!(scaled, Some((640, 360)));
+        assert_eq!(result, Ok(None));
+    }
+
+    /// The package pin: `0.5` halves the deferred targets, and `1.0` is the
+    /// identity arm - the target is the window and no presenter pass runs, so
+    /// the 1280x720 reference image is exactly today's.
+    #[test]
+    fn render_scale_halves_the_targets_and_is_the_identity_at_one() {
+        assert_eq!(scaled_target_size(1280, 720, 0.5), (640, 360));
+        assert_eq!(scaled_target_size(1920, 1080, 0.5), (960, 540));
+        assert_eq!(effective_target_size((1280, 720), 0.5), (640, 360));
+
+        assert_eq!(scaled_target_size(1280, 720, 1.0), (1280, 720));
+        assert_eq!(effective_target_size((1280, 720), 1.0), (1280, 720));
+        assert!(
+            !needs_present((1280, 720), (1280, 720)),
+            "1.0 must add no presenter pass: that is what keeps the golden byte-identical"
+        );
+        assert!(needs_present((1280, 720), (640, 360)));
+    }
+
+    #[test]
+    fn render_scale_policy_clamps_and_falls_back() {
+        // Same policy as `EngineSettings::sanitized`: non-finite falls back to
+        // 1.0, everything else clamps to the schema range.
+        assert_eq!(sanitize_render_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_render_scale(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_render_scale(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_render_scale(0.0), RENDER_SCALE_MIN);
+        assert_eq!(sanitize_render_scale(0.1), RENDER_SCALE_MIN);
+        assert_eq!(sanitize_render_scale(99.0), RENDER_SCALE_MAX);
+        // A hand-edited INI value in range is kept, not snapped.
+        assert_eq!(sanitize_render_scale(0.37), 0.37);
+        // A degenerate product still gets a usable 1x1 target.
+        assert_eq!(scaled_target_size(1, 1, RENDER_SCALE_MIN), (1, 1));
+    }
+
+    #[test]
+    fn effective_render_target_never_exceeds_the_window() {
+        // The presenter can only enlarge, so values above native render at
+        // native until the deferred pipeline exposes an output size.
+        assert_eq!(effective_target_size((1280, 720), 2.0), (1280, 720));
+        assert_eq!(effective_target_size((1280, 720), 1.5), (1280, 720));
+        assert_eq!(effective_target_size((1280, 720), 0.75), (960, 540));
+        assert_eq!(effective_target_size((1280, 720), 0.25), (320, 180));
+    }
+
+    #[test]
+    fn stepped_render_scale_snaps_to_the_menu_grid() {
+        assert_eq!(stepped_render_scale(1.0, RENDER_SCALE_STEP), 1.05);
+        assert_eq!(stepped_render_scale(0.25, -RENDER_SCALE_STEP), RENDER_SCALE_MIN);
+        assert_eq!(stepped_render_scale(2.0, RENDER_SCALE_STEP), RENDER_SCALE_MAX);
+        // Repeated steps do not drift off the grid.
+        let mut scale = 1.0f32;
+        for _ in 0..20 {
+            scale = stepped_render_scale(scale, RENDER_SCALE_STEP);
+        }
+        assert_eq!(scale, 2.0);
     }
 
     #[test]
