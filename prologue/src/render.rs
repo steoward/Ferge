@@ -20,7 +20,7 @@ use ow_render::mesh::{Mesh, Vertex};
 use ow_render::gpu_deferred::{
     ground_shadow_frame_bytes, ground_shadow_params_bytes, GpuCascade, GpuDeferred,
     GpuInstancedObject, GpuLighting, GpuMaterial, GpuObject, GpuObjectHistory,
-    GroundShadowBlocks,
+    GroundShadowBlocks, UniformBlock,
 };
 use ow_render::gpu_mesh::{InstancedMeshBatch, MeshBatch};
 use ow_render::pass::ShadowPass;
@@ -29,8 +29,8 @@ use ow_render::renderer::{
     ObjectInstance,
 };
 use ow_render::{
-    shader, PBR_FRAGMENT_SHADER,
-    PBR_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER, SKY_DOME_VERTEX_SHADER,
+    shader::{self, sky_frame_bytes, sky_params_bytes},
+    PBR_FRAGMENT_SHADER, PBR_VERTEX_SHADER,
 };
 use ow_world::streaming::{ChunkLod, SectorId, StreamRequest};
 use ow_world::WaterBody;
@@ -1877,6 +1877,14 @@ pub struct Renderer {
     pub sky_verts: Vec<Vertex>,
     pub sky_indices: Vec<u32>,
 
+    /// Which source [`Self::sky`] was compiled from, captured once at
+    /// construction (the same contract as [`Self::shadow_source`]).
+    sky_source: shader::ShaderSourceKind,
+
+    /// Uniform-buffer blocks of the HLSL-derived sky program; `None` on the
+    /// Rust constant. Released in [`Self::release_gl_resources`].
+    sky_blocks: Option<SkyBlocks>,
+
     /// One ground-contact blob per grounded body, rebuilt every frame.
     ///
     /// The per-blob transforms are baked into the vertices rather than pushed
@@ -2703,16 +2711,18 @@ impl Renderer {
             ],
         )
         .map_err(|e| format!("PBR shader: {e}"))?;
-        let sky = GlProgram::from_source(SKY_DOME_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER)
-            .map_err(|e| format!("sky shader: {e}"))?;
-        // Driver gate for the HLSL-derived ground-shadow GLSL. The engine
-        // creates its context through the legacy `opengl32.dll` +
-        // `PIXELFORMATDESCRIPTOR` path, so it never *asks* for a version:
-        // whatever the driver reports is what has to compile. The generated
-        // source is `#version 450` with `layout(binding = ...)` uniform blocks,
-        // so the Rust `#version 130` constants stay the default and the derived
-        // pair is only used when the reported version allows it.
+        // Driver gate for the HLSL-derived GLSL. The engine creates its
+        // context through the legacy `opengl32.dll` + `PIXELFORMATDESCRIPTOR`
+        // path, so it never *asks* for a version: whatever the driver reports
+        // is what has to compile. The generated source is `#version 450` with
+        // `layout(binding = ...)` uniform blocks, so the Rust `#version 130`
+        // constants stay the default and a derived pair is only used when the
+        // reported version allows it.
         let driver_version = gl::get_driver_string(gl::GL_VERSION);
+        let sky_source = shader::select_and_set_sky_dome_source(&driver_version);
+        let (sky_vertex, sky_fragment) = shader::sky_dome_sources_for(sky_source);
+        let sky = GlProgram::from_source(sky_vertex, sky_fragment)
+            .map_err(|e| format!("sky shader: {e}"))?;
         // District props instance through `InstancedMeshBatch` when the
         // driver and the forward shader allow it; otherwise the district
         // expands each batch and draws it once (same image, more vertices).
@@ -2731,6 +2741,16 @@ impl Renderer {
                 // compiled on it) and `shadow` is linked.
                 unsafe { GroundShadowBlocks::new(&shadow) }
                     .map_err(|e| format!("shadow uniform blocks: {e}"))?,
+            ),
+            shader::ShaderSourceKind::RustConstant => None,
+        };
+        // The sky program's derived source addresses its five uniforms as
+        // members of two std140 blocks, so it needs the same upload state.
+        let sky_blocks = match sky_source {
+            shader::ShaderSourceKind::HlslDerived => Some(
+                // SAFETY: the GL context is current and `sky` is linked.
+                unsafe { SkyBlocks::new(&sky) }
+                    .map_err(|e| format!("sky uniform blocks: {e}"))?,
             ),
             shader::ShaderSourceKind::RustConstant => None,
         };
@@ -2753,6 +2773,8 @@ impl Renderer {
             shadow,
             sky_verts,
             sky_indices,
+            sky_source,
+            sky_blocks,
             dyn_shadows: MeshBuf::new(),
             shadow_ranges: Vec::with_capacity(ShadowKind::ALL.len()),
             shadow_source,
@@ -2831,6 +2853,7 @@ impl Renderer {
         // The uniform blocks own GL buffer objects and their `Drop` deletes
         // them; taking them out runs it now, while the context is current.
         drop(self.shadow_blocks.take());
+        drop(self.sky_blocks.take());
         // The static stream owns no GL objects; releasing it leaves no
         // residency behind after teardown.
         self.stream.release();
@@ -4158,11 +4181,32 @@ impl Renderer {
         view_no_trans.m[12] = 0.0;
         view_no_trans.m[13] = 0.0;
         view_no_trans.m[14] = 0.0;
-        self.sky.set_uniform_mat4("u_view_no_trans", &view_no_trans);
-        self.sky.set_uniform_mat4("u_proj", proj);
-        self.sky.set_uniform_vec3("u_sun_dir", p.sun_dir);
-        self.sky.set_uniform_vec3("u_sun_color", p.sun_color);
-        self.sky.set_uniform_1i("u_env_mode", env as i32);
+        // Two upload paths, one per source kind, exactly as the ground-shadow
+        // pass: the Rust constant's uniforms are plain and written by name,
+        // the HLSL-derived program's are std140 block members with no
+        // `glUniform*` location at all, so they are written into the buffers
+        // bound at construction instead.
+        match &self.sky_blocks {
+            Some(blocks) => {
+                if let Err(e) = blocks.upload(
+                    &view_no_trans,
+                    proj,
+                    p.sun_dir,
+                    p.sun_color,
+                    env as i32,
+                ) {
+                    eprintln!("[RENDER] sky block upload failed: {e}");
+                }
+            }
+            None => {
+                let uniforms = sky_upload_uniforms(self.sky_source);
+                self.sky.set_uniform_mat4(uniforms.view_no_trans, &view_no_trans);
+                self.sky.set_uniform_mat4(uniforms.proj, proj);
+                self.sky.set_uniform_vec3(uniforms.sun_dir, p.sun_dir);
+                self.sky.set_uniform_vec3(uniforms.sun_color, p.sun_color);
+                self.sky.set_uniform_1i(uniforms.env_mode, env as i32);
+            }
+        }
         draw_mesh(&self.sky_verts, &self.sky_indices);
         self.draw_calls += 1;
 
@@ -5712,6 +5756,57 @@ fn ground_shadow_uploads(
     }
 }
 
+/// The uniform-name table the sky upload must use for `kind`.
+///
+/// Same reason as [`shadow_upload_uniforms`]: on the derived source every name
+/// lives inside a block instance (`SkyFrame.u_proj`, `SkyParams.u_env_mode`),
+/// and a bare name resolves to `-1` with no GL error.
+fn sky_upload_uniforms(kind: shader::ShaderSourceKind) -> &'static shader::SkyDomeUniforms {
+    shader::sky_dome_uniforms_for(kind)
+}
+
+/// Both std140 blocks of the HLSL-derived sky-dome program.
+///
+/// Constructing this binds the two UBOs, so from then on the program reads its
+/// uniforms from the buffers: upload through [`SkyBlocks::upload`] or the pass
+/// draws with the block defaults (zero matrices, which rasterise nothing).
+struct SkyBlocks {
+    frame: UniformBlock,
+    params: UniformBlock,
+}
+
+impl SkyBlocks {
+    /// Binds both blocks of the linked sky program.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context with `program` linked.
+    unsafe fn new(program: &GlProgram) -> Result<Self, String> {
+        let frame = UniformBlock::new(program, &shader::SKY_FRAME_BLOCK)?;
+        match UniformBlock::new(program, &shader::SKY_PARAMS_BLOCK) {
+            Ok(params) => Ok(Self { frame, params }),
+            // `frame` drops here, deleting its buffer.
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Uploads one frame's view/projection and sky parameters.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    unsafe fn upload(
+        &self,
+        view_no_trans: &Mat4,
+        proj: &Mat4,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        env_mode: i32,
+    ) -> Result<(), String> {
+        self.frame.upload(&sky_frame_bytes(view_no_trans, proj))?;
+        self.params
+            .upload(&sky_params_bytes(sun_dir, sun_color, env_mode))
+    }
+}
+
 /// Appends one quad per drawable caster and records one index range per kind;
 /// returns how many blobs were written.
 ///
@@ -6824,6 +6919,27 @@ mod tests {
         assert_ne!(rust.kind, hlsl.kind);
     }
 
+    /// The sky upload names are the table's, per arm, and the two arms never
+    /// share one: a bare name on the derived source resolves to -1 silently.
+    #[test]
+    fn sky_upload_names_follow_the_selected_source() {
+        use shader::ShaderSourceKind::{HlslDerived, RustConstant};
+        for kind in [RustConstant, HlslDerived] {
+            assert_eq!(sky_upload_uniforms(kind), shader::sky_dome_uniforms_for(kind));
+        }
+        let rust = sky_upload_uniforms(RustConstant);
+        let hlsl = sky_upload_uniforms(HlslDerived);
+        for (bare, qualified) in [
+            (rust.view_no_trans, hlsl.view_no_trans),
+            (rust.proj, hlsl.proj),
+            (rust.sun_dir, hlsl.sun_dir),
+            (rust.sun_color, hlsl.sun_color),
+            (rust.env_mode, hlsl.env_mode),
+        ] {
+            assert_ne!(bare, qualified, "both arms must name their own source");
+        }
+    }
+
     // -- ground-shadow HLSL arm on the GPU -----------------------------------
 
     /// Edge of the parity probe's framebuffer, in pixels.
@@ -7034,6 +7150,268 @@ mod tests {
             assert_eq!(missing, 0, "pixels the Rust arm drew and the derived arm did not");
             assert_eq!(extra, 0, "pixels the derived arm drew and the Rust arm did not");
             assert_eq!(mae, 0.0, "the derived program must reproduce the Rust image exactly");
+
+            let error = gl::glGetError();
+            assert_eq!(error, 0, "GL error {error:#x}");
+
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &color);
+        }
+    }
+
+    // -- sky-dome HLSL arm on the GPU ----------------------------------------
+
+    /// Edge of the sky parity probe's framebuffer, in pixels.
+    const SKY_PROBE_SIZE: i32 = 256;
+
+    /// What one sky parity comparison measured.
+    #[derive(Clone, Copy, Debug)]
+    struct SkyParity {
+        /// Mean absolute difference over the three colour channels.
+        mae: f64,
+        /// Largest single-channel difference, 0-255.
+        worst_channel: i32,
+        /// Pixels whose colour is not identical.
+        differing_pixels: usize,
+    }
+
+    /// Compares two top-down RGBA8 images over their colour channels.
+    ///
+    /// The dome covers every pixel (its depth trick writes the far plane and
+    /// the disc closes the hemisphere), so there is no coverage set to exclude:
+    /// every pixel is compared, and alpha is not (both arms write 1.0).
+    fn sky_parity(reference: &[[u8; 4]], candidate: &[[u8; 4]]) -> SkyParity {
+        assert_eq!(reference.len(), candidate.len(), "probes must be the same size");
+        let mut sum = 0f64;
+        let mut worst_channel = 0i32;
+        let mut differing_pixels = 0usize;
+        for (reference, candidate) in reference.iter().zip(candidate) {
+            let mut differs = false;
+            for channel in 0..3 {
+                let difference = (reference[channel] as i32 - candidate[channel] as i32).abs();
+                differs |= difference != 0;
+                worst_channel = worst_channel.max(difference);
+                sum += difference as f64;
+            }
+            if differs {
+                differing_pixels += 1;
+            }
+        }
+        SkyParity {
+            mae: sum / (reference.len() * 3).max(1) as f64,
+            worst_channel,
+            differing_pixels,
+        }
+    }
+
+    /// Runs the pass's real sky draw into `framebuffer` and returns top-down
+    /// RGBA8 rows.
+    ///
+    /// `Renderer::draw_sky` is the code under test, not a copy of it.
+    unsafe fn probe_sky_pass(
+        renderer: &mut Renderer,
+        framebuffer: u32,
+        proj: &Mat4,
+        view: &Mat4,
+        env: Env,
+    ) -> Vec<[u8; 4]> {
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        gl::glViewport(0, 0, SKY_PROBE_SIZE, SKY_PROBE_SIZE);
+        gl::glDisable(gl::GL_DEPTH_TEST);
+        gl::glDisable(gl::GL_BLEND);
+        gl::glClearColor(0.0, 0.0, 0.0, 1.0);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        renderer.draw_sky(proj, view, env);
+        gl::glFinish();
+
+        let width = SKY_PROBE_SIZE as usize;
+        let mut raw = vec![0u8; width * width * 4];
+        gl::glReadPixels(
+            0,
+            0,
+            SKY_PROBE_SIZE,
+            SKY_PROBE_SIZE,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            raw.as_mut_ptr() as *mut _,
+        );
+        let mut out = vec![[0u8; 4]; width * width];
+        for y in 0..width {
+            for x in 0..width {
+                let source = ((width - 1 - y) * width + x) * 4;
+                out[y * width + x] =
+                    [raw[source], raw[source + 1], raw[source + 2], raw[source + 3]];
+            }
+        }
+        out
+    }
+
+    /// Desktop-GL parity oracle for the HLSL-derived sky-dome arm through the
+    /// pass's real draw site.
+    ///
+    /// Draws the real dome with `Renderer::draw_sky` for both source pairs and
+    /// all three environment modes: the Rust `#version 130` constants addressed
+    /// by `glUniform*`, and the `#version 450` goldens addressed through their
+    /// std140 blocks. The derived image must reproduce the Rust image exactly.
+    /// The negative controls re-draw the same derived program with a different
+    /// environment (and, outside the flat vault mode, a narrower projection):
+    /// if the upload path were disconnected the shader would read one fixed
+    /// state and those images could not move.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass() {
+        use shader::ShaderSourceKind;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ferge-prologue sky-dome parity probe".to_string(),
+            width: SKY_PROBE_SIZE as u32,
+            height: SKY_PROBE_SIZE as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        println!("  GL version: {}", gl::get_driver_string(gl::GL_VERSION));
+
+        let level = bare_level();
+        let mut renderer =
+            Renderer::new(SKY_PROBE_SIZE as u32, SKY_PROBE_SIZE as u32, &level)
+                .expect("renderer");
+
+        let proj = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 900.0);
+        // A rotated, translated camera so the view matrix is not a diagonal
+        // special case: the vertex arm's whole job is this product.
+        let view = Mat4::look_at(
+            Vec3::new(2.0, 3.0, 5.0),
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::UP,
+        );
+
+        unsafe {
+            let mut framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut framebuffer);
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+            let mut color = 0u32;
+            gl::glGenTextures(1, &mut color);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, color);
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                SKY_PROBE_SIZE,
+                SKY_PROBE_SIZE,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+            gl::glFramebufferTexture2D(
+                gl::GL_FRAMEBUFFER,
+                gl::GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                color,
+                0,
+            );
+            assert_eq!(
+                gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER),
+                gl::GL_FRAMEBUFFER_COMPLETE,
+                "the probe target must be complete"
+            );
+            gl::glDisable(gl::GL_DEPTH_TEST);
+            gl::glDisable(gl::GL_BLEND);
+            gl::glDisable(gl::GL_CULL_FACE);
+
+            for env in [Env::BlizzardDusk, Env::BlizzardDay, Env::VaultInterior] {
+                // Reference: the Rust constant arm, uploaded by name.
+                let (rust_vertex, rust_fragment) =
+                    shader::sky_dome_sources_for(ShaderSourceKind::RustConstant);
+                renderer.sky = GlProgram::from_source(rust_vertex, rust_fragment)
+                    .expect("the Rust sky pair compiles");
+                renderer.sky_source = ShaderSourceKind::RustConstant;
+                renderer.sky_blocks = None;
+                let reference = probe_sky_pass(&mut renderer, framebuffer, &proj, &view, env);
+
+                // Candidate: the derived pair, uploaded through its blocks.
+                let (derived_vertex, derived_fragment) =
+                    shader::sky_dome_sources_for(ShaderSourceKind::HlslDerived);
+                renderer.sky = GlProgram::from_source(derived_vertex, derived_fragment)
+                    .expect("the HLSL-derived sky pair compiles");
+                renderer.sky_source = ShaderSourceKind::HlslDerived;
+                renderer.sky.bind();
+                renderer.sky_blocks = Some(
+                    SkyBlocks::new(&renderer.sky).expect("the derived sky blocks bind"),
+                );
+                let candidate = probe_sky_pass(&mut renderer, framebuffer, &proj, &view, env);
+
+                let parity = sky_parity(&reference, &candidate);
+                println!(
+                    "  [{env:?}] sky-dome pass parity (derived UBO vs Rust glUniform): MAE {:.6} | \
+                     worst channel delta {} | differing pixels {} / {}",
+                    parity.mae,
+                    parity.worst_channel,
+                    parity.differing_pixels,
+                    reference.len()
+                );
+                assert_eq!(
+                    parity.worst_channel, 0,
+                    "[{env:?}] the derived program must reproduce the Rust image exactly"
+                );
+                if env != Env::VaultInterior {
+                    assert!(
+                        reference.iter().any(|pixel| *pixel != reference[0]),
+                        "[{env:?}] the probe image must vary or exact equality proves nothing"
+                    );
+                }
+
+                // Negative control 1 (params block): the same derived program
+                // drawn with another environment must move. If the upload were
+                // disconnected the shader would read one fixed state and both
+                // probes would be identical.
+                let other_env = match env {
+                    Env::BlizzardDusk => Env::VaultInterior,
+                    _ => Env::BlizzardDusk,
+                };
+                let moved =
+                    sky_parity(&reference, &probe_sky_pass(&mut renderer, framebuffer, &proj, &view, other_env));
+                println!(
+                    "  [{env:?}] [{other_env:?} control] sky vs Rust: MAE {:.6} | differing pixels {} / {}",
+                    moved.mae,
+                    moved.differing_pixels,
+                    reference.len()
+                );
+                assert!(
+                    moved.mae > 1.0,
+                    "[{env:?}] changing the environment changed almost nothing (MAE {:.6}): \
+                     the params upload is not what the shader reads",
+                    moved.mae
+                );
+
+                // Negative control 2 (frame block): a narrower projection must
+                // move the image wherever the sky depends on the ray direction
+                // (the vault mode is a flat colour by design).
+                if env != Env::VaultInterior {
+                    let narrow = Mat4::perspective(30f32.to_radians(), 1.0, 0.1, 900.0);
+                    let moved = sky_parity(
+                        &reference,
+                        &probe_sky_pass(&mut renderer, framebuffer, &narrow, &view, env),
+                    );
+                    println!(
+                        "  [{env:?}] [narrow projection control] sky vs Rust: MAE {:.6} | differing pixels {} / {}",
+                        moved.mae,
+                        moved.differing_pixels,
+                        reference.len()
+                    );
+                    assert!(
+                        moved.mae > 0.05,
+                        "[{env:?}] changing the projection changed almost nothing (MAE {:.6}): \
+                         the frame upload is not what the shader reads",
+                        moved.mae
+                    );
+                }
+            }
 
             let error = gl::glGetError();
             assert_eq!(error, 0, "GL error {error:#x}");

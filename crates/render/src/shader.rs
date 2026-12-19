@@ -127,10 +127,16 @@ impl ShaderProgram {
     }
 
     /// Creates an atmospheric Rayleigh scattering sky dome shader program definition.
+    ///
+    /// The source pair comes from [`sky_dome_sources`], which defaults to the
+    /// hand-written `#version 130` constants and only switches to the
+    /// HLSL-derived `#version 450` goldens when [`select_sky_dome_program`]
+    /// accepted the driver's reported GL version.
     pub fn sky_dome() -> Self {
+        let (vertex, fragment) = sky_dome_sources();
         Self::new("SkyDome_RayleighScattering")
-            .with_vertex_shader(Shader::vertex(SKY_DOME_VERTEX_SHADER))
-            .with_fragment_shader(Shader::fragment(SKY_DOME_FRAGMENT_SHADER))
+            .with_vertex_shader(Shader::vertex(vertex))
+            .with_fragment_shader(Shader::fragment(fragment))
     }
 
     /// Creates a vehicle contact ambient occlusion soft ground shadow shader program definition.
@@ -1075,6 +1081,275 @@ pub const DOWNSAMPLE_PARAMS_BLOCK: UniformBlockLayout = UniformBlockLayout {
     size: DOWNSAMPLE_PARAMS_SIZE,
     members: &["u_texel", "_downsample_pad0"],
 };
+
+// =============================================================================
+// Sky-dome port: the third shipped pass on the HLSL arm
+//
+// The sky dome is the last wave-19 pair still on its Rust constant: it is drawn
+// unconditionally before the opaque scene (`Renderer::draw_sky`), its uniforms
+// are five values the pass already has in hand, and both stages were ported and
+// pinned in wave 19 (`SkyDomeVertex.hlsl` + `SkyDomeFragment.hlsl`). Its HLSL
+// `cbuffer`s are `SkyFrame` (two matrices, binding 0) and `SkyParams` (sun
+// direction/colour and the environment mode, binding 1), so the same std140
+// upload path the ground shadow uses applies unchanged.
+// =============================================================================
+
+/// Whether the HLSL-derived sky-dome arm may be selected at runtime.
+///
+/// `true` since 2026-12-20, when the GPU oracle in `ferge-prologue`
+/// (`render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass`)
+/// measured the derived pair against the Rust constant through the pass's own
+/// draw path on a Radeon RX 580 (GL 4.6.0 Compatibility Profile Context
+/// 26.1.1.251211, driver 31.0.21924.61): all three environment modes drawn at
+/// 256x256 reproduced the Rust image exactly - MAE 0.000000, worst channel
+/// delta 0, 0/65536 differing pixels each - with every pixel covered by both
+/// arms. The controls moved the image (a changed environment by MAE 102.357691
+/// from the dusk view and 18.252843 from the day view; a narrowed projection by
+/// 19.509374 and 15.291122), so the uploaded blocks are what the shader reads.
+/// The pin `shipped_sky_dome_selection_follows_the_gate_once_the_arm_is_enabled`
+/// holds the shipped selector to this constant.
+pub const HLSL_SKY_DOME_ARM_ENABLED: bool = true;
+
+/// The gate: which sky-dome source the driver version would justify.
+///
+/// Same predicate and floor as [`ground_shadow_gate`]: the derived pair is
+/// `#version 450` with std140 blocks, so it needs [`HLSL_DERIVED_MIN_GL`].
+/// Garbage version strings fall back, never panic.
+pub fn sky_dome_gate(driver_version: &str) -> ShaderSourceKind {
+    match parse_gl_version(driver_version) {
+        Some(version) if version >= HLSL_DERIVED_MIN_GL => ShaderSourceKind::HlslDerived,
+        _ => ShaderSourceKind::RustConstant,
+    }
+}
+
+/// The sky-dome source the shipped binary selects for this driver version.
+///
+/// Applies [`HLSL_SKY_DOME_ARM_ENABLED`] to [`sky_dome_gate`], so a driver below
+/// the floor keeps the Rust constant whatever the enable constant says.
+pub fn select_sky_dome_program(driver_version: &str) -> ShaderSourceKind {
+    if !HLSL_SKY_DOME_ARM_ENABLED {
+        return ShaderSourceKind::RustConstant;
+    }
+    sky_dome_gate(driver_version)
+}
+
+/// Uniform names the sky-dome pass resolves with `glGetUniformLocation`.
+///
+/// The derived source addresses every one of them as a std140 block member, so
+/// the bare name returns `-1` and the upload silently writes nothing - the same
+/// failure mode the ground-shadow table exists for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkyDomeUniforms {
+    pub view_no_trans: &'static str,
+    pub proj: &'static str,
+    pub sun_dir: &'static str,
+    pub sun_color: &'static str,
+    pub env_mode: &'static str,
+}
+
+/// Uniform names for [`SKY_DOME_VERTEX_SHADER`] + [`SKY_DOME_FRAGMENT_SHADER`].
+pub const SKY_DOME_UNIFORMS_RUST: SkyDomeUniforms = SkyDomeUniforms {
+    view_no_trans: "u_view_no_trans",
+    proj: "u_proj",
+    sun_dir: "u_sun_dir",
+    sun_color: "u_sun_color",
+    env_mode: "u_env_mode",
+};
+
+/// Uniform names for the HLSL-derived sky goldens: block-instance qualified,
+/// with each block instance equal to its HLSL `cbuffer` name.
+pub const SKY_DOME_UNIFORMS_HLSL: SkyDomeUniforms = SkyDomeUniforms {
+    view_no_trans: "SkyFrame.u_view_no_trans",
+    proj: "SkyFrame.u_proj",
+    sun_dir: "SkyParams.u_sun_dir",
+    sun_color: "SkyParams.u_sun_color",
+    env_mode: "SkyParams.u_env_mode",
+};
+
+/// Both sky-dome source kinds with their GLSL pair and uniform names.
+///
+/// The same reference table as [`GROUND_SHADOW_SOURCES`]: the Rust row's names
+/// are what the pass uploads by name, the derived row's are the block-member
+/// interface its std140 blocks are packed against.
+pub const SKY_DOME_SOURCES: &[(ShaderSourceKind, &str, &str, &SkyDomeUniforms)] = &[
+    (
+        ShaderSourceKind::RustConstant,
+        SKY_DOME_VERTEX_SHADER,
+        SKY_DOME_FRAGMENT_SHADER,
+        &SKY_DOME_UNIFORMS_RUST,
+    ),
+    (
+        ShaderSourceKind::HlslDerived,
+        ow_shader::shipped::SKY_DOME_VERTEX_GLSL,
+        ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL,
+        &SKY_DOME_UNIFORMS_HLSL,
+    ),
+];
+
+/// The row of [`SKY_DOME_SOURCES`] for one kind.
+pub fn sky_dome_row(
+    kind: ShaderSourceKind,
+) -> &'static (ShaderSourceKind, &'static str, &'static str, &'static SkyDomeUniforms) {
+    match kind {
+        ShaderSourceKind::RustConstant => &SKY_DOME_SOURCES[0],
+        ShaderSourceKind::HlslDerived => &SKY_DOME_SOURCES[1],
+    }
+}
+
+/// The GLSL source pair for the sky-dome pass.
+pub fn sky_dome_sources_for(kind: ShaderSourceKind) -> (&'static str, &'static str) {
+    let row = sky_dome_row(kind);
+    (row.1, row.2)
+}
+
+/// The uniform-name set matching [`sky_dome_sources_for`].
+pub fn sky_dome_uniforms_for(kind: ShaderSourceKind) -> &'static SkyDomeUniforms {
+    sky_dome_row(kind).3
+}
+
+/// std140 size of [`SKY_FRAME_BLOCK`]: two `mat4`.
+pub const SKY_FRAME_SIZE: usize = 128;
+/// std140 size of [`SKY_PARAMS_BLOCK`]: `vec3` at 0, `vec3` at 16, `int` at 28
+/// and the pad at 32, so 36 bytes.
+///
+/// A `vec3` has 16-byte *alignment* but a 12-byte *size*, so the `int` after the
+/// second one starts at 28, not 32 - the byte the GPU oracle caught when the
+/// environment mode silently stayed 0. The block closes at the pad's end, 36.
+pub const SKY_PARAMS_SIZE: usize = 36;
+/// std140 byte offsets of `u_view_no_trans` and `u_proj`.
+pub const SKY_FRAME_MATRIX_OFFSETS: [usize; 2] = [0, 64];
+/// std140 byte offset of `u_sun_dir`.
+pub const SKY_SUN_DIR_OFFSET: usize = 0;
+/// std140 byte offset of `u_sun_color`.
+pub const SKY_SUN_COLOR_OFFSET: usize = 16;
+/// std140 byte offset of `u_env_mode`.
+pub const SKY_ENV_MODE_OFFSET: usize = 28;
+/// std140 byte offset of the D3D-packing pad `_sky_pad0`.
+pub const SKY_PARAMS_PAD_OFFSET: usize = 32;
+
+/// `cbuffer SkyFrame : register(b0)` in `SkyDomeVertex.hlsl`.
+///
+/// The two matrices sit at std140 offsets 0 and 64 and are uploaded as
+/// column-major floats, exactly the bytes `glUniformMatrix4fv(..., GL_FALSE, ...)`
+/// reads on the Rust arm: the golden fetches them through `layout(row_major)`,
+/// which is what turns that same upload into the original matrix product.
+pub const SKY_FRAME_BLOCK: UniformBlockLayout = UniformBlockLayout {
+    block_name: "type_SkyFrame",
+    instance: "SkyFrame",
+    binding: 0,
+    size: SKY_FRAME_SIZE,
+    members: &["u_view_no_trans", "u_proj"],
+};
+
+/// `cbuffer SkyParams : register(b1)` in `SkyDomeFragment.hlsl`.
+///
+/// `register(b1)` is what keeps the two stages that link into one program from
+/// aliasing binding 0, which is program-global rather than per stage.
+pub const SKY_PARAMS_BLOCK: UniformBlockLayout = UniformBlockLayout {
+    block_name: "type_SkyParams",
+    instance: "SkyParams",
+    binding: 1,
+    size: SKY_PARAMS_SIZE,
+    members: &["u_sun_dir", "u_sun_color", "u_env_mode", "_sky_pad0"],
+};
+
+/// Both sky-dome blocks, in binding order.
+pub const SKY_DOME_BLOCKS: [UniformBlockLayout; 2] = [SKY_FRAME_BLOCK, SKY_PARAMS_BLOCK];
+
+/// Writes one `f32` at `offset` in native byte order (what GL reads).
+fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// Packs the `SkyFrame` std140 block.
+///
+/// The matrices are stored column-major, the same 16 floats
+/// `glUniformMatrix4fv(..., GL_FALSE, ...)` reads on the Rust arm.
+pub fn sky_frame_bytes(
+    view_no_trans: &ow_math::Mat4,
+    proj: &ow_math::Mat4,
+) -> [u8; SKY_FRAME_SIZE] {
+    let mut bytes = [0u8; SKY_FRAME_SIZE];
+    for (offset, matrix) in SKY_FRAME_MATRIX_OFFSETS
+        .into_iter()
+        .zip([view_no_trans, proj])
+    {
+        for (index, value) in matrix.m.iter().enumerate() {
+            write_f32(&mut bytes, offset + index * 4, *value);
+        }
+    }
+    bytes
+}
+
+/// Packs the `SkyParams` std140 block (`vec3`, `vec3`, `int`, `float`).
+///
+/// The trailing pad member is left zero: it exists for D3D packing and the
+/// golden never reads it.
+pub fn sky_params_bytes(
+    sun_dir: ow_math::Vec3,
+    sun_color: ow_math::Vec3,
+    env_mode: i32,
+) -> [u8; SKY_PARAMS_SIZE] {
+    let mut bytes = [0u8; SKY_PARAMS_SIZE];
+    for (offset, value) in [
+        (SKY_SUN_DIR_OFFSET, sun_dir.x),
+        (SKY_SUN_DIR_OFFSET + 4, sun_dir.y),
+        (SKY_SUN_DIR_OFFSET + 8, sun_dir.z),
+        (SKY_SUN_COLOR_OFFSET, sun_color.x),
+        (SKY_SUN_COLOR_OFFSET + 4, sun_color.y),
+        (SKY_SUN_COLOR_OFFSET + 8, sun_color.z),
+    ] {
+        write_f32(&mut bytes, offset, value);
+    }
+    bytes[SKY_ENV_MODE_OFFSET..SKY_ENV_MODE_OFFSET + 4]
+        .copy_from_slice(&env_mode.to_ne_bytes());
+    bytes
+}
+
+// One process-wide switch, defaulting to the Rust constant so behaviour is
+// unchanged unless a caller that has actually read `GL_VERSION` flips it.
+static SKY_DOME_SOURCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Chooses the sky-dome source from a `GL_VERSION` string **and** records it,
+/// so the GLSL pair and the uniform-name set can never come from different
+/// kinds.
+pub fn select_and_set_sky_dome_source(driver_version: &str) -> ShaderSourceKind {
+    let kind = select_sky_dome_program(driver_version);
+    set_sky_dome_source(kind);
+    kind
+}
+
+/// Records the selected sky-dome source.
+///
+/// Crate-private on purpose, like [`set_ground_shadow_source`]: shipped code
+/// goes through [`select_and_set_sky_dome_source`], which applies
+/// [`HLSL_SKY_DOME_ARM_ENABLED`].
+pub(crate) fn set_sky_dome_source(kind: ShaderSourceKind) {
+    SKY_DOME_SOURCE.store(
+        kind == ShaderSourceKind::HlslDerived,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The currently selected sky-dome source.
+pub fn sky_dome_source() -> ShaderSourceKind {
+    if SKY_DOME_SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
+        ShaderSourceKind::HlslDerived
+    } else {
+        ShaderSourceKind::RustConstant
+    }
+}
+
+/// The GLSL pair for the selected sky-dome source.
+pub fn sky_dome_sources() -> (&'static str, &'static str) {
+    sky_dome_sources_for(sky_dome_source())
+}
+
+/// The uniform-name set for the selected sky-dome source.
+pub fn sky_dome_uniforms() -> &'static SkyDomeUniforms {
+    sky_dome_uniforms_for(sky_dome_source())
+}
 
 // =============================================================================
 // GLSL interface validation
@@ -4739,6 +5014,430 @@ void main() {
         assert!(ground_shadow_sources_for(ShaderSourceKind::RustConstant)
             .0
             .starts_with("#version 130"));
+    }
+
+    // -- sky-dome arm -------------------------------------------------------
+
+    #[test]
+    fn sky_dome_selection_is_gated_on_the_reported_driver_version() {
+        // Real `GL_VERSION` strings, the same table as ground shadow: the
+        // floor is the driver's, not the pass's.
+        assert_eq!(
+            sky_dome_gate("4.6.0 NVIDIA 566.36"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            sky_dome_gate("4.5.13447 Compatibility Profile Context"),
+            ShaderSourceKind::HlslDerived
+        );
+        assert_eq!(
+            sky_dome_gate("3.3.0 - Build 10.18.10.5161"),
+            ShaderSourceKind::RustConstant
+        );
+        assert_eq!(sky_dome_gate("4.4.0 ATI"), ShaderSourceKind::RustConstant);
+        // A string that is not a version must fall back, never panic.
+        assert_eq!(sky_dome_gate(""), ShaderSourceKind::RustConstant);
+        assert_eq!(sky_dome_gate("not a version"), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            sky_dome_gate("OpenGL ES 3.2 NVIDIA 566.36"),
+            ShaderSourceKind::RustConstant
+        );
+    }
+
+    #[test]
+    fn shipped_sky_dome_selection_follows_the_gate_once_the_arm_is_enabled() {
+        let _switch = switch_lock();
+        // Enabling the derived arm was a deliberate act, justified by a UBO
+        // upload path in the pass and a GPU-compared image (both recorded on
+        // `HLSL_SKY_DOME_ARM_ENABLED`). This pin holds the shipped selector to
+        // the gate: on a driver that can run the arm it must really select it,
+        // and on one that cannot it must still fall back.
+        // `black_box` because the flag is a compile-time constant: without it
+        // the assertion folds to `assert!(true)`.
+        let arm_enabled = std::hint::black_box(HLSL_SKY_DOME_ARM_ENABLED);
+        assert!(
+            arm_enabled,
+            "the HLSL sky-dome arm is disabled: the Rust constant is then the shipped \
+             source, and this pin must be rewritten back to the disabled behaviour"
+        );
+        for version in ["4.6.0 NVIDIA 566.36", "4.5.13447 Compatibility Profile Context"] {
+            assert_eq!(
+                select_sky_dome_program(version),
+                ShaderSourceKind::HlslDerived,
+                "{version:?} can compile the derived pair, so the shipped selector must use it"
+            );
+            assert_eq!(
+                select_and_set_sky_dome_source(version),
+                ShaderSourceKind::HlslDerived,
+                "{version:?} must record the derived arm"
+            );
+            assert_eq!(sky_dome_source(), ShaderSourceKind::HlslDerived);
+            assert_eq!(
+                sky_dome_sources(),
+                (
+                    ow_shader::shipped::SKY_DOME_VERTEX_GLSL,
+                    ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL
+                ),
+                "{version:?} must use the derived GLSL pair"
+            );
+            assert_eq!(
+                sky_dome_uniforms(),
+                &SKY_DOME_UNIFORMS_HLSL,
+                "{version:?} must use the block-qualified names"
+            );
+        }
+        // The derived source is GLSL 450 with std140 blocks: a driver below
+        // that floor must never see it, whatever the enable constant says.
+        for version in [
+            "4.4.0 ATI",
+            "3.3.0 - Build 10.18.10.5161",
+            "",
+            "not a version",
+        ] {
+            assert_eq!(
+                select_sky_dome_program(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} cannot compile the derived pair and must keep the Rust constant"
+            );
+            assert_eq!(
+                select_and_set_sky_dome_source(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} must record the Rust constant"
+            );
+            assert_eq!(sky_dome_source(), ShaderSourceKind::RustConstant);
+        }
+        set_sky_dome_source(ShaderSourceKind::RustConstant);
+    }
+
+    #[test]
+    fn sky_dome_uniform_set_matches_the_struct_table() {
+        let mut from_table = [
+            SKY_DOME_UNIFORMS_RUST.view_no_trans,
+            SKY_DOME_UNIFORMS_RUST.proj,
+            SKY_DOME_UNIFORMS_RUST.sun_dir,
+            SKY_DOME_UNIFORMS_RUST.sun_color,
+            SKY_DOME_UNIFORMS_RUST.env_mode,
+        ];
+        let mut from_list = SKY_DOME_SET_UNIFORMS.to_vec();
+        from_table.sort_unstable();
+        from_list.sort_unstable();
+        assert_eq!(
+            from_table.to_vec(),
+            from_list,
+            "SKY_DOME_SET_UNIFORMS must list exactly the Rust arm's five names"
+        );
+    }
+
+    #[test]
+    fn hlsl_derived_sky_dome_declares_the_same_interface() {
+        let rust_vertex = validate_glsl(SKY_DOME_VERTEX_SHADER, ShaderStage::Vertex)
+            .expect("the Rust sky vertex validates");
+        let rust_fragment = validate_glsl(SKY_DOME_FRAGMENT_SHADER, ShaderStage::Fragment)
+            .expect("the Rust sky fragment validates");
+        let hlsl_vertex = validate_glsl(
+            ow_shader::shipped::SKY_DOME_VERTEX_GLSL,
+            ShaderStage::Vertex,
+        )
+        .expect("the HLSL-derived sky vertex golden validates as GLSL");
+        let hlsl_fragment = validate_glsl(
+            ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL,
+            ShaderStage::Fragment,
+        )
+        .expect("the HLSL-derived sky fragment golden validates as GLSL");
+
+        // Attributes: the names differ on purpose (spirv-cross derives them
+        // from semantics), the location may not - the dome draws through the
+        // same vertex array as the Rust arm.
+        let rust_locations: Vec<Option<u32>> = rust_vertex
+            .vertex_attributes
+            .iter()
+            .map(|attribute| attribute.location)
+            .collect();
+        let hlsl_locations: Vec<Option<u32>> = hlsl_vertex
+            .vertex_attributes
+            .iter()
+            .map(|attribute| attribute.location)
+            .collect();
+        assert_eq!(rust_locations, vec![Some(0)]);
+        assert_eq!(
+            hlsl_locations, rust_locations,
+            "position must stay at 0, or the dome draws the wrong attribute"
+        );
+        assert_eq!(
+            hlsl_vertex
+                .vertex_attributes
+                .iter()
+                .map(|attribute| attribute.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["in_var_POSITION"],
+            "the derived attribute name is a spirv-cross artefact, not an API"
+        );
+
+        // Varyings: GLSL 130 links by name, GLSL 450 by location.
+        assert_eq!(rust_vertex.varyings_out, rust_fragment.varyings_in);
+        assert_eq!(rust_vertex.varyings_out, vec!["v_ray_dir".to_string()]);
+        assert_ne!(
+            hlsl_vertex.varyings_out, hlsl_fragment.varyings_in,
+            "the derived pair deliberately renames the varying between stages"
+        );
+        let out_locations: Vec<Option<u32>> = hlsl_vertex
+            .varyings_out_locations
+            .iter()
+            .map(|(_, location)| *location)
+            .collect();
+        let in_locations: Vec<Option<u32>> = hlsl_fragment
+            .varyings_in_locations
+            .iter()
+            .map(|(_, location)| *location)
+            .collect();
+        assert_eq!(out_locations, in_locations);
+
+        // One fragment output on both paths.
+        assert_eq!(rust_fragment.fragment_outputs.len(), 1);
+        assert_eq!(hlsl_fragment.fragment_outputs.len(), 1);
+
+        // The derived source declares its values only as block members; the
+        // Rust source declares them loosely.
+        assert_eq!(hlsl_vertex.uniform_blocks.len(), 1);
+        assert_eq!(hlsl_vertex.uniform_blocks[0].instance, "SkyFrame");
+        assert_eq!(hlsl_fragment.uniform_blocks.len(), 1);
+        assert_eq!(hlsl_fragment.uniform_blocks[0].instance, "SkyParams");
+        let declared: Vec<String> = hlsl_vertex
+            .uniform_location_names()
+            .into_iter()
+            .chain(hlsl_fragment.uniform_location_names())
+            .collect();
+        for name in [
+            SKY_DOME_UNIFORMS_HLSL.view_no_trans,
+            SKY_DOME_UNIFORMS_HLSL.proj,
+            SKY_DOME_UNIFORMS_HLSL.sun_dir,
+            SKY_DOME_UNIFORMS_HLSL.sun_color,
+            SKY_DOME_UNIFORMS_HLSL.env_mode,
+        ] {
+            assert!(
+                declared.iter().any(|candidate| candidate == name),
+                "{name} must be declared as a block-qualified name, got {declared:?}"
+            );
+        }
+        assert!(
+            declared
+                .iter()
+                .all(|name| !SKY_DOME_SET_UNIFORMS.contains(&name.as_str())),
+            "no bare Rust uniform name may survive in the derived source"
+        );
+
+        // The Rust path stays clean under the same audit.
+        let rust_declared = rust_vertex
+            .uniforms
+            .iter()
+            .cloned()
+            .chain(rust_fragment.uniforms.iter().cloned());
+        let rust_audit = audit_uniforms(rust_declared, SKY_DOME_SET_UNIFORMS);
+        assert!(
+            rust_audit.is_clean(),
+            "the Rust sky pair must stay clean: {rust_audit:?}"
+        );
+    }
+
+    /// The Rust-side table of the derived arm's uniform blocks is pinned to the
+    /// shipped goldens: block type, instance, binding point and member order.
+    #[test]
+    fn sky_dome_block_table_matches_the_goldens() {
+        for (block, source, stage) in [
+            (
+                SKY_FRAME_BLOCK,
+                ow_shader::shipped::SKY_DOME_VERTEX_GLSL,
+                ShaderStage::Vertex,
+            ),
+            (
+                SKY_PARAMS_BLOCK,
+                ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL,
+                ShaderStage::Fragment,
+            ),
+        ] {
+            let interface = validate_glsl(source, stage).expect("the golden validates");
+            let declared = interface
+                .uniform_blocks
+                .iter()
+                .find(|declared| declared.instance == block.instance)
+                .unwrap_or_else(|| panic!("{} is not declared in the golden", block.instance));
+            assert_eq!(declared.block_name, block.block_name);
+            assert_eq!(
+                declared.binding,
+                Some(block.binding),
+                "{} must keep layout(binding = {}): the upload binds its buffer there",
+                block.instance,
+                block.binding
+            );
+            assert_eq!(
+                declared
+                    .members
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                block.members,
+                "{}'s member order is the upload's std140 byte layout",
+                block.instance
+            );
+        }
+
+        // The two blocks are linked into one program, so they cannot share a
+        // binding point.
+        assert_ne!(
+            SKY_FRAME_BLOCK.binding, SKY_PARAMS_BLOCK.binding,
+            "the two stages would alias one binding point"
+        );
+
+        // Every qualified upload name is exactly `<instance>.<member>`.
+        for name in [
+            SKY_DOME_UNIFORMS_HLSL.view_no_trans,
+            SKY_DOME_UNIFORMS_HLSL.proj,
+            SKY_DOME_UNIFORMS_HLSL.sun_dir,
+            SKY_DOME_UNIFORMS_HLSL.sun_color,
+            SKY_DOME_UNIFORMS_HLSL.env_mode,
+        ] {
+            assert!(
+                SKY_DOME_BLOCKS.iter().any(|block| block
+                    .members
+                    .iter()
+                    .any(|member| name == format!("{}.{}", block.instance, member))),
+                "{name} is not an <instance>.<member> of the block table"
+            );
+        }
+    }
+
+    /// The std140 packing is the upload path's byte contract: matrices at their
+    /// offsets in column-major order, params at 0/16/28, the pad zeroed.
+    #[test]
+    fn sky_dome_block_packing_matches_the_std140_layout() {
+        let view = ow_math::Mat4::look_at(
+            ow_math::Vec3::new(0.0, 1.0, 4.0),
+            ow_math::Vec3::ZERO,
+            ow_math::Vec3::UP,
+        );
+        let projection =
+            ow_math::Mat4::perspective(60f32.to_radians(), 16.0 / 9.0, 0.1, 900.0);
+
+        let frame = sky_frame_bytes(&view, &projection);
+        for (offset, matrix) in SKY_FRAME_MATRIX_OFFSETS
+            .into_iter()
+            .zip([&view, &projection])
+        {
+            for (index, expected) in matrix.m.iter().enumerate() {
+                let at = offset + index * 4;
+                let actual = f32::from_ne_bytes(frame[at..at + 4].try_into().unwrap());
+                assert_eq!(
+                    actual, *expected,
+                    "element {index} of the matrix at offset {offset}"
+                );
+            }
+        }
+        // The second matrix ends exactly at the block size: std140 laid the
+        // two mat4 back to back with no padding between them.
+        assert_eq!(
+            SKY_FRAME_MATRIX_OFFSETS[1] + std::mem::size_of::<ow_math::Mat4>(),
+            SKY_FRAME_SIZE
+        );
+
+        let sun_dir = ow_math::Vec3::new(0.42, 0.32, -0.85);
+        let sun_color = ow_math::Vec3::new(1.0, 0.70, 0.46);
+        let params = sky_params_bytes(sun_dir, sun_color, 1);
+        assert_eq!(params.len(), SKY_PARAMS_SIZE);
+        for (offset, expected) in [
+            (SKY_SUN_DIR_OFFSET, sun_dir.x),
+            (SKY_SUN_DIR_OFFSET + 4, sun_dir.y),
+            (SKY_SUN_DIR_OFFSET + 8, sun_dir.z),
+            (SKY_SUN_COLOR_OFFSET, sun_color.x),
+            (SKY_SUN_COLOR_OFFSET + 4, sun_color.y),
+            (SKY_SUN_COLOR_OFFSET + 8, sun_color.z),
+        ] {
+            assert_eq!(
+                f32::from_ne_bytes(params[offset..offset + 4].try_into().unwrap()),
+                expected,
+                "float at offset {offset}"
+            );
+        }
+        assert_eq!(
+            i32::from_ne_bytes(
+                params[SKY_ENV_MODE_OFFSET..SKY_ENV_MODE_OFFSET + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1
+        );
+        // The declared pad closes the block: the int is not 16-byte aligned
+        // after a vec3, only 4-byte aligned.
+        assert_eq!(
+            SKY_ENV_MODE_OFFSET + std::mem::size_of::<i32>(),
+            SKY_PARAMS_PAD_OFFSET,
+            "the pad follows the env mode"
+        );
+        assert_eq!(
+            SKY_PARAMS_PAD_OFFSET + std::mem::size_of::<f32>(),
+            SKY_PARAMS_SIZE,
+            "the pad is the last member"
+        );
+        assert!(
+            params[SKY_PARAMS_PAD_OFFSET..].iter().all(|byte| *byte == 0),
+            "the D3D-packing pad must stay zero: {:?}",
+            &params[SKY_PARAMS_PAD_OFFSET..]
+        );
+        // std140: each vec3 starts on a 16-byte boundary.
+        assert_eq!(SKY_SUN_DIR_OFFSET % 16, 0);
+        assert_eq!(SKY_SUN_COLOR_OFFSET % 16, 0);
+    }
+
+    #[test]
+    fn sky_dome_source_table_agrees_with_the_accessors() {
+        let _switch = switch_lock();
+        assert_eq!(SKY_DOME_SOURCES.len(), 2);
+        let (kind, vertex, fragment, uniforms) = SKY_DOME_SOURCES[0];
+        assert_eq!(kind, ShaderSourceKind::RustConstant);
+        assert_eq!(vertex, SKY_DOME_VERTEX_SHADER);
+        assert_eq!(fragment, SKY_DOME_FRAGMENT_SHADER);
+        assert!(vertex.starts_with("#version 130"));
+        assert_eq!(*uniforms, SKY_DOME_UNIFORMS_RUST);
+        let (kind, vertex, fragment, uniforms) = SKY_DOME_SOURCES[1];
+        assert_eq!(kind, ShaderSourceKind::HlslDerived);
+        assert_eq!(vertex, ow_shader::shipped::SKY_DOME_VERTEX_GLSL);
+        assert_eq!(fragment, ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL);
+        assert!(vertex.starts_with("#version 450"));
+        assert_eq!(*uniforms, SKY_DOME_UNIFORMS_HLSL);
+
+        for row in SKY_DOME_SOURCES.iter() {
+            let selected = sky_dome_row(row.0);
+            assert_eq!(selected.1, row.1);
+            assert_eq!(selected.2, row.2);
+            assert_eq!(*selected.3, *row.3);
+            assert_eq!(sky_dome_sources_for(row.0), (row.1, row.2));
+            assert_eq!(sky_dome_uniforms_for(row.0), row.3);
+        }
+
+        // The Rust constant is the documented fallback: switch back to it.
+        set_sky_dome_source(ShaderSourceKind::RustConstant);
+        assert_eq!(sky_dome_source(), ShaderSourceKind::RustConstant);
+        assert_eq!(
+            sky_dome_sources(),
+            (SKY_DOME_VERTEX_SHADER, SKY_DOME_FRAGMENT_SHADER)
+        );
+        assert_eq!(sky_dome_uniforms(), &SKY_DOME_UNIFORMS_RUST);
+
+        set_sky_dome_source(ShaderSourceKind::HlslDerived);
+        assert_eq!(
+            sky_dome_sources(),
+            (
+                ow_shader::shipped::SKY_DOME_VERTEX_GLSL,
+                ow_shader::shipped::SKY_DOME_FRAGMENT_GLSL
+            )
+        );
+        assert_eq!(sky_dome_uniforms(), &SKY_DOME_UNIFORMS_HLSL);
+        // `ShaderProgram::sky_dome` reads the same switch.
+        let program = ShaderProgram::sky_dome();
+        assert_eq!(
+            program.vertex_shader.as_ref().expect("a vertex stage").source,
+            ow_shader::shipped::SKY_DOME_VERTEX_GLSL
+        );
+        set_sky_dome_source(ShaderSourceKind::RustConstant);
     }
 
     // -- wave 25: resolved uniform-location audit ---------------------------
