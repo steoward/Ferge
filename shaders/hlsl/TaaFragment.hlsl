@@ -91,18 +91,33 @@ bool orthographic_projection()
 }
 
 // View depth of a clip position, the quantity the tolerances below are
-// relative to: clip.w under a perspective projection, and under an
-// orthographic one (constant w) recovered from clip.z through the
-// projection's depth column. Positive in front of the camera.
+// relative to. Under a perspective projection it is clip.w, the exact
+// distance along the view axis. Under an orthographic one w is constant, so
+// the depth is recovered from clip.z instead:
+//
+//   clip.z = m10 * z_view + m14       (the projection is affine in z)
+//   depth past the near plane = -z_view - near
+//                             = (clip.z + 1) * (far - near) / 2
+//   far - near = 2 / length(row2.xyz) (row2 = -m10 * forward, |forward| = 1)
+//
+// so (clip.z + 1) / length(row2.xyz) is exact from the matrix alone. The
+// distance from the eye is that plus `near`, the one offset a combined
+// view-projection cannot recover: sliding the eye along the view axis and
+// shifting both planes by the same amount leaves every matrix entry
+// unchanged (the eye only appears in column 3 and the w entries, which the
+// projection's own offsets absorb). Differences between samples are exact
+// either way, which is all the tests below compare, and the tolerance is
+// scaled by this near-relative value. Positive inside the view volume,
+// negative behind the camera.
 float view_depth(float4 clip, bool orthographic)
 {
     if (!orthographic)
     {
         return clip.w;
     }
-    // `[3].z` is the fourth COLUMN's z in GLSL, hence the transpose here;
-    // `[2].z` is the same element in both languages (row 2, column 2).
-    return -(clip.z - transpose(u_prev_view_proj)[3].z) / u_prev_view_proj[2].z;
+    // HLSL indexes a matrix by row, so row 2 is [2] - the GLSL original
+    // spells the same row as [0].z, [1].z, [2].z.
+    return (clip.z + 1.0) / length(u_prev_view_proj[2].xyz);
 }
 
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays

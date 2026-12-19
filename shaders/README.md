@@ -77,7 +77,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `SkyDomeFragment.glsl` | 3933 | `BD2704C25B30AA61` |
 | `QuadVertex.glsl` | 239 | `93071B17CD0EEDEE` |
 | `DownsampleFragment.glsl` | 855 | `FE84FC38942318B7` |
-| `TaaFragment.glsl` | 15317 | `831B5C35977B91F3` |
+| `TaaFragment.glsl` | 14987 | `567BD0B1261F7DDA` |
 | `LightingFragment.glsl` | 25210 | `9A9195D12CE88562` |
 | `CascadeLightingFragment.glsl` | 26107 | `EFC4D4D939A6F2CD` |
 | `PbrVertex.glsl` | 7009 | `0EC0BAE362E76356` |
@@ -97,7 +97,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `PointShadowFragment.glsl` | 134 | `8067B96769059A58` |
 | `PbrInstancedVertex.glsl` | 1910 | `1FD3EBB2AD7B35B9` |
 
-The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000. It also mirrors the ortho-aware motion validation: `clip_in_view` replaces the bare `w` sign test, `orthographic_projection` reads the previous projection's last row (its xyz part is zero exactly when `clip.w` is position-independent), and the depth tolerances go through `view_depth`, which recovers view depth from `clip.z` through the projection's depth column under an orthographic projection. GLSL indexes a matrix by column and HLSL by row: the classifier is the last row in both languages (GLSL `[0].w, [1].w, [2].w`, HLSL `[3].xyz`), while `view_depth`'s `u_prev_view_proj[3].z` is a column in GLSL and is read in HLSL through `transpose(u_prev_view_proj)[3].z`.
+The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000. It also mirrors the ortho-aware motion validation: `clip_in_view` replaces the bare `w` sign test, `orthographic_projection` reads the previous projection's last row (its xyz part is zero exactly when `clip.w` is position-independent), and the depth tolerances go through `view_depth`, which under an orthographic projection recovers the distance past the near plane from `clip.z` and the recoverable scale `|row2.xyz|` (`(clip.z + 1) / |row2.xyz|`) instead of the projection's depth column: exact from the matrix, positive in front of the camera, and missing only the near-plane offset a combined view-projection cannot recover. GLSL indexes a matrix by column and HLSL by row: the classifier is the last row in both languages (GLSL `[0].w, [1].w, [2].w`, HLSL `[3].xyz`), while `view_depth`'s row 2 is GLSL `[0].z, [1].z, [2].z` and HLSL `[2].xyz`.
 
 The shadow vertex port now covers both texts: `ShadowVertex` pins the base `SHADOW_VERTEX` literal, and `ShadowVertexInstanced` pins the assembled variant `shadow_vertex_instanced()` derives from it. The G-buffer vertex stage (`GeometryVertex`/`GeometryVertexInstanced`) and the lighting pass (`LightingFragment`/`CascadeLightingFragment`) have the same pairing.
 
