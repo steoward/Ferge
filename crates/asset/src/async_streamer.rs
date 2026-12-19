@@ -634,15 +634,43 @@ mod tests {
         }
     }
 
-    fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    /// Failure-detector deadline for latch and condvar waits.
+    ///
+    /// The waits below are condition-based: under load they simply take
+    /// longer. This deadline exists only so a genuine lost wakeup or stuck
+    /// read fails the test with the observed state instead of hanging it, so
+    /// it is deliberately far beyond any plausible scheduling delay.
+    const WATCHDOG: Duration = Duration::from_secs(60);
+
+    /// Polls `condition` until it holds. A loaded machine only delays the
+    /// condition; reaching the watchdog means the condition never will, so
+    /// the panic reports `observed` instead of a bare timeout.
+    fn wait_until(
+        what: &str,
+        mut condition: impl FnMut() -> bool,
+        mut observed: impl FnMut() -> String,
+    ) {
+        let deadline = Instant::now() + WATCHDOG;
         while !condition() {
             assert!(
                 Instant::now() < deadline,
-                "condition not met before timeout"
+                "{what} did not happen within {WATCHDOG:?}; observed {}",
+                observed()
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Blocks for the next completion with the shared watchdog, naming the
+    /// streamer state if none ever arrives.
+    fn next_completion(streamer: &AsyncStreamer) -> CompletedRead {
+        streamer.wait_timeout(WATCHDOG).unwrap_or_else(|| {
+            panic!(
+                "no completion within {WATCHDOG:?}; pending={}, in_flight={}",
+                streamer.pending(),
+                streamer.in_flight()
+            )
+        })
     }
 
     /// One-shot gate for the injected reader: reads of `path` block until
@@ -665,41 +693,72 @@ mod tests {
 
         fn hook(self: &Arc<Self>) -> TestReader {
             let gate = Arc::clone(self);
-            Arc::new(move |path: &Path| {
-                if path != gate.path {
-                    return std::fs::read(path);
-                }
-                {
-                    let mut started = lock(&gate.started.0);
-                    *started += 1;
-                    gate.started.1.notify_all();
-                }
-                let mut released = lock(&gate.release.0);
-                while !*released {
-                    released = gate
-                        .release
-                        .1
-                        .wait(released)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                Ok(b"gate".to_vec())
+            Arc::new(move |path: &Path| match gate.try_read(path) {
+                Some(result) => result,
+                None => std::fs::read(path),
             })
+        }
+
+        /// Serves a read of the gated path, or returns `None` for other paths
+        /// so a test can chain several gates before falling back to a real
+        /// read. A gated read blocks until [`Gate::release`] and then returns
+        /// the file's contents.
+        fn try_read(&self, path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+            if path != self.path {
+                return None;
+            }
+            {
+                let mut started = lock(&self.started.0);
+                *started += 1;
+                self.started.1.notify_all();
+            }
+            let mut released = lock(&self.release.0);
+            while !*released {
+                released = self
+                    .release
+                    .1
+                    .wait(released)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(std::fs::read(&self.path))
         }
 
         fn wait_started(&self, expected: usize) {
             let mut started = lock(&self.started.0);
+            let deadline = Instant::now() + WATCHDOG;
             while *started < expected {
-                started = self
+                let now = Instant::now();
+                assert!(
+                    now < deadline,
+                    "gated read did not start: saw {} of {expected} within {WATCHDOG:?}",
+                    *started
+                );
+                let (next, _) = self
                     .started
                     .1
-                    .wait(started)
+                    .wait_timeout(started, deadline - now)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                started = next;
             }
         }
 
         fn release(&self) {
             *lock(&self.release.0) = true;
             self.release.1.notify_all();
+        }
+    }
+
+    /// Releases a gate when dropped.
+    ///
+    /// A failed assertion in a gated test unwinds before the explicit
+    /// [`Gate::release`], and dropping the streamer joins its workers - which
+    /// are parked on that gate. The guard turns that deadlock into an ordinary
+    /// test failure. Declare it after the streamer so it drops first.
+    struct ReleaseGateOnDrop(Arc<Gate>);
+
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
         }
     }
 
@@ -849,9 +908,7 @@ mod tests {
 
         let mut seen = HashSet::new();
         while seen.len() < expected.len() {
-            let read = streamer
-                .wait_timeout(Duration::from_secs(30))
-                .expect("all burst reads should complete");
+            let read = next_completion(&streamer);
             assert!(
                 seen.insert(read.id),
                 "id {} completed more than once",
@@ -900,9 +957,7 @@ mod tests {
 
         let mut seen = HashSet::new();
         while seen.len() < expected.len() {
-            let read = streamer
-                .wait_timeout(Duration::from_secs(30))
-                .expect("all burst reads should complete");
+            let read = next_completion(&streamer);
             assert!(seen.insert(read.id), "id {} completed more than once", read.id);
             let (path, data) = expected.get(&read.id).expect("unknown id");
             assert_eq!(&read.path, path);
@@ -944,9 +999,7 @@ mod tests {
         gate.release();
         let mut seen = HashSet::new();
         while seen.len() < 202 {
-            let read = streamer
-                .wait_timeout(Duration::from_secs(30))
-                .expect("all reads should complete");
+            let read = next_completion(&streamer);
             assert!(seen.insert(read.id), "id {} completed more than once", read.id);
             if read.id < 2 {
                 assert_eq!(read.result.unwrap(), b"gate".to_vec());
@@ -970,7 +1023,7 @@ mod tests {
         let streamer = AsyncStreamer::new(1);
 
         std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| streamer.wait_timeout(Duration::from_secs(10)));
+            let waiter = scope.spawn(|| streamer.wait_timeout(WATCHDOG));
             // Let the waiter actually park before submitting; without the
             // pause the completion would merely be buffered, not a wakeup.
             std::thread::sleep(Duration::from_millis(20));
@@ -1100,7 +1153,7 @@ mod tests {
 
         streamer.shutdown();
         assert!(result_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(WATCHDOG)
             .expect("wait should return after shutdown")
             .is_none());
     }
@@ -1122,7 +1175,11 @@ mod tests {
         assert_eq!(streamer.in_flight(), 1);
 
         gate.release();
-        wait_until(|| streamer.in_flight() == 0);
+        wait_until(
+            "in-flight reads to drain",
+            || streamer.in_flight() == 0,
+            || format!("in_flight={}", streamer.in_flight()),
+        );
         let completed = streamer.poll();
         assert_eq!(
             completed.len(),
@@ -1144,23 +1201,23 @@ mod tests {
         ));
 
         assert!(streamer.submit(ReadRequest::new(1, dir.path().join("boom.bin"), ReadPriority::High)));
-        let read = streamer
-            .wait_timeout(Duration::from_secs(10))
-            .expect("fault must still complete");
+        let read = next_completion(&streamer);
         assert_eq!(read.id, 1);
         assert!(
             read.result.is_err(),
             "a panicked read must surface as an error"
         );
-        wait_until(|| streamer.in_flight() == 0);
+        wait_until(
+            "in-flight reads to drain",
+            || streamer.in_flight() == 0,
+            || format!("in_flight={}", streamer.in_flight()),
+        );
 
         *lock(&streamer.shared.read_hook) = None;
         let path = dir.path().join("ok.bin");
         std::fs::write(&path, b"ok").unwrap();
         assert!(streamer.submit(ReadRequest::new(2, path, ReadPriority::Normal)));
-        let read = streamer
-            .wait_timeout(Duration::from_secs(10))
-            .expect("pool must keep working");
+        let read = next_completion(&streamer);
         assert_eq!(read.id, 2);
         assert_eq!(read.result.unwrap(), b"ok".to_vec());
         streamer.shutdown();
@@ -1181,9 +1238,7 @@ mod tests {
         let path = dir.path().join("after-poison.bin");
         std::fs::write(&path, b"alive").unwrap();
         assert!(streamer.submit(ReadRequest::new(3, path, ReadPriority::Normal)));
-        let read = streamer
-            .wait_timeout(Duration::from_secs(10))
-            .expect("recovered streamer must still work");
+        let read = next_completion(&streamer);
         assert_eq!(read.id, 3);
         assert_eq!(read.result.unwrap(), b"alive".to_vec());
         streamer.shutdown();
@@ -1191,36 +1246,84 @@ mod tests {
 
     /// F6 regression: a bounded pending queue rejects with `Full` until space
     /// frees up.
+    ///
+    /// Every wait is a latch or a condition: the worker's own entry into the
+    /// queued read proves the slot was freed, so a slow machine only delays
+    /// the test instead of failing it.
     #[test]
     fn bounded_capacity_rejects_until_space_is_available() {
         let dir = TempDir::new();
         let gate_path = dir.path().join("capacity-gate.bin");
         std::fs::write(&gate_path, b"gate").unwrap();
+        let queued = dir.path().join("queued.bin");
+        std::fs::write(&queued, b"queued").unwrap();
         let gate = Gate::new(gate_path.clone());
+        // The queued read is gated as well: the worker entering it is exactly
+        // the moment the pending slot is free again.
+        let queued_gate = Gate::new(queued.clone());
         let streamer = AsyncStreamer::new_with_capacity(1, 1);
-        *lock(&streamer.shared.read_hook) = Some(gate.hook());
+        let hook: TestReader = {
+            let gate = Arc::clone(&gate);
+            let queued_gate = Arc::clone(&queued_gate);
+            Arc::new(move |path: &Path| {
+                if let Some(result) = gate.try_read(path) {
+                    return result;
+                }
+                if let Some(result) = queued_gate.try_read(path) {
+                    return result;
+                }
+                std::fs::read(path)
+            })
+        };
+        *lock(&streamer.shared.read_hook) = Some(hook);
+        // Declared after the streamer, so a failing assertion releases the
+        // gates before `Drop` joins the workers parked on them.
+        let _release_gate = ReleaseGateOnDrop(Arc::clone(&gate));
+        let _release_queued = ReleaseGateOnDrop(Arc::clone(&queued_gate));
 
         // Occupy the only worker so the queue cannot drain while we probe.
         assert!(streamer.submit(ReadRequest::new(0, gate_path, ReadPriority::Low)));
         gate.wait_started(1);
 
-        let queued = dir.path().join("queued.bin");
-        std::fs::write(&queued, b"queued").unwrap();
         assert!(streamer.submit(ReadRequest::new(1, queued.clone(), ReadPriority::Normal)));
+        assert_eq!(streamer.pending(), 1, "the bounded queue is exactly full");
         assert_eq!(
             streamer.try_submit(ReadRequest::new(2, queued.clone(), ReadPriority::Normal)),
-            Err(SubmitError::Full)
+            Err(SubmitError::Full),
+            "a full bounded queue must reject with the typed Full error"
         );
 
         gate.release();
-        for _ in 0..2 {
-            streamer
-                .wait_timeout(Duration::from_secs(10))
-                .expect("accepted read");
-        }
-        assert!(streamer.submit(ReadRequest::new(3, queued, ReadPriority::Normal)));
-        assert!(streamer.wait_timeout(Duration::from_secs(10)).is_some());
+        queued_gate.wait_started(1);
+        assert_eq!(streamer.pending(), 0, "the worker must have freed the slot");
+        assert_eq!(
+            streamer.try_submit(ReadRequest::new(3, queued, ReadPriority::Normal)),
+            Ok(()),
+            "freed capacity must accept the next request"
+        );
+
+        queued_gate.release();
         streamer.shutdown();
+        let mut completed = streamer.poll();
+        assert_eq!(streamer.pending(), 0, "queue must be empty after shutdown");
+        assert_eq!(streamer.in_flight(), 0, "in-flight accounting must be exact");
+        completed.sort_by_key(|read| read.id);
+        let ids: Vec<u64> = completed.iter().map(|read| read.id).collect();
+        assert_eq!(
+            ids,
+            vec![0, 1, 3],
+            "every accepted read must complete exactly once"
+        );
+        for read in &completed {
+            let expected: &[u8] = if read.id == 0 { b"gate" } else { b"queued" };
+            assert_eq!(
+                read.result.as_deref(),
+                Ok(expected),
+                "payload for id {}",
+                read.id
+            );
+        }
+        assert!(streamer.poll().is_empty(), "no completion may be left behind");
     }
 
     /// F7 regression: duplicate ids are disambiguated by the echoed
@@ -1300,9 +1403,7 @@ mod tests {
         std::fs::write(&path, b"zero").unwrap();
         let streamer = AsyncStreamer::new(0);
         assert!(streamer.submit(ReadRequest::new(1, path, ReadPriority::Normal)));
-        let read = streamer
-            .wait_timeout(Duration::from_secs(10))
-            .expect("completion");
+        let read = next_completion(&streamer);
         assert_eq!(read.result.unwrap(), b"zero".to_vec());
         streamer.shutdown();
     }
