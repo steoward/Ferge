@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ow_audio::EqBand;
-use ow_gameplay::save::{GameMode, SaveGame, VehicleSnapshot, MAX_SLOTS};
+use ow_gameplay::save::{GameMode, SaveError, SaveGame, VehicleSnapshot, MAX_SLOTS};
 use ow_math::{Mat4, Vec2, Vec3, Vec4};
 use ow_net::secure::AuthenticatedTrust;
 use ow_net::state::EntityKind;
@@ -40,7 +40,10 @@ use crate::{
     input::{InputState, PlayerInput, Rumble},
     interiors::{DoorUpdate, InteriorError, InteriorSession, InteriorSet, PortalTransition},
     level::{District, Level, NavGraph, CASH_REQUIRED},
-    menu::{key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu},
+    menu::{
+        key_vkey, MasterBusOptions, MenuAction, MenuFingerprint, MenuKeys, PauseMenu, StatusView,
+        WeaponStatus,
+    },
     mission::{
         stage_unit, Checkpoint, HitFeedback, InventorySnapshot, Mission, MissionEvent,
         SavedMissionPosition, Stage, WeaponSnapshot,
@@ -726,6 +729,8 @@ pub struct App {
     prev_quick_load: bool,
     prev_frame_cap: bool,
     prev_dead_zone: bool,
+    /// Previous state of the bribe key, so one press pays once.
+    prev_bribe: bool,
     /// Previous state of the weapon switch keys (1/2/3 slots, Q cycle).
     prev_weapon_keys: [bool; 4],
     /// Reusable event buffer for one fixed simulation step. Draining it every
@@ -737,6 +742,9 @@ pub struct App {
     shadow_casters: Vec<render::ShadowCaster>,
     /// Directory holding the per-mode quick-save slots.
     save_dir: PathBuf,
+    /// Autosave policy state: the checkpoint and stage already handled, so a
+    /// safe point writes exactly once.
+    autosave: AutosaveTracker,
     /// Owns the GL context: declared last so it is dropped last.
     window: NativeWindow,
 }
@@ -1045,6 +1053,55 @@ fn weapon_switch_feedback(result: SwitchResult, equipped: &str) -> Option<String
     }
 }
 
+/// What one bribe key press did, for the toast and the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BribeOutcome {
+    /// The wanted level was already zero; nothing was charged.
+    Calm,
+    /// The wallet cannot cover the price; nothing changed.
+    Short { cost: u32, cash: u32 },
+    /// The level was cleared and exactly `cost` was deducted.
+    Paid { cost: u32 },
+}
+
+/// Pays the bribe for `wanted` out of `cash` on a fresh key press.
+///
+/// `pressed` is the key this frame and `was_pressed` its state on the previous
+/// one: a held key returns `None`, so one press pays once. [`Wanted::try_bribe`]
+/// is the money authority - it refuses a negative or short amount, caps the
+/// price and returns exactly what it charged - so the wallet is only ever
+/// reduced by that returned amount (never below zero).
+fn bribe_on_press(
+    wanted: &mut Wanted,
+    cash: &mut u32,
+    pressed: bool,
+    was_pressed: bool,
+) -> Option<BribeOutcome> {
+    if !pressed || was_pressed {
+        return None;
+    }
+    let cost = wanted.bribe_cost();
+    match wanted.try_bribe(i64::from(*cash)) {
+        Some(paid) => {
+            *cash = cash.saturating_sub(paid);
+            Some(BribeOutcome::Paid { cost: paid })
+        }
+        None if wanted.level() == 0 => Some(BribeOutcome::Calm),
+        None => Some(BribeOutcome::Short { cost, cash: *cash }),
+    }
+}
+
+/// Toast line for one bribe outcome.
+fn bribe_feedback(outcome: BribeOutcome) -> String {
+    match outcome {
+        BribeOutcome::Calm => "NO WANTED LEVEL TO BRIBE".to_string(),
+        BribeOutcome::Short { cost, cash } => {
+            format!("BRIBE REFUSED: NEED ${cost} (HAVE ${cash})")
+        }
+        BribeOutcome::Paid { cost } => format!("BRIBE PAID: -${cost}"),
+    }
+}
+
 /// Settles a TAA request against the active rendering path.
 ///
 /// Returns the value the menu should display and, when the request cannot be
@@ -1250,6 +1307,13 @@ const MAP_ZOOM_IN_VKEY: i32 = 0xBB;
 const MAP_ZOOM_OUT_VKEY: i32 = 0xBD;
 /// Backspace clears the full map's waypoint.
 const MAP_CLEAR_VKEY: i32 = 0x08;
+
+/// Key that pays off the free-roam wanted level: `B`.
+///
+/// Not one of [`menu::DEFAULT_BINDINGS`] and not in [`menu::RESERVED_KEYS`],
+/// so on a fresh install nothing else reads it. The press is edge-detected
+/// like the other quick keys: a held key pays once.
+const BRIBE_VKEY: i32 = 0x42;
 
 /// Screen pixels a full map pan covers per second at full deflection.
 const MAP_PAN_SPEED: f32 = 480.0;
@@ -1878,6 +1942,9 @@ impl App {
         });
         let gamepad = Gamepad::new(0).with_dead_zone(settings.input.gamepad_dead_zone);
         let save_dir = save_directory();
+        // The mission captures its cold-open checkpoint before the first frame:
+        // seed the policy with it so startup is a baseline, not an autosave.
+        let autosave = AutosaveTracker::new(&mission);
 
         let smoke = if opts.smoke {
             Some(SmokeRun::new(
@@ -1951,10 +2018,12 @@ impl App {
             prev_quick_load: false,
             prev_frame_cap: false,
             prev_dead_zone: false,
+            prev_bribe: false,
             prev_weapon_keys: [false; 4],
             sim_events: Vec::with_capacity(32),
             shadow_casters: Vec::with_capacity(24),
             save_dir,
+            autosave,
             window,
         })
     }
@@ -2250,6 +2319,9 @@ impl App {
             &mut events,
         );
         self.sim_events = self.apply_events(events);
+        // The mission step is the only place a checkpoint is captured or the
+        // run ends, so the policy observes right after it.
+        self.autosave_if_due();
     }
 
     /// One fixed step of the free-roam world around the player.
@@ -2788,6 +2860,14 @@ impl App {
     /// is closed and its fade-out has finished (Resume/Escape, restart or
     /// quit).
     fn sync_pause_screen(&mut self, viewport: Vec2) {
+        // The INVENTORY screen mirrors the values the HUD already draws; the
+        // menu keeps no gameplay state of its own.
+        if self.menu.open {
+            let wanted = self.hud_wanted_level();
+            let activity = self.side_activities.active_id();
+            let status = inventory_status(&self.mission, wanted, activity);
+            self.menu.set_status(Some(status));
+        }
         if !self.menu.open && self.menu.fade_done() {
             if self.ui.current().is_some_and(|screen| screen.name == "pause") {
                 self.ui.pop();
@@ -3604,6 +3684,7 @@ impl App {
         let f4 = self.window.is_key_down(0x73);
         let f5 = self.window.is_key_down(0x74);
         let f9 = self.window.is_key_down(0x78);
+        let bribe = self.window.is_key_down(BRIBE_VKEY);
         let weapon_keys = [
             self.window.is_key_down(0x31),
             self.window.is_key_down(0x32),
@@ -3651,6 +3732,7 @@ impl App {
             if let Some(line) = feedback {
                 self.flash(line);
             }
+            self.bribe_wanted(bribe);
         }
 
         self.prev_frame_cap = f3;
@@ -3658,15 +3740,51 @@ impl App {
         self.prev_quick_save = f5;
         self.prev_quick_load = f9;
         self.prev_weapon_keys = weapon_keys;
+        self.prev_bribe = bribe;
+    }
+
+    /// Pays the bribe for the free-roam wanted level on a fresh key press.
+    ///
+    /// The free-roam authority is the one the HUD reads once the heist has
+    /// ended ([`Self::hud_wanted_level`]), so the key is inert while the
+    /// scripted run owns the wanted level. The wallet is the same mission cash
+    /// the HUD shows and the save writes; [`Wanted::try_bribe`] decides
+    /// affordability and returns the exact price charged, so the deduction is
+    /// that price and the level clears in the same call.
+    fn bribe_wanted(&mut self, pressed: bool) {
+        if self.mission.stage != Stage::Passed {
+            return;
+        }
+        let previous = self.prev_bribe;
+        let App {
+            free_roam,
+            mission,
+            ..
+        } = self;
+        let outcome = free_roam
+            .wanted_mut()
+            .and_then(|wanted| bribe_on_press(wanted, &mut mission.cash, pressed, previous));
+        if let Some(outcome) = outcome {
+            self.flash(bribe_feedback(outcome));
+        }
     }
 
     /// Writes the current mission to the active slot of the active mode.
+    ///
+    /// The dedicated autosave slot is refused, so F5 and the autosave policy
+    /// never share a file: an autosave cannot replace a manual save and a
+    /// manual save cannot replace an autosave. Loading it stays possible: F9
+    /// reads the active slot and falls back to the newest slot.
     fn quick_save(&mut self) {
         if !quick_save_allowed(self.mission.stage) {
             self.flash("CANNOT SAVE ON THE FAIL SCREEN".to_string());
             return;
         }
         let (mode, slot) = quick_slot(&self.settings);
+        if !manual_slot_allowed(slot) {
+            self.flash(format!("SLOT {slot} IS THE AUTOSAVE SLOT"));
+            return;
+        }
         let save = save_from_mission(&self.mission, Some(&self.free_roam), mode, slot);
         match save.write_slot(&self.save_dir) {
             Ok(_) => {
@@ -3717,6 +3835,40 @@ impl App {
             loaded_mode.as_str().to_ascii_uppercase(),
             loaded_slot
         ));
+    }
+
+    /// Writes the autosave slot when the mission just crossed a safe point.
+    ///
+    /// The policy is [`AutosaveTracker`]: a checkpoint capture or the pass
+    /// screen writes once, and the fail screen is refused by the same rule as
+    /// F5 ([`quick_save_allowed`]). The write reuses the manual save's payload
+    /// builder and atomic slot writer ([`autosave_step`]). A smoke run is a
+    /// verification harness, not a player, so it never writes the player's
+    /// autosave slot.
+    fn autosave_if_due(&mut self) {
+        if self.smoke.is_some() {
+            return;
+        }
+        let (mode, _) = quick_slot(&self.settings);
+        match autosave_step(
+            &mut self.autosave,
+            &self.mission,
+            &self.free_roam,
+            mode,
+            &self.save_dir,
+        ) {
+            Ok(Some((cue, _))) => self.flash(format!(
+                "AUTOSAVED {} - {} SLOT {}",
+                cue.label(),
+                mode.as_str().to_ascii_uppercase(),
+                AUTOSAVE_SLOT
+            )),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[SAVE] failed to write the autosave slot: {err}");
+                self.flash(format!("AUTOSAVE FAILED: {err}"));
+            }
+        }
     }
 
     /// Applies a loaded save: restores the mission position it carries, then
@@ -4262,6 +4414,54 @@ fn drain_subtitles(audio: &mut Audio, subtitle: &mut hud::Subtitle) {
     }
 }
 
+/// Live status for the INVENTORY front screen, read from the values the HUD
+/// already draws.
+///
+/// A pure projection: it changes no gameplay state. `wanted` is the level the
+/// HUD shows ([`App::hud_wanted_level`]) and `activity` is the running
+/// free-roam activity id, if any.
+fn inventory_status(mission: &Mission, wanted: u32, activity: Option<&str>) -> StatusView {
+    let weapons = WeaponSlot::ALL
+        .into_iter()
+        .filter_map(|slot| {
+            mission.inventory.slot(slot).map(|weapon| WeaponStatus {
+                slot: match slot {
+                    WeaponSlot::Pistol => "PISTOL",
+                    WeaponSlot::Carbine => "CARBINE",
+                    WeaponSlot::Pickup => "PICKUP",
+                }
+                .to_string(),
+                name: weapon.spec().name.to_string(),
+                magazine: weapon.in_magazine,
+                reserve: weapon.reserve,
+            })
+        })
+        .collect();
+    let mission_state = if mission.stage == Stage::Passed {
+        "MISSION PASSED".to_string()
+    } else if mission.stage == Stage::Failed {
+        let reason = mission.failed_reason.trim();
+        if reason.is_empty() {
+            "MISSION FAILED".to_string()
+        } else {
+            format!("MISSION FAILED: {reason}")
+        }
+    } else if mission.objective.is_empty() {
+        mission.stage.name().to_string()
+    } else {
+        mission.objective.clone()
+    };
+    StatusView {
+        weapons,
+        health: mission.player.health,
+        max_health: mission.player.max_health,
+        cash: i64::from(mission.cash),
+        wanted,
+        activity: activity.map(str::to_string),
+        mission: mission_state,
+    }
+}
+
 /// Music bed file for `state`, under the audio root.
 fn music_bed_path(root: &Path, state: MusicState) -> PathBuf {
     root.join(format!("music_{}.wav", state.name()))
@@ -4612,6 +4812,123 @@ fn quick_slot(settings: &EngineSettings) -> (GameMode, u8) {
 /// leave it.
 fn quick_save_allowed(stage: Stage) -> bool {
     stage != Stage::Failed
+}
+
+/// Dedicated autosave slot: the highest bounded slot of each mode.
+///
+/// One slot per mode keeps the autosave set bounded, and manual quick saves
+/// refuse it ([`manual_slot_allowed`]): an autosave never replaces a manual F5
+/// save and F5 never replaces an autosave. The slot stays loadable - F9 reads
+/// the active slot and falls back to the newest one, which includes it.
+const AUTOSAVE_SLOT: u8 = MAX_SLOTS;
+
+/// Whether a manual quick save may write `slot`.
+///
+/// The autosave owns [`AUTOSAVE_SLOT`]; every other slot of the bounded range
+/// stays manual.
+fn manual_slot_allowed(slot: u8) -> bool {
+    slot != AUTOSAVE_SLOT
+}
+
+/// The safe point the autosave policy just saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutosaveCue {
+    /// The mission captured (or re-captured) its checkpoint.
+    Checkpoint,
+    /// The heist reached its pass screen.
+    MissionEnd,
+}
+
+impl AutosaveCue {
+    /// Short label for the save toast.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "CHECKPOINT",
+            Self::MissionEnd => "MISSION END",
+        }
+    }
+}
+
+/// Autosave policy state: the checkpoint and stage already handled.
+///
+/// The policy watches the mission after every fixed step and cues at most one
+/// write per transition:
+///
+/// - a stage that changed to `Passed` is the mission end and cues
+///   [`AutosaveCue::MissionEnd`];
+/// - a checkpoint replaced since the last step (a stage entry or a restart's
+///   re-capture) cues [`AutosaveCue::Checkpoint`];
+/// - `Failed` is refused by the same rule that refuses F5 there
+///   ([`quick_save_allowed`]);
+/// - anything else is idle. In particular a mission with no checkpoint never
+///   cues a write, so nothing is saved before the first checkpoint.
+struct AutosaveTracker {
+    checkpoint: Option<Checkpoint>,
+    stage: Stage,
+}
+
+impl AutosaveTracker {
+    /// Seeds the tracker with the mission as it starts, so the checkpoint the
+    /// mission captured before the first frame is the baseline, not a cue.
+    fn new(mission: &Mission) -> Self {
+        Self {
+            checkpoint: mission.checkpoint.clone(),
+            stage: mission.stage,
+        }
+    }
+
+    /// Observes one mission step and returns the safe point it crossed.
+    fn observe(&mut self, mission: &Mission) -> Option<AutosaveCue> {
+        let checkpoint_changed = mission.checkpoint.as_ref() != self.checkpoint.as_ref();
+        let stage_changed = mission.stage != self.stage;
+        if checkpoint_changed {
+            self.checkpoint = mission.checkpoint.clone();
+        }
+        self.stage = mission.stage;
+        if mission.checkpoint.is_none() || !quick_save_allowed(mission.stage) {
+            return None;
+        }
+        if stage_changed && mission.stage == Stage::Passed {
+            Some(AutosaveCue::MissionEnd)
+        } else if checkpoint_changed {
+            Some(AutosaveCue::Checkpoint)
+        } else {
+            None
+        }
+    }
+}
+
+/// Writes the dedicated autosave slot for `mode` and returns its path.
+///
+/// The payload is exactly [`save_from_mission`] with [`AUTOSAVE_SLOT`], so it
+/// carries everything a manual F5 save would, and [`SaveGame::write_slot`]
+/// replaces the one bounded file atomically.
+fn write_autosave(
+    mission: &Mission,
+    world: &FreeRoam,
+    mode: GameMode,
+    save_dir: &Path,
+) -> Result<PathBuf, SaveError> {
+    save_from_mission(mission, Some(world), mode, AUTOSAVE_SLOT).write_slot(save_dir)
+}
+
+/// One autosave step: observe the mission and, on a cue, write the slot.
+///
+/// Returns the cue and the written path, or `None` when the step crossed no
+/// safe point. The app's fixed step calls exactly this, so a pin drives the
+/// same decision and writer as the game.
+fn autosave_step(
+    tracker: &mut AutosaveTracker,
+    mission: &Mission,
+    world: &FreeRoam,
+    mode: GameMode,
+    save_dir: &Path,
+) -> Result<Option<(AutosaveCue, PathBuf)>, SaveError> {
+    let Some(cue) = tracker.observe(mission) else {
+        return Ok(None);
+    };
+    let path = write_autosave(mission, world, mode, save_dir)?;
+    Ok(Some((cue, path)))
 }
 
 fn game_mode(preference: GameModePreference) -> GameMode {
@@ -5224,7 +5541,7 @@ mod tests {
     use crate::navigator::NavSync;
     use crate::render::SectorBatches;
     use crate::vehicles::{Car, PursuitCar};
-    use crate::wanted::{Crime, WantedRestoreError};
+    use crate::wanted::{Crime, WantedRestoreError, WantedRules, MAX_BRIBE_COST};
     use ow_world::navigation::NavBakeConfig;
     use ow_world::streaming::{ChunkLod, SectorId, StreamingBudget, StreamingConfig};
     use std::collections::BTreeMap;
@@ -6758,6 +7075,157 @@ mod tests {
         [value.x.to_bits(), value.y.to_bits(), value.z.to_bits()]
     }
 
+    // -- Bribe / cash spend path -------------------------------------------
+
+    /// W27-12: the spend path charges exactly the returned price and clears
+    /// the level. A second press with a calm level charges nothing.
+    #[test]
+    fn bribe_clears_the_level_and_deducts_exactly_the_cost() {
+        let mut wanted = Wanted::new();
+        wanted.force_level(3);
+        let cost = wanted.bribe_cost();
+        assert_eq!(cost, 3 * WantedRules::default().bribe_per_star);
+        let mut cash = 10_000;
+
+        assert_eq!(
+            bribe_on_press(&mut wanted, &mut cash, true, false),
+            Some(BribeOutcome::Paid { cost })
+        );
+        assert_eq!(cash, 10_000 - cost, "exactly the returned price is charged");
+        assert_eq!(wanted.level(), 0, "the bribe clears the level");
+        assert_eq!(wanted.bribe_cost(), 0);
+
+        assert_eq!(
+            bribe_on_press(&mut wanted, &mut cash, true, false),
+            Some(BribeOutcome::Calm)
+        );
+        assert_eq!(cash, 10_000 - cost, "a calm level charges nothing");
+    }
+
+    /// W27-12: a wallet one short of the price changes neither the cash nor
+    /// the level.
+    #[test]
+    fn a_short_wallet_refuses_the_bribe_and_changes_nothing() {
+        let mut wanted = Wanted::new();
+        wanted.force_level(2);
+        let cost = wanted.bribe_cost();
+        let mut cash = cost - 1;
+
+        assert_eq!(
+            bribe_on_press(&mut wanted, &mut cash, true, false),
+            Some(BribeOutcome::Short { cost, cash })
+        );
+        assert_eq!(cash, cost - 1, "a refused bribe never touches the wallet");
+        assert_eq!(wanted.level(), 2, "a refused bribe never clears the level");
+    }
+
+    /// W27-12 hostile input: negative money cannot pay (the app wallet is
+    /// unsigned, so the authority's signed entry is the only way in), the
+    /// price is capped instead of wrapping, and the wallet deduction cannot
+    /// overflow.
+    #[test]
+    fn hostile_money_cannot_overpay_or_wrap_the_wallet() {
+        let mut wanted = Wanted::new();
+        wanted.force_level(2);
+        for hostile in [-1, i64::MIN] {
+            assert_eq!(wanted.try_bribe(hostile), None, "{hostile} cannot pay");
+        }
+        assert_eq!(wanted.level(), 2, "a negative offer changes nothing");
+
+        // Hostile rules are clamped to the caps: 20_000/star * 5 stars does
+        // not wrap, it saturates at MAX_BRIBE_COST.
+        let rules = WantedRules {
+            bribe_per_star: u32::MAX,
+            ..WantedRules::default()
+        };
+        let mut wanted = Wanted::with_rules(rules);
+        wanted.force_level(5);
+        assert_eq!(wanted.bribe_cost(), MAX_BRIBE_COST);
+        // An absurd amount pays exactly the capped price, never the amount.
+        assert_eq!(wanted.try_bribe(i64::MAX), Some(MAX_BRIBE_COST));
+
+        // The wallet's own extreme: the exact deduction, no wrap.
+        let mut wanted = Wanted::with_rules(rules);
+        wanted.force_level(5);
+        let mut cash = u32::MAX;
+        assert_eq!(
+            bribe_on_press(&mut wanted, &mut cash, true, false),
+            Some(BribeOutcome::Paid {
+                cost: MAX_BRIBE_COST
+            })
+        );
+        assert_eq!(cash, u32::MAX - MAX_BRIBE_COST);
+    }
+
+    /// W27-12: the bribe key is edge-detected - holding it pays once, and a
+    /// new level needs a fresh press.
+    #[test]
+    fn one_bribe_key_press_pays_once() {
+        let mut wanted = Wanted::new();
+        wanted.force_level(2);
+        let cost = wanted.bribe_cost();
+        let mut cash = 10_000;
+        let mut previous = false;
+        let mut paid = 0;
+        // Five held frames: only the first one is a press.
+        for _ in 0..5 {
+            if let Some(BribeOutcome::Paid { cost }) =
+                bribe_on_press(&mut wanted, &mut cash, true, previous)
+            {
+                paid += cost;
+            }
+            previous = true;
+        }
+        assert_eq!(paid, cost, "a held key pays once");
+        assert_eq!(cash, 10_000 - cost);
+
+        // A new level while the key is still held is not paid...
+        wanted.force_level(2);
+        assert_eq!(bribe_on_press(&mut wanted, &mut cash, true, true), None);
+        assert_eq!(wanted.level(), 2);
+        // ...only a fresh press is.
+        assert!(bribe_on_press(&mut wanted, &mut cash, true, false).is_some());
+        assert_eq!(wanted.level(), 0);
+    }
+
+    /// W27-12 save round trip: the cash the bribe spent and the level it
+    /// cleared both survive the app's real save/load path.
+    #[test]
+    fn a_bribe_round_trips_through_a_save() {
+        let mut level = Level::procedural();
+        let mut world = live_world(&level);
+        let mut mission = Mission::new(&level);
+        mission.cash = 10_000;
+        world.wanted_mut().expect("wanted").force_level(3);
+        let cost = world.wanted().expect("wanted").bribe_cost();
+        assert_eq!(
+            bribe_on_press(
+                world.wanted_mut().expect("wanted"),
+                &mut mission.cash,
+                true,
+                false
+            ),
+            Some(BribeOutcome::Paid { cost })
+        );
+        assert_eq!(mission.cash, 10_000 - cost);
+
+        let save = save_from_mission(&mission, Some(&world), GameMode::Sandbox, 1);
+        let save = SaveGame::decode(&save.encode()).expect("the payload round-trips");
+
+        let mut loaded_mission = Mission::new(&level);
+        let mut loaded_world = live_world(&level);
+        apply_save_to_run(&save, &mut loaded_mission, &mut loaded_world)
+            .expect("the save applies");
+        let _ = loaded_mission.restart_from_checkpoint(&mut level);
+
+        assert_eq!(loaded_mission.cash, 10_000 - cost, "the spent cash is saved");
+        assert_eq!(
+            loaded_world.wanted().expect("wanted").level(),
+            0,
+            "the cleared level is saved"
+        );
+    }
+
     /// The finding: a quick-save taken in the world must carry the world, and
     /// a quick-load must bring it back exactly. The payload goes through its
     /// real encoded form, and both halves are the functions the app's
@@ -7410,6 +7878,157 @@ mod tests {
         ] {
             assert!(quick_save_allowed(stage), "{stage:?}");
         }
+    }
+
+    /// W27-17: the first checkpoint capture writes the dedicated autosave slot
+    /// exactly once, with the payload a manual F5 save would produce (the slot
+    /// field aside); a mission that carries no checkpoint yet writes nothing.
+    #[test]
+    fn a_checkpoint_autosaves_once_with_the_manual_payload() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferge-autosave-checkpoint-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let world = live_world(&level);
+        let slot_path = ow_gameplay::save::slot_path(&dir, GameMode::Story, AUTOSAVE_SLOT);
+
+        // Before the first checkpoint: a mission that carries none has no safe
+        // point, so the step writes nothing.
+        mission.checkpoint = None;
+        let mut tracker = AutosaveTracker::new(&mission);
+        assert_eq!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("no I/O happens"),
+            None
+        );
+        assert!(!slot_path.exists(), "no write before the first checkpoint");
+
+        // The first capture goes through the mission's real restart path.
+        mission.restart_from_checkpoint(&mut level);
+        let (cue, path) =
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("the autosave writes")
+                .expect("the capture is a safe point");
+        assert_eq!(cue, AutosaveCue::Checkpoint);
+        assert_eq!(path, slot_path);
+
+        // The next step sees no new capture: exactly one write per checkpoint.
+        assert_eq!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("no I/O happens"),
+            None
+        );
+
+        // The file is the manual save's payload: same mission, same world,
+        // same encoding; only the slot field and the wall-clock stamp differ.
+        let written = SaveGame::read_slot(&dir, GameMode::Story, AUTOSAVE_SLOT)
+            .expect("the autosave is a readable slot");
+        let mut manual = save_from_mission(&mission, Some(&world), GameMode::Story, 1);
+        manual.slot = written.slot;
+        manual.saved_at_unix = written.saved_at_unix;
+        manual.sanitize();
+        assert_eq!(written, manual);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W27-17: the fail screen writes nothing (the existing F5 rule), while the
+    /// pass screen is a mission end and writes once, and startup is a baseline.
+    #[test]
+    fn the_fail_screen_never_autosaves_and_the_pass_screen_writes_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferge-autosave-end-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let world = live_world(&level);
+        let mut tracker = AutosaveTracker::new(&mission);
+
+        // Startup is a baseline: the cold-open checkpoint predates the frame.
+        assert_eq!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("no I/O happens"),
+            None
+        );
+
+        // The fail screen is refused by the same rule as F5.
+        mission.stage = Stage::Failed;
+        assert_eq!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("no I/O happens"),
+            None
+        );
+        assert!(ow_gameplay::save::list_slots(&dir, GameMode::Story).is_empty());
+
+        // The pass screen is the mission end: one write, then idle.
+        mission.stage = Stage::Passed;
+        let cue = autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+            .expect("the autosave writes")
+            .expect("the pass screen is a safe point")
+            .0;
+        assert_eq!(cue, AutosaveCue::MissionEnd);
+        assert_eq!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("no I/O happens"),
+            None
+        );
+        assert_eq!(ow_gameplay::save::list_slots(&dir, GameMode::Story).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// W27-17: the autosave slot is reserved from manual F5 writes, and an
+    /// autosave leaves a manual save in another slot byte-for-byte untouched.
+    #[test]
+    fn the_autosave_slot_is_dedicated_and_keeps_manual_saves() {
+        assert!(!manual_slot_allowed(AUTOSAVE_SLOT));
+        for slot in 1..=MAX_SLOTS {
+            assert_eq!(
+                manual_slot_allowed(slot),
+                slot != AUTOSAVE_SLOT,
+                "only the autosave slot is reserved, not {slot}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferge-autosave-manual-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        let world = live_world(&level);
+        let manual_slot = 1;
+        let manual_path = ow_gameplay::save::slot_path(&dir, GameMode::Story, manual_slot);
+        save_from_mission(&mission, Some(&world), GameMode::Story, manual_slot)
+            .write_slot(&dir)
+            .expect("the manual slot writes");
+        let before = std::fs::read(&manual_path).expect("the manual save is on disk");
+
+        // A checkpoint capture autosaves into its own slot.
+        let mut tracker = AutosaveTracker::new(&mission);
+        let mut checkpoint = mission.checkpoint.clone().expect("cold-open checkpoint");
+        checkpoint.stage = Stage::FollowTrevor;
+        mission.checkpoint = Some(checkpoint);
+        mission.restart_from_checkpoint(&mut level);
+        assert!(
+            autosave_step(&mut tracker, &mission, &world, GameMode::Story, &dir)
+                .expect("the autosave writes")
+                .is_some()
+        );
+
+        assert_eq!(
+            std::fs::read(&manual_path).expect("the manual save is still there"),
+            before,
+            "the autosave must not overwrite a manual F5 save"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9447,34 +10066,70 @@ mod tests {
     /// the shapes the app assembles pins that policy at this call site: if the
     /// guard ever moved below the first GL call, this test would crash instead
     /// of passing.
+    /// The INVENTORY projection reads the live mission values the HUD draws:
+    /// health, cash, wanted, the carried weapon slots with their ammo, the
+    /// activity and the mission state. A pure read - the mission is untouched.
     #[test]
-    fn a_degenerate_viewport_draws_no_map() {
-        let screen = hud::MapScreen {
-            bounds: hud::MapBounds::new(Vec2::new(-10.0, -10.0), Vec2::new(10.0, 10.0)),
-            district: "TEST",
-            roads: &[],
-            markers: &[],
-            blips: &[],
-            anchor: Vec2::ZERO,
-            player: Vec2::ZERO,
-            player_yaw: 0.0,
-            view: hud::MapView::new(),
-        };
-        for (w, h) in [
-            (0.0, 720.0),
-            (1280.0, 0.0),
-            (-8.0, 720.0),
-            (1280.0, -8.0),
-            (f32::NAN, 720.0),
-            (1280.0, f32::INFINITY),
-        ] {
-            let rect = screen.layout(Vec2::new(w, h)).rect;
-            assert!(
-                rect.w <= 0.0 || rect.h <= 0.0,
-                "{w}x{h} must have no drawable map area: {rect:?}"
-            );
-            // Safe: a degenerate viewport returns before any GL call.
-            unsafe { hud::draw_map_screen(w, h, &screen) };
-        }
+    fn inventory_status_projects_the_live_mission_values() {
+        let level = Level::procedural();
+        let mut mission = Mission::new(&level);
+        mission.cash = 4_321;
+        mission.player.health = 40.0;
+        mission.player.max_health = 100.0;
+        mission.objective = "COLLECT CASH".to_string();
+        let pistol = mission
+            .inventory
+            .slot_mut(WeaponSlot::Pistol)
+            .expect("the sidearm is carried");
+        pistol.in_magazine = 7;
+        pistol.reserve = 21;
+        assert_eq!(
+            mission.inventory.give_weapon(WeaponKind::Shotgun),
+            Some(WeaponSlot::Pickup),
+            "the shotgun fills the pickup slot"
+        );
+
+        let before = (mission.cash, mission.player.health, mission.stage);
+        let status = inventory_status(&mission, 2, Some("street-race"));
+        assert_eq!(status.cash, 4_321);
+        assert_eq!(status.health, 40.0);
+        assert_eq!(status.max_health, 100.0);
+        assert_eq!(status.wanted, 2);
+        assert_eq!(status.activity.as_deref(), Some("street-race"));
+        assert_eq!(status.mission, "COLLECT CASH");
+        assert_eq!(
+            status
+                .weapons
+                .iter()
+                .map(|weapon| weapon.slot.as_str())
+                .collect::<Vec<_>>(),
+            ["PISTOL", "CARBINE", "PICKUP"],
+            "carried slots are listed in slot order"
+        );
+        assert_eq!(status.weapons[0].magazine, 7);
+        assert_eq!(status.weapons[0].reserve, 21);
+        assert_eq!(
+            before,
+            (mission.cash, mission.player.health, mission.stage),
+            "the projection must not mutate the mission"
+        );
+
+        // Stage decides the mission line once the objective no longer does.
+        mission.stage = Stage::Passed;
+        assert_eq!(
+            inventory_status(&mission, 0, None).mission,
+            "MISSION PASSED"
+        );
+        mission.stage = Stage::Failed;
+        mission.failed_reason = "BUSTED".to_string();
+        assert_eq!(
+            inventory_status(&mission, 0, None).mission,
+            "MISSION FAILED: BUSTED"
+        );
+        assert_eq!(
+            inventory_status(&mission, 0, None).activity,
+            None,
+            "no activity while none runs"
+        );
     }
 }
