@@ -283,20 +283,59 @@ impl MeshBuf {
         // The inverse-transpose normal matrix is constant for the whole mesh:
         // compute it once instead of per vertex.
         let normal_rows = normal_matrix_rows(mat);
-        for v in &src.verts {
-            let mut nv = *v;
-            nv.position = mat.transform_point(v.position);
-            nv.normal = match normal_rows {
-                Some(rows) => apply_normal_rows(rows, v.normal),
-                None => v.normal,
-            };
-            nv.color = Vec4::new(
-                v.color.x * tint.x,
-                v.color.y * tint.y,
-                v.color.z * tint.z,
-                v.color.w * tint.w,
-            );
-            self.verts.push(nv);
+        // Reserve once for the whole batch: growing through `push` copies every
+        // vertex already appended on each reallocation.
+        self.verts.reserve(src.verts.len());
+        self.indices.reserve(src.indices.len());
+        match normal_rows {
+            Some(rows) => {
+                // Vertices come in runs that share a normal (one run per box
+                // face, per cylinder side, ...), so the inverse-transpose +
+                // normalize is memoised on the previous input normal. The key
+                // is the exact bit pattern, so this is bit-identical to
+                // transforming each vertex independently.
+                let mut last: Option<([u32; 3], Vec3)> = None;
+                for v in &src.verts {
+                    let key = [
+                        v.normal.x.to_bits(),
+                        v.normal.y.to_bits(),
+                        v.normal.z.to_bits(),
+                    ];
+                    let normal = match last {
+                        Some((cached_key, cached)) if cached_key == key => cached,
+                        _ => {
+                            let transformed = apply_normal_rows(rows, v.normal);
+                            last = Some((key, transformed));
+                            transformed
+                        }
+                    };
+                    self.verts.push(Vertex {
+                        position: mat.transform_point(v.position),
+                        normal,
+                        color: Vec4::new(
+                            v.color.x * tint.x,
+                            v.color.y * tint.y,
+                            v.color.z * tint.z,
+                            v.color.w * tint.w,
+                        ),
+                        ..*v
+                    });
+                }
+            }
+            None => {
+                for v in &src.verts {
+                    self.verts.push(Vertex {
+                        position: mat.transform_point(v.position),
+                        color: Vec4::new(
+                            v.color.x * tint.x,
+                            v.color.y * tint.y,
+                            v.color.z * tint.z,
+                            v.color.w * tint.w,
+                        ),
+                        ..*v
+                    });
+                }
+            }
         }
         self.indices.extend(src.indices.iter().map(|i| i + base));
     }
@@ -338,11 +377,13 @@ fn normal_matrix_rows(mat: &Mat4) -> Option<[Vec3; 3]> {
     let a = Vec3::new(m[0], m[4], m[8]);
     let b = Vec3::new(m[1], m[5], m[9]);
     let c = Vec3::new(m[2], m[6], m[10]);
-    let det = a.dot(&b.cross(c));
+    // b x c is both the determinant factor and the first cofactor row.
+    let bc = b.cross(c);
+    let det = a.dot(&bc);
     if det.abs() < 1e-8 {
         return None;
     }
-    Some([b.cross(c), c.cross(a), a.cross(b)])
+    Some([bc, c.cross(a), a.cross(b)])
 }
 
 fn apply_normal_rows(rows: [Vec3; 3], n: Vec3) -> Vec3 {
@@ -647,4 +688,200 @@ mod tests {
         let normal = Vec3::new(0.2, 0.4, 0.9).normalize();
         assert_eq!(transform_normal(&mat, normal), normal);
     }
+
+    /// Every bit of one vertex, as `u32`s: all 24 float fields plus the four
+    /// bone indices. `Vertex` has no padding (pinned in `ow-render`), so this
+    /// covers the whole 112-byte payload.
+    fn vertex_bits(v: &Vertex) -> [u32; 28] {
+        [
+            v.position.x.to_bits(),
+            v.position.y.to_bits(),
+            v.position.z.to_bits(),
+            v.normal.x.to_bits(),
+            v.normal.y.to_bits(),
+            v.normal.z.to_bits(),
+            v.tangent.x.to_bits(),
+            v.tangent.y.to_bits(),
+            v.tangent.z.to_bits(),
+            v.bitangent.x.to_bits(),
+            v.bitangent.y.to_bits(),
+            v.bitangent.z.to_bits(),
+            v.color.x.to_bits(),
+            v.color.y.to_bits(),
+            v.color.z.to_bits(),
+            v.color.w.to_bits(),
+            v.uv0.x.to_bits(),
+            v.uv0.y.to_bits(),
+            v.uv1.x.to_bits(),
+            v.uv1.y.to_bits(),
+            v.bone_weights.x.to_bits(),
+            v.bone_weights.y.to_bits(),
+            v.bone_weights.z.to_bits(),
+            v.bone_weights.w.to_bits(),
+            v.bone_indices[0],
+            v.bone_indices[1],
+            v.bone_indices[2],
+            v.bone_indices[3],
+        ]
+    }
+
+    /// FNV-1a over the whole buffer: both lengths, every vertex bit and every
+    /// index. Any changed byte changes the digest.
+    fn mesh_digest(mesh: &MeshBuf) -> u64 {
+        fn feed(hash: &mut u64, value: u32) {
+            for byte in value.to_le_bytes() {
+                *hash ^= byte as u64;
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        feed(&mut hash, mesh.verts.len() as u32);
+        feed(&mut hash, mesh.indices.len() as u32);
+        for v in &mesh.verts {
+            for value in vertex_bits(v) {
+                feed(&mut hash, value);
+            }
+        }
+        for &index in &mesh.indices {
+            feed(&mut hash, index);
+        }
+        hash
+    }
+
+    /// The pre-optimisation `append_transformed`, kept verbatim as the oracle.
+    fn reference_append(dst: &mut MeshBuf, src: &MeshBuf, mat: &Mat4, tint: Vec4) {
+        let base = dst.verts.len() as u32;
+        let normal_rows = normal_matrix_rows(mat);
+        for v in &src.verts {
+            let mut nv = *v;
+            nv.position = mat.transform_point(v.position);
+            nv.normal = match normal_rows {
+                Some(rows) => apply_normal_rows(rows, v.normal),
+                None => v.normal,
+            };
+            nv.color = Vec4::new(
+                v.color.x * tint.x,
+                v.color.y * tint.y,
+                v.color.z * tint.z,
+                v.color.w * tint.w,
+            );
+            dst.verts.push(nv);
+        }
+        dst.indices.extend(src.indices.iter().map(|i| i + base));
+    }
+
+    /// Builder output (repeated normals: cache hits) followed by interleaved
+    /// normals (cache misses), a zero normal and non-finite vertex fields.
+    fn hostile_source() -> MeshBuf {
+        let mut m = MeshBuf::new();
+        m.aabb(
+            Vec3::new(1.0, -2.0, 0.5),
+            Vec3::new(0.3, 0.7, 1.1),
+            Vec4::new(0.2, 0.9, 0.4, 0.6),
+            0.75,
+        );
+        m.cylinder(
+            Vec3::new(-1.0, 0.0, 2.0),
+            Vec3::new(0.5, 3.0, -1.0),
+            0.4,
+            0.1,
+            7,
+            Vec4::new(1.0, 0.5, 0.25, 0.125),
+        );
+        m.disc(
+            Vec3::new(2.0, 1.0, -3.0),
+            Vec3::new(0.3, 0.9, 0.2),
+            1.5,
+            9,
+            Vec4::new(0.1, 0.2, 0.3, 0.4),
+        );
+        for i in 0..12 {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            m.verts.push(
+                Vertex::new(Vec3::new(i as f32, sign * 0.5, -(i as f32)))
+                    .with_normal(Vec3::new(sign, 0.0, 0.0))
+                    .with_uv(Vec2::new(i as f32 * 0.25, sign))
+                    .with_color(Vec4::new(i as f32 / 12.0, 1.0 - i as f32 / 12.0, sign, 1.0)),
+            );
+        }
+        m.verts.push(
+            Vertex::new(Vec3::new(f32::NAN, 1.0, f32::INFINITY))
+                .with_normal(Vec3::new(f32::NAN, -0.0, f32::INFINITY))
+                .with_uv(Vec2::new(f32::NAN, 0.5))
+                .with_color(Vec4::new(0.1, f32::INFINITY, -0.0, f32::NAN)),
+        );
+        m.verts.push(Vertex::new(Vec3::ZERO).with_normal(Vec3::ZERO));
+        m.indices.extend_from_slice(&[0, 1, 2, 2, 1, 0, 7, 8, 9]);
+        m
+    }
+
+    #[test]
+    fn append_transformed_is_bit_identical_to_the_reference() {
+        let source = hostile_source();
+        let empty = MeshBuf::new();
+        let mut huge = Mat4::IDENTITY;
+        huge.m[0] = f32::MAX;
+        huge.m[5] = f32::MAX;
+        huge.m[10] = f32::MAX;
+        let mut nan = Mat4::IDENTITY;
+        nan.m[0] = f32::NAN;
+        let matrices = [
+            Mat4::IDENTITY,
+            Mat4::translation(Vec3::new(3.0, -2.0, 5.0))
+                .rotate(Quat::from_axis_angle(Vec3::UP, 0.7))
+                .scale(Vec3::new(0.5, 2.0, 1.5)),
+            Mat4::IDENTITY.scale(Vec3::new(1.0, 1.0, 0.0)),
+            Mat4::IDENTITY.scale(Vec3::new(1e-4, 1e-4, 1e-4)),
+            huge,
+            nan,
+        ];
+        let tints = [
+            Vec4::ONE,
+            Vec4::new(0.5, -1.0, 2.0, 0.25),
+            Vec4::new(f32::NAN, f32::INFINITY, -0.0, 1.0),
+        ];
+
+        for mat in matrices {
+            for tint in tints {
+                // Zero capacity forces the growth path on every append.
+                let mut expected = MeshBuf::with_capacity(0, 0);
+                let mut actual = MeshBuf::with_capacity(0, 0);
+                // Empty input first (must be a no-op), then two real appends so
+                // the index base offset is exercised.
+                for src in [&empty, &source, &source] {
+                    reference_append(&mut expected, src, &mat, tint);
+                    actual.append_transformed(src, &mat, tint);
+                }
+                assert_eq!(actual.indices, expected.indices);
+                assert_eq!(actual.verts.len(), expected.verts.len());
+                for (i, (a, e)) in actual.verts.iter().zip(&expected.verts).enumerate() {
+                    assert_eq!(vertex_bits(a), vertex_bits(e), "vertex {i}, tint {tint:?}");
+                }
+                assert_eq!(
+                    mesh_digest(&actual),
+                    mesh_digest(&expected),
+                    "buffer digest, tint {tint:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_append_does_not_grow_or_change_the_buffer() {
+        let mut dst = MeshBuf::with_capacity(4, 6);
+        dst.quad(
+            Vec3::ZERO,
+            Vec3::RIGHT,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::UP,
+            Vec3::FORWARD,
+            Vec4::ONE,
+        );
+        let before = mesh_digest(&dst);
+        dst.append_transformed(&MeshBuf::new(), &Mat4::IDENTITY, Vec4::ONE);
+        assert_eq!(mesh_digest(&dst), before);
+        assert_eq!(dst.verts.capacity(), 4);
+        assert_eq!(dst.indices.capacity(), 6);
+    }
+
 }
