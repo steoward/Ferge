@@ -98,6 +98,7 @@ fn goldens_regenerate_byte_for_byte() {
             "LightingFragment",
             "ModernPbrFragment",
             "PbrFragment",
+            "PbrInstancedVertex",
             "PbrSimpleVertex",
             "PbrVertex",
             "PointShadowFragment",
@@ -317,6 +318,11 @@ const CONSTANT_EDITS: &[(&str, &str, &str)] = &[
     ("LightingFragment", "0.12 * occlusion", "0.13 * occlusion"),
     ("ModernPbrFragment", "0.0035", "0.0036"),
     ("PbrFragment", "lerp(256.0, 8.0, roughness)", "lerp(255.0, 8.0, roughness)"),
+    (
+        "PbrInstancedVertex",
+        "float4(input.in_position, 1.0)",
+        "float4(input.in_position, 1.5)",
+    ),
     (
         "PbrSimpleVertex",
         "normalize(u_cam_pos - world_pos.xyz)",
@@ -862,6 +868,15 @@ const PORT_INTERFACE_PINS: &[PortPin] = &[
         name: "PbrSimpleVertex",
         rust_file: "crates/render/src/shader.rs",
         rust_constant: "PBR_VERTEX_SHADER",
+    },
+    PortPin {
+        // The assembled program itself: the pin re-evaluates
+        // `instanced_pbr_vertex_source()` from prologue/src/render.rs. Its
+        // base literal `PBR_VERTEX_SHADER` is imported from ow-render, so
+        // `ASSEMBLED_SOURCES` names the file that defines it.
+        name: "PbrInstancedVertex",
+        rust_file: "prologue/src/render.rs",
+        rust_constant: "instanced_pbr_vertex_source",
     },
     PortPin {
         name: "PostFragment",
@@ -1657,6 +1672,10 @@ struct AssembledSource {
     generator: &'static str,
     /// The literal the chain starts from.
     base: &'static str,
+    /// File that defines `base` when the generator's own file only imports it
+    /// (`prologue/src/render.rs` imports `PBR_VERTEX_SHADER` from ow-render);
+    /// `None` when `base` is a constant in the generator's file.
+    base_file: Option<&'static str>,
 }
 
 /// Every assembled program that has an HLSL port.
@@ -1665,16 +1684,25 @@ const ASSEMBLED_SOURCES: &[AssembledSource] = &[
         expression: "geometry_vertex_instanced",
         generator: "geometry_vertex_instanced_from",
         base: "GEOMETRY_VERTEX",
+        base_file: None,
     },
     AssembledSource {
         expression: "shadow_vertex_instanced",
         generator: "shadow_vertex_instanced",
         base: "SHADOW_VERTEX",
+        base_file: None,
     },
     AssembledSource {
         expression: "cascade_lighting_fragment",
         generator: "cascade_lighting_fragment",
         base: "LIGHTING_FRAGMENT",
+        base_file: None,
+    },
+    AssembledSource {
+        expression: "instanced_pbr_vertex_source",
+        generator: "instanced_pbr_vertex_source",
+        base: "PBR_VERTEX_SHADER",
+        base_file: Some("crates/render/src/shader.rs"),
     },
 ];
 
@@ -1707,7 +1735,7 @@ fn shader_constant(text: &str, name: &str) -> String {
     text[start..end].to_string()
 }
 
-/// Rebuilds one assembled program from the `gpu_deferred.rs` source.
+/// Rebuilds one assembled program from the renderer source.
 fn assemble_shader(source: &str, assembled: &AssembledSource) -> String {
     let generator = function_body(source, assembled.generator);
     if assembled.expression != assembled.generator {
@@ -1716,6 +1744,17 @@ fn assemble_shader(source: &str, assembled: &AssembledSource) -> String {
             wrapper.contains(assembled.generator) && wrapper.contains(assembled.base),
             "{} must forward to {}({})",
             assembled.expression,
+            assembled.generator,
+            assembled.base
+        );
+    } else if assembled.base_file.is_some() {
+        // The generator's file imports the base literal instead of defining
+        // it, so the call site is the binding that says which literal the
+        // assembly starts from: a generator called with another shader would
+        // assemble something else than the pin names.
+        assert!(
+            source.contains(&format!("{}({})", assembled.generator, assembled.base)),
+            "{} must be called with {}",
             assembled.generator,
             assembled.base
         );
@@ -1728,7 +1767,16 @@ fn assemble_shader(source: &str, assembled: &AssembledSource) -> String {
         );
     }
     let locals = local_bindings(generator);
-    let mut shader = resolve_expression(assembled.base, &locals, source);
+    let mut shader = match assembled.base_file {
+        Some(file) => {
+            let path = repo_root().join(file);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+                .replace("\r\n", "\n");
+            resolve_expression(assembled.base, &BTreeMap::new(), &text)
+        }
+        None => resolve_expression(assembled.base, &locals, source),
+    };
     let mut rest = generator;
     let mut applied = 0;
     while let Some(offset) = rest.find(".replace(") {
@@ -1791,7 +1839,21 @@ fn resolve_expression(expression: &str, locals: &BTreeMap<String, &str>, source:
     if let Some(value) = locals.get(expression) {
         return resolve_expression(value, locals, source);
     }
+    if let Some((left, right)) = split_top_level(expression, '+') {
+        let left = resolve_expression(left, locals, source);
+        let right = resolve_expression(right, locals, source);
+        let parse = |value: &str| -> u32 {
+            value
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("`{value}` is not a number in `{expression}`"))
+        };
+        return (parse(&left) + parse(&right)).to_string();
+    }
     if let Some(value) = constant_expression(source, expression) {
+        return resolve_expression(&value, locals, source);
+    }
+    if let Some(value) = external_constant(expression) {
         return resolve_expression(&value, locals, source);
     }
     if !expression.is_empty()
@@ -1812,14 +1874,17 @@ fn expand_format(expression: &str, locals: &BTreeMap<String, &str>, source: &str
     let arguments = split_arguments(inside);
     let (template, _) = parse_literal(arguments[0]);
     let mut named: BTreeMap<String, String> = BTreeMap::new();
+    let mut positional: Vec<String> = Vec::new();
     for argument in &arguments[1..] {
-        let (name, value) = argument
-            .split_once('=')
-            .unwrap_or_else(|| panic!("format argument `{argument}` is not named"));
-        named.insert(
-            name.trim().to_string(),
-            resolve_expression(value, locals, source),
-        );
+        match argument.split_once('=') {
+            Some((name, value)) => {
+                named.insert(
+                    name.trim().to_string(),
+                    resolve_expression(value, locals, source),
+                );
+            }
+            None => positional.push(resolve_expression(argument, locals, source)),
+        }
     }
     let mut expanded = String::new();
     let mut characters = template.chars().peekable();
@@ -1841,7 +1906,18 @@ fn expand_format(expression: &str, locals: &BTreeMap<String, &str>, source: &str
                 let name = name.trim();
                 let value = match named.get(name) {
                     Some(value) => value.clone(),
-                    None => resolve_expression(name, locals, source),
+                    None => match name.parse::<usize>() {
+                        // A positional argument (`{0}`): `format!` templates
+                        // like the instanced PBR declarations number their
+                        // arguments instead of naming them.
+                        Ok(index) => positional
+                            .get(index)
+                            .unwrap_or_else(|| {
+                                panic!("format argument {{{index}}} is out of range")
+                            })
+                            .clone(),
+                        Err(_) => resolve_expression(name, locals, source),
+                    },
                 };
                 expanded.push_str(&value);
             }
@@ -3443,7 +3519,9 @@ fn strip_outer_parens(expression: &str) -> &str {
 fn external_constant(expression: &str) -> Option<String> {
     let (path, name) = expression.rsplit_once("::")?;
     let relative = match path {
-        "crate::gpu_mesh" => "crates/render/src/gpu_mesh.rs",
+        // The renderer spells the same constant `crate::gpu_mesh` inside the
+        // crate and `ow_render::gpu_mesh` from the prologue binary.
+        "crate::gpu_mesh" | "ow_render::gpu_mesh" => "crates/render/src/gpu_mesh.rs",
         _ => return None,
     };
     let text = std::fs::read_to_string(repo_root().join(relative)).ok()?;
@@ -3685,6 +3763,26 @@ fn assembled_sources_resolve_to_the_variants_not_their_base_literals() {
             .iter()
             .any(|(texture, _, ty)| texture == "u_cascade_shadow_map" && ty == "sampler2DArray"),
         "the cascade map stays a sampler2DArray"
+    );
+
+    // The forward-PBR instanced variant is assembled in the prologue binary,
+    // from a base literal that lives in ow-render: the evaluator must follow
+    // both files and apply the three anchor replacements.
+    let pbr = rust_constant("prologue/src/render.rs", "instanced_pbr_vertex_source");
+    assert!(pbr.contains("layout(location = 9) in vec4 in_instance_col0;"));
+    assert!(pbr.contains("layout(location = 12) in vec4 in_instance_col3;"));
+    assert!(pbr.contains(
+        "mat4 instance_model = mat4(in_instance_col0, in_instance_col1, in_instance_col2, in_instance_col3);"
+    ));
+    assert!(pbr.contains("vec4 world_pos = u_model * instance_model * vec4(in_position, 1.0);"));
+    assert!(pbr.contains("mat3 normal_matrix = mat3(u_model * instance_model);"));
+    assert!(
+        !pbr.contains("vec4 world_pos = u_model * vec4(in_position, 1.0);"),
+        "the base world transform is replaced, not kept beside the instance one"
+    );
+    assert!(
+        !pbr.contains("mat3 normal_matrix = mat3(u_model);"),
+        "the base normal matrix is replaced"
     );
 }
 

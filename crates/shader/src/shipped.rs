@@ -30,6 +30,10 @@ pub const MODERN_PBR_FRAGMENT_GLSL: &str =
     include_str!("../../../shaders/generated/ModernPbrFragment.glsl");
 /// HLSL-derived GLSL for the forward PBR fragment stage (five samplers).
 pub const PBR_FRAGMENT_GLSL: &str = include_str!("../../../shaders/generated/PbrFragment.glsl");
+/// HLSL-derived GLSL for the instanced forward PBR vertex stage (the assembled
+/// `PBR_VERTEX_SHADER` variant with the per-instance model columns).
+pub const PBR_INSTANCED_VERTEX_GLSL: &str =
+    include_str!("../../../shaders/generated/PbrInstancedVertex.glsl");
 /// HLSL-derived GLSL for the simple forward PBR vertex stage, the pair of
 /// [`PBR_FRAGMENT_GLSL`].
 pub const PBR_SIMPLE_VERTEX_GLSL: &str =
@@ -99,6 +103,9 @@ pub const MODERN_PBR_FRAGMENT_GLSL_SHA256: &str =
 /// SHA-256 of [`PBR_FRAGMENT_GLSL`].
 pub const PBR_FRAGMENT_GLSL_SHA256: &str =
     "eb43639e817886e42af69986523fa6b28f3d66c73c15916603fdcbdb702a260d";
+/// SHA-256 of [`PBR_INSTANCED_VERTEX_GLSL`].
+pub const PBR_INSTANCED_VERTEX_GLSL_SHA256: &str =
+    "1fd3ebb2ad7b35b97838e5aaba559812a24d2145223daa4eb4a6b36aa519723f";
 /// SHA-256 of [`PBR_SIMPLE_VERTEX_GLSL`].
 pub const PBR_SIMPLE_VERTEX_GLSL_SHA256: &str =
     "903e71f4b845f24c956efb3aee508b747d4a51d0cf29d304700355970a2ed451";
@@ -246,6 +253,12 @@ pub const SHIPPED_GOLDENS: &[ShippedGolden] = &[
         stage: Stage::Fragment,
         glsl: PBR_FRAGMENT_GLSL,
         sha256: PBR_FRAGMENT_GLSL_SHA256,
+    },
+    ShippedGolden {
+        name: "PbrInstancedVertex",
+        stage: Stage::Vertex,
+        glsl: PBR_INSTANCED_VERTEX_GLSL,
+        sha256: PBR_INSTANCED_VERTEX_GLSL_SHA256,
     },
     ShippedGolden {
         name: "PbrSimpleVertex",

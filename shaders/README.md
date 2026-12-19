@@ -95,6 +95,7 @@ Checked-in LF goldens (SHA-256, first 16 hex digits):
 | `ShadowVertex.glsl` | 423 | `62F5C5F544BD0192` |
 | `ShadowVertexInstanced.glsl` | 706 | `79EC0C00661AC81D` |
 | `PointShadowFragment.glsl` | 134 | `8067B96769059A58` |
+| `PbrInstancedVertex.glsl` | 1910 | `1FD3EBB2AD7B35B9` |
 
 The TAA port tracks the signed clamp: its position attachment goes through `sanitize_position3` (-60000..60000, sign preserved), while only the HDR colour history stays clamped to 0..60000. It also mirrors the ortho-aware motion validation: `clip_in_view` replaces the bare `w` sign test, `orthographic_projection` reads the previous projection's last column, and the depth tolerances go through `view_depth`, which recovers view depth from `clip.z` through the projection's depth column under an orthographic projection. GLSL indexes a matrix by column and HLSL by row, so where the Rust source says `u_prev_view_proj[3]` the HLSL reads the same column through `transpose(u_prev_view_proj)[3]`.
 
@@ -107,6 +108,8 @@ The shadow vertex port now covers both texts: `ShadowVertex` pins the base `SHAD
 An assembled port is not pinned against its base literal: `ASSEMBLED_SOURCES` in `crates/shader/tests/pipeline.rs` names each generator and its base, and the pin re-evaluates the generator's `.replace` chain from the `gpu_deferred.rs` source text - literals, `format!` templates and local `const`/`let` bindings, applied in order - before comparing. A generator edit the evaluator cannot resolve fails the pin instead of comparing stale text. For `CascadeLightingFragment` the uniform order is part of the comparison: the injected declarations sit before `u_light_view_proj` in the assembled source, so the six `u_cascade_*` members lead the HLSL cbuffer, and the array sampler is a `Texture2DArray` (trap 13).
 
 The simple forward PBR vertex port completes the `PBR_VERTEX_SHADER` + `PBR_FRAGMENT_SHADER` pair: its seven TEXCOORD outputs are `PbrFragment`'s seven inputs, checked by location and type (`simple_pbr_stages_link_by_location_and_type`). Its cbuffer sits on binding 1 rather than 0 because the fragment half was ported first and owns point 0; the two stages of one program must not share a binding point.
+
+`PbrInstancedVertex` is the assembled district variant of that same vertex stage: `instanced_pbr_vertex_source()` in `prologue/src/render.rs` derives it from `PBR_VERTEX_SHADER` by replacing three anchors (the `u_model` declaration, the world-position multiply and the normal matrix), so the pin re-evaluates the function and compares against the assembled text. The base literal is imported from ow-render in that file, so `ASSEMBLED_SOURCES` names `crates/render/src/shader.rs` as the file that defines it, and the four instance-matrix columns are attributes 9..12 - what `crate::gpu_mesh::InstancedMeshBatch` binds - on top of the base table 0..5.
 
 ## Fifteen traps this pipeline actually produced
 
