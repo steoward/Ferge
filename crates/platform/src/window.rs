@@ -2546,7 +2546,7 @@ pub mod gl {
 
     pub type PfnGlGetUniformLocation = unsafe extern "system" fn(u32, *const std::os::raw::c_char) -> i32;
     pub type PfnGlGetActiveUniform = unsafe extern "system" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut std::os::raw::c_char);
-    pub type PfnGlGetUniformiv = unsafe extern "system" fn(i32, *mut i32);
+    pub type PfnGlGetUniformiv = unsafe extern "system" fn(u32, i32, *mut i32);
     pub type PfnGlUniform1f = unsafe extern "system" fn(i32, f32);
     pub type PfnGlUniform2f = unsafe extern "system" fn(i32, f32, f32);
     pub type PfnGlUniform3f = unsafe extern "system" fn(i32, f32, f32, f32);
@@ -2759,12 +2759,12 @@ pub mod gl {
         }
     }
 
-    /// Reads the current int value(s) of a uniform location.
-    pub unsafe fn glGetUniformiv(location: i32, params: *mut i32) {
+    /// Reads the current int value(s) of a uniform location in `program`.
+    pub unsafe fn glGetUniformiv(program: u32, location: i32, params: *mut i32) {
         let ptr = get_proc_address("glGetUniformiv");
         if !ptr.is_null() && (ptr as usize) > 3 && (ptr as isize) != -1 {
             let func: PfnGlGetUniformiv = std::mem::transmute(ptr);
-            func(location, params);
+            func(program, location, params);
         }
     }
 
@@ -3235,7 +3235,7 @@ unsafe fn separate_sampler_units(program: u32) -> Vec<SavedSampler> {
         for element in 0..size.max(1) {
             let location = location + element;
             let mut previous = 0i32;
-            gl::glGetUniformiv(location, &mut previous);
+            gl::glGetUniformiv(program, location, &mut previous);
             gl::glUniform1i(location, unit);
             saved.push(SavedSampler {
                 location,
@@ -4337,6 +4337,12 @@ void main() {
 "#;
             let program = GlProgram::from_source(vert_src, frag_src)
                 .expect("a program mixing sampler types must still be created");
+            // The sampler-unit probe saves each sampler's unit through
+            // glGetUniformiv(program, location, params); it must not raise a
+            // GL error of its own (it used to pass the location as the
+            // program handle, which the driver rejects with 0x501).
+            let probe_error = unsafe { gl::glGetError() };
+            assert_eq!(probe_error, 0, "sampler-unit probe raised GL error 0x{probe_error:X}");
             program.bind();
             // Deliberately put two sampler types on one unit: the mismatch
             // glValidateProgram exists to report.
