@@ -2580,4 +2580,1259 @@ mod tests {
         assert_eq!(level.terrain_height(210.0, -100.0), Some(0.0));
         assert_eq!(level.terrain_height(-210.0, -100.0), Some(0.0));
     }
+
+    // ------------------------------------------------------------------
+    // level-fuzz: deterministic model check of the Level / GroundField
+    // invariants.
+    //
+    // A fixed-seed LCG drives a bounded operation sequence (rectangle
+    // painting through `rebuild_terrain`, direct sample writes, coverage
+    // flips, collider add/remove/retag and hostile public-field mutations)
+    // against an independent reference model: a `HashMap` of sample cell ->
+    // height option, the coverage mask, the collider list with its tags and
+    // the bounds. After every step the level is cross-checked against the
+    // model: height queries, bounds containment, the GroundField signature,
+    // the tag predicates, raycasts and ground probes. The corpus is a pure
+    // function of the seed, so a failure reproduces exactly.
+    // ------------------------------------------------------------------
+
+    use std::collections::HashMap;
+
+    /// Fixed-seed LCG: no dependency, identical corpus on every run.
+    struct ModelRng(u64);
+
+    impl ModelRng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u32() as usize) % n
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn chance(&mut self, percent: u32) -> bool {
+            self.next_u32() % 100 < percent
+        }
+    }
+
+    /// A height written into a sample: non-finite values must be sanitized into
+    /// holes, and the finite extremes stay small enough that the f32 triangle
+    /// interpolation cannot overflow (the model interpolates in f64).
+    fn sample_value(rng: &mut ModelRng) -> f32 {
+        match rng.below(8) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => 1.0e30,
+            4 => -1.0e30,
+            5 => f32::MIN_POSITIVE,
+            6 => -f32::MIN_POSITIVE,
+            _ => rng.range(-50.0, 50.0),
+        }
+    }
+
+    /// A hostile coordinate for painted rectangle geometry.
+    ///
+    /// Finite coordinates stay far below `3e38`: `ColliderGrid::build_from`
+    /// (`collision.rs`) computes `(span / GRID_CELL).ceil() as usize + 1`, and a
+    /// saturating cast plus one overflows there for coordinates near `f32::MAX`.
+    /// That is collision's defect, not the level's, so this corpus does not
+    /// encode it; it is reported to the Lead instead.
+    fn hostile_geometry(rng: &mut ModelRng) -> f32 {
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3)]
+    }
+
+    /// The documented tag matrix, restated independently of the predicates:
+    /// `(supports a stance, blocks movement, blocks rays)`.
+    fn model_tag(tag: ColliderTag) -> (bool, bool, bool) {
+        match tag {
+            ColliderTag::Solid => (true, true, true),
+            ColliderTag::Floor => (true, false, false),
+            ColliderTag::Door => (false, false, true),
+            ColliderTag::OpenDoor => (true, false, false),
+        }
+    }
+
+    /// Everything `GroundField::signature_of` hashes, kept so the check can
+    /// prove the signature changes exactly when the content does.
+    #[derive(Clone, PartialEq, Eq)]
+    struct FieldKey {
+        resolution: usize,
+        cell_size: u32,
+        origin_x: u32,
+        origin_z: u32,
+        heights: Vec<u32>,
+        coverage: Vec<bool>,
+    }
+
+    /// Independent reference for one `GroundField`: the sanitized samples as a
+    /// `HashMap` of sample cell -> height option, plus the shape and coverage
+    /// mask it was built with.
+    #[derive(Clone)]
+    struct ModelField {
+        origin: Vec3,
+        resolution: usize,
+        cell_size: f32,
+        /// Sanitized samples in flat order: a hole is stored as `0.0` with a
+        /// `false` coverage flag, exactly like `GroundField::with_coverage`.
+        heights: Vec<f32>,
+        coverage: Vec<bool>,
+        /// Sample cell -> height, `None` for a hole. Only cells materialized in
+        /// `heights` appear, so a hostile shape cannot make the map size
+        /// depend on `resolution * resolution`.
+        samples: HashMap<(usize, usize), Option<f32>>,
+    }
+
+    impl ModelField {
+        fn from_raw(
+            origin: Vec3,
+            resolution: usize,
+            cell_size: f32,
+            mut heights: Vec<f32>,
+            mut coverage: Vec<bool>,
+        ) -> Self {
+            assert_eq!(
+                coverage.len(),
+                heights.len(),
+                "model coverage must match the samples"
+            );
+            for (height, covered) in heights.iter_mut().zip(coverage.iter_mut()) {
+                if !height.is_finite() {
+                    *height = 0.0;
+                    *covered = false;
+                }
+            }
+            let mut samples = HashMap::new();
+            if resolution > 0 {
+                for (index, (&height, &covered)) in heights.iter().zip(&coverage).enumerate() {
+                    samples.insert(
+                        (index % resolution, index / resolution),
+                        covered.then_some(height),
+                    );
+                }
+            }
+            Self {
+                origin,
+                resolution,
+                cell_size,
+                heights,
+                coverage,
+                samples,
+            }
+        }
+
+        fn extent(&self) -> f32 {
+            if self.resolution < 2 {
+                0.0
+            } else {
+                (self.resolution - 1) as f32 * self.cell_size
+            }
+        }
+
+        fn grid_valid(&self) -> bool {
+            self.resolution >= 2 && self.cell_size.is_finite() && self.cell_size > 0.0
+        }
+
+        fn sample(&self, ix: usize, iz: usize) -> Option<f32> {
+            self.samples.get(&(ix, iz)).copied().flatten()
+        }
+
+        fn cell_covered(&self, ix: usize, iz: usize) -> bool {
+            let (x1, z1) = (ix.saturating_add(1), iz.saturating_add(1));
+            self.sample(ix, iz).is_some()
+                && self.sample(x1, iz).is_some()
+                && self.sample(ix, z1).is_some()
+                && self.sample(x1, z1).is_some()
+        }
+
+        /// Cell a world XZ position resolves to, restating the documented grid
+        /// math (strict footprint, then `floor / min(resolution - 2)`).
+        fn covering_cell(&self, x: f32, z: f32) -> Option<(usize, usize, f32, f32)> {
+            if !self.grid_valid() {
+                return None;
+            }
+            let extent = self.extent();
+            let lx = x - self.origin.x;
+            let lz = z - self.origin.z;
+            if !lx.is_finite()
+                || !lz.is_finite()
+                || lx < 0.0
+                || lx > extent
+                || lz < 0.0
+                || lz > extent
+            {
+                return None;
+            }
+            let last_cell = (self.resolution - 2) as f32;
+            let gx = lx / self.cell_size;
+            let gz = lz / self.cell_size;
+            let ix = gx.floor().min(last_cell) as usize;
+            let iz = gz.floor().min(last_cell) as usize;
+            Some((ix, iz, gx - ix as f32, gz - iz as f32))
+        }
+
+        fn cell_covered_at(&self, x: f32, z: f32) -> bool {
+            self.covering_cell(x, z)
+                .is_some_and(|(ix, iz, _, _)| self.cell_covered(ix, iz))
+        }
+
+        /// Triangle-interpolated height at world XZ, restated from the
+        /// documented surface (`p00, p01, p10` / `p10, p01, p11` split,
+        /// evaluated in f64) and filtered to finite values.
+        fn query(&self, x: f32, z: f32) -> Option<f32> {
+            let (ix, iz, fx, fz) = self.covering_cell(x, z)?;
+            let (h00, h10, h01, h11) = (
+                self.sample(ix, iz)?,
+                self.sample(ix.saturating_add(1), iz)?,
+                self.sample(ix, iz.saturating_add(1))?,
+                self.sample(ix.saturating_add(1), iz.saturating_add(1))?,
+            );
+            let (fx, fz) = (f64::from(fx), f64::from(fz));
+            let (h00, h10, h01, h11) =
+                (f64::from(h00), f64::from(h10), f64::from(h01), f64::from(h11));
+            let height = if fx + fz <= 1.0 {
+                h00 + fx * (h10 - h00) + fz * (h01 - h00)
+            } else {
+                h11 + (1.0 - fx) * (h01 - h11) + (1.0 - fz) * (h10 - h11)
+            } as f32;
+            height.is_finite().then_some(height)
+        }
+
+        /// Cells whose four corners are materialized, sorted so iteration is
+        /// deterministic (`HashMap` order is randomized per process).
+        fn covered_cells(&self) -> Vec<(usize, usize)> {
+            let mut candidates: Vec<(usize, usize)> = Vec::new();
+            for &(ix, iz) in self.samples.keys() {
+                for cx in ix.saturating_sub(1)..=ix {
+                    for cz in iz.saturating_sub(1)..=iz {
+                        candidates.push((cx, cz));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            candidates.retain(|&(ix, iz)| self.cell_covered(ix, iz));
+            candidates
+        }
+
+        fn content_key(&self) -> FieldKey {
+            FieldKey {
+                resolution: self.resolution,
+                cell_size: self.cell_size.to_bits(),
+                origin_x: self.origin.x.to_bits(),
+                origin_z: self.origin.z.to_bits(),
+                heights: self.heights.iter().map(|height| height.to_bits()).collect(),
+                coverage: self.coverage.clone(),
+            }
+        }
+    }
+
+    /// The reference model of the `Level` surface this check owns: the declared
+    /// envelope, the collider list with tags and the expected `GroundField`.
+    struct LevelModel {
+        bounds_min: Vec3,
+        bounds_max: Vec3,
+        colliders: Vec<BoxCollider>,
+        field: Option<ModelField>,
+    }
+
+    impl LevelModel {
+        fn new(bounds_min: Vec3, bounds_max: Vec3, colliders: Vec<BoxCollider>) -> Self {
+            Self {
+                bounds_min,
+                bounds_max,
+                colliders,
+                field: None,
+            }
+        }
+
+        /// Restates `Level::rebuild_terrain` from its documented rule: the
+        /// square ~1 m grid over the bounds, painted by `Floor` rectangles,
+        /// lowest top per sample, uncovered samples are holes.
+        fn rebuild_terrain(&mut self) {
+            const CELL: f32 = 1.0;
+            const MAX_RESOLUTION: usize = 1025;
+            let (min, max) = (self.bounds_min, self.bounds_max);
+            if !(min.x.is_finite() && min.z.is_finite() && max.x.is_finite() && max.z.is_finite())
+                || max.x <= min.x
+                || max.z <= min.z
+            {
+                self.field = None;
+                return;
+            }
+            let span = (max.x - min.x).max(max.z - min.z);
+            let wanted = (span / CELL).ceil();
+            if !wanted.is_finite() {
+                self.field = None;
+                return;
+            }
+            let resolution = (wanted as usize).saturating_add(1).clamp(2, MAX_RESOLUTION);
+            let cell_size = span / (resolution - 1) as f32;
+            let origin = Vec3::new(min.x, 0.0, min.z);
+            let floors: Vec<&BoxCollider> = self
+                .colliders
+                .iter()
+                .filter(|c| c.tag == ColliderTag::Floor)
+                .collect();
+            if floors.is_empty() {
+                self.field = None;
+                return;
+            }
+            let mut heights = vec![f32::INFINITY; resolution * resolution];
+            let mut coverage = vec![false; resolution * resolution];
+            for iz in 0..resolution {
+                let z = f64::from(origin.z) + iz as f64 * f64::from(cell_size);
+                for ix in 0..resolution {
+                    let x = f64::from(origin.x) + ix as f64 * f64::from(cell_size);
+                    let mut top = f64::INFINITY;
+                    for floor in &floors {
+                        let (cmin, cmax) = (floor.min(), floor.max());
+                        if !(cmin.x.is_finite()
+                            && cmax.x.is_finite()
+                            && cmin.z.is_finite()
+                            && cmax.z.is_finite()
+                            && cmax.y.is_finite())
+                        {
+                            continue;
+                        }
+                        if x >= f64::from(cmin.x)
+                            && x <= f64::from(cmax.x)
+                            && z >= f64::from(cmin.z)
+                            && z <= f64::from(cmax.z)
+                        {
+                            top = top.min(f64::from(cmax.y));
+                        }
+                    }
+                    if top.is_finite() {
+                        coverage[iz * resolution + ix] = true;
+                        heights[iz * resolution + ix] = top as f32;
+                    }
+                }
+            }
+            for (height, covered) in heights.iter_mut().zip(&coverage) {
+                if !covered {
+                    *height = 0.0;
+                }
+            }
+            self.field = Some(ModelField::from_raw(
+                origin,
+                resolution,
+                cell_size,
+                heights,
+                coverage,
+            ));
+        }
+    }
+
+    #[derive(Default)]
+    struct ModelCounts {
+        paints: usize,
+        inverted_paints: usize,
+        overshoot_paints: usize,
+        offgrid_paints: usize,
+        hostile_paints: usize,
+        removed_paints: usize,
+        rebuilds: usize,
+        sample_writes: usize,
+        coverage_flips: usize,
+        collider_adds: usize,
+        collider_removes: usize,
+        collider_retags: usize,
+        hostile_fields: usize,
+        fixed_fields: usize,
+        clears: usize,
+        queries: usize,
+        height_some: usize,
+        height_none: usize,
+        hostile_queries: usize,
+        outside_bounds_queries: usize,
+        covered_cells: usize,
+        covered_outside_bounds: usize,
+        normals_some: usize,
+        normals_none: usize,
+        rays: usize,
+        ray_hits: usize,
+        tag_seen: [usize; 4],
+    }
+
+    fn approx_relative(actual: f32, expected: f32) {
+        let scale = actual.abs().max(expected.abs()).max(1.0);
+        assert!(
+            (actual - expected).abs() <= scale * 1.0e-5,
+            "{actual} != {expected} (relative comparison)"
+        );
+    }
+
+    fn trim_colliders(level: &mut Level, model: &mut LevelModel, rng: &mut ModelRng) {
+        // Keep the list (and the model's O(samples x floors) rebuild) bounded.
+        while model.colliders.len() > 32 {
+            let index = rng.below(model.colliders.len());
+            level.colliders.remove(index);
+            model.colliders.remove(index);
+        }
+    }
+
+    /// A box strictly inside the envelope: ray-blocking colliders must never
+    /// reach outside the bounds, or a raycast could legitimately hit them there
+    /// and the "hits stay inside bounds ∩ footprint" invariant would be about
+    /// the collider, not the terrain.
+    fn inside_box(rng: &mut ModelRng, min: Vec3, max: Vec3, tag: ColliderTag, id: u8) -> BoxCollider {
+        let half = Vec3::new(rng.range(0.1, 3.0), rng.range(0.05, 1.0), rng.range(0.1, 3.0));
+        let pad = 0.5;
+        BoxCollider {
+            center: Vec3::new(
+                rng.range(min.x + half.x + pad, max.x - half.x - pad),
+                rng.range(half.y, 4.0),
+                rng.range(min.z + half.z + pad, max.z - half.z - pad),
+            ),
+            half,
+            tag,
+            id,
+        }
+    }
+
+    fn paint_rectangle(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        trim_colliders(level, model, rng);
+        let (min, max) = (model.bounds_min, model.bounds_max);
+        let mode = rng.below(8);
+        let mut half = Vec3::new(rng.range(0.2, 6.0), rng.range(0.05, 1.5), rng.range(0.2, 6.0));
+        let mut center = Vec3::new(
+            rng.range(min.x + half.x + 0.5, max.x - half.x - 0.5),
+            rng.range(0.0, 3.0),
+            rng.range(min.z + half.z + 0.5, max.z - half.z - 0.5),
+        );
+        match mode {
+            0 => {}
+            1 => half.x = -half.x,
+            2 => {
+                // Outside the bounds but inside the square footprint's
+                // overshoot on the shorter axis: the bake paints it, the query
+                // gate must refuse it.
+                let span = (max.x - min.x).max(max.z - min.z);
+                let overshoot = min.z + span;
+                center = Vec3::new(
+                    rng.range(min.x + 2.0, max.x - 2.0),
+                    rng.range(0.0, 2.0),
+                    rng.range(max.z + 1.0, overshoot.min(max.z + 12.0) - 1.0),
+                );
+                half = Vec3::new(rng.range(0.5, 3.0), rng.range(0.05, 1.0), rng.range(0.5, 3.0));
+            }
+            3 => {
+                // Entirely outside the footprint: the paint loop clamps it away.
+                center = Vec3::new(min.x - 40.0, rng.range(0.0, 3.0), min.z - 40.0);
+            }
+            4 => half.y = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3)],
+            5 => center.x = hostile_geometry(rng),
+            6 => center.z = hostile_geometry(rng),
+            _ => half = Vec3::new(500.0, rng.range(0.1, 1.0), 500.0),
+        }
+        let id = rng.below(4) as u8;
+        let collider = BoxCollider {
+            center,
+            half,
+            tag: ColliderTag::Floor,
+            id,
+        };
+        level.colliders.push(collider.clone());
+        model.colliders.push(collider);
+        level.rebuild_terrain();
+        model.rebuild_terrain();
+        counts.paints += 1;
+        match mode {
+            1 => counts.inverted_paints += 1,
+            2 => counts.overshoot_paints += 1,
+            3 => counts.offgrid_paints += 1,
+            4..=6 => counts.hostile_paints += 1,
+            _ => {}
+        }
+    }
+
+    fn remove_floor(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let floors: Vec<usize> = model
+            .colliders
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.tag == ColliderTag::Floor)
+            .map(|(index, _)| index)
+            .collect();
+        if floors.is_empty() {
+            return;
+        }
+        let index = floors[rng.below(floors.len())];
+        level.colliders.remove(index);
+        model.colliders.remove(index);
+        level.rebuild_terrain();
+        model.rebuild_terrain();
+        counts.removed_paints += 1;
+    }
+
+    fn add_collider(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        trim_colliders(level, model, rng);
+        let tag = ColliderTag::ALL[rng.below(ColliderTag::ALL.len())];
+        let id = rng.below(4) as u8;
+        let collider = if tag == ColliderTag::Floor {
+            // Floors are ground, not rays: they may roam outside the envelope.
+            BoxCollider {
+                center: Vec3::new(
+                    rng.range(-35.0, 35.0),
+                    rng.range(0.0, 3.0),
+                    rng.range(-35.0, 35.0),
+                ),
+                half: Vec3::new(rng.range(0.1, 5.0), rng.range(0.05, 1.0), rng.range(0.1, 5.0)),
+                tag,
+                id,
+            }
+        } else {
+            inside_box(rng, model.bounds_min, model.bounds_max, tag, id)
+        };
+        level.colliders.push(collider.clone());
+        model.colliders.push(collider);
+        level.rebuild_terrain();
+        model.rebuild_terrain();
+        counts.collider_adds += 1;
+    }
+
+    fn remove_collider(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        if model.colliders.is_empty() {
+            return;
+        }
+        let index = rng.below(model.colliders.len());
+        level.colliders.remove(index);
+        model.colliders.remove(index);
+        level.rebuild_terrain();
+        model.rebuild_terrain();
+        counts.collider_removes += 1;
+    }
+
+    fn retag_collider(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        if model.colliders.is_empty() {
+            return;
+        }
+        let index = rng.below(model.colliders.len());
+        let tag = ColliderTag::ALL[rng.below(ColliderTag::ALL.len())];
+        let mut collider = model.colliders[index].clone();
+        collider.tag = tag;
+        if model_tag(tag).2 {
+            // A ray-blocking tag must stay inside the envelope.
+            let id = collider.id;
+            collider = inside_box(rng, model.bounds_min, model.bounds_max, tag, id);
+        }
+        level.colliders[index] = collider.clone();
+        model.colliders[index] = collider;
+        level.rebuild_terrain();
+        model.rebuild_terrain();
+        counts.collider_retags += 1;
+    }
+
+    fn write_samples(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let mut heightfield = match level.terrain.as_ref() {
+            Some(terrain) => terrain.heightfield().clone(),
+            None => return,
+        };
+        if heightfield.heights.is_empty() {
+            return;
+        }
+        let coverage = model.field.as_ref().expect("terrain model").coverage.clone();
+        for _ in 0..1 + rng.below(3) {
+            let index = rng.below(heightfield.heights.len());
+            heightfield.heights[index] = if rng.chance(50) {
+                sample_value(rng)
+            } else {
+                rng.range(-20.0, 20.0)
+            };
+        }
+        let expected = ModelField::from_raw(
+            heightfield.origin,
+            heightfield.resolution,
+            heightfield.cell_size,
+            heightfield.heights.clone(),
+            coverage.clone(),
+        );
+        level.set_terrain(Some(GroundField::with_coverage(heightfield, coverage)));
+        model.field = Some(expected);
+        counts.sample_writes += 1;
+    }
+
+    fn flip_coverage(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let heightfield = match level.terrain.as_ref() {
+            Some(terrain) => terrain.heightfield().clone(),
+            None => return,
+        };
+        let mut coverage = model.field.as_ref().expect("terrain model").coverage.clone();
+        if coverage.is_empty() {
+            return;
+        }
+        for _ in 0..1 + rng.below(3) {
+            let index = rng.below(coverage.len());
+            coverage[index] = !coverage[index];
+        }
+        let expected = ModelField::from_raw(
+            heightfield.origin,
+            heightfield.resolution,
+            heightfield.cell_size,
+            heightfield.heights.clone(),
+            coverage.clone(),
+        );
+        level.set_terrain(Some(GroundField::with_coverage(heightfield, coverage)));
+        model.field = Some(expected);
+        counts.coverage_flips += 1;
+    }
+
+    fn install_hostile_field(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let sample_count = 4 + rng.below(8);
+        let heights: Vec<f32> = (0..sample_count).map(|_| rng.range(-5.0, 5.0)).collect();
+        let (origin, resolution, cell_size) = match rng.below(7) {
+            0 => (Vec3::new(f32::NAN, 0.0, 0.0), 4usize, 1.0f32),
+            1 => (Vec3::new(0.0, 0.0, f32::INFINITY), 4, 1.0),
+            2 => (Vec3::ZERO, 4, f32::NAN),
+            3 => (Vec3::ZERO, 4, f32::INFINITY),
+            4 => (Vec3::ZERO, 4, 0.0),
+            5 => (Vec3::ZERO, 100_000, 1.0),
+            _ => (Vec3::ZERO, usize::MAX / 2, 1.0),
+        };
+        let heightfield = Heightfield {
+            origin,
+            resolution,
+            cell_size,
+            heights,
+        };
+        let coverage = vec![true; heightfield.heights.len()];
+        let expected = ModelField::from_raw(
+            origin,
+            resolution,
+            cell_size,
+            heightfield.heights.clone(),
+            coverage.clone(),
+        );
+        level.set_terrain(Some(GroundField::with_coverage(heightfield, coverage)));
+        model.field = Some(expected);
+        counts.hostile_fields += 1;
+    }
+
+    fn install_random_field(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        let resolution = 2 + rng.below(7);
+        let cell_size = [0.5f32, 1.0, 2.5, 7.5][rng.below(4)];
+        let origin = Vec3::new(rng.range(-30.0, 10.0), 0.0, rng.range(-30.0, 10.0));
+        let heights: Vec<f32> = (0..resolution * resolution)
+            .map(|_| rng.range(-3.0, 3.0))
+            .collect();
+        let coverage: Vec<bool> = (0..heights.len()).map(|_| rng.chance(80)).collect();
+        let heightfield = Heightfield {
+            origin,
+            resolution,
+            cell_size,
+            heights,
+        };
+        let expected = ModelField::from_raw(
+            origin,
+            resolution,
+            cell_size,
+            heightfield.heights.clone(),
+            coverage.clone(),
+        );
+        level.set_terrain(Some(GroundField::with_coverage(heightfield, coverage)));
+        model.field = Some(expected);
+        counts.fixed_fields += 1;
+    }
+
+    /// One operation of the model-check corpus.
+    fn model_operation(
+        level: &mut Level,
+        model: &mut LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+    ) {
+        match rng.below(100) {
+            0..=17 => paint_rectangle(level, model, rng, counts),
+            18..=23 => remove_floor(level, model, rng, counts),
+            24..=27 => {
+                level.rebuild_terrain();
+                model.rebuild_terrain();
+                counts.rebuilds += 1;
+            }
+            28..=37 => write_samples(level, model, rng, counts),
+            38..=45 => flip_coverage(level, model, rng, counts),
+            46..=55 => add_collider(level, model, rng, counts),
+            56..=61 => remove_collider(level, model, rng, counts),
+            62..=67 => retag_collider(level, model, rng, counts),
+            68..=72 => install_hostile_field(level, model, rng, counts),
+            73..=77 => {
+                level.set_terrain(None);
+                model.field = None;
+                counts.clears += 1;
+            }
+            78..=82 => install_random_field(level, model, rng, counts),
+            _ => {}
+        }
+    }
+
+    /// Positions the corpus queries: random points around the envelope,
+    /// exact bound edges, hostile coordinates, and the corners and centres of
+    /// covered cells.
+    fn query_positions(rng: &mut ModelRng, model: &LevelModel) -> Vec<Vec3> {
+        let (min, max) = (model.bounds_min, model.bounds_max);
+        let mut positions = Vec::new();
+        for _ in 0..6 {
+            positions.push(Vec3::new(
+                rng.range(min.x - 10.0, max.x + 10.0),
+                0.0,
+                rng.range(min.z - 10.0, max.z + 10.0),
+            ));
+        }
+        positions.push(Vec3::new(min.x, 0.0, min.z));
+        positions.push(Vec3::new(max.x, 0.0, max.z));
+        positions.push(Vec3::new(min.x, 0.0, max.z));
+        positions.push(Vec3::new(max.x + 0.001, 0.0, min.z - 0.001));
+        positions.push(Vec3::new(f32::NAN, 0.0, 0.0));
+        positions.push(Vec3::new(0.0, 0.0, f32::INFINITY));
+        positions.push(Vec3::new(f32::NEG_INFINITY, 0.0, f32::NAN));
+        if let Some(field) = &model.field {
+            for (ix, iz) in field.covered_cells().into_iter().take(4) {
+                positions.push(Vec3::new(
+                    field.origin.x + ix as f32 * field.cell_size,
+                    0.0,
+                    field.origin.z + iz as f32 * field.cell_size,
+                ));
+                positions.push(Vec3::new(
+                    field.origin.x + (ix as f32 + 0.5) * field.cell_size,
+                    0.0,
+                    field.origin.z + (iz as f32 + 0.5) * field.cell_size,
+                ));
+            }
+        }
+        positions
+    }
+
+    /// Independent restatement of `ground_height(point, step)`: the highest
+    /// stance-supporting collider top (from the model's tag table) at or below
+    /// the step window, folded with the terrain surface.
+    fn model_ground(model: &LevelModel, p: Vec3, step: f32, terrain: Option<f32>) -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for collider in &model.colliders {
+            if !model_tag(collider.tag).0 {
+                continue;
+            }
+            let (cmin, cmax) = (collider.min(), collider.max());
+            let probe = p.x;
+            let probe_y = collider.center.y;
+            let probe_z = p.z;
+            let contains = probe >= cmin.x
+                && probe <= cmax.x
+                && probe_y >= cmin.y
+                && probe_y <= cmax.y
+                && probe_z >= cmin.z
+                && probe_z <= cmax.z;
+            if !contains {
+                continue;
+            }
+            if cmax.y <= p.y + step {
+                best = Some(best.map_or(cmax.y, |b: f32| b.max(cmax.y)));
+            }
+        }
+        if let Some(height) = terrain {
+            if height <= p.y + step {
+                best = Some(best.map_or(height, |b: f32| b.max(height)));
+            }
+        }
+        best
+    }
+
+    /// Bounds stay finite, ordered and are the model's envelope; every covered
+    /// cell sits inside the field footprint, is answered when it lies inside
+    /// the bounds and is refused when the square footprint overshoots them.
+    fn check_bounds(level: &Level, model: &LevelModel, counts: &mut ModelCounts) {
+        let (min, max) = (level.bounds_min, level.bounds_max);
+        assert!(
+            min.x.is_finite() && min.y.is_finite() && min.z.is_finite(),
+            "bounds min is not finite: {min:?}"
+        );
+        assert!(
+            max.x.is_finite() && max.y.is_finite() && max.z.is_finite(),
+            "bounds max is not finite: {max:?}"
+        );
+        assert!(min.x <= max.x && min.y <= max.y && min.z <= max.z);
+        assert_eq!(min, model.bounds_min);
+        assert_eq!(max, model.bounds_max);
+
+        let Some(field) = &model.field else {
+            return;
+        };
+        if !field.grid_valid() || !field.origin.x.is_finite() || !field.origin.z.is_finite() {
+            // An unindexable grid cannot answer a query at all; the query check
+            // covers that. There is no reachable covered sample to place.
+            return;
+        }
+        let extent = field.extent();
+        for (ix, iz) in field.covered_cells() {
+            counts.covered_cells += 1;
+            let x = field.origin.x + (ix as f32 + 0.5) * field.cell_size;
+            let z = field.origin.z + (iz as f32 + 0.5) * field.cell_size;
+            assert!(x.is_finite() && z.is_finite(), "covered sample has a non-finite position");
+            assert!(
+                x >= field.origin.x && x <= field.origin.x + extent,
+                "covered sample x = {x} outside the footprint"
+            );
+            assert!(
+                z >= field.origin.z && z <= field.origin.z + extent,
+                "covered sample z = {z} outside the footprint"
+            );
+            let inside = x >= min.x && x <= max.x && z >= min.z && z <= max.z;
+            let expected = if inside { field.query(x, z) } else { None };
+            let actual = level.terrain_height(x, z);
+            match (actual, expected) {
+                (Some(actual), Some(expected)) => {
+                    assert!(actual.is_finite());
+                    approx_relative(actual, expected);
+                }
+                (None, None) => {}
+                (actual, expected) => panic!(
+                    "covered cell ({ix}, {iz}) at ({x}, {z}): inside bounds = {inside}, \
+                     query = {actual:?}, model = {expected:?}"
+                ),
+            }
+            if !inside {
+                counts.covered_outside_bounds += 1;
+            }
+        }
+    }
+
+    fn check_colliders(level: &Level, model: &LevelModel, counts: &mut ModelCounts) {
+        assert_eq!(level.colliders.len(), model.colliders.len(), "collider count");
+        for (index, (actual, expected)) in level.colliders.iter().zip(&model.colliders).enumerate() {
+            assert_eq!(actual.center.x.to_bits(), expected.center.x.to_bits(), "collider {index} center.x");
+            assert_eq!(actual.center.y.to_bits(), expected.center.y.to_bits(), "collider {index} center.y");
+            assert_eq!(actual.center.z.to_bits(), expected.center.z.to_bits(), "collider {index} center.z");
+            assert_eq!(actual.half.x.to_bits(), expected.half.x.to_bits(), "collider {index} half.x");
+            assert_eq!(actual.half.y.to_bits(), expected.half.y.to_bits(), "collider {index} half.y");
+            assert_eq!(actual.half.z.to_bits(), expected.half.z.to_bits(), "collider {index} half.z");
+            assert_eq!(actual.tag, expected.tag, "collider {index} tag");
+            assert_eq!(actual.id, expected.id, "collider {index} id");
+            let (stance, movement, rays) = model_tag(actual.tag);
+            assert_eq!(
+                actual.tag.supports_stance(),
+                stance,
+                "collider {index} ({:?}) stance",
+                actual.tag
+            );
+            assert_eq!(
+                actual.tag.blocks_movement(),
+                movement,
+                "collider {index} ({:?}) movement",
+                actual.tag
+            );
+            assert_eq!(
+                actual.tag.blocks_rays(),
+                rays,
+                "collider {index} ({:?}) rays",
+                actual.tag
+            );
+            counts.tag_seen[actual.tag as usize] += 1;
+        }
+    }
+
+    /// The stored field is exactly the model's: shape, sanitized samples and
+    /// coverage mask, bit for bit (a NaN shape bit pattern included).
+    fn check_field(level: &Level, model: &LevelModel) {
+        match (&level.terrain, &model.field) {
+            (None, None) => {}
+            (Some(actual), Some(expected)) => {
+                let heightfield = actual.heightfield();
+                assert_eq!(heightfield.resolution, expected.resolution, "resolution");
+                assert_eq!(
+                    heightfield.cell_size.to_bits(),
+                    expected.cell_size.to_bits(),
+                    "cell size"
+                );
+                assert_eq!(
+                    heightfield.origin.x.to_bits(),
+                    expected.origin.x.to_bits(),
+                    "origin x"
+                );
+                assert_eq!(
+                    heightfield.origin.z.to_bits(),
+                    expected.origin.z.to_bits(),
+                    "origin z"
+                );
+                assert_eq!(heightfield.heights.len(), expected.heights.len(), "height count");
+                for (index, (actual, expected)) in
+                    heightfield.heights.iter().zip(&expected.heights).enumerate()
+                {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "sample {index}");
+                }
+                assert_eq!(actual.coverage, expected.coverage, "coverage mask");
+            }
+            (actual, expected) => panic!(
+                "terrain presence diverged: level {:?}, model {:?}",
+                actual.as_ref().map(|field| field.heightfield().resolution),
+                expected.as_ref().map(|field| field.resolution)
+            ),
+        }
+    }
+
+    fn check_queries(
+        level: &Level,
+        model: &LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+        step: usize,
+    ) {
+        for pos in query_positions(rng, model) {
+            counts.queries += 1;
+            let inside = pos.x.is_finite()
+                && pos.z.is_finite()
+                && pos.x >= model.bounds_min.x
+                && pos.x <= model.bounds_max.x
+                && pos.z >= model.bounds_min.z
+                && pos.z <= model.bounds_max.z;
+            if !pos.x.is_finite() || !pos.z.is_finite() {
+                counts.hostile_queries += 1;
+            }
+            if !inside {
+                counts.outside_bounds_queries += 1;
+            }
+            let expected = if inside {
+                model.field.as_ref().and_then(|field| field.query(pos.x, pos.z))
+            } else {
+                None
+            };
+            let actual = level.terrain_height(pos.x, pos.z);
+            match (actual, expected) {
+                (Some(actual), Some(expected)) => {
+                    assert!(!actual.is_nan(), "step {step}: height query leaked NaN at {pos:?}");
+                    assert!(
+                        actual.is_finite(),
+                        "step {step}: height query leaked {actual} at {pos:?}"
+                    );
+                    approx_relative(actual, expected);
+                    counts.height_some += 1;
+                }
+                (None, None) => counts.height_none += 1,
+                (actual, expected) => panic!(
+                    "step {step}: terrain_height({}, {}) = {actual:?}, model says {expected:?}",
+                    pos.x, pos.z
+                ),
+            }
+
+            let normal = level.ground_normal(pos.x, pos.z);
+            match normal {
+                Some(normal) => {
+                    assert!(
+                        normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite(),
+                        "step {step}: normal leaked {normal:?} at {pos:?}"
+                    );
+                    assert!(
+                        model
+                            .field
+                            .as_ref()
+                            .is_some_and(|field| field.cell_covered_at(pos.x, pos.z)),
+                        "step {step}: normal at {pos:?} without a covered cell"
+                    );
+                    counts.normals_some += 1;
+                }
+                None => counts.normals_none += 1,
+            }
+
+            // The point probe folds the collider tags in; the model restates
+            // the stance rule from its own table.
+            let step_window = [0.0f32, 0.5, 2.0, f32::NAN][rng.below(4)];
+            let probe = Vec3::new(pos.x, rng.range(-2.0, 6.0), pos.z);
+            let expected_probe = model_ground(model, probe, step_window, expected);
+            let actual_probe = level.ground_height(probe, step_window);
+            match (actual_probe, expected_probe) {
+                (Some(actual), Some(expected)) => {
+                    assert!(actual.is_finite());
+                    assert_eq!(
+                        actual, expected,
+                        "step {step}: ground_height({probe:?}, {step_window})"
+                    );
+                }
+                (None, None) => {}
+                (actual, expected) => panic!(
+                    "step {step}: ground_height({probe:?}, {step_window}) = {actual:?}, model says {expected:?}"
+                ),
+            }
+        }
+    }
+
+    /// A raycast may only hit inside bounds ∩ footprint: the terrain march is
+    /// clipped to that rectangle, and every ray-blocking collider is kept
+    /// inside the bounds by the corpus.
+    fn check_rays(level: &Level, model: &LevelModel, rng: &mut ModelRng, counts: &mut ModelCounts) {
+        const SLACK: f32 = 1.0e-2;
+        let (min, max) = (model.bounds_min, model.bounds_max);
+        for _ in 0..3 {
+            let origin = match rng.below(10) {
+                0 => Vec3::new(f32::NAN, rng.range(0.0, 5.0), rng.range(min.z, max.z)),
+                1 => Vec3::new(
+                    rng.range(min.x - 40.0, max.x + 40.0),
+                    rng.range(-5.0, 15.0),
+                    rng.range(min.z - 40.0, max.z + 40.0),
+                ),
+                _ => Vec3::new(
+                    rng.range(min.x, max.x),
+                    rng.range(-2.0, 8.0),
+                    rng.range(min.z, max.z),
+                ),
+            };
+            let dir = match rng.below(6) {
+                0 => Vec3::DOWN,
+                1 => Vec3::RIGHT,
+                2 => Vec3::new(0.0, 0.0, -1.0),
+                3 => Vec3::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)),
+                4 => Vec3::new(rng.range(-0.01, 0.01), rng.range(-0.01, 0.01), rng.range(-0.01, 0.01)),
+                _ => Vec3::new(1.0, 1.0, 1.0),
+            };
+            let max_dist = rng.range(0.0, 150.0);
+            let hit = crate::collision::raycast_level(level, origin, dir, max_dist);
+            counts.rays += 1;
+            let Some(hit) = hit else { continue };
+            counts.ray_hits += 1;
+            assert!(
+                hit.t.is_finite() && hit.t >= 0.0 && hit.t <= max_dist + 1.0e-3,
+                "ray t {} outside 0..={max_dist}",
+                hit.t
+            );
+            assert!(
+                hit.point.x.is_finite() && hit.point.y.is_finite() && hit.point.z.is_finite(),
+                "ray hit point {:?}",
+                hit.point
+            );
+            assert!(
+                hit.normal.x.is_finite() && hit.normal.y.is_finite() && hit.normal.z.is_finite(),
+                "ray hit normal {:?}",
+                hit.normal
+            );
+            assert!(
+                hit.point.x >= min.x - SLACK && hit.point.x <= max.x + SLACK,
+                "ray hit x {} outside bounds [{}, {}]",
+                hit.point.x,
+                min.x,
+                max.x
+            );
+            assert!(
+                hit.point.z >= min.z - SLACK && hit.point.z <= max.z + SLACK,
+                "ray hit z {} outside bounds [{}, {}]",
+                hit.point.z,
+                min.z,
+                max.z
+            );
+            if let Some(field) = &model.field {
+                if field.grid_valid() && field.origin.x.is_finite() && field.origin.z.is_finite() {
+                    let extent = field.extent();
+                    let inside_footprint = hit.point.x >= field.origin.x - SLACK
+                        && hit.point.x <= field.origin.x + extent + SLACK
+                        && hit.point.z >= field.origin.z - SLACK
+                        && hit.point.z <= field.origin.z + extent + SLACK;
+                    if !inside_footprint {
+                        // The terrain march is clipped to bounds ∩ footprint, so
+                        // a hit outside the footprint can only be a collider -
+                        // and the corpus keeps ray-blocking colliders inside the
+                        // bounds, so it is still a legitimate hit.
+                        let on_collider = model.colliders.iter().any(|collider| {
+                            let (cmin, cmax) = (collider.min(), collider.max());
+                            model_tag(collider.tag).2
+                                && hit.point.x >= cmin.x - SLACK
+                                && hit.point.x <= cmax.x + SLACK
+                                && hit.point.y >= cmin.y - SLACK
+                                && hit.point.y <= cmax.y + SLACK
+                                && hit.point.z >= cmin.z - SLACK
+                                && hit.point.z <= cmax.z + SLACK
+                        });
+                        assert!(
+                            on_collider,
+                            "ray hit {:?} is outside the footprint [{}, {}] x [{}, {}] \
+                             and no ray-blocking collider contains it",
+                            hit.point,
+                            field.origin.x,
+                            field.origin.x + extent,
+                            field.origin.z,
+                            field.origin.z + extent
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_step(
+        level: &Level,
+        model: &LevelModel,
+        rng: &mut ModelRng,
+        counts: &mut ModelCounts,
+        step: usize,
+    ) {
+        check_bounds(level, model, counts);
+        check_colliders(level, model, counts);
+        check_field(level, model);
+        check_queries(level, model, rng, counts, step);
+        check_rays(level, model, rng, counts);
+    }
+
+    /// level-fuzz: 320 deterministic steps of rectangle painting, sample
+    /// writes, coverage flips, collider mutation and hostile public-field
+    /// installs, cross-checked after every step against the reference model.
+    #[test]
+    fn level_matches_the_reference_model_under_hostile_mutation() {
+        const STEPS: usize = 320;
+
+        let mut rng = ModelRng::new(0x1E7E_1A5B_0C0D_5EED);
+        let mut level = Level::empty();
+        level.bounds_min = Vec3::new(-20.0, -5.0, -15.0);
+        level.bounds_max = Vec3::new(20.0, 10.0, 10.0);
+        level.colliders = vec![
+            BoxCollider::floor(Vec3::new(-6.0, 0.0, -6.0), Vec3::new(8.0, 0.5, 6.0)),
+            BoxCollider::solid(Vec3::new(6.0, 1.0, 2.0), Vec3::new(1.5, 1.0, 1.5)),
+        ];
+        level.rebuild_terrain();
+
+        let mut model = LevelModel::new(level.bounds_min, level.bounds_max, level.colliders.clone());
+        model.rebuild_terrain();
+        let mut counts = ModelCounts::default();
+
+        for step in 0..STEPS {
+            let signature_before = level.terrain.as_ref().map(GroundField::signature);
+            let content_before = model.field.as_ref().map(ModelField::content_key);
+            model_operation(&mut level, &mut model, &mut rng, &mut counts);
+            let signature_after = level.terrain.as_ref().map(GroundField::signature);
+            let content_after = model.field.as_ref().map(ModelField::content_key);
+            assert_eq!(
+                signature_before != signature_after,
+                content_before != content_after,
+                "step {step}: the GroundField signature must change exactly when the \
+                 hashed content changes"
+            );
+            check_step(&level, &model, &mut rng, &mut counts, step);
+        }
+
+        assert!(counts.paints > 0);
+        assert!(counts.inverted_paints > 0);
+        assert!(counts.overshoot_paints > 0);
+        assert!(counts.offgrid_paints > 0);
+        assert!(counts.hostile_paints > 0);
+        assert!(counts.removed_paints > 0);
+        assert!(counts.rebuilds > 0);
+        assert!(counts.sample_writes > 0);
+        assert!(counts.coverage_flips > 0);
+        assert!(counts.collider_adds > 0);
+        assert!(counts.collider_removes > 0);
+        assert!(counts.collider_retags > 0);
+        assert!(counts.hostile_fields > 0);
+        assert!(counts.fixed_fields > 0);
+        assert!(counts.clears > 0);
+        assert!(counts.height_some > 0, "no covered query was answered");
+        assert!(counts.height_none > 0, "no hole query was exercised");
+        assert!(counts.hostile_queries > 0);
+        assert!(counts.outside_bounds_queries > 0);
+        assert!(
+            counts.covered_outside_bounds > 0,
+            "the footprint overshoot was never covered"
+        );
+        assert!(counts.normals_some > 0);
+        assert!(counts.normals_none > 0);
+        assert!(counts.rays > 0);
+        assert!(counts.ray_hits > 0);
+        for tag in ColliderTag::ALL {
+            assert!(
+                counts.tag_seen[tag as usize] > 0,
+                "{tag:?} was never in the collider set"
+            );
+        }
+
+        println!(
+            "level model check: {STEPS} steps, {} paints ({} inverted, {} overshoot, \
+             {} off-grid, {} hostile), {} floors removed, {} rebuilds, {} sample writes, \
+             {} coverage flips, {} collider adds / {} removes / {} retags, \
+             {} hostile fields, {} fixed fields, {} clears, {} queries \
+             ({} answered / {} none / {} hostile / {} outside bounds), \
+             {} covered cells ({} outside bounds), {} normals ({} present), \
+             {} rays ({} hits)",
+            counts.paints,
+            counts.inverted_paints,
+            counts.overshoot_paints,
+            counts.offgrid_paints,
+            counts.hostile_paints,
+            counts.removed_paints,
+            counts.rebuilds,
+            counts.sample_writes,
+            counts.coverage_flips,
+            counts.collider_adds,
+            counts.collider_removes,
+            counts.collider_retags,
+            counts.hostile_fields,
+            counts.fixed_fields,
+            counts.clears,
+            counts.queries,
+            counts.height_some,
+            counts.height_none,
+            counts.hostile_queries,
+            counts.outside_bounds_queries,
+            counts.covered_cells,
+            counts.covered_outside_bounds,
+            counts.normals_some + counts.normals_none,
+            counts.normals_some,
+            counts.rays,
+            counts.ray_hits,
+        );
+    }
 }
