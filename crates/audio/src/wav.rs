@@ -609,6 +609,12 @@ mod tests {
 
     struct Lcg(u64);
 
+    /// A float playhead converted the way a caller would: Rust's saturating
+    /// cast (NaN and negatives become 0, infinity becomes `u64::MAX`).
+    fn playhead(position: f32) -> u64 {
+        position as u64
+    }
+
     impl Lcg {
         fn next(&mut self) -> u64 {
             self.0 = self
@@ -1217,5 +1223,367 @@ mod tests {
         let expected = decode_wav(&file).unwrap().samples;
         assert_eq!(expected, vec![3.0 / 32768.0]);
         assert_eq!(stream_samples(&file, 1), expected);
+    }
+
+    // ---- hostile streaming sweep ----------------------------------------
+
+    #[test]
+    fn every_truncated_prefix_is_typed_and_both_readers_agree() {
+        let files = [
+            pcm16_wav(&[1, 2, 3, 4, 5, 6, 7, 8], 8000, 2),
+            wav_file(&fmt_payload(1, 1, 8000, 1, 8), &[0, 128, 255]),
+            wav_file(&extensible_fmt(1, 1, 48000, 2, 16), &[10, 0]),
+        ];
+        for wav in files {
+            for len in 0..=wav.len() {
+                let prefix = &wav[..len];
+                let in_memory = decode_wav(prefix);
+                let streamed = WavStream::from_slice(prefix);
+                match (&in_memory, &streamed) {
+                    (Err(a), Err(b)) => assert_eq!(
+                        a.to_string(),
+                        b.to_string(),
+                        "readers disagree on the error at prefix {len} of {} bytes",
+                        wav.len()
+                    ),
+                    (Ok(a), Ok(b)) => assert_eq!(
+                        b.frame_count() as usize * b.channels() as usize,
+                        a.samples.len(),
+                        "readers disagree on the frame count at prefix {len}"
+                    ),
+                    _ => panic!(
+                        "readers disagree at prefix {len}: in-memory ok={} streamed ok={}",
+                        in_memory.is_ok(),
+                        streamed.is_ok()
+                    ),
+                }
+            }
+            assert!(WavStream::from_slice(&wav).is_ok());
+        }
+    }
+
+    #[test]
+    fn data_cut_at_every_block_boundary_streams_exactly_the_remaining_frames() {
+        let channels = 2usize;
+        let total_frames = 24usize;
+        let samples: Vec<i16> = (0..total_frames * channels)
+            .map(|i| (i as i16) * 37 - 500)
+            .collect();
+        let full = pcm16_wav(&samples, 48_000, channels as u16);
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let data_at = full.windows(4).position(|w| w == b"data").unwrap();
+
+        for cut in 0..=total_frames {
+            // 0: cut on the block boundary; 1: a trailing partial block byte.
+            for extra in [0usize, 1] {
+                if extra == 1 && cut == total_frames {
+                    continue;
+                }
+                let cut_bytes = cut * channels * 2 + extra;
+                let mut wav = full.clone();
+                wav.truncate(data_at + 8 + cut_bytes);
+                wav[data_at + 4..data_at + 8].copy_from_slice(&(cut_bytes as u32).to_le_bytes());
+                let riff_len = (wav.len() - 8) as u32;
+                wav[4..8].copy_from_slice(&riff_len.to_le_bytes());
+
+                let source = WavStream::from_slice(&wav).unwrap();
+                assert_eq!(source.frame_count(), cut as u64);
+                let mut stream = StreamingSource::new(
+                    source,
+                    StreamingConfig {
+                        frames_per_block: 3,
+                        max_resident_blocks: 2,
+                    },
+                );
+                let mut got = Vec::new();
+                while let Some(block) = stream.next_block().unwrap() {
+                    assert!(block.start_frame + block.frame_count() as u64 <= cut as u64);
+                    assert!(stream.resident_samples() <= stream.resident_capacity());
+                    got.extend_from_slice(&block.samples);
+                }
+                assert_eq!(got, expected[..cut * channels], "cut {cut} extra {extra}");
+                assert_eq!(stream.next_block().unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_cut_after_open_at_every_block_boundary_reports_typed_io_errors() {
+        let frames = 10usize;
+        let samples: Vec<i16> = (0..frames).map(|i| (i as i16) * 100).collect();
+        let wav = pcm16_wav(&samples, 8000, 1);
+        let data_start = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+
+        for cut in 0..frames {
+            let mut source = WavStream::new(Cursor::new(wav.clone())).unwrap();
+            source.reader.get_mut().truncate(data_start + cut);
+            assert_eq!(source.seek_frame(cut as u64).unwrap(), cut as u64);
+            let mut out = [0.0f32; 4];
+            match source.read_frames(&mut out) {
+                Err(WavError::Io(error)) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof)
+                }
+                other => panic!("cut at {cut}: expected UnexpectedEof, got {other:?}"),
+            }
+            assert_eq!(
+                source.position(),
+                cut as u64,
+                "a failed read does not advance"
+            );
+        }
+
+        // Cutting exactly at the data end leaves the stream intact.
+        let mut source = WavStream::new(Cursor::new(wav)).unwrap();
+        source.reader.get_mut().truncate(data_start + frames);
+        assert_eq!(source.seek_frame(frames as u64).unwrap(), frames as u64);
+        assert_eq!(source.read_frames(&mut [0.0; 4]).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_zero_length_read_returns_zero_without_touching_the_reader() {
+        let wav = pcm16_wav(&[1, 2, 3, 4], 8000, 1);
+        let (reader, bytes_read) = CountingReader::new(Cursor::new(wav));
+        let mut source = WavStream::new(reader).unwrap();
+        let header = bytes_read.get();
+        assert!(header > 0);
+        assert_eq!(source.read_frames(&mut []).unwrap(), 0);
+        assert_eq!(source.read_frames(&mut []).unwrap(), 0);
+        assert_eq!(
+            bytes_read.get(),
+            header,
+            "an empty buffer must not read or seek"
+        );
+        assert_eq!(source.position(), 0);
+        // A non-empty read still works afterwards.
+        let mut out = [0.0f32; 2];
+        assert_eq!(source.read_frames(&mut out).unwrap(), 2);
+        assert_eq!(bytes_read.get(), header + 4);
+    }
+
+    #[test]
+    fn streaming_seek_clamps_every_target_including_float_derived_ones() {
+        let frames = 37u64;
+        let samples: Vec<i16> = (0..frames).map(|i| (i as i16) * 9).collect();
+        let wav = pcm16_wav(&samples, 8000, 1);
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let (reader, bytes_read) = CountingReader::new(Cursor::new(wav));
+        let mut source = WavStream::new(reader).unwrap();
+        let header = bytes_read.get();
+
+        // NaN and negative playheads saturate to 0, infinity to u64::MAX.
+        let targets = [
+            0u64,
+            1,
+            frames - 1,
+            frames,
+            frames + 1,
+            u64::MAX,
+            playhead(f32::NAN),
+            playhead(-1.0),
+            playhead(f32::INFINITY),
+            playhead(f32::NEG_INFINITY),
+        ];
+        for target in targets {
+            assert_eq!(source.seek_frame(target).unwrap(), target.min(frames));
+            assert_eq!(source.position(), target.min(frames));
+            assert_eq!(bytes_read.get(), header, "seeking is lazy");
+        }
+
+        // Reading at the last frame yields exactly the tail, then zero.
+        source.seek_frame(frames - 1).unwrap();
+        let mut out = [0.0f32; 4];
+        assert_eq!(source.read_frames(&mut out).unwrap(), 1);
+        assert_eq!(out[0], expected[frames as usize - 1]);
+        assert_eq!(source.read_frames(&mut out).unwrap(), 0);
+        // Clamped past the end: a plain zero, no error and no read.
+        source.seek_frame(u64::MAX).unwrap();
+        let before = bytes_read.get();
+        assert_eq!(source.read_frames(&mut out).unwrap(), 0);
+        assert_eq!(bytes_read.get(), before);
+    }
+
+    #[test]
+    fn extreme_metadata_streams_with_bounded_blocks() {
+        // `StreamSpec` is integer-typed, so "non-finite" metadata cannot be
+        // represented; the extremes are zero (sanitised) and the maxima
+        // (preserved), and neither may overflow the block sizing.
+        let channels = u16::MAX;
+        let data = vec![0u8; channels as usize]; // exactly one 8-bit frame
+        let fmt = fmt_payload(1, channels, u32::MAX, channels, 8);
+        let wav = wav_file(&fmt, &data);
+        let source = WavStream::from_slice(&wav).unwrap();
+        assert_eq!(source.channels(), channels);
+        assert_eq!(source.sample_rate(), u32::MAX);
+
+        let mut stream = StreamingSource::new(
+            source,
+            StreamingConfig {
+                frames_per_block: usize::MAX,
+                max_resident_blocks: usize::MAX,
+            },
+        );
+        assert_eq!(stream.spec().channels, channels);
+        assert_eq!(stream.spec().sample_rate, u32::MAX);
+        assert!(stream.frames_per_block() * channels as usize <= 1_048_576);
+        let block = stream.next_block().unwrap().unwrap();
+        assert_eq!(block.channels, channels);
+        assert_eq!(block.frame_count(), 1);
+        assert!(stream.resident_samples() <= stream.resident_capacity());
+        assert_eq!(stream.next_block().unwrap(), None);
+    }
+
+    #[test]
+    fn non_finite_float_samples_stream_bit_exactly() {
+        let values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+        ];
+        let data: Vec<u8> = values.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let wav = wav_file(&fmt_payload(3, 1, 48000, 4, 32), &data);
+
+        let in_memory = decode_wav(&wav).unwrap();
+        assert!(in_memory.duration.is_finite());
+        let mut stream = StreamingSource::new(
+            WavStream::from_slice(&wav).unwrap(),
+            StreamingConfig {
+                frames_per_block: 2,
+                max_resident_blocks: 2,
+            },
+        );
+        let mut streamed = Vec::new();
+        while let Some(block) = stream.next_block().unwrap() {
+            streamed.extend_from_slice(&block.samples);
+        }
+        assert_eq!(streamed.len(), values.len());
+        for (a, b) in streamed.iter().zip(in_memory.samples.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "NaN payloads survive unchanged");
+        }
+
+        // 64-bit NaN/inf narrow to f32 without panicking.
+        let doubles: Vec<u8> = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let wav = wav_file(&fmt_payload(3, 1, 48000, 8, 64), &doubles);
+        let decoded = decode_wav(&wav).unwrap();
+        assert!(decoded.samples[0].is_nan());
+        assert_eq!(decoded.samples[1], f32::INFINITY);
+        assert_eq!(decoded.samples[2], f32::NEG_INFINITY);
+        let streamed = stream_samples(&wav, 1);
+        assert_eq!(streamed.len(), 3);
+        assert!(streamed[0].is_nan());
+        assert_eq!(streamed[1], f32::INFINITY);
+        assert_eq!(streamed[2], f32::NEG_INFINITY);
+    }
+
+    /// One seeded run of repeated open/seek/read/drop over mutated WAVs.
+    fn run_wav_hostile_sweep(seed: u64) -> Vec<String> {
+        let mut rng = Lcg(seed);
+        let mut log = Vec::new();
+        for case in 0..80 {
+            let frames = rng.pick(24);
+            let channels = 1 + rng.pick(3) as u16;
+            let samples: Vec<i16> = (0..frames * channels as usize)
+                .map(|i| (i as i16).wrapping_mul(53).wrapping_sub(700))
+                .collect();
+            let mut wav = pcm16_wav(&samples, 8000, channels);
+            for _ in 0..rng.pick(3) {
+                let at = rng.pick(wav.len());
+                wav[at] = rng.byte();
+            }
+            if rng.pick(4) == 0 {
+                let keep = rng.pick(wav.len() + 1);
+                wav.truncate(keep);
+            }
+            let mut ops = Vec::new();
+            for _ in 0..8 {
+                ops.push((rng.pick(5), rng.next(), rng.pick(17)));
+            }
+
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut source = match WavStream::new(Cursor::new(wav.clone())) {
+                    Ok(source) => source,
+                    Err(error) => return format!("case {case}: open error: {error}"),
+                };
+                let mut text = format!("case {case}: open ok, {} frames", source.frame_count());
+                for (kind, target, len) in &ops {
+                    match *kind {
+                        0 => match source.seek_frame(*target) {
+                            Ok(reached) => text.push_str(&format!(" seek {target}->{reached}")),
+                            Err(error) => text.push_str(&format!(" seek error {error}")),
+                        },
+                        1 | 2 => {
+                            let mut out = vec![0.0f32; *len];
+                            match source.read_frames(&mut out) {
+                                Ok(written) => text.push_str(&format!(" read {len}->{written}")),
+                                Err(error) => text.push_str(&format!(" read error {error}")),
+                            }
+                        }
+                        3 => {
+                            // The file shrinks under the open stream.
+                            let keep =
+                                (*target as usize) % (source.reader.get_ref().len() + 1);
+                            source.reader.get_mut().truncate(keep);
+                            text.push_str(&format!(" shrink {keep}"));
+                        }
+                        _ => match WavStream::new(Cursor::new(wav.clone())) {
+                            Ok(next) => {
+                                source = next;
+                                text.push_str(" reopen");
+                            }
+                            Err(error) => text.push_str(&format!(" reopen error {error}")),
+                        },
+                    }
+                }
+                // Finally prove a vanished payload is a typed error, not a
+                // panic, and that the cursor does not move on a failed read.
+                source.seek_frame(0).unwrap();
+                source.reader.get_mut().clear();
+                let mut out = vec![0.0f32; 4];
+                match source.read_frames(&mut out) {
+                    Err(error) => text.push_str(&format!(" final read error: {error}")),
+                    Ok(0) if source.frame_count() == 0 => {
+                        text.push_str(" final read at empty stream")
+                    }
+                    Ok(written) => panic!("a vanished file returned {written} frames"),
+                }
+                assert_eq!(source.position(), 0);
+                text
+            }));
+            match outcome {
+                Ok(text) => log.push(text),
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "non-string panic".into());
+                    panic!("hostile WAV case {case} panicked: {message}");
+                }
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn the_hostile_wav_stream_sweep_is_deterministic() {
+        let first = run_wav_hostile_sweep(0xA5A5_5EED);
+        assert_eq!(
+            first,
+            run_wav_hostile_sweep(0xA5A5_5EED),
+            "the same seed must replay bit-exactly"
+        );
+        assert_ne!(
+            first,
+            run_wav_hostile_sweep(0xA5A5_5EEE),
+            "the seed must select the cases"
+        );
+        assert!(first.iter().any(|line| line.contains("open ok")));
+        assert!(first.iter().any(|line| line.contains("open error")));
+        assert!(first.iter().any(|line| line.contains("read error")));
     }
 }

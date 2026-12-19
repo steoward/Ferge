@@ -791,4 +791,580 @@ mod tests {
             Ok(_) => panic!("no compressed decoder is linked in this build"),
         }
     }
+
+    // ---- hostile sweep ---------------------------------------------------
+
+    /// Deterministic 64-bit LCG: one seed replays one exact sequence.
+    struct Sweep(u64);
+
+    /// A float playhead converted the way a caller would: Rust's saturating
+    /// cast (NaN and negatives become 0, infinity becomes `u64::MAX`).
+    fn playhead(position: f32) -> u64 {
+        position as u64
+    }
+
+    impl Sweep {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[(self.next() as usize) % items.len()]
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ReadMode {
+        Honest,
+        Short,
+        Overreport,
+        Stall,
+        Fail,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum SeekMode {
+        Clamp,
+        Echo,
+        Lie(u64),
+    }
+
+    #[derive(Debug)]
+    struct SweepError;
+
+    impl fmt::Display for SweepError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("sweep source failed")
+        }
+    }
+
+    impl std::error::Error for SweepError {}
+
+    /// A source whose every contract clause can be broken on purpose.
+    struct HostileSource {
+        frames: u64,
+        position: u64,
+        channels: u16,
+        sample_rate: u32,
+        reported_frames: Option<u64>,
+        read: ReadMode,
+        seek: SeekMode,
+        reads: usize,
+        seeks: usize,
+    }
+
+    impl HostileSource {
+        fn new() -> Self {
+            Self {
+                frames: 64,
+                position: 0,
+                channels: 2,
+                sample_rate: 48_000,
+                reported_frames: Some(64),
+                read: ReadMode::Honest,
+                seek: SeekMode::Clamp,
+                reads: 0,
+                seeks: 0,
+            }
+        }
+    }
+
+    impl StreamSource for HostileSource {
+        type Error = SweepError;
+
+        fn spec(&self) -> StreamSpec {
+            StreamSpec {
+                sample_rate: self.sample_rate,
+                channels: self.channels,
+                frame_count: self.reported_frames,
+            }
+        }
+
+        fn read_frames(&mut self, out: &mut [f32]) -> Result<usize, Self::Error> {
+            self.reads += 1;
+            let channels = self.channels.max(1) as usize;
+            let wanted = out.len() / channels;
+            match self.read {
+                ReadMode::Fail => return Err(SweepError),
+                ReadMode::Stall => return Ok(0),
+                _ => {}
+            }
+            let remaining = self.frames.saturating_sub(self.position);
+            let mut frames = wanted.min(remaining.min(usize::MAX as u64) as usize);
+            if matches!(self.read, ReadMode::Short) {
+                frames /= 2;
+            }
+            for (i, sample) in out.iter_mut().take(frames * channels).enumerate() {
+                *sample = (self.position + (i / channels) as u64) as f32;
+            }
+            self.position += frames as u64;
+            if matches!(self.read, ReadMode::Overreport) && frames > 0 {
+                return Ok(frames + 7);
+            }
+            Ok(frames)
+        }
+
+        fn seek_frame(&mut self, frame: u64) -> Result<u64, Self::Error> {
+            self.seeks += 1;
+            self.position = match self.seek {
+                SeekMode::Clamp => frame.min(self.frames),
+                SeekMode::Echo => frame,
+                SeekMode::Lie(value) => value,
+            };
+            Ok(self.position)
+        }
+    }
+
+    /// One seeded run over hostile metadata, configs, loops, pulls and seeks.
+    fn run_hostile_stream_sweep(seed: u64) -> Vec<String> {
+        let mut rng = Sweep::new(seed);
+        let mut log = Vec::new();
+        let block_sizes = [
+            0usize,
+            1,
+            2,
+            3,
+            7,
+            64,
+            4096,
+            MAX_FRAMES_PER_BLOCK,
+            usize::MAX,
+        ];
+        let resident_caps = [0usize, 1, 2, 3, 4, MAX_RESIDENT_BLOCKS, usize::MAX];
+        let channel_counts = [0u16, 1, 2, 3, 4, 255, u16::MAX];
+        let rates = [0u32, 1, 8_000, 48_000, u32::MAX];
+        let reported_frames = [None, Some(0u64), Some(1), Some(37), Some(u64::MAX)];
+        let read_modes = [
+            ReadMode::Honest,
+            ReadMode::Short,
+            ReadMode::Overreport,
+            ReadMode::Stall,
+            ReadMode::Fail,
+        ];
+        let seek_modes = [
+            SeekMode::Clamp,
+            SeekMode::Echo,
+            SeekMode::Lie(0),
+            SeekMode::Lie(u64::MAX),
+        ];
+
+        for case in 0..64 {
+            let mut source = HostileSource::new();
+            source.frames = rng.pick(&[0u64, 1, 5, 37, 64, 1_000]);
+            source.channels = rng.pick(&channel_counts);
+            source.sample_rate = rng.pick(&rates);
+            source.reported_frames = rng.pick(&reported_frames);
+            source.read = rng.pick(&read_modes);
+            source.seek = rng.pick(&seek_modes);
+            let mut stream = StreamingSource::new(
+                source,
+                StreamingConfig {
+                    frames_per_block: rng.pick(&block_sizes),
+                    max_resident_blocks: rng.pick(&resident_caps),
+                },
+            );
+
+            let spec = stream.spec();
+            assert!(spec.channels >= 1 && spec.sample_rate >= 1);
+            assert!(stream.frames_per_block() >= 1);
+            assert!(stream.max_resident_blocks() >= 1);
+            assert!(
+                stream.frames_per_block() * spec.channels as usize <= MAX_BLOCK_SAMPLES,
+                "one block must stay inside the sample cap"
+            );
+            log.push(format!("case {case} spec {spec:?}"));
+
+            let region = match rng.next() % 4 {
+                0 => None,
+                1 => Some(LoopRegion::new(rng.next() % 128, rng.next() % 128)),
+                2 => Some(LoopRegion::new(0, u64::MAX)),
+                _ => Some(LoopRegion::new(u64::MAX - rng.next() % 3, u64::MAX)),
+            };
+            match stream.set_loop(region) {
+                Ok(()) => log.push(format!("loop {:?}", stream.loop_region())),
+                Err(error) => log.push(format!("loop error {error}")),
+            }
+            let active_loop = stream.loop_region();
+
+            for _ in 0..24 {
+                match stream.next_block() {
+                    Ok(Some(block)) => {
+                        assert_eq!(block.channels, spec.channels);
+                        assert!(!block.samples.is_empty());
+                        assert_eq!(
+                            block.samples.len(),
+                            block.frame_count() * block.channels as usize
+                        );
+                        assert!(block.samples.len() <= MAX_BLOCK_SAMPLES);
+                        assert!(block.frame_count() <= stream.frames_per_block());
+                        assert!(stream.resident_blocks() <= stream.max_resident_blocks());
+                        assert!(stream.resident_samples() <= stream.resident_capacity());
+                        if let Some(region) = active_loop {
+                            assert!(
+                                block.start_frame.saturating_add(block.frame_count() as u64)
+                                    <= region.end,
+                                "a block crossed the loop end: {} in {region:?}",
+                                block.start_frame
+                            );
+                        }
+                        log.push(format!("block {} {}", block.start_frame, block.frame_count()));
+                    }
+                    Ok(None) => {
+                        log.push("eof".into());
+                        break;
+                    }
+                    Err(error) => {
+                        log.push(format!("read error {error}"));
+                        break;
+                    }
+                }
+            }
+
+            // Positions a float playhead can produce: NaN and negatives
+            // saturate to 0, infinities to 0 / u64::MAX.
+            let targets = [
+                0u64,
+                1,
+                stream.position(),
+                u64::MAX / 2,
+                u64::MAX,
+                playhead(f32::NAN),
+                playhead(-1.0),
+                playhead(f32::INFINITY),
+                playhead(f32::NEG_INFINITY),
+            ];
+            for target in targets {
+                match stream.seek(target) {
+                    Ok(reached) => {
+                        assert_eq!(stream.resident_blocks(), 0);
+                        assert_eq!(stream.resident_samples(), 0);
+                        assert_eq!(stream.position(), reached);
+                        log.push(format!("seek {target} -> {reached}"));
+                    }
+                    Err(error) => log.push(format!("seek {target} error {error}")),
+                }
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn the_hostile_stream_sweep_is_deterministic_and_bounded() {
+        let first = run_hostile_stream_sweep(0x5EED_1234);
+        assert_eq!(
+            first,
+            run_hostile_stream_sweep(0x5EED_1234),
+            "the same seed must replay bit-exactly"
+        );
+        assert_ne!(
+            first,
+            run_hostile_stream_sweep(0x5EED_1235),
+            "the seed must select the cases"
+        );
+        assert!(first.len() > 64);
+    }
+
+    #[test]
+    fn a_hostile_loop_sweep_wraps_exactly_at_the_region_end() {
+        let mut rng = Sweep::new(0x100F_5EED);
+        for _ in 0..80 {
+            let frames = rng.pick(&[1u64, 2, 3, 17, 100, 1_000, u64::MAX]);
+            let channels = rng.pick(&[1u16, 2, 3]);
+            let mut stream = StreamingSource::new(
+                RampSource::new(frames, channels),
+                StreamingConfig {
+                    frames_per_block: rng.pick(&[1usize, 2, 3, 7, 64, 4096]),
+                    max_resident_blocks: rng.pick(&[1usize, 2, 4, 16]),
+                },
+            );
+            let start = rng.next() % 1_001;
+            let region = LoopRegion::new(start, start + rng.next() % 1_001);
+            if stream.set_loop(Some(region)).is_err() {
+                assert!(stream.loop_region().is_none());
+                continue;
+            }
+            let region = stream.loop_region().unwrap();
+            assert!(region.start < region.end);
+            let seek_to = region.start + rng.next() % (region.end - region.start);
+            assert_eq!(stream.seek(seek_to).unwrap(), seek_to);
+            let mut cursor = seek_to;
+            for _ in 0..24 {
+                let block = stream.next_block().unwrap().unwrap();
+                if cursor >= region.end {
+                    cursor = region.start;
+                }
+                assert_eq!(
+                    block.start_frame, cursor,
+                    "blocks are contiguous inside the loop"
+                );
+                assert!(block.frame_count() > 0);
+                cursor = block.start_frame + block.frame_count() as u64;
+                assert!(cursor <= region.end, "a block crossed the loop end");
+                assert_eq!(block.samples[0], block.start_frame as f32);
+                assert!(stream.resident_samples() <= stream.resident_capacity());
+            }
+        }
+    }
+
+    #[test]
+    fn zero_length_and_enormous_loops_are_typed_and_stay_bounded() {
+        let mut stream =
+            StreamingSource::new(RampSource::new(100, 1), StreamingConfig::default());
+        assert_eq!(
+            stream.set_loop(Some(LoopRegion::new(0, 0))),
+            Err(LoopError::EmptyLoop { start: 0, end: 0 })
+        );
+        assert_eq!(
+            stream.set_loop(Some(LoopRegion::new(u64::MAX, u64::MAX))),
+            Err(LoopError::EmptyLoop {
+                start: u64::MAX,
+                end: 100
+            })
+        );
+        assert_eq!(
+            stream.set_loop(Some(LoopRegion::new(10, 5))),
+            Err(LoopError::EmptyLoop { start: 10, end: 5 })
+        );
+        assert_eq!(
+            stream.set_loop(Some(LoopRegion::new(100, u64::MAX))),
+            Err(LoopError::EmptyLoop {
+                start: 100,
+                end: 100
+            })
+        );
+        assert!(stream.loop_region().is_none(), "rejected loops change nothing");
+
+        // An enormous loop on a known-length stream clamps to its length.
+        stream.set_loop(Some(LoopRegion::new(0, u64::MAX))).unwrap();
+        assert_eq!(stream.loop_region(), Some(LoopRegion::new(0, 100)));
+        for _ in 0..3 {
+            let block = stream.next_block().unwrap().unwrap();
+            assert_eq!(block.start_frame, 0);
+            assert_eq!(block.frame_count(), 100);
+        }
+
+        // On an unknown-length stream the region stays enormous, and the
+        // stream wraps at the real end instead of guessing or spinning.
+        struct UnknownLength<S>(S);
+        impl<S: StreamSource> StreamSource for UnknownLength<S> {
+            type Error = S::Error;
+            fn spec(&self) -> StreamSpec {
+                StreamSpec {
+                    frame_count: None,
+                    ..self.0.spec()
+                }
+            }
+            fn read_frames(&mut self, out: &mut [f32]) -> Result<usize, Self::Error> {
+                self.0.read_frames(out)
+            }
+            fn seek_frame(&mut self, frame: u64) -> Result<u64, Self::Error> {
+                self.0.seek_frame(frame)
+            }
+        }
+
+        let mut stream = StreamingSource::new(
+            UnknownLength(RampSource::new(10, 1)),
+            StreamingConfig {
+                frames_per_block: 4,
+                max_resident_blocks: 1,
+            },
+        );
+        stream.set_loop(Some(LoopRegion::new(0, u64::MAX))).unwrap();
+        assert_eq!(stream.loop_region(), Some(LoopRegion::new(0, u64::MAX)));
+        let starts: Vec<u64> = (0..5)
+            .map(|_| stream.next_block().unwrap().unwrap().start_frame)
+            .collect();
+        assert_eq!(starts, vec![0, 4, 8, 0, 4]);
+    }
+
+    #[test]
+    fn an_endless_source_fills_the_queue_only_to_its_cap() {
+        struct Endless {
+            next: u64,
+            reads: usize,
+        }
+        impl StreamSource for Endless {
+            type Error = std::convert::Infallible;
+            fn spec(&self) -> StreamSpec {
+                StreamSpec {
+                    sample_rate: 8_000,
+                    channels: 1,
+                    frame_count: None,
+                }
+            }
+            fn read_frames(&mut self, out: &mut [f32]) -> Result<usize, Self::Error> {
+                self.reads += 1;
+                for (i, sample) in out.iter_mut().enumerate() {
+                    *sample = (self.next + i as u64) as f32;
+                }
+                self.next += out.len() as u64;
+                Ok(out.len())
+            }
+            fn seek_frame(&mut self, frame: u64) -> Result<u64, Self::Error> {
+                self.next = frame;
+                Ok(frame)
+            }
+        }
+
+        // A stream nobody pulls performs no work.
+        let idle = StreamingSource::new(
+            Endless {
+                next: 0,
+                reads: 0,
+            },
+            StreamingConfig {
+                frames_per_block: 3,
+                max_resident_blocks: 4,
+            },
+        );
+        assert_eq!(idle.source().reads, 0);
+
+        let mut stream = StreamingSource::new(
+            Endless {
+                next: 0,
+                reads: 0,
+            },
+            StreamingConfig {
+                frames_per_block: 3,
+                max_resident_blocks: 4,
+            },
+        );
+        for pulled in 1..=200u64 {
+            let block = stream.next_block().unwrap().unwrap();
+            assert_eq!(block.start_frame, (pulled - 1) * 3);
+            assert_eq!(block.frame_count(), 3);
+            assert_eq!(
+                stream.resident_blocks(),
+                3,
+                "the queue refills to the cap and never drains past it"
+            );
+            assert_eq!(stream.resident_samples(), 9);
+            assert!(stream.resident_samples() <= stream.resident_capacity());
+            assert_eq!(stream.source().reads as u64, 4 + pulled - 1);
+        }
+    }
+
+    #[test]
+    fn a_stalled_source_is_read_once_instead_of_spinning() {
+        struct Stalled {
+            reads: usize,
+            seeks: usize,
+        }
+        impl StreamSource for Stalled {
+            type Error = std::convert::Infallible;
+            fn spec(&self) -> StreamSpec {
+                StreamSpec {
+                    sample_rate: 8_000,
+                    channels: 1,
+                    frame_count: None,
+                }
+            }
+            fn read_frames(&mut self, _out: &mut [f32]) -> Result<usize, Self::Error> {
+                self.reads += 1;
+                Ok(0)
+            }
+            fn seek_frame(&mut self, frame: u64) -> Result<u64, Self::Error> {
+                self.seeks += 1;
+                Ok(frame)
+            }
+        }
+
+        let mut stream = StreamingSource::new(
+            Stalled { reads: 0, seeks: 0 },
+            StreamingConfig {
+                frames_per_block: 8,
+                max_resident_blocks: 2,
+            },
+        );
+        assert_eq!(stream.next_block().unwrap(), None);
+        assert_eq!(stream.source().reads, 1, "one zero read ends the stream");
+        assert_eq!(stream.next_block().unwrap(), None, "eof is sticky");
+        assert_eq!(stream.source().reads, 1);
+
+        // Inside a loop the wrap is attempted, but a seek that cannot move
+        // backwards ends the stream instead of replaying forever.
+        let mut stream = StreamingSource::new(
+            Stalled { reads: 0, seeks: 0 },
+            StreamingConfig {
+                frames_per_block: 8,
+                max_resident_blocks: 2,
+            },
+        );
+        stream.set_loop(Some(LoopRegion::new(0, 4))).unwrap();
+        stream.seek(2).unwrap();
+        assert_eq!(stream.next_block().unwrap(), None);
+        assert_eq!(stream.source().reads, 2);
+        assert_eq!(stream.source().seeks, 3);
+    }
+
+    #[test]
+    fn the_compressed_seam_never_reads_the_bytes_it_cannot_decode() {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Counting {
+            bytes: Vec<u8>,
+            position: u64,
+            touched: Arc<AtomicUsize>,
+        }
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.touched.fetch_add(1, Ordering::SeqCst);
+                let start = (self.position as usize).min(self.bytes.len());
+                let len = buf.len().min(self.bytes.len() - start);
+                buf[..len].copy_from_slice(&self.bytes[start..start + len]);
+                self.position += len as u64;
+                Ok(len)
+            }
+        }
+        impl Seek for Counting {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                self.touched.fetch_add(1, Ordering::SeqCst);
+                let target = match from {
+                    SeekFrom::Start(n) => n as i128,
+                    SeekFrom::End(n) => self.bytes.len() as i128 + n as i128,
+                    SeekFrom::Current(n) => self.position as i128 + n as i128,
+                };
+                self.position = target.clamp(0, self.bytes.len() as i128) as u64;
+                Ok(self.position)
+            }
+        }
+
+        for payload in [Vec::new(), b"OggS not really".to_vec(), vec![0xAB; 4096]] {
+            let touched = Arc::new(AtomicUsize::new(0));
+            let input = Box::new(Counting {
+                bytes: payload,
+                position: 0,
+                touched: touched.clone(),
+            });
+            let error = match open_compressed(CompressedCodec::OggVorbis, input) {
+                Err(error) => error,
+                Ok(_) => panic!("no compressed decoder is linked in this build"),
+            };
+            assert!(matches!(
+                error,
+                StreamError::DecoderUnavailable { codec } if codec == CompressedCodec::OggVorbis
+            ));
+            assert_eq!(
+                touched.load(Ordering::SeqCst),
+                0,
+                "the seam must not guess from the bytes"
+            );
+            use std::error::Error as _;
+            assert!(error.source().is_none());
+            assert_eq!(
+                error.to_string(),
+                "no compressed decoder is linked for Ogg Vorbis"
+            );
+        }
+    }
 }
