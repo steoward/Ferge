@@ -9774,6 +9774,29 @@ mod tests {
     /// bound alone would admit a regression that moved both arms.
     const OVERLAY_CRAWL_BOUND: f64 = 2.5;
 
+    /// Residual, as the largest per-channel byte difference from the
+    /// overlay-free background, under which a vacated pixel counts as
+    /// cleared: below the composite's dithering and half-float history noise
+    /// on a flat wall, so the old overlay is no longer visible.
+    const OVERLAY_MOTION_THRESHOLD: u32 = 6;
+
+    /// Committed sensitivity bound for the moving overlay's residual in the
+    /// HDR arm, in bytes, on the first frame after a pixel is vacated. On the
+    /// RX 580 the post arm measures 0 (it never enters the resolve) and the
+    /// HDR arm 36, so 18 sits between them with 18 bytes of margin on each
+    /// side. Asserted in both directions: the HDR arm must exceed it (the
+    /// history really carries a vacated overlay) and the post arm must stay
+    /// under it (the negative control).
+    const OVERLAY_MOTION_PEAK_BOUND: u32 = 18;
+
+    /// Committed bound for how many frames a vacated pixel may keep a
+    /// residual at or above [`OVERLAY_MOTION_THRESHOLD`]. On the RX 580 the
+    /// HDR arm measures one frame (the 3x3 neighbourhood clamp drops the
+    /// ghost as soon as the overlay is more than a pixel away) and the post
+    /// arm zero; four leaves 4x headroom while still catching a regression
+    /// that let the cycle window keep a ghost for most of its 16 frames.
+    const OVERLAY_MOTION_PERSISTENCE_BOUND: usize = 4;
+
     /// Measures the sub-pixel crawl of a forward overlay over a
     /// TAA-stabilised scene, in both chains the Prologue can take.
     ///
@@ -9793,6 +9816,16 @@ mod tests {
     /// must stay under it. The last resolve of each arm is compared too: the
     /// overlay is inside the HDR history and outside the post one, which is
     /// the mechanism, not just its effect.
+    ///
+    /// The static case cannot see a ghost that fades instead of flickering:
+    /// the overlay never leaves a pixel, so only the steady-state crawl is
+    /// measured. The same quad is therefore also swept two texels per frame
+    /// and the residual at vacated pixels is tracked until it clears
+    /// ([`OVERLAY_MOTION_THRESHOLD`]): the peak is bounded by
+    /// [`OVERLAY_MOTION_PEAK_BOUND`] and the linger by
+    /// [`OVERLAY_MOTION_PERSISTENCE_BOUND`]. The post arm is the negative
+    /// control there - it draws after the resolve, so its vacated pixels are
+    /// clean on the first frame.
     #[test]
     #[ignore = "requires a GPU and a desktop session"]
     fn overlays_join_the_taa_history_instead_of_crawling() {
@@ -9850,8 +9883,12 @@ mod tests {
             "#version 130\n\
              in vec3 in_position;\n\
              uniform mat4 u_view_projection;\n\
+             // Screen-space translation in NDC, applied after the projection\n\
+             // so a moving overlay advances an exact number of pixels.\n\
+             uniform vec2 u_offset;\n\
              void main() {\n\
                  gl_Position = u_view_projection * vec4(in_position, 1.0);\n\
+                 gl_Position.xy += u_offset * gl_Position.w;\n\
              }\n",
             "#version 130\n\
              uniform vec4 u_color;\n\
@@ -9863,7 +9900,7 @@ mod tests {
         )
         .expect("the overlay probe program compiles");
 
-        let draw_overlay = |overlay_projection: &Mat4, into_hdr: bool| unsafe {
+        let draw_overlay = |overlay_projection: &Mat4, into_hdr: bool, offset_texels: f32| unsafe {
             if into_hdr {
                 gpu.bind_overlay_target();
             } else {
@@ -9879,6 +9916,7 @@ mod tests {
             gl::glDepthMask(0);
             overlay_program.bind();
             overlay_program.set_uniform_mat4("u_view_projection", &(*overlay_projection * view));
+            overlay_program.set_uniform_2f("u_offset", offset_texels * 2.0 / size as f32, 0.0);
             overlay_program.set_uniform_4f("u_color", 0.1, 0.85, 0.2, 0.8);
             bind_vertex_layout(&overlay_vertices, None);
             gl::glDrawElements(
@@ -9935,7 +9973,7 @@ mod tests {
                         bounds,
                     )
                 };
-                draw_overlay(&overlay_projection, into_hdr);
+                draw_overlay(&overlay_projection, into_hdr, 0.0);
                 if into_hdr {
                     gpu.finish_overlay_frame(&view, &projection);
                 }
@@ -10054,6 +10092,197 @@ mod tests {
         assert!(
             green > 20 && green > red && green > blue,
             "the composite does not carry the resolved overlay: centre ({red}, {green}, {blue})"
+        );
+
+        // --- Moving overlay ------------------------------------------------
+        //
+        // The static measurement above is blind to a ghost that fades rather
+        // than flickers: it only compares consecutive frames while the overlay
+        // covers the same pixels. Moving the same quad exposes the resolve's
+        // history test instead - the overlay blends into the colour image but
+        // writes no position or velocity, so a vacated pixel still reads the
+        // static wall's G-buffer and the resolve accepts the wall's history at
+        // a pixel whose previous colour was the overlay. The post arm draws
+        // the overlay after the resolve and is the negative control: its
+        // vacated pixels are clean on the first frame.
+        //
+        // Residual is the largest per-channel byte difference from the
+        // overlay-free background of the same frame (same jitter phase and
+        // history state, rendered by the same arm with the overlay skipped),
+        // measured only on vacated pixels: those the overlay fully covered on
+        // the previous frame and no longer covers.
+        let move_texels = 2.0f32;
+        let move_frames = 24usize;
+        let settle_frames = 24usize;
+        let total_frames = move_frames + settle_frames;
+        // Centre the sweep so the overlay stays well inside the frame, then
+        // park it: the last vacated band must be able to finish decaying.
+        let start_offset = -(move_frames as f32 * move_texels) * 0.5;
+        let offset_at =
+            |frame: usize| start_offset + frame.min(move_frames) as f32 * move_texels;
+
+        // Unjittered overlay footprint in pixels (bottom-up rows, matching
+        // glReadPixels). The jitter moves the quad by up to half a pixel per
+        // frame, so a pixel counts as covered only when it is at least 0.75 px
+        // inside the quad, and as vacated only when it is at least 0.75 px
+        // outside it on the next frame - the residual is then free of the
+        // overlay's own current edge, not just of its centre.
+        let mut low = (size as f32, size as f32);
+        let mut high = (0.0f32, 0.0f32);
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let clip = projection * view * Vec4::new(x, y, 0.0, 1.0);
+            let px = (clip.x / clip.w * 0.5 + 0.5) * size as f32;
+            let py = (clip.y / clip.w * 0.5 + 0.5) * size as f32;
+            low = (low.0.min(px), low.1.min(py));
+            high = (high.0.max(px), high.1.max(py));
+        }
+        let centre = ((low.0 + high.0) * 0.5, (low.1 + high.1) * 0.5);
+        let half = ((high.0 - low.0) * 0.5, (high.1 - low.1) * 0.5);
+        let distance_px = |index: usize, frame: usize| {
+            let x = (index % size as usize) as f32 + 0.5;
+            let y = (index / size as usize) as f32 + 0.5;
+            (
+                (x - (centre.0 + offset_at(frame))).abs(),
+                (y - centre.1).abs(),
+            )
+        };
+        let solidly_covered = |index: usize, frame: usize| {
+            let (dx, dy) = distance_px(index, frame);
+            dx <= half.0 - 0.75 && dy <= half.1 - 0.75
+        };
+        let clearly_outside = |index: usize, frame: usize| {
+            let (dx, dy) = distance_px(index, frame);
+            dx >= half.0 + 0.75 || dy >= half.1 + 0.75
+        };
+
+        let run_motion = |into_hdr: bool, draw: bool| {
+            gpu.reset_taa_history();
+            let mut frames = Vec::with_capacity(total_frames);
+            for frame in 0..total_frames {
+                let overlay_projection = if into_hdr {
+                    gpu.render_instanced_for_overlays_with_history_into_hdr(
+                        &objects,
+                        no_batches,
+                        &view,
+                        &projection,
+                        &lighting,
+                        bounds,
+                    )
+                } else {
+                    gpu.render_instanced_for_overlays_with_history(
+                        &objects,
+                        no_batches,
+                        &view,
+                        &projection,
+                        &lighting,
+                        bounds,
+                    )
+                };
+                if draw {
+                    draw_overlay(&overlay_projection, into_hdr, offset_at(frame));
+                }
+                if into_hdr {
+                    gpu.finish_overlay_frame(&view, &projection);
+                }
+                gpu.finish();
+                frames.push(read_composite());
+            }
+            frames
+        };
+
+        // A residual under [`OVERLAY_MOTION_THRESHOLD`] is below what the
+        // composite's dithering and half-float history leave on a flat wall,
+        // so the old overlay is no longer visible.
+        let measure = |frames: &[Vec<u8>], background: &[Vec<u8>]| {
+            let pixels = (size * size) as usize;
+            let mut vacated = vec![None::<usize>; pixels];
+            let mut cleared = vec![None::<usize>; pixels];
+            let mut peak = 0u32;
+            let mut age_peak: Vec<u32> = Vec::new();
+            for frame in 1..total_frames {
+                for index in 0..pixels {
+                    if solidly_covered(index, frame - 1) && clearly_outside(index, frame) {
+                        vacated[index] = Some(frame);
+                    }
+                    let Some(since) = vacated[index] else {
+                        continue;
+                    };
+                    if cleared[index].is_some() {
+                        continue;
+                    }
+                    let at = index * 4;
+                    let diff = (0..3)
+                        .map(|channel| {
+                            (frames[frame][at + channel] as i32
+                                - background[frame][at + channel] as i32)
+                                .unsigned_abs()
+                        })
+                        .max()
+                        .unwrap();
+                    peak = peak.max(diff);
+                    let age = frame - since;
+                    if age_peak.len() <= age {
+                        age_peak.resize(age + 1, 0);
+                    }
+                    age_peak[age] = age_peak[age].max(diff);
+                    if diff < OVERLAY_MOTION_THRESHOLD {
+                        cleared[index] = Some(frame);
+                    }
+                }
+            }
+            // Frames from vacation until the residual fell under the
+            // threshold, worst pixel; a pixel still over it at the end of the
+            // run reports the run's remainder as a lower bound and is counted.
+            let mut persistence = 0usize;
+            let mut never = 0usize;
+            for index in 0..pixels {
+                let Some(since) = vacated[index] else {
+                    continue;
+                };
+                match cleared[index] {
+                    Some(at) => persistence = persistence.max(at - since),
+                    None => {
+                        never += 1;
+                        persistence = persistence.max(total_frames - 1 - since);
+                    }
+                }
+            }
+            (peak, persistence, never, age_peak)
+        };
+
+        let post_background = run_motion(false, false);
+        let post_motion = run_motion(false, true);
+        let hdr_background = run_motion(true, false);
+        let hdr_motion = run_motion(true, true);
+        let (post_peak, post_persistence, post_never, _) = measure(&post_motion, &post_background);
+        let (hdr_peak, hdr_persistence, hdr_never, hdr_ages) =
+            measure(&hdr_motion, &hdr_background);
+        println!(
+            "  [overlay motion] {move_texels} texels/frame, {move_frames} moving + {settle_frames} parked frames, threshold {OVERLAY_MOTION_THRESHOLD}: post peak {post_peak} persistence {post_persistence} ({post_never} never) || HDR peak {hdr_peak} persistence {hdr_persistence} ({hdr_never} never) (byte diff vs overlay-free background)"
+        );
+        let ages: Vec<u32> = hdr_ages.iter().take(12).copied().collect();
+        println!("  [overlay motion] HDR max residual by frames since vacation: {ages:?}");
+
+        // The HDR arm carries the vacated overlay in its history - the
+        // mechanism this measurement exists for - while the post arm, which
+        // never enters the resolve, stays at the clean background. The peak
+        // bound is checked in both directions so the measurement cannot go
+        // blind silently, and the linger must stay within its own bound.
+        assert!(
+            hdr_peak > OVERLAY_MOTION_PEAK_BOUND,
+            "the HDR-overlay arm does not carry a vacated overlay ({hdr_peak} <= {OVERLAY_MOTION_PEAK_BOUND}): the metric cannot see the ghost"
+        );
+        assert!(
+            post_peak < OVERLAY_MOTION_PEAK_BOUND,
+            "the post-overlay arm shows a ghost ({post_peak} >= {OVERLAY_MOTION_PEAK_BOUND}): it never enters the resolve"
+        );
+        assert!(
+            hdr_persistence <= OVERLAY_MOTION_PERSISTENCE_BOUND,
+            "the moving overlay lingers {hdr_persistence} frames in the HDR arm (bound {OVERLAY_MOTION_PERSISTENCE_BOUND})"
+        );
+        assert_eq!(
+            post_persistence, 0,
+            "the post-overlay arm lingers {post_persistence} frames"
         );
 
         // The post stack samples the resolved image through its plain 2D
