@@ -428,3 +428,23 @@ them is recorded in the tree. They remain the owner's:
 8. **How much untraced QA to fund** - W25-06 audited item 21 and found all 24 findings
    closed, but fixing what an audit finds is a separate decision.
 
+---
+
+## Correction - 2026-12-19 (HEAD `045150d`)
+
+The historical entries above are kept as written. Two packages have moved since this record was committed (`7526a12`).
+
+### W25-07 `taa-overlay-chain` - complete
+
+`c7c6739` ("render: accumulate overlays in HDR and display the resolved TAA layer as 2D") commits the second attempt that the W25-07 entry (`:148-160`) and the closing note (`:370-372`) describe as uncommitted working-tree work.
+
+- **Overlay HDR join.** `overlays_join_hdr(taa, overlay_in_hdr)` is `taa && overlay_in_hdr` (`prologue/src/render.rs:2018`, called at `:3067`); the unit pin is `overlays_join_the_hdr_chain_only_when_taa_accumulates` (`:8127`).
+- **Measurement pin committed.** `overlays_join_the_taa_history_instead_of_crawling` (`crates/render/src/gpu_deferred.rs:9724`, `#[ignore = "requires a GPU and a desktop session"]`) with `OVERLAY_CRAWL_BOUND: f64 = 2.5` (`:9701`; the uncommitted patch cited above had 2.0). Its doc comment states the measured arms on the RX 580: post 4.94, HDR 1.22 (`:9696-9701`).
+- **Display regression fixed in the same commit.** The resolved TAA history is a 2D array layer while the bright, post, FXAA and copy samplers are `sampler2D`; binding the layer was a GL error, so `GL_INVALID_OPERATION` fired on every TAA frame, every following post draw was dropped, and the composite stayed constant black - which the crawl bound alone would accept as "no crawl". `TaaTargets` now carries a plain 2D `display` target (`gpu_deferred.rs:2681-2691`) and the resolve blits layer 0 into it (`:5099-5117`). The pin asserts the composite carries the overlay and that the GL queue is clean (`:9990-9992`).
+
+W25-07 is complete as a package: the implementation and its measurement pin are committed. No committed run of the pin exists, so its crawl numbers are the doc comment's claim, not a logged run; I did not run it.
+
+### W25-04 `gl-program-validation` - follow-up fix
+
+The program-validation commit `e8dc454` also introduced a two-argument `glGetUniformiv` shim in `separate_sampler_units`, so every program with a sampler raised `GL_INVALID_VALUE` during creation. `a16390b` diagnosed it (`docs/reviews/w25-gl-error-diagnosis.md`) and `045150d` fixed it: `PfnGlGetUniformiv` is now `fn(u32, i32, *mut i32)` (`crates/platform/src/window.rs:2549`), the only caller passes the program (`:3238`), and `test_gl_program_validation_separates_sampler_units_and_reports_conflicts` (`:4323`) now drains the queue (`:4345`). This bug is the actual cause of the two GPU-oracle failures in W25-19's record; the correction appended to `docs/reviews/wave-25-gpu-gate.md` attributes them and records both oracles passing.
+

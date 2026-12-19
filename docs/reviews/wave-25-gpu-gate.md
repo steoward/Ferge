@@ -462,3 +462,54 @@ no Rust file.
 
 - W25-01 and W25-13 are done; their pins live in the normal (non-ignored) suite.
 - W25-07 is partial: the overlay-crawl measurement pin is absent (see [Not run](#not-run)).
+
+---
+
+## Correction - 2026-12-19 (HEAD `045150d`)
+
+The historical text above is kept as written. It records the state at `7437a73`; both failures it routes were caused by one platform-shim bug, that bug is fixed, and both oracles now pass.
+
+### Attribution: the `0x501` was `glGetUniformiv`, not the negative control
+
+`a16390b` ("docs: diagnose the GL_INVALID_VALUE to a two-argument glGetUniformiv call", `docs/reviews/w25-gl-error-diagnosis.md`) reproduced both oracles and replayed the downsample oracle's exact GL call sequence with a `glGetError()` drain after every step. The verdict: the `0x501` is raised during **shader program creation**, by `glGetUniformiv` called from `separate_sampler_units` with two arguments instead of three. The real entry point is `void glGetUniformiv(GLuint program, GLint location, GLint *params)`; the shim declared `PfnGlGetUniformiv = fn(i32, *mut i32)` and called it as `(location, params)`, so the driver read `program = location` (a small uniform location such as `0`), which is not a program object, and raised `GL_INVALID_VALUE`. The bug was introduced by `e8dc454` (the W25-04 program-validation commit); the parity numbers were exact and unaffected (`w25-gl-error-diagnosis.md:12-31`).
+
+The statement above that "On this driver the unbound-block draw raises `GL_INVALID_VALUE`" (`:439-441`) is an inference from where the drain sits, not a measurement (`w25-gl-error-diagnosis.md:154-159`). The replay drains clean after the unbound-block draw:
+
+```text
+[clean] glBindBufferBase(0, 0) - unbind
+[clean] draw derived arm (block unbound)
+```
+
+The negative control is therefore **error-free on this driver**, and its assertion must stay the `moved_mae > 5.0` check (`crates/render/src/gpu_deferred.rs:9017`), not an expected-error assertion.
+
+### Fix
+
+`045150d` ("platform: pass the program handle to glGetUniformiv"):
+
+- `PfnGlGetUniformiv` is `unsafe extern "system" fn(u32, i32, *mut i32)` (`crates/platform/src/window.rs:2549`);
+- the wrapper takes `program` and forwards it, and its only caller passes it (`:3238`, in `separate_sampler_units`);
+- `test_gl_program_validation_separates_sampler_units_and_reports_conflicts` (`:4323`) now drains the queue after creating its sampler program:
+
+```rust
+let probe_error = unsafe { gl::glGetError() };
+assert_eq!(probe_error, 0, "sampler-unit probe raised GL error 0x{probe_error:X}");
+```
+
+(`crates/platform/src/window.rs:4345`.) `a16390b` states this drain fails on the pre-fix code with `0x501` and passes after the fix (`w25-gl-error-diagnosis.md:172-177`).
+
+### Current results
+
+Both oracles now pass. The commands are the ones above (`:37-44`):
+
+```text
+cargo test -p ow-render --lib -j 2 -- --ignored --nocapture --exact gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant
+  reported: MAE 0.000000 | 0 / 1024 differing
+            negative control: MAE 43.830078 | 1024 / 1024
+
+cargo test -p ferge-prologue --lib -j 2 -- --ignored --nocapture --exact render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass
+  reported: MAE 0.000000 | coverage 10919/10919 | missing 0 extra 0
+```
+
+**Where the numbers come from.** No post-fix run log is committed in the tree and I re-ran nothing; the pass figures are the repair package's report. The committed record's full forms of the same probe lines are `downsample parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 1024` and `[blocks unbound] downsample vs Rust: MAE 43.830078 | differing pixels 1024 / 1024` (`:86-87`), and `ground-shadow pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | coverage rust 10919 px, hlsl 10919 px, missing 0, extra 0` (`:191`); the fix commit is `045150d`.
+
+Line numbers at HEAD: `hlsl_downsample_arm_matches_the_rust_constant` is `crates/render/src/gpu_deferred.rs:8840` (drain `:9023-9024`), `hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` is `prologue/src/render.rs:6201` (drain `:6345-6346`); this record cites `:8790`/`:8975` and `:6189`/`:6335` at `7437a73`.
