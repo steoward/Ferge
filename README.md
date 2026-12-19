@@ -167,6 +167,17 @@ quick-save slot.
 
 ## Tests
 
+**HEAD attribute anchors, 2026-12-20** (counts, not a run) — at HEAD the tree
+carries 4,393 `#[test]` matches = 4,389 attributes (`git grep -o '#\[test\]'
+HEAD -- '*.rs'`; `crates/` 2,807, `prologue/` 1,406, root `src/`+`tests/` 180;
+four matches are prose, e.g. `crates/net/tests/session_fuzz.rs:6`, so 4,389
+attributes) and 20 `#[ignore]` attributes (22 raw `#[ignore` matches:
+`gpu_deferred.rs` 12, `prologue/src/render.rs` 3, `smoke_render.rs` 2,
+`rasterizer.rs` 1, `benchmark.rs` 1, `cloth.rs` 1; the other two matches are
+prose at `crates/shader/tests/pipeline.rs:7` and
+`prologue/tests/smoke_render.rs:4`). These are mechanical attribute counts, not
+passing counts: no run is claimed here.
+
 **Local Windows run, 2026-12-14** — 2,840 tests passed, 8 ignored by default
 (7 `#[ignore]` attributes in the tree plus one ignored doctest, which is why
 `cargo test` reports 8). That run predates the
@@ -181,7 +192,8 @@ commit supports) and 7 `#[ignore]` attributes (`git grep -o '#\[test\]' 547f6d4 
 returns extra hits because the smoke test's module doc quotes the attribute, so
 count the attribute form). An earlier 1,856 figure measured at `556d0ed`
 (2026-12-10) is superseded by the 2026-12-14 run and is no longer presented as the
-current count.
+current count. The 2,840 pass count and the 2,885-attribute tree count are kept
+as history: the 2026-12-20 HEAD anchors above supersede them as current figures.
 
 On the worktree as of **2026-12-15** the same commands return 3,079 `#[test]`
 attributes (`crates/` 2,146, `prologue/` 755, root `src/`+`tests/` 178) and 9
@@ -194,7 +206,8 @@ paragraph is repairing. The two counts are different measures and need not agree
 the attribute count covers tracked files only, while the run also compiles the
 gitignored `tests/gta_extract.rs` (`.gitignore:10`), so a clean clone runs one fewer
 test. The attribute count is mechanically countable; the pass count is whatever your
-machine reports, so only labelled runs are quoted.
+machine reports, so only labelled runs are quoted. Both 2026-12-15 figures are
+likewise superseded as current counts by the 2026-12-20 HEAD anchors above.
 The three deferred GPU tests also passed when run explicitly. The count
 depends on local tests and assets. `tests/rage_real_assets.rs` has 11 tests; the asset-dependent ones return early (skip-pass, logged explicitly) when the local GTA asset tree is absent, and their assertions run only when those assets are present. `tests/prologue_scan.rs` asserts the archive hierarchy when the local GTA install is present and skips explicitly otherwise. For the current suite on your machine, run `cargo test --workspace`.
 
