@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
 
 use ow_asset::async_streamer::{AsyncStreamer, ReadPriority, ReadRequest};
 use ow_asset::gta::GtaVehicleModel;
@@ -1919,79 +1920,230 @@ impl Drop for AssetLibrary {
     }
 }
 
-/// Reads `paths` concurrently through one [`AsyncStreamer`].
+/// Reads `paths` concurrently through the process-wide [`ReadPool`].
 ///
-/// Every `(id, path, priority)` request is submitted, completed reads are
-/// drained until all of them arrived, and the streamer is shut down. Results
-/// come back in submission order; ids are caller-chosen and need not be unique.
+/// Every `(id, path, priority)` request is submitted and completed reads are
+/// drained until all of them arrived. The pool and its worker threads are
+/// created once per process and reused by every call, so a second batch pays
+/// no thread-spawn cost. Results come back in submission order; ids are
+/// caller-chosen and need not be unique.
 fn read_many(paths: &[(u64, PathBuf, f32)]) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
-    let workers = std::thread::available_parallelism()
+    shared_read_pool().read_many(paths)
+}
+
+/// Worker count for the process-wide pool.
+fn default_worker_count() -> usize {
+    std::thread::available_parallelism()
         .map_or(4, |count| count.get())
-        .clamp(1, 8);
-    read_many_with_workers(paths, workers)
+        .clamp(1, 8)
+}
+
+/// How many times the process-wide pool has been built (test-only).
+///
+/// `OnceLock` runs its initializer at most once, so after the first
+/// [`read_many`] this can never change: a second call that incremented it
+/// would have spawned a second streamer and its worker threads.
+#[cfg(test)]
+static SHARED_POOL_INITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The one read pool shared by every load-time [`read_many`] call.
+///
+/// Spawning a fresh [`AsyncStreamer`] (and its worker threads) per batch was
+/// pure overhead: load-time reads are already batched, and the workers are
+/// idle between batches. The pool lives for the whole process and is
+/// deliberately never shut down; the `OnceLock` has no drop, so the workers
+/// run until the process exits.
+fn shared_read_pool() -> &'static ReadPool {
+    static POOL: OnceLock<ReadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        #[cfg(test)]
+        SHARED_POOL_INITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ReadPool::new(default_worker_count())
+    })
+}
+
+/// Locks a mutex, recovering from poisoning.
+///
+/// The guarded state is a counter, a routing table and a drain token; a
+/// panicked holder does not justify turning one fault into a cascading failure
+/// across every caller and reader.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A `(slot index, result)` completion routed to the call that submitted it.
+type RoutedRead = (usize, Result<Vec<u8>, String>);
+
+/// One call's outstanding requests, kept in submission order.
+struct PendingReads {
+    /// Completions handed over by whichever call is draining the streamer.
+    receiver: mpsc::Receiver<RoutedRead>,
+    /// `(id, path)` per slot, echoed in the results.
+    requests: Vec<(u64, PathBuf)>,
+    /// Results by slot; duplicates are disambiguated by slot, not by id.
+    slots: Vec<Option<Result<Vec<u8>, String>>>,
+    /// Submission sequences still owned by this call, for cleanup on shutdown.
+    sequences: Vec<u64>,
+    outstanding: usize,
+}
+
+/// A reusable [`AsyncStreamer`] plus the routing that lets calls share it.
+///
+/// The streamer has a single completion stream in finish order. Each
+/// submission gets a unique sequence number, echoed in its [`CompletedRead`],
+/// and the router maps that sequence to the owning call's slot. Concurrent
+/// calls therefore never steal or drop each other's reads, even when they use
+/// the same ids and paths.
+///
+/// [`CompletedRead`]: ow_asset::async_streamer::CompletedRead
+struct ReadPool {
+    streamer: AsyncStreamer,
+    /// Next submission sequence. Held across a submission together with
+    /// `routes`, so it stays exactly in lockstep with the streamer's counter.
+    next_sequence: Mutex<u64>,
+    /// Pending completions by submission sequence, with their owner.
+    routes: Mutex<HashMap<u64, (usize, mpsc::Sender<RoutedRead>)>>,
+    /// Held while a caller blocks in [`AsyncStreamer::wait`]: exactly one
+    /// thread drains completions at a time and routes each one before
+    /// releasing the lock, so no completion can be lost between waiters.
+    drain: Mutex<()>,
+}
+
+impl ReadPool {
+    fn new(workers: usize) -> Self {
+        Self {
+            streamer: AsyncStreamer::new(workers),
+            next_sequence: Mutex::new(0),
+            routes: Mutex::new(HashMap::new()),
+            drain: Mutex::new(()),
+        }
+    }
+
+    fn read_many(
+        &self,
+        paths: &[(u64, PathBuf, f32)],
+    ) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
+        self.collect(self.submit(paths))
+    }
+
+    /// Submits every request, registering its routing slot first.
+    fn submit(&self, paths: &[(u64, PathBuf, f32)]) -> PendingReads {
+        let (sender, receiver) = mpsc::channel();
+        let mut pending = PendingReads {
+            receiver,
+            requests: paths.iter().map(|(id, path, _)| (*id, path.clone())).collect(),
+            slots: paths.iter().map(|_| None).collect(),
+            sequences: Vec::new(),
+            outstanding: 0,
+        };
+
+        let mut next_sequence = lock(&self.next_sequence);
+        let mut routes = lock(&self.routes);
+        for (index, (id, path, priority)) in paths.iter().enumerate() {
+            let sequence = *next_sequence;
+            // Register before submitting: a worker may finish the read before
+            // `submit` returns, and that completion must already have an owner
+            // or the drainer would have to drop it.
+            routes.insert(sequence, (index, sender.clone()));
+            if self
+                .streamer
+                .submit(ReadRequest::new(*id, path.clone(), *priority))
+            {
+                *next_sequence = next_sequence.wrapping_add(1);
+                pending.sequences.push(sequence);
+                pending.outstanding += 1;
+            } else {
+                routes.remove(&sequence);
+                pending.slots[index] = Some(Err("async streamer rejected the request".to_string()));
+            }
+        }
+        pending
+    }
+
+    /// Waits for this call's completions, routing other calls' completions to
+    /// their channels instead of dropping them.
+    fn collect(&self, pending: PendingReads) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
+        let PendingReads {
+            receiver,
+            requests,
+            mut slots,
+            sequences,
+            outstanding,
+        } = pending;
+        let mut received = 0usize;
+        while received < outstanding {
+            // One drainer at a time. While it holds this token, a completion
+            // popped from the streamer is routed before anyone pops the next.
+            let drain = lock(&self.drain);
+            while let Ok((index, result)) = receiver.try_recv() {
+                slots[index] = Some(result);
+                received += 1;
+            }
+            if received == outstanding {
+                drop(drain);
+                break;
+            }
+            // Park on the completion condvar instead of sleep-polling: `wait`
+            // blocks until the next read finishes (or the stream is shut down
+            // and drained), so there is no fixed sleep and no busy retry.
+            let Some(completed) = self.streamer.wait() else {
+                // Only reachable after shutdown; the unmet slots become errors
+                // in the mapping below instead of hanging forever.
+                drop(drain);
+                break;
+            };
+            if let Some((index, owner)) = lock(&self.routes).remove(&completed.sequence) {
+                let _ = owner.send((index, completed.result));
+            }
+            drop(drain);
+        }
+
+        // Shutdown can close the stream with routes still registered; drop the
+        // senders so a dead call's channel does not stay alive in the table.
+        if received < outstanding {
+            let mut routes = lock(&self.routes);
+            for sequence in sequences {
+                routes.remove(&sequence);
+            }
+        }
+
+        requests
+            .into_iter()
+            .zip(slots)
+            .map(|((id, path), result)| {
+                (
+                    id,
+                    path,
+                    result.unwrap_or_else(|| Err("read did not complete".to_string())),
+                )
+            })
+            .collect()
+    }
+
+    fn shutdown(&self) {
+        self.streamer.shutdown();
+    }
+
+    #[cfg(test)]
+    fn routes_are_empty(&self) -> bool {
+        lock(&self.routes).is_empty()
+    }
 }
 
 /// [`read_many`] with an explicit worker count (tests pin it).
 ///
-/// Completions arrive in finish order, not submission order, so each one is
-/// matched to its slot by `(id, path)` instead of by id alone: with duplicate
-/// ids an id-only FIFO would hand a fast later read's bytes to an earlier slot.
-/// Two requests with the same id *and* path are interchangeable (same file).
+/// The worker count of the shared pool is fixed at first use, so tests that
+/// need an exact count build a private pool; it is dropped (and its workers
+/// shut down) when the call returns.
+#[cfg(test)]
 fn read_many_with_workers(
     paths: &[(u64, PathBuf, f32)],
     workers: usize,
 ) -> Vec<(u64, PathBuf, Result<Vec<u8>, String>)> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-
-    let streamer = AsyncStreamer::new(workers);
-
-    let mut indices: HashMap<(u64, PathBuf), std::collections::VecDeque<usize>> = HashMap::new();
-    let mut slots: Vec<Option<Result<Vec<u8>, String>>> = paths.iter().map(|_| None).collect();
-    let mut outstanding = 0usize;
-    for (index, (id, path, priority)) in paths.iter().enumerate() {
-        if streamer.submit(ReadRequest::new(*id, path.clone(), *priority)) {
-            indices.entry((*id, path.clone())).or_default().push_back(index);
-            outstanding += 1;
-        } else {
-            slots[index] = Some(Err("async streamer rejected the request".to_string()));
-        }
-    }
-
-    let mut received = 0usize;
-    while received < outstanding {
-        // Park on the streamer's completion condvar instead of sleep-polling:
-        // `wait` blocks until the next read finishes (or the stream is shut
-        // down and drained), so there is no fixed sleep and no busy retry.
-        let Some(completed) = streamer.wait() else {
-            // Only reachable after shutdown; the unmet slots become errors in
-            // the mapping below instead of hanging forever.
-            break;
-        };
-        let Some(queue) = indices.get_mut(&(completed.id, completed.path)) else {
-            continue;
-        };
-        let Some(index) = queue.pop_front() else {
-            continue;
-        };
-        slots[index] = Some(completed.result);
-        received += 1;
-    }
-
-    streamer.shutdown();
-
-    paths
-        .iter()
-        .zip(slots)
-        .map(|((id, path, _), result)| {
-            (
-                *id,
-                path.clone(),
-                result.unwrap_or(Err("read did not complete".to_string())),
-            )
-        })
-        .collect()
+    ReadPool::new(workers).read_many(paths)
 }
 
 /// Decodes a 24/32-bit BMP from memory.
@@ -3044,6 +3196,124 @@ mod tests {
             assert_eq!(result_path, &reads[id].1);
             assert_eq!(result.as_deref().unwrap(), data.as_slice(), "bytes for id {id}");
         }
+    }
+
+    /// The process-wide pool is built once: after the first call, a second
+    /// read must reuse the same streamer instead of spawning another pool of
+    /// worker threads.
+    #[test]
+    fn read_many_reuses_the_process_wide_streamer() {
+        let dir = TempDir::new();
+        let path = dir.path().join("reuse.bin");
+        std::fs::write(&path, b"reuse").unwrap();
+
+        let first = read_many(&[(1, path.clone(), 1.0)]);
+        assert_eq!(first[0].2.as_deref(), Ok(&b"reuse"[..]));
+
+        // After the first call the pool exists and its initializer can never
+        // run again, so any change here would mean a second streamer (and a
+        // second set of workers) was spawned.
+        let initializations = SHARED_POOL_INITS.load(Ordering::Relaxed);
+        assert_eq!(initializations, 1, "the shared pool is initialized exactly once");
+        let pool = shared_read_pool();
+        let second = read_many(&[(2, path, 0.5)]);
+        assert_eq!(second[0].2.as_deref(), Ok(&b"reuse"[..]));
+        assert_eq!(
+            SHARED_POOL_INITS.load(Ordering::Relaxed),
+            initializations,
+            "a second read must not build a new streamer"
+        );
+        assert!(
+            std::ptr::eq(pool, shared_read_pool()),
+            "every call must see the same pool"
+        );
+    }
+
+    /// Two calls are outstanding at once with identical ids and paths (and a
+    /// missing file): draining the first must route the second's completions
+    /// to it, not steal or drop them. Keying routing by `(id, path)` alone
+    /// would hand one call's result to the other.
+    #[test]
+    fn outstanding_read_many_calls_route_completions_to_their_owner() {
+        let dir = TempDir::new();
+        let present = dir.path().join("present.bin");
+        let data = vec![0x5Au8; 4096];
+        std::fs::write(&present, &data).unwrap();
+        let missing = dir.path().join("missing.bin");
+
+        let first = vec![
+            (7u64, present.clone(), 0.0f32),
+            (7u64, missing.clone(), 2.0f32),
+            (9u64, present.clone(), 1.0f32),
+        ];
+        let second = vec![
+            (7u64, missing.clone(), 2.0f32),
+            (7u64, present.clone(), 0.0f32),
+            (9u64, present.clone(), 1.0f32),
+        ];
+
+        let pool = ReadPool::new(2);
+        let pending_first = pool.submit(&first);
+        let pending_second = pool.submit(&second);
+
+        let results_first = pool.collect(pending_first);
+        let results_second = pool.collect(pending_second);
+
+        for (results, reads) in [(&results_first, &first), (&results_second, &second)] {
+            assert_eq!(results.len(), reads.len());
+            for ((id, path, result), (expected_id, expected_path, _)) in results.iter().zip(reads) {
+                assert_eq!(id, expected_id);
+                assert_eq!(path, expected_path);
+                if *expected_path == present {
+                    assert_eq!(result.as_deref(), Ok(data.as_slice()), "bytes for id {id}");
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "a missing file must report an error, not bytes"
+                    );
+                }
+            }
+        }
+        assert!(
+            pool.routes_are_empty(),
+            "no routed completion may be left behind"
+        );
+    }
+
+    /// Shutdown drains instead of abandoning: requests submitted before the
+    /// pool closes still deliver their exact bytes, and later calls are
+    /// rejected promptly instead of hanging on a closed stream.
+    #[test]
+    fn shutdown_drains_queued_pool_reads() {
+        let dir = TempDir::new();
+        let mut reads = Vec::new();
+        let mut expected = Vec::new();
+        for id in 0..32u64 {
+            let path = dir.path().join(format!("shutdown-{id}.bin"));
+            let data = format!("shutdown-payload-{id}").into_bytes();
+            std::fs::write(&path, &data).unwrap();
+            reads.push((id, path, id as f32));
+            expected.push(data);
+        }
+
+        let pool = ReadPool::new(3);
+        let pending = pool.submit(&reads);
+        pool.shutdown();
+        let results = pool.collect(pending);
+
+        assert_eq!(results.len(), expected.len());
+        for (id, ((result_id, _, result), data)) in results.iter().zip(&expected).enumerate() {
+            assert_eq!(*result_id, id as u64, "results must follow submission order");
+            assert_eq!(result.as_deref().unwrap(), data.as_slice(), "bytes for id {id}");
+        }
+        assert_eq!(pool.streamer.pending(), 0, "shutdown must drain the queue");
+        assert_eq!(pool.streamer.in_flight(), 0, "shutdown must join the workers");
+
+        let after = pool.read_many(&[(0, dir.path().join("late.bin"), 1.0)]);
+        assert!(
+            after[0].2.is_err(),
+            "a call after shutdown must be rejected, not hang"
+        );
     }
 
     /// Minimal GLB container: a JSON chunk and a BIN chunk, both padded to a
