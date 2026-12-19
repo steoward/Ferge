@@ -512,19 +512,22 @@ implemented, tested and merged.
   (`925a61a`); docs — Next re-audit at `c06b705` (`fbe6ccf`), NG-edge
   resolved marker (`433dfff`), wave-16 QA review archived (`b9fca31`).
 
-## In flight at the 2026-12-18 sync
+## In flight at the 2026-12-20 sync
 
 The tree is deliberately dirty while a swarm wave runs: finished packages are
 committed and pushed in batches, so any "in flight" list is a snapshot, not a
 claim. At this sync:
 
-- **Wave 23** closed the archived audit: every item 1-28 now has an outcome
-  (fixed with a pin, already fixed with evidence, by design with a contract, or
-  routed). Its record is `docs/reviews/wave-23-merges.md`.
-- **Wave 24** is the next backlog, derived from the product comparison:
-  `docs/reviews/wave-24-triage.md` ranks the gaps and proposes 30 packages in
-  five waves. All 30 have been dispatched as their dependencies freed; some are
-  still running when this is read.
+- **Waves 24-26 are complete**, each with its merge record: wave 24's thirty
+  packages (`docs/reviews/wave-24-merges.md`), wave 25's nineteen
+  (`docs/reviews/wave-25-merges.md`) and wave 26's twenty
+  (`docs/reviews/wave-26-merges.md`). Wave 23 had already closed the archived
+  audit: every item 1-28 has an outcome (fixed with a pin, already fixed with
+  evidence, by design with a contract, or routed), recorded in
+  `docs/reviews/wave-23-merges.md`.
+- **Wave 27** is the next backlog: `docs/reviews/wave-27-triage.md` (2026-12-20,
+  evidence read at `99f44f0`) ranks the remaining gaps and proposes 21 packages
+  in five batches; they are dispatched as their dependencies free.
 - The HLSL path covers 25 ported shader stages
   (`shaders/generated/*.glsl`, 25 checked-in goldens) and both arms are
   **live**: ground shadow
@@ -532,28 +535,37 @@ claim. At this sync:
   (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), after their GPU oracles
   measured MAE 0 (ground shadow with identical coverage; downsample 0/1024
   differing pixels); see `docs/design/hlsl-shader-path.md`.
-- Nothing here is a final gate result. The Lead re-runs
+- Nothing here is a final gate result for the current wave. The Lead re-runs
   `cargo test --workspace --no-fail-fast` and the workspace clippy after the
   last child reports; the count below is the latest mechanical anchor, not that
   run.
 
-## Session baseline (2026-12-18)
+## Session baseline (2026-12-20)
 
 - Older syncs' HEAD hashes are history; use `git log --oneline -1`. The wave-23
-  and wave-24 work is pushed continuously to `origin/main`.
+  to wave-26 work is pushed to `origin/main`.
 - Full workspace gate after the wave-24/25 work: `cargo test --workspace
   --no-fail-fast -j 2` -> **4,260 passing, 0 failed across 60 test targets**,
   and `cargo clippy --workspace --all-targets -j 2 -- -D warnings` -> clean.
-  An earlier run in this period failed only
-  `async_streamer::tests::bounded_capacity_rejects_until_space_is_available`,
+  This baseline is superseded by the green workspace gate at `99f44f0`
+  (workspace tests exit 0 and workspace clippy exit 0, as stated by the wave-27
+  brief; it was not re-run for this sync). An earlier run in this period failed
+  only `async_streamer::tests::bounded_capacity_rejects_until_space_is_available`,
   a load-sensitive timeout that passes 5/5 alone and did not reproduce; it is
   recorded here rather than hidden.
-- Mechanical anchors at `114df66`: **4,291 `#[test]` matches** (`crates/`
-  2744, `prologue/` 1368, root `src/`+`tests/` 179; four matches are prose,
-  so 4,287 attributes) and **17 `#[ignore]` attributes** (19 raw matches,
-  two prose). Attribute counts are not passing counts. The 4,271 figure this
-  paragraph used to carry, the 4,081/4,070 figures of the previous sync, the
-  3,342 count of wave 23 and the 2,885 count at `547f6d4` are superseded.
+- Mechanical anchors at `41298f9` (unchanged from `99f44f0`; the only commit
+  between them adds the wave-27 triage record): **4,393 `#[test]` matches**
+  (`git grep -o '#\[test\]' HEAD -- '*.rs'`; `crates/` 2,807, `prologue/` 1,406,
+  root `src/`+`tests/` 180 with the same command per pathspec; four matches are
+  prose, e.g. `crates/net/tests/session_fuzz.rs:6`, so 4,389 attributes) and
+  **20 `#[ignore]` attributes** (`git grep -n '#\[ignore' HEAD -- '*.rs'`: 22 raw
+  matches, two prose at `crates/shader/tests/pipeline.rs:7` and
+  `prologue/tests/smoke_render.rs:4`; attributes by file: `gpu_deferred.rs` 12,
+  `prologue/src/render.rs` 3, `smoke_render.rs` 2, `rasterizer.rs` 1,
+  `benchmark.rs` 1, `cloth.rs` 1). Attribute counts are not passing counts. The
+  4,291 matches / 17 ignore attributes recorded at `114df66`, the 4,271 figure
+  this paragraph used to carry, the 4,081/4,070 figures of the previous sync,
+  the 3,342 count of wave 23 and the 2,885 count at `547f6d4` are superseded.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
   `opencode/subq-savant-1.4-free`. The routing plugin is tracked

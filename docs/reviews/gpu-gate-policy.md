@@ -173,3 +173,117 @@ The sub-questions a policy has to answer:
 - It does not prove any of the 17 passes or fails at `114df66`; none was run.
 - It does not re-derive the wave-25 numbers; they are quoted from the record.
 - It does not change any test, threshold or `#[ignore]`.
+
+## 8. Addendum 2026-12-20: re-enumeration at `99f44f0` and HEAD `41298f9` (W27-04)
+
+§1-§7 above are the `114df66` snapshot and stay as written. This addendum
+re-runs the same enumeration at `99f44f0` (the package's head) and again at the
+current HEAD, `41298f9`; the two lists are identical, so every locator below is
+a HEAD locator.
+
+- **HEAD:** `41298f9` (`git rev-parse --short HEAD`).
+- **Date:** 2026-12-20.
+- **Command:** `git grep -n '#[ignore' HEAD -- '*.rs'`.
+- **Result:** **22 hits = 20 `#[ignore]` attributes + 2 doc-comment prose
+  hits.** By file (attributes): `crates/render/src/gpu_deferred.rs` 12,
+  `prologue/src/render.rs` 3, `prologue/tests/smoke_render.rs` 2,
+  `crates/physics/src/cloth.rs` 1, `crates/render/src/rasterizer.rs` 1,
+  `src/bin/benchmark.rs` 1. The two prose hits are unchanged:
+  `crates/shader/tests/pipeline.rs:7` and `prologue/tests/smoke_render.rs:4`.
+- **No test was run for this package.** Every "last recorded result" below is
+  quoted from a committed record at an older HEAD; none of the 20 is claimed
+  to pass at `41298f9`.
+
+### 8.1 The 20 attributes at `41298f9`
+
+Row numbers 1-17 keep their §2 identity; 18-20 are the three added since.
+Class and command IDs are the §2 definitions (`R6` is added in §8.4).
+"Runnable here" repeats §5's desktop statement; it is not a result.
+
+| # | file:line | test | class / cmd | runnable here | last recorded result | in any gate |
+|---|---|---|---|---|---|---|
+| 1 | `crates/render/src/gpu_deferred.rs:9707` | `gpu_deferred::tests::hlsl_ground_shadow_arm_matches_the_rust_constant` | G / R1 | yes | passed at `7437a73` (`wave-25-gpu-gate.md:68-79`) | no |
+| 2 | `crates/render/src/gpu_deferred.rs:9986` | `gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant` | G / R1 | yes | **FAILED** at `7437a73` (GL `0x501`, `:81-100`); passed at `9752b35` (`:527-557`) | no |
+| 3 | `crates/render/src/gpu_deferred.rs:10207` | `gpu_deferred::tests::taa_resolves_jittered_frames` | G / R1 | yes | passed at `7437a73` (`:102-116`) | no |
+| 4 | `crates/render/src/gpu_deferred.rs:10915` | `gpu_deferred::tests::overlays_join_the_taa_history_instead_of_crawling` | G / R1 | yes | passed at `9752b35` (`:574-590`) - its only recorded run | no |
+| 5 | `crates/render/src/gpu_deferred.rs:11390` | `gpu_deferred::tests::lighting_samples_the_point_shadow_cube` | G / R1 | yes | passed at `7437a73` (`:118-125`) | no |
+| 6 | `crates/render/src/gpu_deferred.rs:11493` | `gpu_deferred::tests::gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser` | G / R1 | yes | passed at `7437a73` (`:127-135`) | no |
+| 7 | `crates/render/src/gpu_deferred.rs:11890` | `gpu_deferred::tests::cascade_layers_shadow_only_their_own_depth_range` | G / R1 | yes | passed at `7437a73` (`:137-146`) | no |
+| 8 | `crates/render/src/gpu_deferred.rs:12553` | `gpu_deferred::tests::wrinkle_gbuffer_matches_the_cpu_twin` | G / R1 | yes | passed at `7437a73` (`:148-155`) | no |
+| 9 | `crates/render/src/gpu_deferred.rs:12744` | `gpu_deferred::tests::instanced_gbuffer_matches_the_per_object_output` | G / R1 | yes | passed at `7437a73` (`:157-164`) | no |
+| 10 | `crates/render/src/gpu_deferred.rs:12821` | `gpu_deferred::tests::a_thousand_instances_submit_as_one_gbuffer_draw` | G / R1 | yes | passed at `7437a73` (`:166-173`) | no |
+| 11 | `crates/render/src/gpu_deferred.rs:12846` | `gpu_deferred::tests::an_object_without_an_instance_buffer_draws_once_with_identity` | G / R1 | yes | passed at `7437a73` (`:175-182`) | no |
+| 12 | `crates/render/src/rasterizer.rs:3494` | `rasterizer::tests::bench_rasterizer_640x480` | C / R5 | yes (release build; no GPU needed) | **not run** in any committed record (`wave-25-gpu-gate.md:449-454`) | no |
+| 13 | `prologue/src/render.rs:6893` | `render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` | G / R2 | yes | **FAILED** at `7437a73` (GL `0x501`, `:186-206`); passed at `9752b35` (`:559-572`) | no |
+| 14 | `prologue/src/render.rs:7051` | `render::tests::deferred_district_submits_one_instanced_draw_per_batch` | G / R2 | yes | passed at `7437a73` (`:208-215`) | no |
+| 15 | `prologue/tests/smoke_render.rs:48` | `the_game_renders_a_frame_with_geometry_in_it` | G / R3 | yes | passed at `7437a73` (`:217-229`) | no |
+| 16 | `prologue/tests/smoke_render.rs:118` | `the_full_mission_passes_in_the_real_binary` | G / R3 | yes | passed at `7437a73`, 723.75 s (`:217-229`) | no |
+| 17 | `src/bin/benchmark.rs:4075` | `gpu_deferred_parity` | B / R4 | yes | passed at `7437a73`, 54.93 s (`:231-427`) | no |
+| 18 | `crates/render/src/gpu_deferred.rs:14130` (fn `:14131`) | `gpu_deferred::tests::supersampled_target_resolves_to_the_output_with_a_box_filter` | G / R1 | yes | **not run** in any committed record (`wave-26-merges.md:259-264`: "needs a GPU and is Lead-run") | no |
+| 19 | `prologue/src/render.rs:7116` (fn `:7117`) | `render::tests::presenter_failure_covers_the_window_and_forward_path_refuses_supersampling` | G / R2 | yes | **not run** | no |
+| 20 | `crates/physics/src/cloth.rs:1338` (fn `:1339`) | `cloth::tests::collider_scan_before_after` | C / R6 | yes (release build; no GPU needed) | **not run**; it asserts nothing about time, and `a16fb3f`'s "1.3x, bit-exact" is a commit-message measurement, not a committed test record | no |
+
+### 8.2 The 17 -> 20 delta, by commit
+
+Re-running the grep at `114df66` still gives 19 raw hits = 17 attributes + 2
+prose. Each of the three new attributes was checked by `git blame` at HEAD and
+is absent from `git show 114df66:<file>`:
+
+| new attribute | file:line at HEAD | commit | date |
+|---|---|---|---|
+| `supersampled_target_resolves_to_the_output_with_a_box_filter` | `gpu_deferred.rs:14130` (fn `:14131`) | `98df8bf` | 2026-12-19 |
+| `collider_scan_before_after` | `cloth.rs:1338` (fn `:1339`) | `a16fb3f` | 2026-12-19 |
+| `presenter_failure_covers_the_window_and_forward_path_refuses_supersampling` | `prologue/src/render.rs:7116` (fn `:7117`) | `99f44f0` | 2026-12-19 |
+
+`wave-26-merges.md:156-163` had already recorded 19 attributes at `48d9149`
+(17 + the supersampled pin + the cloth timing); `48d9149` still shows only 2
+attributes in `prologue/src/render.rs`, and the presenter-failure pin from
+`99f44f0` is the third, giving 20. `114df66` is an ancestor of all three
+commits. The package text cites `gpu_deferred.rs:14131`; that is the `fn` line,
+and the attribute is `:14130` at both `99f44f0` and HEAD, so the table uses the
+attribute locator like §2.
+
+### 8.3 Locator drift for rows 1-17
+
+All 17 are the same tests; 14 attributes moved between `114df66` and
+`41298f9`, 3 did not. Unchanged: `rasterizer.rs:3494`,
+`smoke_render.rs:48`, `smoke_render.rs:118`. Moved:
+
+- `gpu_deferred.rs`: 8560/8839/9060/9723/10002/10105/10502/11165/11356/11433/11458
+  -> 9707/9986/10207/10915/11390/11493/11890/12553/12744/12821/12846.
+- `prologue/src/render.rs`: 6285/6443 -> 6893/7051.
+- `src/bin/benchmark.rs`: 4074 -> 4075.
+
+### 8.4 Exact command for row 20 (R6)
+
+```text
+R6  cargo test -p ow-physics --release -j 2 -- --ignored --nocapture --exact cloth::tests::collider_scan_before_after
+```
+
+This is the command in `cloth.rs:1332-1333` with `--exact` added; the module
+path is `cloth::tests` (`cloth.rs:757-758`). Rows 18-19 reuse R1 and R2 with
+their full test paths.
+
+### 8.5 Gate status re-checked
+
+At `41298f9`, `git ls-tree -r --name-only HEAD` still has no CI configuration
+file, and `git grep -- '--ignored'` finds only documentation and doc comments
+(`prologue/README.md:200,344`, `prologue/tests/smoke_render.rs:8`,
+`src/bin/benchmark.rs:4073`, `crates/physics/src/cloth.rs:1333`) plus the
+`#[ignore]` reason strings themselves. So all 20 rows are still **in any gate:
+no**; a plain `cargo test` runs none of them.
+
+### 8.6 Policy question, restated unchanged
+
+> Are the ignored GPU tests part of "done" on the owner's desktop, and must
+> their numbers be committed?
+
+The five sub-questions in §6 stand; only the count in sub-question 4 has moved
+(the HEAD grep is 20, not 17). No answer is chosen here.
+
+### 8.7 What this addendum does not prove
+
+- No test was run; it does not prove that any of the 20 passes or fails at
+  `41298f9`.
+- It does not re-derive the older results; they are quoted from their records.
+- It changes no test, threshold or `#[ignore]`.
