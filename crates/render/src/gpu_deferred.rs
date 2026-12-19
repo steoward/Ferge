@@ -2668,15 +2668,27 @@ struct CascadeTargets {
 /// disocclusion test compares against.
 ///
 /// Memory is bounded by construction: two targets of (2 layers RGBA16F +
-/// RGBA32F position) = 2 * (16 + 16) = 64 bytes per pixel, independent of how
-/// many frames the accumulation averages - the represented window is at most
-/// one jitter cycle ([`TAA_JITTER_FRAMES`] = 16 frames) stored as one mean and
-/// one count, never as 16 frames.
+/// RGBA32F position) = 2 * (16 + 16) = 64 bytes per pixel plus the 8-byte 2D
+/// display copy = 72, independent of how many frames the accumulation
+/// averages - the represented window is at most one jitter cycle
+/// ([`TAA_JITTER_FRAMES`] = 16 frames) stored as one mean and one count, never
+/// as 16 frames.
 #[derive(Clone, Copy, Default)]
 struct TaaTargets {
     framebuffers: [u32; 2],
     colors: [u32; 2],
     positions: [u32; 2],
+    /// Plain 2D copy of layer 0 (the resolved colour), for the post chain.
+    ///
+    /// The bright, post, FXAA and copy samplers are `sampler2D`, and a layer of
+    /// the history array cannot be bound to one (GL refuses the cross-target
+    /// bind). The resolve blits its layer 0 here so bloom and tone mapping
+    /// consume the temporal image instead of silently keeping the lighting
+    /// texture bound on unit 0. One copy is enough: it is consumed in the same
+    /// frame that writes it.
+    display: u32,
+    /// Framebuffer holding [`Self::display`].
+    display_framebuffer: u32,
 }
 
 /// Runs a restore action when dropped, so GL state is put back on every exit
@@ -3600,6 +3612,17 @@ impl GpuDeferred {
                     }
                 }
             }
+            // The 2D target holding the resolved layer the post chain samples.
+            // Same format as the history, so the blit is a straight copy.
+            if complete {
+                match create_target(self.width, self.height, true, &mut resources) {
+                    Ok((created_framebuffer, created_display)) => {
+                        targets.display_framebuffer = created_framebuffer;
+                        targets.display = created_display;
+                    }
+                    Err(_) => complete = false,
+                }
+            }
             gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
         }
         if complete {
@@ -3779,6 +3802,9 @@ impl GpuDeferred {
     /// previous-frame pose the next TAA frame reprojects through. A call
     /// without a paused frame is a no-op, so a double finish cannot resolve
     /// the same image twice.
+    ///
+    /// Leaves the default framebuffer bound with the finished composite, like
+    /// the tail of a complete frame; the HUD/UI passes set their own state.
     pub fn finish_overlay_frame(&self, view: &Mat4, projection: &Mat4) {
         let Some(cycle) = self.taa_pending_cycle.take() else {
             return;
@@ -3788,6 +3814,9 @@ impl GpuDeferred {
         unsafe {
             self.resolve_and_tonemap(taa_active, cycle, &view_projection, &mut |_| {});
             self.composite_ldr(taa_active);
+            // The frame-end report in `render_frame` ran before the overlays;
+            // this covers the resolve and post stack that ran after it.
+            self.report_gl_error(WARNING_FRAME_ERROR, "deferred frame");
         }
         if taa_active {
             self.taa_prev_view.set(*view);
@@ -5067,12 +5096,32 @@ impl GpuDeferred {
                 taa_history_weight_at(frame, self.taa_frame_time.get())
             });
             draw_quad(&self.quad);
+            // The post chain's samplers are `sampler2D`; layer 0 of the
+            // history array cannot be bound to one. Copy the resolved layer
+            // into its plain 2D display target so bloom and tone mapping read
+            // the temporal image (the TAA fragment is mirrored by a shipped
+            // golden, so the layer cannot simply be exposed as another output).
+            gl::glBindFramebuffer(GL_READ_FRAMEBUFFER, targets.framebuffers[target]);
+            gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targets.display_framebuffer);
+            gl::glBlitFramebuffer(
+                0,
+                0,
+                self.width,
+                self.height,
+                0,
+                0,
+                self.width,
+                self.height,
+                gl::GL_COLOR_BUFFER_BIT,
+                gl::GL_NEAREST,
+            );
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
         }
         self.taa_history.set(target);
         self.taa_has_history.set(true);
         self.taa_prev_view_projection.set(*view_projection);
         self.taa_frame.set(frame.wrapping_add(1));
-        targets.colors[target]
+        targets.display
     }
 
     /// Reads the world-position G-buffer attachment (RGBA32F) as top-down
@@ -9642,6 +9691,308 @@ mod tests {
         assert_eq!(render(Mat4::IDENTITY, &view), projection);
         gpu.set_taa_enabled(true);
         assert!(gpu.taa_enabled());
+    }
+
+    /// Committed bound for the overlay crawl, in mean byte difference per
+    /// channel per frame over the overlay footprint. On the RX 580 the post
+    /// arm measures 4.94 and the HDR arm 1.22, so 2.5 sits between them with
+    /// about 2x margin on each side. The arm ratio is asserted separately: a
+    /// bound alone would admit a regression that moved both arms.
+    const OVERLAY_CRAWL_BOUND: f64 = 2.5;
+
+    /// Measures the sub-pixel crawl of a forward overlay over a
+    /// TAA-stabilised scene, in both chains the Prologue can take.
+    ///
+    /// The overlay is a flat quad in front of a wall, drawn with the exact
+    /// jittered projection the deferred frame used - the same contract as the
+    /// Prologue's water, particle and emissive passes:
+    /// - **post** (the pre-TAA-05 chain): the frame completes through post and
+    ///   composite, then the overlay blends over it in the default
+    ///   framebuffer. It never enters history, so every Halton phase
+    ///   rasterises it at a different sub-pixel offset.
+    /// - **HDR**: the frame pauses after lighting, the overlay blends into the
+    ///   target the resolve reads, and the post stack runs afterwards.
+    ///
+    /// Crawl is the mean per-pixel `|frame_n - frame_{n-1}|` over the second
+    /// jitter cycle (the first fills the history). The post arm must exceed
+    /// [`OVERLAY_CRAWL_BOUND`] - that is the defect, measured - and the HDR arm
+    /// must stay under it. The last resolve of each arm is compared too: the
+    /// overlay is inside the HDR history and outside the post one, which is
+    /// the mechanism, not just its effect.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn overlays_join_the_taa_history_instead_of_crawling() {
+        let size = 128i32;
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render overlay crawl probe".to_string(),
+            width: size as u32,
+            height: size as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(size as u32, size as u32).expect("GPU deferred pipeline");
+
+        // Background wall covering the view, two metres behind the overlay.
+        let wall_vertices = [
+            Vertex::new(Vec3::new(-8.0, -8.0, -2.0)).with_normal(Vec3::new(0.0, 0.0, 1.0)),
+            Vertex::new(Vec3::new(8.0, -8.0, -2.0)).with_normal(Vec3::new(0.0, 0.0, 1.0)),
+            Vertex::new(Vec3::new(8.0, 8.0, -2.0)).with_normal(Vec3::new(0.0, 0.0, 1.0)),
+            Vertex::new(Vec3::new(-8.0, 8.0, -2.0)).with_normal(Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        let quad_indices = [0u32, 1, 2, 0, 2, 3];
+        let objects = [GpuObjectHistory::new(GpuObject {
+            vertices: &wall_vertices,
+            indices: &quad_indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.9, 0.0),
+            bones: None,
+            bone_count: 0,
+        })];
+        let bounds = (Vec3::splat(-8.0), Vec3::splat(8.0));
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 100.0);
+        let lighting = GpuLighting::new(
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ONE,
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::ZERO,
+        );
+
+        // World-space overlay quad, drawn with the frame's jittered
+        // view-projection exactly like the Prologue's blended passes.
+        let overlay_vertices = [
+            Vertex::new(Vec3::new(-1.0, -1.0, 0.0)),
+            Vertex::new(Vec3::new(1.0, -1.0, 0.0)),
+            Vertex::new(Vec3::new(1.0, 1.0, 0.0)),
+            Vertex::new(Vec3::new(-1.0, 1.0, 0.0)),
+        ];
+        let overlay_indices = [0u32, 1, 2, 0, 2, 3];
+        // Escaped literals, not raw strings: the shader audit treats every
+        // `r#"..."#` starting with `#version` as a shipped program literal, and
+        // this probe is test-only.
+        let overlay_program = GlProgram::from_source_with_attribs(
+            "#version 130\n\
+             in vec3 in_position;\n\
+             uniform mat4 u_view_projection;\n\
+             void main() {\n\
+                 gl_Position = u_view_projection * vec4(in_position, 1.0);\n\
+             }\n",
+            "#version 130\n\
+             uniform vec4 u_color;\n\
+             out vec4 fragColor;\n\
+             void main() {\n\
+                 fragColor = u_color;\n\
+             }\n",
+            &[(0, "in_position")],
+        )
+        .expect("the overlay probe program compiles");
+
+        let draw_overlay = |overlay_projection: &Mat4, into_hdr: bool| unsafe {
+            if into_hdr {
+                gpu.bind_overlay_target();
+            } else {
+                // The completed frame left the default framebuffer bound with
+                // the scene depth blitted into it.
+                gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+                gl::glViewport(0, 0, size, size);
+                gl::glEnable(gl::GL_DEPTH_TEST);
+                gl::glDepthFunc(gl::GL_LEQUAL);
+            }
+            gl::glEnable(gl::GL_BLEND);
+            gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
+            gl::glDepthMask(0);
+            overlay_program.bind();
+            overlay_program.set_uniform_mat4("u_view_projection", &(*overlay_projection * view));
+            overlay_program.set_uniform_4f("u_color", 0.1, 0.85, 0.2, 0.8);
+            bind_vertex_layout(&overlay_vertices, None);
+            gl::glDrawElements(
+                gl::GL_TRIANGLES,
+                overlay_indices.len() as i32,
+                gl::GL_UNSIGNED_INT,
+                overlay_indices.as_ptr() as *const _,
+            );
+            disable_vertex_layout();
+            gl::glDepthMask(1);
+            gl::glDisable(gl::GL_BLEND);
+        };
+
+        let read_composite = || {
+            let mut pixels = vec![0u8; (size * size * 4) as usize];
+            unsafe {
+                gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+                gl::glReadPixels(
+                    0,
+                    0,
+                    size,
+                    size,
+                    gl::GL_RGBA,
+                    gl::GL_UNSIGNED_BYTE,
+                    pixels.as_mut_ptr() as *mut _,
+                );
+            }
+            pixels
+        };
+
+        let no_batches: &[GpuInstancedObject] = &[];
+        let run_arm = |into_hdr: bool| {
+            // Reset so both arms visit the same Halton phases from the same
+            // history state.
+            gpu.reset_taa_history();
+            let mut frames = Vec::with_capacity(2 * TAA_JITTER_FRAMES as usize);
+            for _ in 0..2 * TAA_JITTER_FRAMES {
+                let overlay_projection = if into_hdr {
+                    gpu.render_instanced_for_overlays_with_history_into_hdr(
+                        &objects,
+                        no_batches,
+                        &view,
+                        &projection,
+                        &lighting,
+                        bounds,
+                    )
+                } else {
+                    gpu.render_instanced_for_overlays_with_history(
+                        &objects,
+                        no_batches,
+                        &view,
+                        &projection,
+                        &lighting,
+                        bounds,
+                    )
+                };
+                draw_overlay(&overlay_projection, into_hdr);
+                if into_hdr {
+                    gpu.finish_overlay_frame(&view, &projection);
+                }
+                gpu.finish();
+                frames.push(read_composite());
+            }
+            (frames, gpu.read_taa_resolved().expect("TAA history target"))
+        };
+
+        // Conservative screen footprint of the overlay (its unjittered
+        // corners plus a two-pixel margin for the sub-pixel offsets), so the
+        // metric measures the overlay's own crawl instead of diluting it over
+        // the whole frame.
+        let mut low = (size as f32, size as f32);
+        let mut high = (0.0f32, 0.0f32);
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let clip = projection * view * Vec4::new(x, y, 0.0, 1.0);
+            let px = (clip.x / clip.w * 0.5 + 0.5) * size as f32;
+            let py = (clip.y / clip.w * 0.5 + 0.5) * size as f32;
+            low = (low.0.min(px), low.1.min(py));
+            high = (high.0.max(px), high.1.max(py));
+        }
+        let (x0, y0) = ((low.0 - 2.0).max(0.0) as usize, (low.1 - 2.0).max(0.0) as usize);
+        let (x1, y1) = (
+            ((high.0 + 2.0) as usize).min(size as usize),
+            ((high.1 + 2.0) as usize).min(size as usize),
+        );
+        let in_mask = |index: usize| {
+            let (x, y) = (index % size as usize, index / size as usize);
+            x >= x0 && x < x1 && y >= y0 && y < y1
+        };
+
+        // Mean and worst per-channel byte change between consecutive frames,
+        // over the settled cycle and the overlay footprint.
+        let crawl = |frames: &[Vec<u8>]| {
+            let mut total = 0f64;
+            let mut pairs = 0usize;
+            let mut worst = 0u32;
+            let mut pixels = 0usize;
+            for pair in frames[TAA_JITTER_FRAMES as usize..].windows(2) {
+                let mut sum = 0u64;
+                pixels = 0;
+                for (index, (a, b)) in pair[0]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(pair[1].as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if !in_mask(index) {
+                        continue;
+                    }
+                    pixels += 1;
+                    for (a, b) in a.iter().zip(b) {
+                        let diff = (*a as i32 - *b as i32).unsigned_abs();
+                        sum += diff as u64;
+                        worst = worst.max(diff);
+                    }
+                }
+                total += sum as f64 / (pixels * 4).max(1) as f64;
+                pairs += 1;
+            }
+            (total / pairs as f64, worst, pixels)
+        };
+
+        gpu.set_taa_enabled(true);
+        assert!(
+            gpu.taa_enabled(),
+            "TAA history targets could not be allocated"
+        );
+        let (post_frames, post_resolved) = run_arm(false);
+        let (hdr_frames, hdr_resolved) = run_arm(true);
+        let (post_crawl, post_worst, pixels) = crawl(&post_frames);
+        let (hdr_crawl, hdr_worst, _) = crawl(&hdr_frames);
+        println!(
+            "  [overlay crawl] {pixels} px footprint: post mean {post_crawl:.4} max {post_worst} || HDR mean {hdr_crawl:.4} max {hdr_worst} (byte diff/frame, settled cycle)"
+        );
+        assert!(
+            post_crawl > OVERLAY_CRAWL_BOUND,
+            "the post-overlay arm does not crawl ({post_crawl:.4} <= {OVERLAY_CRAWL_BOUND}): the metric cannot see the defect"
+        );
+        assert!(
+            hdr_crawl < OVERLAY_CRAWL_BOUND,
+            "overlays drawn into HDR still crawl ({hdr_crawl:.4} >= {OVERLAY_CRAWL_BOUND})"
+        );
+        assert!(
+            hdr_crawl < post_crawl * 0.5,
+            "hdr crawl {hdr_crawl:.4} is not at least half the post crawl {post_crawl:.4}"
+        );
+
+        // Mechanism pin: the centre pixel is fully under the overlay, so the
+        // resolved target itself must carry it only on the HDR arm.
+        let centre = (size * size / 2 + size / 2) as usize;
+        let difference = |a: Vec4, b: Vec4| {
+            (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs())
+        };
+        let carried = difference(post_resolved[centre], hdr_resolved[centre]);
+        println!(
+            "  [overlay crawl] resolved centre: post {:?} | HDR {:?} | difference {carried:.4}",
+            post_resolved[centre], hdr_resolved[centre]
+        );
+        assert!(
+            carried > 0.1,
+            "the resolved target does not carry the overlay in the HDR arm: centre difference {carried}"
+        );
+
+        // The composite must actually carry the resolved image. The centre
+        // pixel is under the green overlay, so it cannot stay at the LDR clear
+        // colour: with the history array bound to the post's `sampler2D` unit
+        // the bind is a GL error and every following post draw is dropped,
+        // leaving a constant black composite - which the crawl bound alone
+        // would accept as "no crawl".
+        let composite_centre = hdr_frames.last().expect("a frame")[centre * 4..centre * 4 + 4].to_vec();
+        let (red, green, blue) = (composite_centre[0], composite_centre[1], composite_centre[2]);
+        println!("  [overlay crawl] HDR composite centre: ({red}, {green}, {blue})");
+        assert!(
+            green > 20 && green > red && green > blue,
+            "the composite does not carry the resolved overlay: centre ({red}, {green}, {blue})"
+        );
+
+        // The post stack samples the resolved image through its plain 2D
+        // display copy. Binding the history array itself to a `sampler2D`
+        // unit is a GL error, so a clean queue proves every pass got a
+        // legal source (it failed with GL_INVALID_OPERATION on every TAA
+        // frame before the copy existed).
+        let error = unsafe { take_gl_error() };
+        assert!(
+            error.is_clean(),
+            "the overlay chain raised a GL error: {}",
+            error.summary()
+        );
     }
 
     /// End-to-end check that the lighting shader actually samples the point

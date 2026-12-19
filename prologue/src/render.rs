@@ -2008,6 +2008,17 @@ fn taa_available(use_deferred: bool, has_pipeline: bool) -> bool {
     use_deferred && has_pipeline
 }
 
+/// Whether the blended overlays join the HDR image before the TAA resolve.
+///
+/// Joining gives them the scene's temporal accumulation - they then bloom and
+/// tone-map with it instead of crawling over a stabilised background - and is
+/// only correct while a resolve will run. Without TAA there is no history to
+/// join, and the legacy chain (complete the post stack, then draw the overlays
+/// over the composite) stays the exact pre-TAA-05 image.
+fn overlays_join_hdr(taa: bool, overlay_in_hdr: bool) -> bool {
+    taa && overlay_in_hdr
+}
+
 /// Simulated seconds one presented frame represents: its fixed steps.
 ///
 /// The TAA history weight is a per-second decay
@@ -3053,7 +3064,7 @@ impl Renderer {
                     // `finish_overlay_frame` below. Without TAA there is no
                     // history to join and the legacy chain keeps the exact
                     // pre-TAA-05 image.
-                    let temporal_overlays = self.taa && self.overlay_in_hdr;
+                    let temporal_overlays = overlays_join_hdr(self.taa, self.overlay_in_hdr);
                     let projection = if temporal_overlays {
                         gpu.render_instanced_for_overlays_with_history_into_hdr(
                             self.history_batch.as_slice(),
@@ -8107,6 +8118,23 @@ mod tests {
         assert!(!taa_available(false, true), "forward path has no TAA");
         assert!(!taa_available(true, false), "no pipeline, no TAA");
         assert!(!taa_available(false, false));
+    }
+
+    /// The overlays join the HDR chain only when a TAA resolve will
+    /// accumulate them; every other combination keeps the legacy chain, which
+    /// is the exact pre-TAA-05 image. The GPU crawl pin measures both arms.
+    #[test]
+    fn overlays_join_the_hdr_chain_only_when_taa_accumulates() {
+        assert!(overlays_join_hdr(true, true));
+        assert!(
+            !overlays_join_hdr(true, false),
+            "the legacy arm must stay available for the exact pre-TAA-05 image"
+        );
+        assert!(
+            !overlays_join_hdr(false, true),
+            "there is no history to join without TAA"
+        );
+        assert!(!overlays_join_hdr(false, false));
     }
 
     /// Presented frames before the settled TAA decay starts: the first jitter
