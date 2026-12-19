@@ -6,13 +6,13 @@
 //! testable without a desktop session.
 //!
 //! On top of the pause list and the settings pages the menu owns the
-//! front-end flows - main menu, mission select, map and save/load slots -
-//! reached through [`PauseMenu::open_main_menu`] and friends. They are
-//! additive: while no front-end screen is open the pause list, its settings
-//! pages and the retained-UI model are unchanged, and the app keeps matching
-//! the same four [`MenuAction`] variants. Front-end outcomes that carry data
-//! are queued as [`MenuCommand`] and polled with
-//! [`PauseMenu::take_command`].
+//! front-end flows - main menu, mission select, map, save/load slots and the
+//! read-only inventory/status screen - reached through
+//! [`PauseMenu::open_main_menu`] and friends. They are additive: while no
+//! front-end screen is open the pause list, its settings pages and the
+//! retained-UI model are unchanged, and the app keeps matching the same four
+//! [`MenuAction`] variants. Front-end outcomes that carry data are queued as
+//! [`MenuCommand`] and polled with [`PauseMenu::take_command`].
 //!
 //! Hostile input policy (one rule, pinned by tests): every page either fits
 //! its panel or shows its documented compact/placeholder form - it never
@@ -21,7 +21,11 @@
 //! (a direct slot request is refused as out of range); a corrupt slot header
 //! is shown as `CORRUPT`, is never loaded, and may be overwritten by a save;
 //! and non-finite slider values are sanitised before they reach the widget
-//! tree (NaN falls back to the neutral value, infinities clamp).
+//! tree (NaN falls back to the neutral value, infinities clamp). The inventory
+//! screen applies the same rule to its live numbers: health is clamped into
+//! `0..=max_health` (NaN reads zero, a non-positive ceiling falls back to
+//! 100), cash keeps its sign instead of wrapping, the wanted level is capped
+//! at five stars and free text is truncated to printable characters.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -368,6 +372,10 @@ pub enum MenuItem {
     Sensitivity,
     Restart,
     Quit,
+    /// Pause-list-only entry: opens the read-only INVENTORY screen. It is
+    /// listed only while the app has supplied live status
+    /// ([`PauseMenu::set_status`]), so a fresh menu keeps the six fixed rows.
+    Inventory,
     /// Settings-page-only toggle; never part of the main item list.
     TemporalAa,
     /// Settings-page-only render-scale slider.
@@ -407,6 +415,7 @@ impl MenuItem {
             MenuItem::Sensitivity => "MOUSE SENSITIVITY",
             MenuItem::Restart => "RESTART CHECKPOINT",
             MenuItem::Quit => "QUIT TO DESKTOP",
+            MenuItem::Inventory => "INVENTORY",
             MenuItem::TemporalAa => "TEMPORAL AA",
             MenuItem::RenderScale => "RENDER SCALE",
             MenuItem::OverlayInHdr => "OVERLAYS IN HDR",
@@ -491,6 +500,7 @@ pub enum MenuScreen {
     MissionSelect,
     Map,
     Slots(SlotMode),
+    Inventory,
 }
 
 /// Whether the slot screen writes or reads.
@@ -645,6 +655,181 @@ pub struct MapMarker {
     pub position: (f32, f32),
 }
 
+/// One carried weapon as the INVENTORY screen shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WeaponStatus {
+    /// Slot label ("PISTOL", "CARBINE", "PICKUP").
+    pub slot: String,
+    /// Weapon name from its spec.
+    pub name: String,
+    /// Rounds in the magazine.
+    pub magazine: u32,
+    /// Rounds in reserve.
+    pub reserve: u32,
+}
+
+/// Most weapon rows the INVENTORY screen shows.
+///
+/// The game carries three slots, and with the five status rows that is
+/// exactly [`FRONT_LIST_MAX`] rows - the size every front-end list is capped
+/// at so it still fits the panel at [`crate::hud::PAUSE_MIN_VIEWPORT_H`].
+pub const STATUS_WEAPON_MAX: usize = 3;
+
+/// Highest wanted level the INVENTORY screen spells out.
+pub const STATUS_WANTED_MAX: u32 = 5;
+
+/// Longest slot label, weapon name and free text the INVENTORY screen draws.
+const STATUS_SLOT_CHARS: usize = 10;
+const STATUS_WEAPON_CHARS: usize = 16;
+const STATUS_TEXT_CHARS: usize = 32;
+
+/// Live player status shown by the INVENTORY front screen.
+///
+/// The app refreshes it from the values the HUD already draws; the menu owns
+/// no gameplay state and never mutates it. Every field is sanitised when the
+/// screen is drawn (see the hostile-input policy in the module docs): the
+/// weapon list is capped, health is clamped into `0..=max_health`, cash keeps
+/// its sign instead of wrapping, the wanted level is capped and free text is
+/// truncated to printable characters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatusView {
+    /// Carried weapons in slot order; at most [`STATUS_WEAPON_MAX`] are shown.
+    pub weapons: Vec<WeaponStatus>,
+    /// Current health.
+    pub health: f32,
+    /// Health ceiling; a non-positive or non-finite value falls back to
+    /// [`StatusView::DEFAULT_MAX_HEALTH`].
+    pub max_health: f32,
+    /// Cash on hand; a negative value keeps its sign instead of wrapping.
+    pub cash: i64,
+    /// Wanted stars; values above [`STATUS_WANTED_MAX`] show the cap.
+    pub wanted: u32,
+    /// Running free-roam activity id, if any.
+    pub activity: Option<String>,
+    /// Mission state or objective line; empty while roaming.
+    pub mission: String,
+}
+
+impl StatusView {
+    /// Health ceiling used when the live value is non-positive or non-finite.
+    pub const DEFAULT_MAX_HEALTH: f32 = 100.0;
+
+    /// Sanitised health ceiling: finite, positive and bounded.
+    fn max_health(&self) -> f32 {
+        if self.max_health.is_finite() && self.max_health > 0.0 {
+            self.max_health.min(1_000_000.0)
+        } else {
+            Self::DEFAULT_MAX_HEALTH
+        }
+    }
+
+    /// Health clamped into `0..=max_health`.
+    ///
+    /// NaN and negative values read zero and infinities clamp, matching the
+    /// menu's documented policy for hostile numeric input.
+    fn health(&self) -> f32 {
+        finite_clamp(self.health, 0.0, self.max_health(), 0.0)
+    }
+
+    fn health_text(&self) -> String {
+        format!("{:.0} / {:.0}", self.health(), self.max_health())
+    }
+
+    /// Wanted level as words, capped at [`STATUS_WANTED_MAX`].
+    fn wanted_text(&self) -> String {
+        match self.wanted.min(STATUS_WANTED_MAX) {
+            0 => "CLEAR".to_string(),
+            1 => "1 STAR".to_string(),
+            stars => format!("{stars} STARS"),
+        }
+    }
+
+    /// Cash with an explicit sign and thousands separators.
+    ///
+    /// The magnitude goes through `unsigned_abs`, so `i64::MIN` formats
+    /// instead of overflowing on negation.
+    fn cash_text(&self) -> String {
+        let magnitude = self.cash.unsigned_abs().to_string();
+        let mut grouped = String::with_capacity(magnitude.len() + magnitude.len() / 3 + 2);
+        if self.cash < 0 {
+            grouped.push('-');
+        }
+        grouped.push('$');
+        for (index, digit) in magnitude.chars().enumerate() {
+            if index > 0 && (magnitude.len() - index).is_multiple_of(3) {
+                grouped.push(',');
+            }
+            grouped.push(digit);
+        }
+        grouped
+    }
+
+    /// Rows the INVENTORY screen draws, already sanitised and bounded.
+    fn rows(&self) -> Vec<crate::ui::MenuRow> {
+        use crate::ui::MenuRow;
+
+        let mut rows = vec![MenuRow {
+            label: "HEALTH".to_string(),
+            value: self.health_text(),
+            enabled: true,
+        }];
+        for weapon in self.weapons.iter().take(STATUS_WEAPON_MAX) {
+            rows.push(MenuRow {
+                label: printable(&weapon.slot, STATUS_SLOT_CHARS),
+                value: format!(
+                    "{}  {} / {}",
+                    printable(&weapon.name, STATUS_WEAPON_CHARS),
+                    weapon.magazine,
+                    weapon.reserve
+                ),
+                enabled: true,
+            });
+        }
+        if self.weapons.is_empty() {
+            rows.push(MenuRow {
+                label: "NO WEAPONS".to_string(),
+                value: String::new(),
+                enabled: false,
+            });
+        }
+        rows.push(MenuRow {
+            label: "CASH".to_string(),
+            value: self.cash_text(),
+            enabled: true,
+        });
+        rows.push(MenuRow {
+            label: "WANTED".to_string(),
+            value: self.wanted_text(),
+            enabled: true,
+        });
+        rows.push(MenuRow {
+            label: "ACTIVITY".to_string(),
+            value: match self
+                .activity
+                .as_deref()
+                .map(|id| printable(id, STATUS_TEXT_CHARS))
+            {
+                Some(id) if !id.is_empty() => id,
+                _ => "NONE".to_string(),
+            },
+            enabled: true,
+        });
+        rows.push(MenuRow {
+            label: "MISSION".to_string(),
+            value: {
+                let text = printable(&self.mission, STATUS_TEXT_CHARS);
+                if text.is_empty() {
+                    "FREE ROAM".to_string()
+                } else {
+                    text
+                }
+            },
+            enabled: true,
+        });
+        rows
+    }
+}
+
 /// Screen layered above the pause list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FrontScreen {
@@ -654,6 +839,7 @@ enum FrontScreen {
     MissionSelect,
     Map,
     Slots,
+    Inventory,
 }
 
 /// Editable state of the prologue's master bus: EQ gains, limiter and bypass.
@@ -1037,6 +1223,9 @@ pub struct PauseMenu {
     slot_views: Vec<SlotState>,
     /// One-shot front-end outcome for the app.
     command: Option<MenuCommand>,
+    /// Live status shown by the INVENTORY screen; also decides whether the
+    /// pause list offers that row.
+    status: Option<StatusView>,
 }
 
 /// Cheap equality fingerprint of the pause screen's inputs.
@@ -1145,11 +1334,29 @@ impl PauseMenu {
             slot_mode: SlotMode::Save,
             slot_views: Vec::new(),
             command: None,
+            status: None,
         }
     }
 
     pub fn selected_item(&self) -> MenuItem {
-        MENU_ITEMS[self.selected.min(MENU_ITEMS.len() - 1)]
+        let count = self.pause_row_count();
+        self.pause_item(self.selected.min(count - 1))
+            .unwrap_or(MenuItem::Resume)
+    }
+
+    /// Rows of the pause list: the fixed items plus INVENTORY while live
+    /// status is available.
+    fn pause_row_count(&self) -> usize {
+        MENU_ITEMS.len() + usize::from(self.status.is_some())
+    }
+
+    /// Item at `index` of the pause list, or `None` past the end.
+    fn pause_item(&self, index: usize) -> Option<MenuItem> {
+        match MENU_ITEMS.get(index) {
+            Some(item) => Some(*item),
+            None if index == MENU_ITEMS.len() && self.status.is_some() => Some(MenuItem::Inventory),
+            None => None,
+        }
     }
 
     /// Selects `index`, clamped to the available menu items (or settings rows
@@ -1185,7 +1392,7 @@ impl PauseMenu {
             }
             return;
         }
-        self.selected = index.min(MENU_ITEMS.len() - 1);
+        self.selected = index.min(self.pause_row_count() - 1);
     }
 
     /// Whether the settings pages are showing instead of the main items.
@@ -1470,6 +1677,7 @@ impl PauseMenu {
             FrontScreen::MissionSelect => MenuScreen::MissionSelect,
             FrontScreen::Map => MenuScreen::Map,
             FrontScreen::Slots => MenuScreen::Slots(self.slot_mode),
+            FrontScreen::Inventory => MenuScreen::Inventory,
         }
     }
 
@@ -1509,6 +1717,40 @@ impl PauseMenu {
         self.front_selected = 0;
         self.front_message = None;
         self.refresh_slots(slots);
+    }
+
+    /// Opens the read-only INVENTORY screen.
+    ///
+    /// The screen draws the last [`PauseMenu::set_status`] view; with none set
+    /// it shows one disabled placeholder row, exactly like the other empty
+    /// front-end lists.
+    pub fn open_inventory(&mut self) {
+        self.open = true;
+        self.leave_settings();
+        self.front = FrontScreen::Inventory;
+        self.front_selected = 0;
+        self.front_message = None;
+    }
+
+    /// Replaces the live status the INVENTORY screen shows.
+    ///
+    /// The app refreshes it from the values the HUD draws; the menu owns no
+    /// gameplay state. The weapon list is capped like every other front-end
+    /// list and every field is sanitised when it is drawn. `None` hides the
+    /// INVENTORY row from the pause list again.
+    pub fn set_status(&mut self, status: Option<StatusView>) {
+        self.status = status.map(|mut status| {
+            status.weapons.truncate(STATUS_WEAPON_MAX);
+            status
+        });
+        // The pause list may have just shrunk under the cursor.
+        self.selected = self.selected.min(self.pause_row_count() - 1);
+        self.clamp_front_selection();
+    }
+
+    /// Live status shown by the INVENTORY screen, if one was set.
+    pub fn status(&self) -> Option<&StatusView> {
+        self.status.as_ref()
     }
 
     /// Re-reads the slot list from the store.
@@ -1616,6 +1858,16 @@ impl PauseMenu {
             FrontScreen::MissionSelect => self.missions.len().max(1),
             FrontScreen::Map => self.map_markers.len().max(1),
             FrontScreen::Slots => self.slot_views.len().max(1),
+            FrontScreen::Inventory => self.status_row_count(),
+        }
+    }
+
+    /// Rows the INVENTORY screen draws: five status rows plus one row per
+    /// weapon (or the empty placeholder).
+    fn status_row_count(&self) -> usize {
+        match &self.status {
+            Some(status) => 5 + status.weapons.len().clamp(1, STATUS_WEAPON_MAX),
+            None => 1,
         }
     }
 
@@ -1736,6 +1988,19 @@ impl PauseMenu {
                     },
                     "UP/DOWN SLOT   LEFT/RIGHT SAVE OR LOAD   ENTER CONFIRM   ESC BACK",
                 ),
+                FrontScreen::Inventory => (
+                    "INVENTORY".to_string(),
+                    "PLAYER STATUS".to_string(),
+                    match &self.status {
+                        Some(status) => status.rows(),
+                        None => vec![MenuRow {
+                            label: "NO STATUS".to_string(),
+                            value: String::new(),
+                            enabled: false,
+                        }],
+                    },
+                    "UP/DOWN SELECT   ESC BACK",
+                ),
             };
 
         Some(crate::ui::MenuModel {
@@ -1812,6 +2077,8 @@ impl PauseMenu {
                 }
                 MenuAction::None
             }
+            // Read-only: the cursor still moves, but no row changes state.
+            FrontScreen::Inventory => MenuAction::None,
         }
     }
 
@@ -2021,6 +2288,31 @@ impl PauseMenu {
         if let Some(message) = &self.front_message {
             eat(message.as_bytes());
         }
+        // The pause list only changes when a status appears or disappears, so
+        // its bit is always hashed; the values themselves only shape the
+        // INVENTORY screen and are hashed while it is showing.
+        if let Some(status) = &self.status {
+            eat(&[1]);
+            if self.front == FrontScreen::Inventory {
+                for weapon in &status.weapons {
+                    eat(weapon.slot.as_bytes());
+                    eat(&[0]);
+                    eat(weapon.name.as_bytes());
+                    eat(&[0]);
+                    eat(&weapon.magazine.to_le_bytes());
+                    eat(&weapon.reserve.to_le_bytes());
+                }
+                eat(&status.health.to_bits().to_le_bytes());
+                eat(&status.max_health.to_bits().to_le_bytes());
+                eat(&status.cash.to_le_bytes());
+                eat(&status.wanted.to_le_bytes());
+                if let Some(activity) = &status.activity {
+                    eat(activity.as_bytes());
+                }
+                eat(&[0xff]);
+                eat(status.mission.as_bytes());
+            }
+        }
         hash
     }
 
@@ -2110,7 +2402,7 @@ impl PauseMenu {
         // `selected` is a public field: clamp it before any branch indexes or
         // wraps it, so a hostile write never survives a frame - even while the
         // menu is closed or another screen owns the input.
-        self.selected = self.selected.min(MENU_ITEMS.len() - 1);
+        self.selected = self.selected.min(self.pause_row_count() - 1);
         let esc_key = keys.esc && !self.prev.esc;
         let up_key = keys.up && !self.prev.up;
         let down_key = keys.down && !self.prev.down;
@@ -2170,7 +2462,13 @@ impl PauseMenu {
                     self.close_menu();
                     return MenuAction::Resume;
                 }
-                self.front = FrontScreen::MainMenu;
+                // The inventory is opened from the pause list, so closing it
+                // returns there instead of to the main menu.
+                self.front = if self.front == FrontScreen::Inventory {
+                    FrontScreen::None
+                } else {
+                    FrontScreen::MainMenu
+                };
                 self.front_selected = 0;
                 self.front_message = None;
                 return MenuAction::None;
@@ -2231,11 +2529,12 @@ impl PauseMenu {
         }
 
         // The frame-wide clamp above keeps this wrap arithmetic in range.
+        let count = self.pause_row_count();
         if up {
-            self.selected = (self.selected + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
+            self.selected = (self.selected + count - 1) % count;
         }
         if down {
-            self.selected = (self.selected + 1) % MENU_ITEMS.len();
+            self.selected = (self.selected + 1) % count;
         }
 
         self.edit_item(self.selected_item(), left, right, enter)
@@ -2287,6 +2586,11 @@ impl PauseMenu {
                 if enter {
                     self.close_menu();
                     return MenuAction::Quit;
+                }
+            }
+            MenuItem::Inventory => {
+                if enter {
+                    self.open_inventory();
                 }
             }
             MenuItem::TemporalAa => {
@@ -2756,8 +3060,8 @@ impl PauseMenu {
             }
         }
 
-        let rows = MENU_ITEMS
-            .iter()
+        let rows = (0..self.pause_row_count())
+            .filter_map(|index| self.pause_item(index))
             .map(|item| {
                 let value = match item {
                     MenuItem::MasterVolume => {
@@ -5377,6 +5681,21 @@ limiter=yes
             menu.open_slots(SlotMode::Load, &corrupt);
             menu.front_selected = 1;
             assert_fit_or_refuse("CORRUPT SLOT", &menu, viewport);
+
+            // Inventory, every row, from hostile live values down to none.
+            menu.set_status(Some(hostile_status()));
+            menu.open_inventory();
+            for _ in 0..menu.front_row_count() {
+                assert_fit_or_refuse("INVENTORY HOSTILE", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+            menu.set_status(Some(status()));
+            menu.open_inventory();
+            assert_fit_or_refuse("INVENTORY LIVE", &menu, viewport);
+
+            menu.set_status(None);
+            menu.open_inventory();
+            assert_fit_or_refuse("EMPTY INVENTORY", &menu, viewport);
         }
     }
 
@@ -5861,5 +6180,271 @@ limiter=yes
         let before_mode = menu.fingerprint(true);
         menu.slot_mode = SlotMode::Save;
         assert_ne!(before_mode, menu.fingerprint(true), "slot mode");
+
+        menu.open_inventory();
+        let before_status = menu.fingerprint(true);
+        menu.set_status(Some(status()));
+        assert_ne!(before_status, menu.fingerprint(true), "inventory status");
+        let with_status = menu.fingerprint(true);
+        let mut live = status();
+        live.cash += 1;
+        menu.set_status(Some(live));
+        assert_ne!(with_status, menu.fingerprint(true), "live inventory values");
+    }
+
+    fn weapon(slot: &str, name: &str, magazine: u32, reserve: u32) -> WeaponStatus {
+        WeaponStatus {
+            slot: slot.to_string(),
+            name: name.to_string(),
+            magazine,
+            reserve,
+        }
+    }
+
+    /// Ordinary live values the app hands to the INVENTORY screen.
+    fn status() -> StatusView {
+        StatusView {
+            weapons: vec![
+                weapon("PISTOL", "M9", 12, 48),
+                weapon("CARBINE", "AK", 30, 90),
+            ],
+            health: 75.0,
+            max_health: 100.0,
+            cash: 1_234,
+            wanted: 3,
+            activity: Some("street-race".to_string()),
+            mission: "COLLECT CASH".to_string(),
+        }
+    }
+
+    /// Every hostile class the INVENTORY screen can receive.
+    fn hostile_status() -> StatusView {
+        StatusView {
+            weapons: (0..=STATUS_WEAPON_MAX)
+                .map(|index| {
+                    weapon(
+                        &format!("SLOT\n{index}"),
+                        &"W".repeat(64),
+                        u32::MAX,
+                        u32::MAX,
+                    )
+                })
+                .collect(),
+            health: f32::NAN,
+            max_health: f32::NEG_INFINITY,
+            cash: i64::MIN,
+            wanted: u32::MAX,
+            activity: Some("A\nB\u{7}".repeat(40)),
+            mission: "M".repeat(4096),
+        }
+    }
+
+    fn row_value(model: &crate::ui::MenuModel, label: &str) -> String {
+        model
+            .rows
+            .iter()
+            .find(|row| row.label == label)
+            .unwrap_or_else(|| panic!("no {label} row: {:?}", model.rows))
+            .value
+            .clone()
+    }
+
+    #[test]
+    fn inventory_opens_from_the_pause_list_and_shows_live_values() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        let labels = |menu: &PauseMenu| -> Vec<String> {
+            menu.model(true)
+                .rows
+                .iter()
+                .map(|row| row.label.clone())
+                .collect()
+        };
+
+        // A fresh menu keeps the six fixed rows: no live status, no row.
+        assert_eq!(labels(&menu).len(), MENU_ITEMS.len());
+        menu.set_status(Some(status()));
+        let rows = labels(&menu);
+        assert_eq!(rows.len(), MENU_ITEMS.len() + 1);
+        assert_eq!(rows.last().map(String::as_str), Some("INVENTORY"));
+
+        // Walk to the row with the keyboard and open it with Enter.
+        for _ in 0..MENU_ITEMS.len() {
+            press_keys(&mut menu, keys(false, false, true, false, false, false));
+        }
+        assert_eq!(menu.selected_item(), MenuItem::Inventory);
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::Inventory);
+
+        // Every row comes from the live view.
+        let model = menu.model(true);
+        assert_eq!(model.title, "INVENTORY");
+        assert_eq!(row_value(&model, "HEALTH"), "75 / 100");
+        assert_eq!(row_value(&model, "PISTOL"), "M9  12 / 48");
+        assert_eq!(row_value(&model, "CARBINE"), "AK  30 / 90");
+        assert_eq!(row_value(&model, "CASH"), "$1,234");
+        assert_eq!(row_value(&model, "WANTED"), "3 STARS");
+        assert_eq!(row_value(&model, "ACTIVITY"), "street-race");
+        assert_eq!(row_value(&model, "MISSION"), "COLLECT CASH");
+
+        // The pad moves the cursor inside the screen like the keyboard.
+        menu.handle(MenuKeys {
+            held: 1u128 << Key::GamepadDPadDown.key_code(),
+            ..MenuKeys::default()
+        });
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.front_selected, 1);
+
+        // The app refreshes the view while the screen is open; the rows follow.
+        let mut live = status();
+        live.cash = 9_000;
+        live.health = 20.0;
+        live.weapons[0].magazine = 1;
+        menu.set_status(Some(live));
+        let model = menu.model(true);
+        assert_eq!(row_value(&model, "CASH"), "$9,000");
+        assert_eq!(row_value(&model, "HEALTH"), "20 / 100");
+        assert_eq!(row_value(&model, "PISTOL"), "M9  1 / 48");
+
+        // Closing returns to the pause list, not the main menu.
+        press_keys(&mut menu, keys(true, false, false, false, false, false));
+        assert_eq!(menu.screen(), MenuScreen::Pause);
+        assert!(menu.open);
+
+        // The pad's B closes it the same way.
+        press_keys(&mut menu, keys(false, false, false, false, false, true));
+        assert_eq!(menu.screen(), MenuScreen::Inventory);
+        menu.handle(MenuKeys {
+            held: 1u128 << Key::GamepadB.key_code(),
+            ..MenuKeys::default()
+        });
+        menu.handle(MenuKeys::default());
+        assert_eq!(menu.screen(), MenuScreen::Pause);
+
+        // Clearing the status removes the row again and re-clamps a cursor
+        // that was sitting on it.
+        menu.set_status(None);
+        assert_eq!(labels(&menu).len(), MENU_ITEMS.len());
+        assert!(
+            menu.selected < MENU_ITEMS.len(),
+            "the pause cursor is back inside the fixed rows"
+        );
+    }
+
+    #[test]
+    fn inventory_refuses_at_a_narrow_viewport_instead_of_clipping() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.set_status(Some(status()));
+        menu.open_inventory();
+        let narrow = ow_math::Vec2::new(320.0, 200.0);
+        assert_eq!(
+            crate::hud::pause_menu_fit(narrow),
+            crate::hud::PauseFit::TooSmall,
+            "320x200 is below the full-layout floor: the compact layout must take over"
+        );
+
+        // Every row, on the compact window and at the full sizes: every
+        // command stays inside its panel instead of clipping.
+        for viewport in [
+            narrow,
+            ow_math::Vec2::new(1280.0, crate::hud::PAUSE_MIN_VIEWPORT_H),
+            ow_math::Vec2::new(1280.0, 720.0),
+        ] {
+            menu.front_selected = 0;
+            for _ in 0..menu.front_row_count() {
+                assert_fit_or_refuse("INVENTORY", &menu, viewport);
+                press_keys(&mut menu, keys(false, false, true, false, false, false));
+            }
+        }
+
+        // Degenerate windows paint nothing outside the panel and keep every
+        // command finite (the same contract the hostile sweep checks).
+        for viewport in [
+            ow_math::Vec2::new(0.0, 0.0),
+            ow_math::Vec2::new(1.0, 1.0),
+            ow_math::Vec2::new(f32::NAN, 200.0),
+        ] {
+            let commands = menu.model(true).tree(viewport).layout(viewport);
+            if viewport.x.is_finite() && viewport.y.is_finite() {
+                assert_finite_commands(&commands, viewport);
+            }
+        }
+
+        // No status at all: one disabled placeholder row that still fits.
+        menu.set_status(None);
+        menu.open_inventory();
+        assert_fit_or_refuse("NO STATUS", &menu, narrow);
+    }
+
+    #[test]
+    fn inventory_hostile_values_follow_the_documented_policy() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.set_status(Some(hostile_status()));
+        menu.open_inventory();
+        let model = menu.model(true);
+
+        // Hostile numbers are sanitised, never wrapped or propagated.
+        assert_eq!(
+            row_value(&model, "HEALTH"),
+            "0 / 100",
+            "NaN health reads 0 and a non-finite ceiling falls back"
+        );
+        assert_eq!(
+            row_value(&model, "CASH"),
+            "-$9,223,372,036,854,775,808",
+            "i64::MIN keeps its sign instead of overflowing"
+        );
+        assert_eq!(row_value(&model, "WANTED"), "5 STARS", "wanted is capped");
+        assert_eq!(
+            model
+                .rows
+                .iter()
+                .filter(|row| row.label.starts_with("SLOT"))
+                .count(),
+            STATUS_WEAPON_MAX,
+            "the weapon list is capped like every front-end list"
+        );
+        for row in &model.rows {
+            assert!(!row.label.chars().any(char::is_control), "{row:?}");
+            assert!(!row.value.chars().any(char::is_control), "{row:?}");
+            assert!(row.label.chars().count() <= STATUS_SLOT_CHARS, "{row:?}");
+            assert!(row.value.chars().count() <= 64, "{row:?}");
+        }
+        for viewport in [
+            ow_math::Vec2::new(320.0, 200.0),
+            ow_math::Vec2::new(1280.0, 720.0),
+        ] {
+            assert_fit_or_refuse("HOSTILE INVENTORY", &menu, viewport);
+        }
+
+        // An empty view is the documented placeholder, not an empty panel.
+        menu.set_status(Some(StatusView::default()));
+        let model = menu.model(true);
+        assert!(
+            model
+                .rows
+                .iter()
+                .any(|row| row.label == "NO WEAPONS" && !row.enabled),
+            "an empty inventory shows one disabled placeholder"
+        );
+        assert_eq!(row_value(&model, "HEALTH"), "0 / 100");
+        assert_eq!(row_value(&model, "CASH"), "$0");
+        assert_eq!(row_value(&model, "WANTED"), "CLEAR");
+        assert_eq!(row_value(&model, "ACTIVITY"), "NONE");
+        assert_eq!(row_value(&model, "MISSION"), "FREE ROAM");
+
+        // Infinite health clamps to the ceiling; a negative ceiling falls back.
+        menu.set_status(Some(StatusView {
+            health: f32::INFINITY,
+            max_health: 50.0,
+            ..StatusView::default()
+        }));
+        assert_eq!(row_value(&menu.model(true), "HEALTH"), "50 / 50");
+        menu.set_status(Some(StatusView {
+            health: 25.0,
+            max_health: -10.0,
+            ..StatusView::default()
+        }));
+        assert_eq!(row_value(&menu.model(true), "HEALTH"), "25 / 100");
     }
 }
