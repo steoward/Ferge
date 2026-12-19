@@ -6562,6 +6562,283 @@ fn parity_scene_ortho_taa(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     vec![metrics]
 }
 
+/// One moving-camera motion period, in frames. The camera offset is a sine of
+/// `TAU * frame / MOVING_TAA_FRAMES`, so frame `MOVING_TAA_FRAMES` returns
+/// exactly to the base pose the supersampled software reference is rendered
+/// at - and the last rendered frame's jitter phase is `MOVING_TAA_FRAMES %
+/// cycle = 0`.
+const MOVING_TAA_FRAMES: u32 = 32;
+
+/// Steady-state weight the exponential history gives each jitter phase,
+/// indexed by age within the cycle, for a settled history weight `weight`.
+///
+/// Sums `(1 - weight) * weight^age` over every age sharing a phase: the same
+/// model `taa_ema_phase_weights_stay_near_the_uniform_cycle_average` pins in
+/// `ow-render`, printed here as the scene's attribution.
+fn ema_phase_weights(weight: f32, phases: u32) -> Vec<f32> {
+    let mut weights = vec![0.0f32; phases as usize];
+    for age in 0..2000u32 {
+        weights[(age % phases) as usize] += (1.0 - weight) * weight.powi(age as i32);
+    }
+    weights
+}
+
+/// Scene 9: moving-camera TAA weighting against the supersampled reference.
+///
+/// The camera orbits a small offset around a fixed pose for exactly one motion
+/// period, so every frame takes the reprojected history path (the exact-cycle
+/// accumulation requires an unchanged camera) and the last frame is back at
+/// the pose the software reference samples. The resolved image is therefore a
+/// weighted temporal average of jittered frames of the same scene, and its MAE
+/// against the uniform jitter-phase mean measures the weighting itself: the
+/// settled EMA gives the newest phase `0.9^15` (4.85x) the weight of the
+/// oldest, so the average is phase-biased.
+///
+/// The phase-normalised alternative was implemented and measured here and is
+/// *worse*, so the EMA is what this scene pins:
+/// - uniform running mean over the 16-phase cycle (count saturating at the
+///   cycle length, reprojected through the motion vector, span 2.63x instead
+///   of 4.85x): MAE 0.0199, p95 0.1191, interior MAE 0.0199;
+/// - shipped EMA: MAE 0.0136, p95 0.0861, interior MAE 0.0137.
+///
+/// The flatter weights do not pay for the longer window: every reprojection
+/// resamples the history bilinearly, so a window that keeps samples twice as
+/// long accumulates visibly more blur on moving content. The TAA-07 skew is
+/// bounded (`taa_ema_phase_weights_stay_near_the_uniform_cycle_average` in
+/// `ow-render`), not eliminated. The scene keeps the EMA's measured numbers
+/// pinned so a later weighting change must re-measure here.
+fn parity_scene_moving_taa(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let base_eye = Vec3::new(0.0, 0.5, 8.0);
+    let base_view = Mat4::look_at(base_eye, Vec3::ZERO, Vec3::UP);
+    let projection = parity_projection();
+    let light_dir = Vec3::new(-0.2, -0.3, -0.93).normalize();
+    let lighting = GpuLighting::new(light_dir, Vec3::ONE, base_eye, Vec3::ZERO);
+
+    let (plane_vertices, plane_indices) = bench_plane_mesh(1.0);
+    let wall_model = Mat4::identity()
+        .translate(Vec3::new(0.0, 0.0, -2.0))
+        .scale(Vec3::new(20.0, 20.0, 1.0));
+    let wall_vertices: Vec<Vertex> = plane_vertices
+        .iter()
+        .map(|vertex| vertex.with_color(Vec4::new(0.5, 0.2, 0.5, 1.0)))
+        .collect();
+    const CHECKER_CELLS: u32 = 64;
+    const CHECKER_EXTENT: f32 = 4.0;
+    let (checker_vertices, checker_indices) =
+        parity_checker_quad(CHECKER_CELLS, CHECKER_EXTENT);
+    let checker_model = Mat4::identity();
+    let wall = || GpuObject {
+        vertices: &wall_vertices,
+        indices: &plane_indices,
+        model: wall_model,
+        material: GpuMaterial::flat(0.5, 0.0),
+        bones: None,
+        bone_count: 0,
+    };
+    let checker = || GpuObject {
+        vertices: &checker_vertices,
+        indices: &checker_indices,
+        model: checker_model,
+        material: GpuMaterial::flat(0.5, 0.0),
+        bones: None,
+        bone_count: 0,
+    };
+
+    // The pose of frame `frame` of the motion period: zero offset at frame 0
+    // and at frame MOVING_TAA_FRAMES, so the last frame matches the reference.
+    //
+    // The motion is rotation-dominated on purpose. A pure camera rotation
+    // reprojects every pixel exactly (the same homography at every depth), so
+    // history stays sharp and the only difference between weighting schemes
+    // is which jitter phase gets how much weight - the quantity this scene
+    // measures. A small lateral offset keeps the motion fully 6-DoF.
+    let pose = |frame: u32| {
+        let angle = std::f32::consts::TAU * frame as f32 / MOVING_TAA_FRAMES as f32;
+        let eye = base_eye + Vec3::new(0.02 * angle.sin(), 0.0, 0.0);
+        // Rotate the base view direction (toward the origin), never a fresh
+        // forward axis: at frame MOVING_TAA_FRAMES the rotation is the
+        // identity and the pose must be exactly the reference's.
+        let base_forward = (Vec3::ZERO - base_eye).normalize();
+        let rotation = Mat4::rotation_y(0.004 * angle.sin())
+            * Mat4::rotation_x(0.002 * (2.0 * angle).sin());
+        let forward = rotation.transform_vector(base_forward);
+        (eye, Mat4::look_at(eye, eye + forward, Vec3::UP))
+    };
+
+    assert!(
+        !gpu.taa_enabled(),
+        "the moving TAA scene drives TAA itself and starts with it off"
+    );
+    gpu.set_taa_enabled(true);
+    assert!(gpu.taa_enabled(), "TAA history targets could not be allocated");
+    gpu.reset_taa_history();
+    let cycle = taa_jitter_cycle();
+    for frame in 0..=MOVING_TAA_FRAMES {
+        let (eye, view) = pose(frame);
+        if frame > 0 {
+            let (_, previous_view) = pose(frame - 1);
+            assert!(
+                !ow_render::gpu_deferred::camera_cut(&previous_view, &projection, &view, &projection),
+                "moving-camera step {frame} must not count as a camera cut"
+            );
+        }
+        let frame_lighting = GpuLighting { eye, ..lighting };
+        let objects = [
+            GpuObjectHistory::new(wall()),
+            GpuObjectHistory::new(checker()),
+        ];
+        gpu.render_with_history(&objects, &view, &projection, &frame_lighting);
+        gpu.finish();
+    }
+    let resolved_final = gpu.read_taa_resolved().expect("TAA history target");
+    let last_lighting = gpu.read_lighting();
+    let blended = max_abs_difference(&resolved_final, &last_lighting);
+    println!("  [moving TAA] last frame vs single jittered frame: max diff {blended:.6}");
+    assert!(
+        blended > 1.0e-3,
+        "the moving camera never blended history into the resolved frame: max diff {blended:.6}"
+    );
+    // The camera moved on every frame, so the resolve must have taken the
+    // reprojected EMA path, which writes no cycle state. If the cycle path had
+    // run, this scene would not be measuring moving-camera weighting at all.
+    let accumulation = gpu.read_taa_accumulation().expect("cycle state");
+    assert!(
+        accumulation.iter().all(|state| state.w == 0.0),
+        "the moving-camera frame took the exact-cycle path: no moving weighting was measured"
+    );
+
+    let last_phase = MOVING_TAA_FRAMES % cycle;
+    let settled_weight = taa_history_weight(MOVING_TAA_FRAMES);
+    let weights = ema_phase_weights(settled_weight, cycle);
+    let (low, high) = weights
+        .iter()
+        .fold((f32::MAX, 0.0f32), |(low, high), weight| {
+            (low.min(*weight), high.max(*weight))
+        });
+    println!(
+        "  [moving TAA] settled history weight {settled_weight:.4} | phase weights {low:.4}..{high:.4} ({:.2}x span) | last phase {last_phase}",
+        high / low
+    );
+
+    let reference = parity_reference(base_eye, base_view, projection);
+    let wall_mesh = reference.register_mesh(
+        DeferredMesh::new("moving wall")
+            .with_vertices(wall_vertices.clone())
+            .with_indices(plane_indices.clone()),
+    );
+    let checker_mesh = reference.register_mesh(
+        DeferredMesh::new("moving checker")
+            .with_vertices(checker_vertices.clone())
+            .with_indices(checker_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("moving")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5)
+            .with_metallic(0.0),
+    );
+    reference.add_object(RenderObject::new(wall_mesh, wall_model).with_material(material_id));
+    reference.add_object(RenderObject::new(checker_mesh, checker_model).with_material(material_id));
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let supersampled = software_lighting_supersampled(
+        &reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        last_phase,
+    );
+    let covered = |index: usize| resolved_final[index].w >= 0.5;
+    let excluded: Vec<bool> = (0..supersampled.lighting.len())
+        .map(|index| {
+            supersampled.coverage[index] < 1.0
+                || supersampled.position_instability[index] > TAA_TEMPORAL_IDENTITY_TOLERANCE
+        })
+        .collect();
+    let mut metrics = parity_metrics_excluding(
+        "moving TAA resolved (supersampled reference)",
+        gpu,
+        &reference,
+        &base_view,
+        &projection,
+        &resolved_final,
+        &supersampled.lighting,
+        &supersampled.depth,
+        &excluded,
+    );
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&resolved_final, &supersampled.lighting, covered);
+    let (single_error, _) =
+        mean_abs_difference_masked(&last_lighting, &supersampled.lighting, covered);
+    println!(
+        "  [moving TAA] vs supersampled over {covered_count} covered px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4} | ratio {:.2}x",
+        single_error / taa_error.max(1.0e-9)
+    );
+    // The moving EMA cannot beat one jittered frame on this scene (measured
+    // 0.0136 vs 0.0116 = 1.17x): a moving history is resampled every frame, so
+    // its temporal average is blurrier than the newest sample. The bound keeps
+    // that trade bounded instead of pretending the average improves it.
+    assert!(
+        taa_error < single_error * 1.3,
+        "moving-camera TAA MAE {taa_error:.4} fell behind 1.3x one jittered frame ({single_error:.4})"
+    );
+    // Regression bounds from the first measurement of this scene (EMA): the
+    // moving history is resampled every frame, so its residual is far above
+    // the static cycle resolve; the bounds pin it without touching any
+    // existing gate.
+    metrics.bounds = ParityBounds {
+        mae: 0.02,
+        p95: 0.1,
+        edge_mae: 0.03,
+        interior_mae: 0.02,
+        interior_max: 0.15,
+    };
+    println!(
+        "  [moving TAA] asserted bounds: MAE {:.4} < {} | p95 {:.4} < {} | edge MAE {:.4} < {} | interior MAE {:.4} < {} | interior max {:.4} < {}",
+        metrics.mae,
+        metrics.bounds.mae,
+        metrics.p95,
+        metrics.bounds.p95,
+        metrics.edge_mae,
+        metrics.bounds.edge_mae,
+        metrics.interior_mae,
+        metrics.bounds.interior_mae,
+        metrics.interior_max_diff,
+        metrics.bounds.interior_max
+    );
+    let failures = metrics.failures();
+    println!(
+        "  [moving TAA] failures() checks: {}",
+        if failures.is_empty() {
+            "none".to_string()
+        } else {
+            failures.join(" | ")
+        }
+    );
+    assert!(
+        failures.is_empty(),
+        "moving TAA parity failed {} check(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+    assert!(
+        taa_error < 0.02,
+        "moving-camera TAA-resolved MAE {taa_error:.4} regressed past the 0.02 bound"
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(
+        !gpu.taa_enabled(),
+        "TAA must be off again after the moving-camera scene"
+    );
+    vec![metrics]
+}
+
 fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     let mut metrics = Vec::new();
     metrics.extend(parity_scene_textured_normal_map(gpu));
@@ -6572,6 +6849,7 @@ fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     metrics.extend(parity_scene_skinned(gpu));
     metrics.extend(parity_scene_cascaded_shadows(gpu));
     metrics.extend(parity_scene_ortho_taa(gpu));
+    metrics.extend(parity_scene_moving_taa(gpu));
     metrics
 }
 

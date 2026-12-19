@@ -1404,6 +1404,23 @@ void main() {
 /// uniform already exists, so the shader's uniform interface - and the audit
 /// that pins it in `shader.rs` - stays unchanged.
 ///
+/// # Moving-camera weighting
+///
+/// While the camera moves the exact-cycle premise fails and the settled EMA
+/// gives the newest jitter phase `TAA_HISTORY_WEIGHT^(phases - 1)` (4.85x at
+/// 0.9 over 16 phases) the weight of the oldest, so a moving camera's average
+/// is phase-biased. A phase-normalised running mean (uniform window over the
+/// cycle, count saturating instead of restarting, span 2.63x) was implemented
+/// and measured against the supersampled reference on the moving-camera
+/// parity scene in `src/bin/benchmark.rs`: it is *worse* than the EMA
+/// (MAE 0.0199 against 0.0136, p95 0.1191 against 0.0861, interior MAE 0.0199
+/// against 0.0137). The flatter weights do not pay for the longer window:
+/// each reprojection resamples the history bilinearly, so a window that
+/// keeps samples twice as long accumulates visibly more blur on moving
+/// content. The EMA stays the moving-camera weighting and the TAA-07 skew
+/// remains bounded, not eliminated
+/// (`taa_ema_phase_weights_stay_near_the_uniform_cycle_average`).
+///
 /// Attachment 0 is the resolved HDR colour, attachment 1 the world position
 /// saved for next frame's rejection test (RGBA32F: it must keep its sign),
 /// attachment 2 the cycle state (running mean in RGB, count in alpha).
@@ -1762,7 +1779,8 @@ pub struct GpuPointLight {
     pub intensity: f32,
     pub radius: f32,
     /// Whether this light wants cube shadows. The GPU keeps a single cube
-    /// shadow map, so only the first casting point light is sampled.
+    /// shadow map, so only the nearest casting point light of the kept set is
+    /// sampled.
     pub cast_shadows: bool,
 }
 
@@ -4032,6 +4050,57 @@ impl GpuDeferred {
         let fog_density = lighting.fog_density;
         let point_lights = lighting.point_lights;
         let spot_lights = lighting.spot_lights;
+        // The shader arrays hold only the nearest lights of each kind. Order
+        // the candidates nearest first - distance from the camera eye to the
+        // light position, exact ties by submission index (the stable id) -
+        // before the cap, and carry the parallel per-light arrays (bias,
+        // casters) along, so the shadow owner is searched, rendered and
+        // sampled in that same kept set. The software path caps with the
+        // identical rule (`crate::deferred::capped_lights`).
+        let mut point_order: Vec<usize> = (0..point_lights.len()).collect();
+        crate::deferred::sort_lights_nearest_first(&mut point_order, eye, |index| {
+            point_lights[index].position
+        });
+        point_order.truncate(MAX_POINT_LIGHTS);
+        let point_shadow_bias: Vec<f32> = point_order
+            .iter()
+            .map(|&index| {
+                lighting
+                    .point_shadow_bias
+                    .get(index)
+                    .copied()
+                    .unwrap_or(lighting.shadow_bias)
+            })
+            .collect();
+        let point_lights: Vec<GpuPointLight> =
+            point_order.iter().map(|&index| point_lights[index]).collect();
+        let mut spot_order: Vec<usize> = (0..spot_lights.len()).collect();
+        crate::deferred::sort_lights_nearest_first(&mut spot_order, eye, |index| {
+            spot_lights[index].position
+        });
+        spot_order.truncate(MAX_SPOT_LIGHTS);
+        let spot_shadow_bias: Vec<f32> = spot_order
+            .iter()
+            .map(|&index| {
+                lighting
+                    .spot_shadow_bias
+                    .get(index)
+                    .copied()
+                    .unwrap_or(lighting.shadow_bias)
+            })
+            .collect();
+        let spot_shadow_casters: Vec<bool> = spot_order
+            .iter()
+            .map(|&index| {
+                lighting
+                    .spot_shadow_casters
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .collect();
+        let spot_lights: Vec<GpuSpotLight> =
+            spot_order.iter().map(|&index| spot_lights[index]).collect();
         // TAA jitters the projection by a sub-pixel Halton offset; the parity
         // harness leaves it disabled and gets the plain projection back.
         let taa_active = self.taa_enabled.get();
@@ -4056,9 +4125,10 @@ impl GpuDeferred {
         let render_projection = jittered_projection(projection, jitter, self.width, self.height);
         let view_projection = render_projection * *view;
         self.taa_last_view_projection.set(view_projection);
-        // One shadow map per light type: the first casting light owns it.
-        let spot_shadow_index = spot_shadow_light_index(spot_lights, lighting.spot_shadow_casters);
-        let point_shadow_index = point_shadow_light_index(point_lights);
+        // One shadow map per light type: the nearest casting light of the
+        // kept set owns it.
+        let spot_shadow_index = spot_shadow_light_index(&spot_lights, &spot_shadow_casters);
+        let point_shadow_index = point_shadow_light_index(&point_lights);
         let trace = trace_enabled();
         let mut mark = std::time::Instant::now();
         let mut stage = |name: &str| {
@@ -4470,10 +4540,10 @@ impl GpuDeferred {
 
             let upload = LightingUpload {
                 shadow_bias: lighting.shadow_bias,
-                point_shadow_bias: lighting.point_shadow_bias,
-                spot_shadow_bias: lighting.spot_shadow_bias,
-                point_lights,
-                spot_lights,
+                point_shadow_bias: &point_shadow_bias,
+                spot_shadow_bias: &spot_shadow_bias,
+                point_lights: &point_lights,
+                spot_lights: &spot_lights,
                 light_direction,
                 light_color,
                 eye,
@@ -6184,6 +6254,12 @@ pub fn cube_face_view_projections(position: Vec3, near: f32, far: f32) -> [Mat4;
 
 /// Index of the point light that owns the single cube shadow map, if any.
 ///
+/// `lights` is expected in the order the shader evaluates them: nearest
+/// first and already capped. [`GpuDeferred::render`] builds that order with
+/// `crate::deferred::sort_lights_nearest_first` (distance from the camera eye,
+/// exact ties by submission index) and the GPU uploads the same slice, so the
+/// returned index is a position in the kept set the shader samples.
+///
 /// Only the first [`MAX_POINT_LIGHTS`] lights are shaded, so a caster beyond
 /// that cap would trigger a full six-face shadow render that no shader loop
 /// iteration ever samples. The search is truncated to the sampled range.
@@ -6196,8 +6272,9 @@ pub fn point_shadow_light_index(lights: &[GpuPointLight]) -> Option<usize> {
 
 /// Index of the spot light that owns the single spot shadow map, if any.
 ///
-/// Like [`point_shadow_light_index`], the search stops at
-/// [`MAX_SPOT_LIGHTS`]: a caster past the shader array is never sampled.
+/// Like [`point_shadow_light_index`], `lights` (and the parallel `casters`)
+/// are expected in the shader's nearest-first kept order and the search stops
+/// at [`MAX_SPOT_LIGHTS`]: a caster past the shader array is never sampled.
 pub fn spot_shadow_light_index(lights: &[GpuSpotLight], casters: &[bool]) -> Option<usize> {
     (0..lights.len().min(MAX_SPOT_LIGHTS))
         .find(|index| casters.get(*index).copied().unwrap_or(false))
@@ -9160,11 +9237,71 @@ mod tests {
         assert_eq!(spot_shadow_light_index(&spots, &casters), Some(0));
     }
 
+    /// The shader arrays keep the nearest lights, not the submission prefix.
+    ///
+    /// The order `GpuDeferred::render` builds (sort nearest first, then cap)
+    /// is pinned here together with the owner search that consumes it: with
+    /// cap+1 lights whose farthest one is submitted first, the nearest are
+    /// kept, the owner index refers to the kept set, and exact ties stay in
+    /// submission order.
+    #[test]
+    fn nearest_first_order_keeps_the_nearest_lights_and_their_owner() {
+        let order_of = |lights: &[GpuPointLight]| {
+            let mut order: Vec<usize> = (0..lights.len()).collect();
+            crate::deferred::sort_lights_nearest_first(&mut order, Vec3::ZERO, |index| {
+                lights[index].position
+            });
+            order.truncate(MAX_POINT_LIGHTS);
+            order
+        };
+
+        // Farthest submitted first, nearest last; submission 1 casts.
+        let submitted: Vec<GpuPointLight> = (0..MAX_POINT_LIGHTS + 1)
+            .map(|index| {
+                point_light(
+                    Vec3::new(40.0 - index as f32 * 10.0, 0.0, 0.0),
+                    10.0,
+                    index == 1,
+                )
+            })
+            .collect();
+        let order = order_of(&submitted);
+        assert_eq!(order, vec![4, 3, 2, 1], "the cap keeps the nearest lights");
+        let kept: Vec<GpuPointLight> = order.iter().map(|&index| submitted[index]).collect();
+        assert_eq!(
+            point_shadow_light_index(&kept),
+            Some(3),
+            "submission 1 is the fourth nearest and owns the cube map"
+        );
+
+        // A caster outside the kept set owns nothing.
+        let far_caster: Vec<GpuPointLight> = (0..MAX_POINT_LIGHTS + 1)
+            .map(|index| {
+                point_light(
+                    Vec3::new(40.0 - index as f32 * 10.0, 0.0, 0.0),
+                    10.0,
+                    index == 0,
+                )
+            })
+            .collect();
+        let kept: Vec<GpuPointLight> = order_of(&far_caster)
+            .iter()
+            .map(|&index| far_caster[index])
+            .collect();
+        assert_eq!(point_shadow_light_index(&kept), None);
+
+        // Exact distance ties keep submission order (the stable id).
+        let tied: Vec<GpuPointLight> = (0..MAX_POINT_LIGHTS + 1)
+            .map(|_| point_light(Vec3::new(2.0, 0.0, 0.0), 10.0, false))
+            .collect();
+        assert_eq!(order_of(&tied), vec![0, 1, 2, 3]);
+    }
+
     /// The GPU shadow-owner search is bounded by the *software* cap, not by the
     /// GPU's own constant (qa-render-final F1).
     ///
-    /// Both paths shade only the first four point/spot lights, so both must
-    /// pick the shadow owner from the same prefix: a caster the shader never
+    /// Both paths shade only the four nearest point/spot lights, so both must
+    /// pick the shadow owner from the same kept set: a caster the shader never
     /// samples must not trigger a full shadow render, and a caster the software
     /// path does shade must own the map. Pinning the equality against
     /// `deferred::MAX_POINT_LIGHTS`/`MAX_SPOT_LIGHTS` fails if either side's cap
