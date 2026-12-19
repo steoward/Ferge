@@ -8,7 +8,9 @@
 // documented once here.
 #![allow(clippy::missing_safety_doc)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ow_math::{Mat4, Quat, Vec2, Vec3, Vec4};
@@ -1310,13 +1312,39 @@ pub struct DistrictPlan {
 pub struct DistrictScene {
     prototypes: Vec<MeshLodGroup>,
     objects: Vec<DistrictObject>,
+    /// Largest axis scale of each object's transform, parallel to `objects`.
+    ///
+    /// A placed object's transform never changes (the scene only hands out
+    /// `&DistrictObject`), so the three column lengths are derived once when
+    /// the object is added instead of on every plan - the cull needs the scale
+    /// for the world-space radius and the screen-radius LOD needs it again.
+    scales: Vec<f32>,
     /// Chunks currently resident; `None` means the whole district is.
-    resident: Option<BTreeSet<u32>>,
+    ///
+    /// Sorted and deduplicated when installed: membership is a scan for the
+    /// handful of chunks a district streams at once ([`resident_contains`]),
+    /// which is the plan's per-object hot test.
+    resident: Option<Vec<u32>>,
     /// Forced LOD tier per chunk, from the world streamer.
     chunk_lods: BTreeMap<u32, ChunkLod>,
     /// Bumped on every mutation; the GPU batch cache re-submits only when it
     /// changes.
     revision: u64,
+}
+
+/// Set membership for the resident chunk list.
+///
+/// The list is sorted and deduplicated at install time
+/// ([`DistrictScene::set_resident_chunks`]). A district streams a handful of
+/// chunks at once, so the common case is scanned linearly - a few contiguous
+/// comparisons beat a binary search's branch chain - and a large set falls
+/// back to binary search.
+fn resident_contains(resident: &[u32], chunk: u32) -> bool {
+    if resident.len() <= 16 {
+        resident.contains(&chunk)
+    } else {
+        resident.binary_search(&chunk).is_ok()
+    }
 }
 
 impl DistrictScene {
@@ -1369,6 +1397,7 @@ impl DistrictScene {
     pub fn add_object(&mut self, object: DistrictObject) -> u32 {
         let id = self.objects.len() as u32;
         self.objects.push(object);
+        self.scales.push(max_axis_scale(&object.transform));
         self.revision += 1;
         id
     }
@@ -1390,7 +1419,10 @@ impl DistrictScene {
     /// streamer reports (a `WorldStream` sector or level-batch id) into
     /// [`DistrictObject::chunk`].
     pub fn set_resident_chunks(&mut self, chunks: impl IntoIterator<Item = u32>) {
-        self.resident = Some(chunks.into_iter().collect());
+        let mut resident: Vec<u32> = chunks.into_iter().collect();
+        resident.sort_unstable();
+        resident.dedup();
+        self.resident = Some(resident);
         self.revision += 1;
     }
 
@@ -1403,7 +1435,7 @@ impl DistrictScene {
     /// Whether `chunk` is currently resident.
     pub fn chunk_is_resident(&self, chunk: u32) -> bool {
         match &self.resident {
-            Some(resident) => resident.contains(&chunk),
+            Some(resident) => resident_contains(resident, chunk),
             None => true,
         }
     }
@@ -1467,10 +1499,10 @@ impl DistrictScene {
             objects: self.objects.len() as u32,
             ..DistrictStats::default()
         };
-        let mut items: Vec<(ObjectBatchKey, ObjectInstance)> = Vec::new();
+        let mut items: Vec<(ObjectBatchKey, ObjectInstance)> = Vec::with_capacity(self.objects.len());
         let mut triangles: u64 = 0;
 
-        for object in &self.objects {
+        for (object, &scale) in self.objects.iter().zip(&self.scales) {
             if !self.chunk_is_resident(object.chunk) {
                 continue;
             }
@@ -1491,16 +1523,20 @@ impl DistrictScene {
             // the streamer owns the sector's budget and prediction, so the
             // renderer draws what it reports. Clamped to the registered chain
             // so a hostile tier can never index past it.
+            //
+            // The world-space sphere is computed once here instead of in both
+            // the LOD metric and the frustum test: the transform is the same
+            // for both, and the scale is cached per object.
+            let (center, radius) = first.mesh.bounding_sphere;
+            let world_center = object.transform.transform_point(center);
             let lod = match self.chunk_lods.get(&object.chunk) {
                 Some(lod) => (*lod as usize).min(group.levels.len() - 1),
-                None => select_lod(group, camera, &object.transform),
+                None => select_lod_at(group, camera, radius, world_center, scale),
             };
             let Some(level) = group.levels.get(lod) else {
                 continue;
             };
-            let (center, radius) = first.mesh.bounding_sphere;
-            let world_center = object.transform.transform_point(center);
-            let world_radius = sphere_world_radius(radius, &object.transform);
+            let world_radius = sphere_world_radius_at(radius, scale);
             if !frustum.intersects_sphere(world_center, world_radius) {
                 stats.culled += 1;
                 continue;
@@ -1522,24 +1558,35 @@ impl DistrictScene {
             triangles += level.mesh.triangle_count() as u64;
         }
 
-        // Stable sort: batches come out in key order whatever the insertion
-        // order, exactly like the engine's object batches.
-        items.sort_by_key(|(key, _)| *key);
+        // Batches come out in key order whatever the insertion order, exactly
+        // like the engine's object batches. Unstable is enough: equal keys land
+        // adjacent either way, and the instance order inside a batch is
+        // canonicalised just below, so no observable order depends on it.
+        items.sort_unstable_by_key(|(key, _)| *key);
         let mut batches: Vec<ObjectDrawBatch> = Vec::new();
-        for (key, instance) in items {
-            match batches.last_mut() {
-                Some(batch) if batch.key == key => batch.instances.push(instance),
-                _ => batches.push(ObjectDrawBatch {
-                    key,
-                    instances: vec![instance],
-                }),
+        let mut start = 0;
+        while start < items.len() {
+            let key = items[start].0;
+            let mut end = start + 1;
+            while end < items.len() && items[end].0 == key {
+                end += 1;
             }
+            // Each batch's instances get their exact final capacity, so the
+            // grouping never reallocates or copies a growing batch.
+            let mut instances = Vec::with_capacity(end - start);
+            instances.extend(items[start..end].iter().map(|(_, instance)| *instance));
+            batches.push(ObjectDrawBatch { key, instances });
+            start = end;
         }
         // Canonical instance order inside a batch: the stream may deliver the
         // same objects in any order, and sorting makes the plan a pure
-        // function of the resident set instead of of its history.
+        // function of the resident set instead of of its history. The order is
+        // a total order over exact transform bits, so unstable and stable
+        // sorts agree; equal transforms are indistinguishable instances.
         for batch in &mut batches {
-            batch.instances.sort_by(|a, b| transform_order(&a.transform, &b.transform));
+            batch
+                .instances
+                .sort_unstable_by(|a, b| transform_order(&a.transform, &b.transform));
         }
 
         stats.batches = batches.len() as u32;
@@ -1552,12 +1599,23 @@ impl DistrictScene {
 ///
 /// Bit order, not numeric order: it must be a total order over the exact
 /// `f32`s (the transforms are finite, so this only decides which comes first,
-/// never whether they are equal).
+/// never whether they are equal). Compared element by element with an early
+/// exit, which is the same lexicographic order as comparing the bit arrays but
+/// stops at the first differing element instead of materialising both.
 fn transform_order(a: &Mat4, b: &Mat4) -> std::cmp::Ordering {
-    a.m.map(f32::to_bits).cmp(&b.m.map(f32::to_bits))
+    for (left, right) in a.m.iter().zip(&b.m) {
+        match left.to_bits().cmp(&right.to_bits()) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// LOD level for one object, mirroring the engine's selection policy.
+///
+/// Test-facing wrapper over [`select_lod_at`]: the planner already has the
+/// object's world sphere and scale, so it calls the prepared variant directly.
 ///
 /// Levels are ordered highest detail first and the bounds ascend, so the
 /// sorted position is read from the cheap end for [`LodMetric::ScreenRadius`]:
@@ -1567,15 +1625,35 @@ fn transform_order(a: &Mat4, b: &Mat4) -> std::cmp::Ordering {
 /// screen radius); a NaN metric keeps the highest detail; `+infinity` selects
 /// the cheapest level for distance and the highest detail for screen radius
 /// (an object at the camera fills the screen).
+#[cfg(test)]
 fn select_lod(group: &MeshLodGroup, camera: &DistrictCamera, transform: &Mat4) -> usize {
     let Some(first) = group.levels.first() else {
         return 0;
     };
     let (center, radius) = first.mesh.bounding_sphere;
     let world_center = transform.transform_point(center);
+    let scale = max_axis_scale(transform);
+    select_lod_at(group, camera, radius, world_center, scale)
+}
+
+/// [`select_lod`] on an already-transformed bounding sphere.
+///
+/// `scale` is the transform's largest axis scale ([`max_axis_scale`]) and
+/// `radius` the prototype's own sphere radius, so the caller can share both
+/// with the frustum test instead of re-deriving them.
+fn select_lod_at(
+    group: &MeshLodGroup,
+    camera: &DistrictCamera,
+    radius: f32,
+    world_center: Vec3,
+    scale: f32,
+) -> usize {
+    if group.levels.is_empty() {
+        return 0;
+    }
     let value = match group.metric {
         LodMetric::Distance => (world_center - camera.position).length(),
-        LodMetric::ScreenRadius => screen_radius(radius, transform, camera, world_center),
+        LodMetric::ScreenRadius => screen_radius(radius, scale, camera, world_center),
     };
     if value.is_nan() {
         return 0;
@@ -1598,11 +1676,10 @@ fn select_lod(group: &MeshLodGroup, camera: &DistrictCamera, transform: &Mat4) -
 /// projection instead of producing NaN.
 fn screen_radius(
     radius: f32,
-    transform: &Mat4,
+    scale: f32,
     camera: &DistrictCamera,
     world_center: Vec3,
 ) -> f32 {
-    let scale = max_axis_scale(transform);
     if !scale.is_finite() || !radius.is_finite() {
         return f32::NAN;
     }
@@ -1637,12 +1714,20 @@ fn max_axis_scale(transform: &Mat4) -> f32 {
 
 /// World-space radius of a prototype's bounding sphere under `transform`.
 ///
+/// Test-facing wrapper over [`sphere_world_radius_at`]: the planner caches the
+/// scale per object and calls the prepared variant.
+///
 /// The largest axis scale keeps the sphere conservative under rotation and
 /// non-uniform scale. A non-finite result becomes `+infinity`: such an object
 /// is never culled, because dropping drawable geometry is worse than one
 /// wasted draw.
+#[cfg(test)]
 fn sphere_world_radius(radius: f32, transform: &Mat4) -> f32 {
-    let scale = max_axis_scale(transform);
+    sphere_world_radius_at(radius, max_axis_scale(transform))
+}
+
+/// [`sphere_world_radius`] from an already-computed largest axis scale.
+fn sphere_world_radius_at(radius: f32, scale: f32) -> f32 {
     if !radius.is_finite() || !scale.is_finite() {
         return f32::INFINITY;
     }
@@ -8785,6 +8870,65 @@ mod tests {
             }
         }
         assert_eq!(planned_transforms(&plan), expected);
+    }
+
+    /// The per-object scale cache must agree with the transform it was built
+    /// from under non-uniform scale: the planner culls exactly what an
+    /// independent bounding-sphere test on the full transform rejects.
+    ///
+    /// The other district pins only place translated/rotated props (unit
+    /// scale), so this is the one that would catch a cached scale going stale
+    /// or being paired with the wrong object.
+    #[test]
+    fn district_scale_cache_matches_the_transform() {
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for (index, scale) in [
+            Vec3::new(2.0, 0.5, 1.0),
+            Vec3::new(0.25, 4.0, 0.5),
+            Vec3::new(3.0, 3.0, 3.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for z in [-60.0f32, 5.0, 40.0] {
+                scene.add_object(DistrictObject::new(
+                    prototype,
+                    DistrictMaterial::Street,
+                    Mat4::translation(Vec3::new(index as f32 * 2.0, 0.0, z))
+                        * Mat4::rotation_y(0.6)
+                        * Mat4::identity().scale(scale),
+                    0,
+                ));
+            }
+        }
+        let camera = district_camera(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 58.0, 1280, 720);
+        let plan = scene.plan(&camera);
+
+        let frustum = Frustum::from_view_projection(&camera.view_projection);
+        let (center, radius) = scene.prototype(prototype).expect("prototype").levels[0]
+            .mesh
+            .bounding_sphere;
+        let expected: std::collections::BTreeSet<[u32; 16]> = scene
+            .objects()
+            .iter()
+            .filter(|object| {
+                let world_center = object.transform.transform_point(center);
+                let world_radius = sphere_world_radius(radius, &object.transform);
+                frustum.intersects_sphere(world_center, world_radius)
+            })
+            .map(|object| object.transform.m.map(f32::to_bits))
+            .collect();
+
+        assert_eq!(planned_transforms(&plan), expected);
+        assert_eq!(plan.stats.visible as usize, expected.len());
+        assert_eq!(plan.stats.culled as usize, 9 - expected.len());
+        assert!(
+            plan.stats.visible > 0 && plan.stats.culled > 0,
+            "the spread must straddle the frustum to prove anything"
+        );
     }
 
     /// An untrusted bound is still visible through the engine frustum: a
