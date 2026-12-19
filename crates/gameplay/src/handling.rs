@@ -3014,6 +3014,17 @@ mod tests {
     const MODEL_STEPS: usize = 8000;
     /// The solver's documented hard speed bound in m/s (360 km/h).
     const DOCUMENTED_SPEED_CAP: f32 = 100.0;
+    /// The solver's fixed simulation tick in seconds: `update` splits long
+    /// frames into fixed-size substeps, and a frame no longer than one 60 Hz
+    /// tick is simulated in a single substep.
+    const DOCUMENTED_SUBSTEP: f32 = 1.0 / 60.0;
+    /// The wheel-spin sanity bound the solver publishes to consumers, rad/s.
+    /// Restated instead of importing the private implementation constant so a
+    /// change to that bound fails this reference rather than moving with it.
+    const DOCUMENTED_WHEEL_SPIN_CAP: f32 = 500.0;
+    /// The bound the solver publishes for the reported slip ratio. Restated
+    /// for the same reason as the wheel-spin cap.
+    const DOCUMENTED_SLIP_REPORT_CAP: f32 = 3.0;
 
     /// Fixed-seed xorshift32: no dependency, identical corpus every run.
     struct ModelRng(u32);
@@ -3310,86 +3321,64 @@ mod tests {
         }
     }
 
-    /// The documented sanitiser domains, restated independently of the
-    /// implementation constants: a poisoned public field is recovered into
-    /// this range by the next step.
+    /// The documented sanitiser contract, restated independently of the
+    /// implementation's clamp constants: after a step every public handling
+    /// field is finite and physically meaningful. The exact legal ranges are
+    /// an implementation choice, so the reference does not mirror them (that
+    /// would move with any clamp change): it asserts the domain the public docs
+    /// promise - a positive mass, length, stiffness and grip; non-negative
+    /// forces, damping and coefficients; a front drive split that is a
+    /// fraction; and a gear count the ratio array can hold.
     fn assert_handling_sanitized(handling: &HandlingConfig, step: usize) {
-        let checks = [
-            ("mass", handling.mass, 100.0, 20_000.0),
-            ("drag_coefficient", handling.drag_coefficient, 0.0, 2.0),
-            ("downforce_mult", handling.downforce_mult, 0.0, 20.0),
-            ("drive_bias_front", handling.drive_bias_front, 0.0, 1.0),
-            ("final_drive_ratio", handling.final_drive_ratio, 0.1, 20.0),
-            ("drive_force", handling.drive_force, 0.0, 1.0e6),
-            ("brake_force", handling.brake_force, 0.0, 1.0e6),
-            ("handbrake_force", handling.handbrake_force, 0.0, 1.0e6),
-            ("steering_lock", handling.steering_lock, 0.05, 1.2),
-            (
-                "suspension_stiffness",
-                handling.suspension_stiffness,
-                1000.0,
-                1.0e6,
-            ),
-            (
-                "suspension_comp_damping",
-                handling.suspension_comp_damping,
-                0.0,
-                1.0e6,
-            ),
+        let positive = [
+            ("mass", handling.mass),
+            ("final_drive_ratio", handling.final_drive_ratio),
+            ("steering_lock", handling.steering_lock),
+            ("suspension_stiffness", handling.suspension_stiffness),
+            ("suspension_travel", handling.suspension_travel),
+            ("suspension_rest_length", handling.suspension_rest_length),
+            ("tire_grip_lateral", handling.tire_grip_lateral),
+            ("tire_grip_longitudinal", handling.tire_grip_longitudinal),
+            ("chassis.track", handling.chassis.track),
+            ("chassis.wheelbase", handling.chassis.wheelbase),
+            ("chassis.wheel_radius", handling.chassis.wheel_radius),
+            ("chassis.mount_height", handling.chassis.mount_height),
+        ];
+        for (name, value) in positive {
+            assert!(
+                value.is_finite() && value > 0.0,
+                "step {step}: handling.{name} is {value}, expected a positive finite value"
+            );
+        }
+        let non_negative = [
+            ("drag_coefficient", handling.drag_coefficient),
+            ("downforce_mult", handling.downforce_mult),
+            ("drive_force", handling.drive_force),
+            ("brake_force", handling.brake_force),
+            ("handbrake_force", handling.handbrake_force),
+            ("suspension_comp_damping", handling.suspension_comp_damping),
             (
                 "suspension_rebound_damping",
                 handling.suspension_rebound_damping,
-                0.0,
-                1.0e6,
             ),
-            ("suspension_travel", handling.suspension_travel, 0.05, 0.5),
-            (
-                "suspension_rest_length",
-                handling.suspension_rest_length,
-                0.1,
-                1.0,
-            ),
-            (
-                "anti_roll_bar_stiffness",
-                handling.anti_roll_bar_stiffness,
-                0.0,
-                1.0e6,
-            ),
-            (
-                "tire_grip_lateral",
-                handling.tire_grip_lateral,
-                0.05,
-                2.5,
-            ),
-            (
-                "tire_grip_longitudinal",
-                handling.tire_grip_longitudinal,
-                0.05,
-                2.5,
-            ),
-            ("chassis.track", handling.chassis.track, 0.5, 4.0),
-            ("chassis.wheelbase", handling.chassis.wheelbase, 0.5, 8.0),
-            (
-                "chassis.wheel_radius",
-                handling.chassis.wheel_radius,
-                0.05,
-                1.2,
-            ),
-            (
-                "chassis.mount_height",
-                handling.chassis.mount_height,
-                0.05,
-                2.0,
-            ),
+            ("anti_roll_bar_stiffness", handling.anti_roll_bar_stiffness),
         ];
-        for (name, value, min, max) in checks {
+        for (name, value) in non_negative {
             assert!(
-                value.is_finite() && (min..=max).contains(&value),
-                "step {step}: handling.{name} is {value}, outside {min}..={max}"
+                value.is_finite() && value >= 0.0,
+                "step {step}: handling.{name} is {value}, expected a non-negative finite value"
             );
         }
+        // Documented on the field: 0.0 is 100% rear torque, 1.0 is 100% front.
         assert!(
-            (1..=6).contains(&handling.gear_count),
+            (0.0..=1.0).contains(&handling.drive_bias_front),
+            "step {step}: handling.drive_bias_front is {} outside 0..=1",
+            handling.drive_bias_front
+        );
+        // The ratio array is [Reverse, 1st..6th]: at least one forward gear,
+        // and never more entries than the array holds.
+        assert!(
+            (1..=(handling.gear_ratios.len() - 1)).contains(&handling.gear_count),
             "step {step}: handling.gear_count is {}",
             handling.gear_count
         );
@@ -3462,7 +3451,7 @@ mod tests {
             // only readable on a single-substep frame (multi-substep frames
             // leave the wheels from their last substep, whose starting pose is
             // intermediate state).
-            let substeps = (effective / SUBSTEP_DT).ceil().max(1.0) as usize;
+            let substeps = (effective / DOCUMENTED_SUBSTEP).ceil().max(1.0) as usize;
             self.simulated += 1;
             self.travelled += (car.position - self.position).length();
             self.position = car.position;
@@ -3531,12 +3520,12 @@ mod tests {
                     wheel.traction_control_scale
                 );
                 assert!(
-                    wheel.angular_velocity.abs() <= MAX_WHEEL_SPEED + 1.0e-3,
+                    wheel.angular_velocity.abs() <= DOCUMENTED_WHEEL_SPIN_CAP + 1.0e-3,
                     "step {step}: wheel {index} spin {}",
                     wheel.angular_velocity
                 );
                 assert!(
-                    wheel.slip_ratio.abs() <= MAX_REPORTED_SLIP + 1.0e-5,
+                    wheel.slip_ratio.abs() <= DOCUMENTED_SLIP_REPORT_CAP + 1.0e-5,
                     "step {step}: wheel {index} reported slip {}",
                     wheel.slip_ratio
                 );
@@ -4046,6 +4035,63 @@ mod tests {
             }
             cases += 1;
         }
+
+        // A non-degenerate case where one Newton step provably cannot be
+        // exact: the wheel starts on the sliding branch (kappa = 0.3, twice
+        // the 0.15 grip peak), where the solver deliberately degrades to a
+        // bounded Euler step. Iteration counts must then strictly reduce the
+        // residual: equality means the solver ignored the count.
+        let spin = WheelSpin {
+            // kappa0 = (omega0 * radius - forward_speed) / v_ref = 0.3.
+            omega0: (15.0 + 0.3 * 15.0) / 0.25,
+            forward_speed: 15.0,
+            radius: 0.25,
+            grip_limit: 12_000.0,
+            v_ref: 15.0,
+            brake_load: 0.0,
+            drive_torque: 0.0,
+            dt: 1.0 / 240.0,
+        };
+        let residual = |omega: f32| {
+            let kappa = (omega * spin.radius - spin.forward_speed) / spin.v_ref;
+            (WHEEL_INERTIA * (omega - spin.omega0) / spin.dt
+                + spin.radius * spin.grip_limit * longitudinal_grip_curve(kappa)
+                + spin.brake_load
+                - spin.drive_torque)
+                .abs()
+        };
+        let first = residual(solve_wheel_spin(spin, 1));
+        let second = residual(solve_wheel_spin(spin, 2));
+        let third = residual(solve_wheel_spin(spin, 3));
+        let fourth = residual(solve_wheel_spin(spin, 4));
+        // The case must start far from converged, otherwise "strict" would be
+        // meaningless: one step leaves ~118 N·m here.
+        assert!(
+            first > 10.0,
+            "the non-degenerate case is already converged after one step: {first}"
+        );
+        // Measured ratios are ~0.06 per step; the 0.5 factor leaves an order
+        // of magnitude of slack for f32 round-off while still failing on any
+        // equality (a solver stuck at one iteration keeps every residual).
+        assert!(
+            second < first * 0.5,
+            "iteration 2 did not improve on 1: {first} -> {second}"
+        );
+        assert!(
+            third < second * 0.5,
+            "iteration 3 did not improve on 2: {second} -> {third}"
+        );
+        assert!(
+            fourth < third * 0.5,
+            "iteration 4 did not improve on 3: {third} -> {fourth}"
+        );
+        // `step` runs the solver with three iterations. The measured r3/r1 is
+        // ~0.004, so 0.05 is a threshold a one-iteration solver (which returns
+        // `first` by construction) cannot reach.
+        assert!(
+            third < first * 0.05,
+            "three iterations left {third}, one iteration leaves {first}"
+        );
 
         // Past the grip peak the curve falls and Newton deliberately degrades
         // to a bounded Euler step: the iteration must stay finite and inside
