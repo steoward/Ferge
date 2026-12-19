@@ -141,6 +141,16 @@ const MAX_SPOT_LIGHTS: usize = 4;
 /// slice of a `GL_TEXTURE_2D_ARRAY`.
 pub const MAX_GPU_CASCADES: usize = 8;
 
+/// Largest extent, per axis, the composite output accepts.
+///
+/// The output is only ever the window (or a fraction of it), so this cap
+/// exists to keep the `u32` request inside the signed GL viewport range: a
+/// value above it - `u32::MAX` from a hostile caller - would wrap negative.
+/// 16384 is the maximum texture/viewport extent of the desktop GL contexts the
+/// engine targets and far above any real window, so legitimate sizes pass
+/// unchanged.
+pub const MAX_OUTPUT_EXTENT: u32 = 16384;
+
 /// Warned once when more cascades are submitted than the array holds.
 const CASCADE_WARNING_TRUNCATED: u32 = 1;
 /// Warned once when a cascade was fitted for a different map size.
@@ -3140,6 +3150,14 @@ pub struct GpuDeferred {
     identity_instance: u32,
     /// Draw counts of the last frame's instanced submissions.
     instanced_counts: Cell<InstancedDrawCounts>,
+    /// Destination rect of the last forward-overlay depth blit, as
+    /// `(x0, y0, x1, y1)`; zeroed until the first blit.
+    ///
+    /// Test-only observation point: the destination must be the output size,
+    /// not the target size, or a supersampled frame's overlays depth-test
+    /// against the wrong region and nothing else notices.
+    #[cfg(test)]
+    depth_blit_dst: Cell<(i32, i32, i32, i32)>,
     quad: [f32; 8],
 }
 
@@ -3600,6 +3618,8 @@ impl GpuDeferred {
                 point_shadow_instanced_uniforms,
                 identity_instance,
                 instanced_counts: Cell::new(InstancedDrawCounts::default()),
+                #[cfg(test)]
+                depth_blit_dst: Cell::new((0, 0, 0, 0)),
                 // Full-screen triangle strip in clip space.
                 quad: [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
             })
@@ -3660,10 +3680,11 @@ impl GpuDeferred {
     ///
     /// Takes effect on the next frame and leaves the render targets and the
     /// TAA history (both target-space) untouched. Zero extents are clamped to
-    /// one, like the constructor's.
+    /// one and anything above [`MAX_OUTPUT_EXTENT`] to that cap, so a hostile
+    /// `u32::MAX` cannot wrap the signed GL viewport negative.
     pub fn set_output_size(&mut self, width: u32, height: u32) {
-        self.output_width = width.max(1) as i32;
-        self.output_height = height.max(1) as i32;
+        self.output_width = output_extent(width);
+        self.output_height = output_extent(height);
     }
 
     /// Whether instanced batches can be submitted this run.
@@ -4652,6 +4673,12 @@ impl GpuDeferred {
                 let _ = take_gl_error();
                 // The destination is the output-sized default framebuffer;
                 // at the 1:1 arm this is the source rect unchanged.
+                let (dst_width, dst_height) = depth_blit_destination(
+                    (self.width, self.height),
+                    (self.output_width, self.output_height),
+                );
+                #[cfg(test)]
+                self.depth_blit_dst.set((0, 0, dst_width, dst_height));
                 gl::glBlitFramebuffer(
                     0,
                     0,
@@ -4659,8 +4686,8 @@ impl GpuDeferred {
                     self.height,
                     0,
                     0,
-                    self.output_width,
-                    self.output_height,
+                    dst_width,
+                    dst_height,
                     gl::GL_DEPTH_BUFFER_BIT,
                     gl::GL_NEAREST,
                 );
@@ -6755,6 +6782,28 @@ pub fn camera_cut(
         .iter()
         .any(|&index| projection.m[index] != previous_projection.m[index]);
     moved || turned || zoomed || kind_changed
+}
+
+/// Clamps one composite-output extent into the signed GL viewport range.
+///
+/// Zero is not a valid framebuffer extent, and anything above
+/// [`MAX_OUTPUT_EXTENT`] would not fit an `i32`; both collapse into the
+/// documented range instead of wrapping.
+fn output_extent(value: u32) -> i32 {
+    value.clamp(1, MAX_OUTPUT_EXTENT) as i32
+}
+
+/// Destination rect size of the depth blit that hands the deferred depth to
+/// forward overlays.
+///
+/// The colour image is presented at the output size, so the depth has to land
+/// there too: a target-sized destination drawn into a window-sized default
+/// framebuffer is clipped and, when the sizes differ, misaligns the depth the
+/// overlays test against. `target` is only the source rect (the first
+/// argument documents which of the two sizes the source uses); at the 1:1 arm
+/// both are equal and the blit is the source rect unchanged.
+fn depth_blit_destination(_target: (i32, i32), output: (i32, i32)) -> (i32, i32) {
+    output
 }
 
 /// Whether the final composite resolves the render target into a different
@@ -14040,6 +14089,38 @@ mod tests {
         assert!(needs_output_resolve((640, 360), (1280, 720)));
     }
 
+    /// A hostile output extent clamps instead of wrapping the signed GL
+    /// viewport: `u32::MAX as i32` is -1, and zero is not a framebuffer
+    /// extent.
+    #[test]
+    fn output_extent_clamps_into_the_viewport_range() {
+        assert_eq!(output_extent(0), 1);
+        assert_eq!(output_extent(1), 1);
+        assert_eq!(output_extent(1280), 1280);
+        assert_eq!(output_extent(MAX_OUTPUT_EXTENT), MAX_OUTPUT_EXTENT as i32);
+        assert_eq!(output_extent(MAX_OUTPUT_EXTENT + 1), MAX_OUTPUT_EXTENT as i32);
+        assert_eq!(output_extent(u32::MAX), MAX_OUTPUT_EXTENT as i32);
+        assert!(
+            output_extent(u32::MAX) > 0,
+            "the cast must not wrap negative"
+        );
+    }
+
+    /// The forward-overlay depth blit follows the presented (output) size,
+    /// not the render-target size: a revert to the target would be clipped
+    /// into the corner of a supersampled frame.
+    #[test]
+    fn depth_blit_destination_is_the_output_size() {
+        assert_eq!(
+            depth_blit_destination((2560, 1440), (1280, 720)),
+            (1280, 720)
+        );
+        assert_eq!(
+            depth_blit_destination((1280, 720), (1280, 720)),
+            (1280, 720)
+        );
+    }
+
     /// The supersample pin: a 2560x1440 target presented at 1280x720 (a
     /// 1280x720 window at render scale 2.0) resolves through the bilinear box,
     /// which at an integer 2x reduction is exactly the 2x2 average, while a
@@ -14057,7 +14138,7 @@ mod tests {
         })
         .expect("hidden window");
         window.init_gl_context().expect("GL context");
-        let gpu = GpuDeferred::new(2560, 1440)
+        let mut gpu = GpuDeferred::new(2560, 1440)
             .expect("GPU deferred pipeline")
             .with_output_size(1280, 720);
         assert_eq!((gpu.width(), gpu.height()), (2560, 1440), "the 2.0 target");
@@ -14070,6 +14151,18 @@ mod tests {
             (gpu.width, gpu.height),
             (gpu.output_width, gpu.output_height)
         ));
+
+        // Hostile extents clamp into the signed viewport range instead of
+        // wrapping negative, and never touch the render targets.
+        gpu.set_output_size(u32::MAX, 0);
+        assert_eq!(gpu.output_size(), (MAX_OUTPUT_EXTENT, 1));
+        assert_eq!(
+            (gpu.width(), gpu.height()),
+            (2560, 1440),
+            "the output is not the target"
+        );
+        gpu.set_output_size(1280, 720);
+        assert_eq!(gpu.output_size(), (1280, 720));
 
         // A real supersampled frame: the G-buffer and lighting passes run at
         // 2560x1440 and the composite at 1280x720. The scaled depth blit into
@@ -14095,6 +14188,14 @@ mod tests {
             gpu.cascade_warnings.get(),
             0,
             "the supersampled frame latched a GL warning"
+        );
+        // The depth handed to forward overlays must land in the output-sized
+        // window, not the target-sized corner: a revert to the target size
+        // would otherwise pass silently.
+        assert_eq!(
+            gpu.depth_blit_dst.get(),
+            (0, 0, 1280, 720),
+            "the depth blit destination must be the output, not the target"
         );
 
         // Deterministic source image: a smooth ramp plus a one-texel checker.
@@ -14195,7 +14296,7 @@ mod tests {
              nearest mean {nearest_mean:.2}"
         );
         assert!(
-            nearest_mean > 10.0,
+            nearest_mean > 25.0,
             "the pattern must discriminate box from nearest (nearest mean {nearest_mean})"
         );
     }

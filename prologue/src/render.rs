@@ -2038,6 +2038,12 @@ pub struct Renderer {
     /// resized with the target; `None` until then (and after a failed
     /// allocation, which falls that frame back to native).
     present_target: Option<PresentTarget>,
+    /// Test hook: pretend the presenter's copy surface could not be allocated.
+    ///
+    /// The real failure needs a GL allocation to fail, which no test can force
+    /// on a working driver; the fallback it triggers is what the pin checks.
+    #[cfg(test)]
+    force_presenter_failure: bool,
 }
 
 /// Colour copy the presenter stretches the scaled image through.
@@ -2054,17 +2060,76 @@ struct PresentTarget {
     height: u32,
 }
 
+/// Why the presenter's copy surface could not be allocated.
+///
+/// Typed rather than a string because the zero-name arms are decisions (and
+/// pinned ones), not just messages: a zero framebuffer is the *default*
+/// framebuffer, whose status is `COMPLETE`, so a completeness-only check
+/// accepts a failed allocation and the presenter copies into the window's back
+/// buffer instead of its own texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentTargetError {
+    /// `glGenTextures` returned no name.
+    TextureAllocation,
+    /// `glGenFramebuffers` returned no name.
+    FramebufferAllocation,
+    /// The colour framebuffer is not complete.
+    IncompleteFramebuffer,
+}
+
+impl std::fmt::Display for PresentTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TextureAllocation => f.write_str("present texture allocation failed"),
+            Self::FramebufferAllocation => f.write_str("present framebuffer allocation failed"),
+            Self::IncompleteFramebuffer => f.write_str("present framebuffer is incomplete"),
+        }
+    }
+}
+
+/// Classifies what the presenter's allocation produced.
+///
+/// Both object names are checked before either is used: zero from a generator
+/// is the documented failure, and zero is also a valid default-framebuffer name
+/// whose status reports `COMPLETE` - exactly the case the completeness check
+/// alone cannot see.
+fn present_target_status(
+    texture: u32,
+    framebuffer: u32,
+    complete: bool,
+) -> Result<(), PresentTargetError> {
+    if texture == 0 {
+        return Err(PresentTargetError::TextureAllocation);
+    }
+    if framebuffer == 0 {
+        return Err(PresentTargetError::FramebufferAllocation);
+    }
+    if !complete {
+        return Err(PresentTargetError::IncompleteFramebuffer);
+    }
+    Ok(())
+}
+
 impl PresentTarget {
     /// Allocates the copy surface.
     ///
     /// # Safety
     /// Requires the GL context documented at the top of the module.
-    unsafe fn new(width: u32, height: u32) -> Result<Self, String> {
+    unsafe fn new(width: u32, height: u32) -> Result<Self, PresentTargetError> {
         let (width, height) = (width.max(1), height.max(1));
-        let mut texture = 0;
+        let (mut texture, mut framebuffer) = (0, 0);
         gl::glGenTextures(1, &mut texture);
-        if texture == 0 {
-            return Err("present texture allocation failed".to_string());
+        gl::glGenFramebuffers(1, &mut framebuffer);
+        // Reject a failed name before anything is bound: binding the zero
+        // framebuffer would target the window and its status is COMPLETE.
+        if let Err(error) = present_target_status(texture, framebuffer, true) {
+            if texture != 0 {
+                gl::glDeleteTextures(1, &texture);
+            }
+            if framebuffer != 0 {
+                gl::glDeleteFramebuffers(1, &framebuffer);
+            }
+            return Err(error);
         }
         gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
         gl::glTexImage2D(
@@ -2112,10 +2177,10 @@ impl PresentTarget {
             gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER) == gl::GL_FRAMEBUFFER_COMPLETE;
         gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
         gl::glBindTexture(gl::GL_TEXTURE_2D, 0);
-        if !complete {
+        if let Err(error) = present_target_status(texture, framebuffer, complete) {
             gl::glDeleteFramebuffers(1, &framebuffer);
             gl::glDeleteTextures(1, &texture);
-            return Err("present framebuffer is incomplete".to_string());
+            return Err(error);
         }
         Ok(Self {
             framebuffer,
@@ -2260,6 +2325,23 @@ fn needs_present(window: (u32, u32), output: (u32, u32)) -> bool {
     output != window
 }
 
+/// Output size the frame actually presents, after the presenter attempt.
+///
+/// `presenter_ready` is whether the copy surface [`needs_present`] requires
+/// exists. When it does not, the frame falls back to the whole window: the
+/// deferred composite is told to draw at this size, so it resolves the target
+/// up to the window itself and `present_scaled` is the no-op it is at native
+/// size. Resetting only a local output would leave the composite writing a
+/// target-sized corner of a window-sized frame.
+fn present_output(window: (u32, u32), target: (u32, u32), presenter_ready: bool) -> (u32, u32) {
+    let output = output_size(window, target);
+    if needs_present(window, output) && !presenter_ready {
+        window
+    } else {
+        output
+    }
+}
+
 /// Applies a resize request to the renderer's tracked size.
 ///
 /// `target` is the size the deferred targets must have for the requested
@@ -2297,6 +2379,41 @@ fn commit_resize(
         rebuild(target.0, target.1)?;
     }
     Ok(size_changed.then_some(requested))
+}
+
+/// [`Renderer::resize`]'s decision, factored out so a pin exercises it.
+///
+/// The deferred targets are sized to `window x render_scale`, never the raw
+/// window: passing the window would rebuild a full-size pipeline under a
+/// sub-native scale and present an image that is already window-sized.
+fn resize_targets(
+    current: (i32, i32),
+    window: (u32, u32),
+    scale: f32,
+    use_deferred: bool,
+    gpu_size: Option<(u32, u32)>,
+    rebuild: impl FnOnce(u32, u32) -> Result<(), String>,
+) -> Result<Option<(i32, i32)>, String> {
+    commit_resize(
+        current,
+        window,
+        effective_target_size(window, scale),
+        use_deferred,
+        gpu_size,
+        rebuild,
+    )
+}
+
+/// Whether `scale` can be realised on a path that can (`supersampling`) or
+/// cannot resolve a target larger than the window.
+///
+/// The forward path has no composite: it draws into the window-sized default
+/// framebuffer and silently caps a request above 1.0 at native. Storing it
+/// anyway would make the menu (which reads [`Renderer::render_scale`] back)
+/// show a scale the frame is not rendered at, so the request is refused and
+/// the old value stays - the same policy TAA follows on this path.
+fn render_scale_supported(scale: f32, supersampling: bool) -> bool {
+    scale <= 1.0 || supersampling
 }
 
 /// Whether TAA can take effect: it lives in the GPU deferred pipeline, so it
@@ -2684,6 +2801,8 @@ impl Renderer {
             elapsed: 0.0,
             render_scale: 1.0,
             present_target: None,
+            #[cfg(test)]
+            force_presenter_failure: false,
         };
         r.upload_level(level);
 
@@ -2924,16 +3043,15 @@ impl Renderer {
     /// instead of leaving the viewport and the targets permanently out of sync.
     pub fn resize(&mut self, width: u32, height: u32) {
         let window = (width, height);
-        let target = effective_target_size(window, self.render_scale);
         let gpu_size = self
             .gpu_deferred
             .as_ref()
             .map(|gpu| (gpu.width(), gpu.height()));
         let mut rebuilt = None;
-        let result = commit_resize(
+        let result = resize_targets(
             (self.width, self.height),
             window,
-            target,
+            self.render_scale,
             self.use_gpu_deferred,
             gpu_size,
             |target_width, target_height| {
@@ -2975,12 +3093,23 @@ impl Renderer {
     /// targets are supersampled and the deferred composite resolves them down
     /// to the window ([`output_size`]), so no presenter pass runs; below 1.0
     /// the target is the presented image and the presenter stretches it.
+    /// Above 1.0 is only accepted while the GPU deferred composite is the
+    /// active path ([`render_scale_supported`]); the forward path has no
+    /// resolve and refuses it instead of storing a scale it cannot render.
     /// Rebuilding the deferred pipeline is transactional: on failure the old
     /// pipeline and the old scale stay, and the menu reads the effective value
     /// back through [`Self::render_scale`]. Returns whether the scale changed.
     pub fn set_render_scale(&mut self, scale: f32) -> bool {
         let scale = sanitize_render_scale(scale);
         if scale == self.render_scale {
+            return false;
+        }
+        if !render_scale_supported(scale, self.supersampling_active()) {
+            eprintln!(
+                "[RENDER] render scale {scale:.2} refused on the forward path, keeping {:.2}: \
+                 supersampling needs the GPU deferred composite",
+                self.render_scale
+            );
             return false;
         }
         let window = (self.width.max(1) as u32, self.height.max(1) as u32);
@@ -3017,6 +3146,15 @@ impl Renderer {
         self.render_scale
     }
 
+    /// Whether the active path can supersample.
+    ///
+    /// Only the GPU deferred composite can resolve a target larger than the
+    /// window down to it; the forward path draws straight into the
+    /// window-sized default framebuffer.
+    fn supersampling_active(&self) -> bool {
+        self.use_gpu_deferred && self.gpu_deferred.is_some()
+    }
+
     /// Makes sure the presenter's copy surface matches `target`.
     ///
     /// Returns `false` when allocation fails; the frame then renders at native
@@ -3025,6 +3163,10 @@ impl Renderer {
     /// # Safety
     /// Requires the GL context documented at the top of the module.
     unsafe fn ensure_present_target(&mut self, target: (u32, u32)) -> bool {
+        #[cfg(test)]
+        if self.force_presenter_failure {
+            return false;
+        }
         if let Some(present) = self.present_target.as_ref() {
             if (present.width, present.height) == target {
                 return true;
@@ -3268,19 +3410,20 @@ impl Renderer {
 
         // The 3D viewport: window x render_scale. Above 1.0 the deferred
         // composite resolves the supersampled target down to the window, so
-        // only a target below the window needs the presenter; a failed copy
-        // surface falls the frame back to native instead of drawing a corner
-        // image.
+        // only a target below the window needs the presenter.
         let window_size = (self.width.max(1) as u32, self.height.max(1) as u32);
-        let mut target = effective_target_size(window_size, self.render_scale);
-        let mut output = output_size(window_size, target);
-        if needs_present(window_size, output)
+        let target = effective_target_size(window_size, self.render_scale);
+        let presented = output_size(window_size, target);
+        let presenter_ready = !needs_present(window_size, presented)
             // SAFETY: `render` runs under the GL context documented at the top
             // of the module.
-            && !unsafe { self.ensure_present_target(output) }
-        {
-            target = window_size;
-            output = window_size;
+            || unsafe { self.ensure_present_target(presented) };
+        // A failed copy surface falls back to the whole window: the deferred
+        // composite is told to draw at that size, so the frame covers the
+        // window instead of a target-sized corner (see `present_output`).
+        let output = present_output(window_size, target, presenter_ready);
+        if let Some(gpu) = self.gpu_deferred.as_mut() {
+            gpu.set_output_size(output.0, output.1);
         }
 
         // Keep the deferred pipeline in sync with the TAA setting. The setter
@@ -3661,7 +3804,9 @@ impl Renderer {
 
         // The forward path draws straight into the window-sized default
         // framebuffer and has no composite that could resolve a supersampled
-        // target, so its viewport is the presented size: the old cap, exactly.
+        // target, so its viewport is the presented size: the old cap, exactly
+        // (and `set_render_scale` refuses > 1.0 here, so `output` is never
+        // larger than the window on this path).
         let target = output;
 
         unsafe {
@@ -6960,6 +7105,61 @@ mod tests {
         );
     }
 
+    /// End-to-end pin of the presenter fallback and the supersampling gate.
+    ///
+    /// The presenter allocation is failed through the test hook (the only way
+    /// to hit that arm on a working driver): the deferred composite must then
+    /// be told to draw the full window, not the sub-native corner. Also pins
+    /// that a >1.0 scale is refused while the forward path is active and
+    /// accepted once the deferred composite is.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn presenter_failure_covers_the_window_and_forward_path_refuses_supersampling() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ferge-prologue presenter fallback probe".to_string(),
+            width: 256,
+            height: 256,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+
+        let level = bare_level();
+        let mut renderer = Renderer::new(256, 256, &level).expect("renderer");
+
+        // Forward path: no composite, so 2.0 is refused and the menu value
+        // (read back from the renderer) stays the effective 1.00X.
+        assert!(
+            !renderer.set_render_scale(2.0),
+            "the forward path cannot supersample"
+        );
+        assert_eq!(renderer.render_scale(), 1.0);
+
+        // Deferred path: the composite resolves 2.0, so it is accepted.
+        renderer.use_gpu_deferred = true;
+        assert!(renderer.set_render_scale(2.0));
+        assert_eq!(renderer.render_scale(), 2.0);
+
+        // Presenter failure at 0.5: the copy surface cannot be allocated, so
+        // the composite must present at the window size instead of a corner.
+        assert!(renderer.set_render_scale(0.5));
+        renderer.force_presenter_failure = true;
+        renderer.begin_frame(0);
+        renderer.render(&CameraView::default(), Env::BlizzardDay, 0, 0, 0);
+        let gpu = renderer.gpu_deferred.as_ref().expect("deferred pipeline");
+        assert_eq!(
+            gpu.output_size(),
+            (256, 256),
+            "a failed presenter must fall back to the whole window, not a 128x128 corner"
+        );
+        assert_eq!(
+            (gpu.width(), gpu.height()),
+            (128, 128),
+            "the scene target stays window x scale"
+        );
+    }
+
     /// `NaN <= 0.002` is false, so the early-out alone would upload NaN into GL
     /// state; the tint is sanitised with the same policy.
     #[test]
@@ -7161,6 +7361,128 @@ mod tests {
             assert_eq!(output_size(window, target), expected);
             assert!(needs_present(window, output_size(window, target)));
         }
+    }
+
+    /// An odd window only loses the half pixel: rounding is to nearest, so
+    /// 1279x719 at 0.5 is 640x360, not the 639x359 a truncation would give.
+    #[test]
+    fn scaled_target_rounds_odd_extents_to_nearest() {
+        assert_eq!(scaled_target_size(1279, 719, 0.5), (640, 360));
+        assert_eq!(scaled_target_size(1279, 719, 0.25), (320, 180));
+        // A product just above a half still rounds up.
+        assert_eq!(scaled_target_size(1281, 721, 0.5), (641, 361));
+    }
+
+    /// A failed presenter allocation must fall back to the whole window.
+    ///
+    /// The bug this pins: the failure path reset only the local output, while
+    /// the deferred composite kept its target-sized output and wrote a corner
+    /// into a window-sized frame (and `present_scaled` was then a no-op).
+    #[test]
+    fn presenter_failure_falls_back_to_the_full_window_output() {
+        let window = (1280, 720);
+        let target = effective_target_size(window, 0.5);
+        // The presenter exists: the composite stays at the small output and
+        // the presenter stretches it.
+        assert_eq!(present_output(window, target, true), (640, 360));
+        // Allocation failed: the composite itself now covers the window.
+        assert_eq!(present_output(window, target, false), window);
+        // Native and supersampled frames need no presenter either way.
+        assert_eq!(present_output(window, window, false), window);
+        assert_eq!(present_output(window, (2560, 1440), false), window);
+    }
+
+    /// The presenter's allocation is only accepted with both names non-zero
+    /// and a complete framebuffer. A zero framebuffer is the *default*
+    /// framebuffer, whose status is COMPLETE, so the status alone cannot catch
+    /// it - the name check must run first.
+    #[test]
+    fn present_target_rejects_zero_names_before_the_status() {
+        assert_eq!(
+            present_target_status(0, 7, true),
+            Err(PresentTargetError::TextureAllocation)
+        );
+        assert_eq!(
+            present_target_status(5, 0, true),
+            Err(PresentTargetError::FramebufferAllocation),
+            "a zero framebuffer reports COMPLETE: it must be rejected by name"
+        );
+        assert_eq!(
+            present_target_status(5, 7, false),
+            Err(PresentTargetError::IncompleteFramebuffer)
+        );
+        assert_eq!(present_target_status(5, 7, true), Ok(()));
+    }
+
+    /// `resize` must rebuild the deferred targets at `window x scale`.
+    ///
+    /// A revert to passing the raw window would rebuild a full-size pipeline
+    /// under a sub-native scale (and the presenter would stretch an image that
+    /// is already window-sized).
+    #[test]
+    fn resize_rebuilds_at_the_scaled_target_not_the_window() {
+        let mut rebuilt = None;
+        let result = resize_targets(
+            (1280, 720),
+            (1280, 720),
+            0.5,
+            true,
+            Some((1280, 720)),
+            |w, h| {
+                rebuilt = Some((w, h));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            rebuilt,
+            Some((640, 360)),
+            "resize passed the window instead of window x scale"
+        );
+        assert_eq!(result, Ok(None), "the window size itself is unchanged");
+
+        // At 2.0 the same rule grows the targets past the window.
+        let mut rebuilt = None;
+        let result = resize_targets(
+            (1280, 720),
+            (1280, 720),
+            2.0,
+            true,
+            Some((1280, 720)),
+            |w, h| {
+                rebuilt = Some((w, h));
+                Ok(())
+            },
+        );
+        assert_eq!(rebuilt, Some((2560, 1440)));
+        assert_eq!(result, Ok(None));
+    }
+
+    /// Above native only the deferred composite can resolve; the forward path
+    /// refuses the request, so the menu (which formats the value read back)
+    /// never shows a scale the frame does not render at.
+    #[test]
+    fn forward_path_refuses_supersampling_so_the_menu_shows_the_effective_scale() {
+        assert!(render_scale_supported(2.0, true));
+        assert!(
+            !render_scale_supported(2.0, false),
+            "no composite, no supersampling"
+        );
+        assert!(render_scale_supported(1.0, false));
+        assert!(render_scale_supported(0.5, false));
+
+        // The menu row is `format!("{:.2}X", renderer.render_scale())`: a
+        // refused 2.0 keeps 1.00X on the forward path and only the deferred
+        // path ever displays 2.00X.
+        let menu = |current: f32, requested: f32, supersampling: bool| {
+            let requested = sanitize_render_scale(requested);
+            if render_scale_supported(requested, supersampling) {
+                requested
+            } else {
+                current
+            }
+        };
+        assert_eq!(format!("{:.2}X", menu(1.0, 2.0, false)), "1.00X");
+        assert_eq!(format!("{:.2}X", menu(1.0, 2.0, true)), "2.00X");
     }
 
     #[test]
