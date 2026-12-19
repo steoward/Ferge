@@ -536,11 +536,16 @@ impl FourWheelVehicle {
     ///
     /// Long frames are split into fixed-size substeps so the simulation keeps
     /// real time instead of silently running slow; frames longer than one
-    /// second are clamped to bound the catch-up work.
+    /// second are clamped to bound the catch-up work. A non-finite `ground_y`
+    /// is meaningless (there is no ground plane at NaN or infinity), so it is
+    /// treated as the plane at the origin, matching the prologue's documented
+    /// ground policy; without that an infinite ground reaches the tire torque
+    /// arm (`ground_y - position.y`) and poisons the rotation with NaN.
     pub fn update(&mut self, dt: f32, ground_y: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        let ground_y = if ground_y.is_finite() { ground_y } else { 0.0 };
         let dt = dt.min(MAX_FRAME_DT);
         let substeps = (dt / SUBSTEP_DT).ceil().max(1.0) as usize;
         let step_dt = dt / substeps as f32;
@@ -916,14 +921,7 @@ impl FourWheelVehicle {
                 (service_brake * w.brake_scale + handbrake_force) * brake_taper;
 
             // Wheel spin integration: I·ω̇ = T_drive − T_brake − Fx(ω)·r, solved
-            // implicitly. Explicit Euler is only stable while dt·λ < 2 with
-            // λ = r²·grip/(I·OPT·v_ref), i.e. above a grip-dependent critical
-            // speed of several m/s: every launch, parking manoeuvre and stop
-            // sits in the divergent regime and pumps a child limit cycle
-            // through the brakes. Three Newton steps on the bounded grip curve
-            // converge in the linear region and never diverge in the sliding
-            // one (there the slope is ~0 and the update is a plain bounded
-            // Euler step, which has no positive feedback to amplify).
+            // implicitly (see `solve_wheel_spin`).
             let drive_torque = drive_force * radius;
             let brake_torque = brake_force * radius;
             let brake_direction = if omega0.abs() > 1.0e-4 {
@@ -935,31 +933,19 @@ impl FourWheelVehicle {
             };
             let brake_load = brake_torque * brake_direction;
 
-            let mut omega1 = omega0;
-            for _ in 0..3 {
-                let kappa = (omega1 * radius - forward_speed) / v_ref;
-                let residual = WHEEL_INERTIA * (omega1 - omega0) / dt
-                    + radius * grip_limit * longitudinal_grip_curve(kappa)
-                    + brake_load
-                    - drive_torque;
-                // d(mu)/d(omega) of the grip curve, by a bounded central
-                // difference so the piecewise curve needs no hand-written
-                // derivative.
-                let probe = 1.0e-3;
-                let slope = (longitudinal_grip_curve(kappa + probe)
-                    - longitudinal_grip_curve(kappa - probe))
-                    / (2.0 * probe);
-                // Only the rising (positive-feedback) part of the curve needs
-                // the implicit solve; past the peak the slope is negative and
-                // a plain step is already stable, so it is not fed to Newton
-                // (a negative Jacobian could jump to the other branch).
-                let jacobian = WHEEL_INERTIA / dt
-                    + radius * radius * grip_limit * slope.max(0.0) / v_ref;
-                if !jacobian.is_finite() || jacobian.abs() < 1.0e-3 {
-                    break;
-                }
-                omega1 = (omega1 - residual / jacobian).clamp(-MAX_WHEEL_SPEED, MAX_WHEEL_SPEED);
-            }
+            let mut omega1 = solve_wheel_spin(
+                WheelSpin {
+                    omega0,
+                    forward_speed,
+                    radius,
+                    grip_limit,
+                    v_ref,
+                    brake_load,
+                    drive_torque,
+                    dt,
+                },
+                3,
+            );
             // Brakes can stop a wheel but never spin it backwards. A wheel that
             // was turning and would cross zero is held at zero, and a wheel
             // already at zero may not be driven against the ground direction
@@ -1132,6 +1118,77 @@ impl FourWheelVehicle {
             self.current_gear -= 1;
         }
     }
+}
+
+/// Inputs of one wheel's implicit wheel-spin solve.
+#[derive(Clone, Copy)]
+struct WheelSpin {
+    /// Wheel speed at the start of the step, rad/s.
+    omega0: f32,
+    /// Contact-patch forward speed, m/s.
+    forward_speed: f32,
+    /// Wheel (tire) radius, m.
+    radius: f32,
+    /// Peak longitudinal tire force, N.
+    grip_limit: f32,
+    /// Speed floor used to regularise the slip ratio.
+    v_ref: f32,
+    /// Brake torque in the wheel's rotation direction, N·m.
+    brake_load: f32,
+    /// Drive torque, N·m.
+    drive_torque: f32,
+    /// Substep length, s.
+    dt: f32,
+}
+
+/// Solves `I·ω̇ = T_drive − T_brake − Fx(ω)·r` for the end-of-step wheel speed.
+///
+/// Explicit Euler is only stable while `dt·λ < 2` with
+/// `λ = r²·grip/(I·OPT·v_ref)`, i.e. above a grip-dependent critical speed of
+/// several m/s: every launch, parking manoeuvre and stop sits in the divergent
+/// regime and pumps a child limit cycle through the brakes. Newton steps on the
+/// bounded grip curve converge in the linear region and never diverge in the
+/// sliding one (there the slope is ~0 and the update is a plain bounded Euler
+/// step, which has no positive feedback to amplify).
+///
+/// `iterations` is a parameter so the model check can prove that iteration
+/// counts drive the residual down monotonically instead of trusting a fixed 3.
+fn solve_wheel_spin(spin: WheelSpin, iterations: usize) -> f32 {
+    let WheelSpin {
+        omega0,
+        forward_speed,
+        radius,
+        grip_limit,
+        v_ref,
+        brake_load,
+        drive_torque,
+        dt,
+    } = spin;
+    let mut omega1 = omega0;
+    for _ in 0..iterations {
+        let kappa = (omega1 * radius - forward_speed) / v_ref;
+        let residual = WHEEL_INERTIA * (omega1 - omega0) / dt
+            + radius * grip_limit * longitudinal_grip_curve(kappa)
+            + brake_load
+            - drive_torque;
+        // d(mu)/d(omega) of the grip curve, by a bounded central difference so
+        // the piecewise curve needs no hand-written derivative.
+        let probe = 1.0e-3;
+        let slope = (longitudinal_grip_curve(kappa + probe)
+            - longitudinal_grip_curve(kappa - probe))
+            / (2.0 * probe);
+        // Only the rising (positive-feedback) part of the curve needs the
+        // implicit solve; past the peak the slope is negative and a plain step
+        // is already stable, so it is not fed to Newton (a negative Jacobian
+        // could jump to the other branch).
+        let jacobian =
+            WHEEL_INERTIA / dt + radius * radius * grip_limit * slope.max(0.0) / v_ref;
+        if !jacobian.is_finite() || jacobian.abs() < 1.0e-3 {
+            break;
+        }
+        omega1 = (omega1 - residual / jacobian).clamp(-MAX_WHEEL_SPEED, MAX_WHEEL_SPEED);
+    }
+    omega1
 }
 
 /// Sanitises a pedal input; non-finite values are treated as released.
@@ -2935,5 +2992,1085 @@ mod tests {
             sliding.wheels.len(),
             "every grounded wheel should be clamped in the sliding run"
         );
+    }
+
+    // ---- handling-model: deterministic solver model check -------------------
+    //
+    // The solver has item pins for each subsystem but no whole-model check
+    // over hostile random input. This corpus drives `FourWheelVehicle` with a
+    // fixed-seed xorshift stream (hostile throttle / brake / handbrake / steer,
+    // hostile dt, hostile handling loadings and hostile ground heights) and
+    // asserts an independent reference of the documented expectations after
+    // every step: inputs are sanitised, every state field stays finite, the
+    // speed cap holds, grounded wheels touch the plane with a non-negative,
+    // bounded suspension load, the applied tire force never leaves the
+    // friction ellipse (and lies on it when the raw demand is clamped), ABS
+    // only acts on the hydraulic service brake, traction control only cuts
+    // torque on driven wheels, and the same seed replays bit-for-bit.
+
+    /// Fixed seed of the solver model corpus.
+    const MODEL_SEED: u32 = 0x5EED_5011;
+    /// Hostile frames in the corpus.
+    const MODEL_STEPS: usize = 8000;
+    /// The solver's documented hard speed bound in m/s (360 km/h).
+    const DOCUMENTED_SPEED_CAP: f32 = 100.0;
+
+    /// Fixed-seed xorshift32: no dependency, identical corpus every run.
+    struct ModelRng(u32);
+
+    impl ModelRng {
+        fn new(seed: u32) -> Self {
+            assert_ne!(seed, 0, "xorshift never leaves zero");
+            Self(seed)
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next_u32() % n
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn chance(&mut self, percent: u32) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// A hostile pedal or steer value: non-finite, negative, huge or legal.
+    fn hostile_axis(rng: &mut ModelRng) -> f32 {
+        match rng.below(10) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -1.0,
+            4 => 2.0,
+            5 => 1.0e30,
+            6 => -1.0e30,
+            7 => 0.0,
+            _ => rng.range(-0.5, 1.5),
+        }
+    }
+
+    /// A hostile frame time: non-finite, zero, negative, tiny, huge or normal.
+    fn hostile_dt(rng: &mut ModelRng) -> f32 {
+        match rng.below(10) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -1.0,
+            4 => 0.0,
+            5 => 1.0e30,
+            6 => 1.0e-6,
+            7 => 1.0 / 60.0,
+            8 => 1.0,
+            _ => rng.range(0.0, 2.0),
+        }
+    }
+
+    /// A hostile ground height: non-finite, below the road or far above it.
+    fn hostile_ground(rng: &mut ModelRng) -> f32 {
+        match rng.below(8) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -5.0,
+            4 => 1.0e6,
+            5 => -1.0e6,
+            6 => 0.0,
+            _ => rng.range(-2.0, 2.0),
+        }
+    }
+
+    /// One frame of the hostile corpus.
+    #[derive(Clone, Copy)]
+    struct Frame {
+        throttle: f32,
+        brake: f32,
+        steer: f32,
+        handbrake: bool,
+        dt: f32,
+        ground: f32,
+    }
+
+    /// The documented input policy, restated independently: non-finite pedals
+    /// are released, finite ones clamp to 0..1; steering centres when
+    /// non-finite and clamps to full lock; a non-finite ground is flat.
+    fn sanitized_pedal(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn sanitized_steer(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn sanitized_ground(value: f32) -> f32 {
+        if value.is_finite() {
+            value
+        } else {
+            0.0
+        }
+    }
+
+    /// The solver's frame policy: non-positive or non-finite frames do
+    /// nothing, and longer frames are clamped to one second of catch-up work.
+    fn effective_frame(dt: f32) -> f32 {
+        if dt.is_finite() && dt > 0.0 {
+            dt.min(1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Every observable bit of one vehicle, in a fixed order.
+    ///
+    /// `include_inputs` adds the caller-set pedal and handbrake fields, which
+    /// a no-op frame deliberately leaves untouched.
+    fn state_bits(car: &FourWheelVehicle, include_inputs: bool) -> Vec<u32> {
+        let mut floats = vec![
+            car.position.x,
+            car.position.y,
+            car.position.z,
+            car.rotation.x,
+            car.rotation.y,
+            car.rotation.z,
+            car.rotation.w,
+            car.linear_velocity.x,
+            car.linear_velocity.y,
+            car.linear_velocity.z,
+            car.angular_velocity.x,
+            car.angular_velocity.y,
+            car.angular_velocity.z,
+            car.engine_rpm,
+        ];
+        if include_inputs {
+            floats.extend_from_slice(&[car.throttle, car.brake, car.steer_input]);
+        }
+        let handling = &car.handling;
+        floats.extend_from_slice(&[
+            handling.mass,
+            handling.drag_coefficient,
+            handling.downforce_mult,
+            handling.drive_bias_front,
+            handling.final_drive_ratio,
+            handling.drive_force,
+            handling.brake_force,
+            handling.handbrake_force,
+            handling.steering_lock,
+            handling.suspension_stiffness,
+            handling.suspension_comp_damping,
+            handling.suspension_rebound_damping,
+            handling.suspension_travel,
+            handling.suspension_rest_length,
+            handling.anti_roll_bar_stiffness,
+            handling.tire_grip_lateral,
+            handling.tire_grip_longitudinal,
+            handling.chassis.track,
+            handling.chassis.wheelbase,
+            handling.chassis.wheel_radius,
+            handling.chassis.mount_height,
+        ]);
+        floats.extend_from_slice(&handling.gear_ratios);
+        for wheel in &car.wheels {
+            floats.extend_from_slice(&[
+                wheel.relative_mount_point.x,
+                wheel.relative_mount_point.y,
+                wheel.relative_mount_point.z,
+                wheel.wheel_radius,
+                wheel.steer_angle,
+                wheel.current_suspension_length,
+                wheel.suspension_velocity,
+                wheel.contact_normal.x,
+                wheel.contact_normal.y,
+                wheel.contact_normal.z,
+                wheel.contact_point.x,
+                wheel.contact_point.y,
+                wheel.contact_point.z,
+                wheel.angular_velocity,
+                wheel.slip_ratio,
+                wheel.slip_angle,
+                wheel.skid_intensity,
+                wheel.tire_force.raw.x,
+                wheel.tire_force.raw.y,
+                wheel.tire_force.applied.x,
+                wheel.tire_force.applied.y,
+                wheel.suspension_load,
+                wheel.normal_load,
+                wheel.load_transfer,
+                wheel.anti_roll_load,
+                wheel.brake_scale,
+                wheel.traction_control_scale,
+            ]);
+        }
+        let mut bits: Vec<u32> = floats.into_iter().map(f32::to_bits).collect();
+        bits.push(car.current_gear as u32);
+        if include_inputs {
+            bits.push(u32::from(car.handbrake));
+        }
+        bits.push(u32::from(car.is_reversing));
+        bits.push(u32::from(car.is_engine_running));
+        bits.push(u32::from(car.abs_active));
+        bits.push(u32::from(car.abs_enabled));
+        bits.push(u32::from(car.traction_control_active));
+        bits.push(u32::from(car.traction_control_enabled));
+        bits.push(handling.gear_count as u32);
+        bits.push(match handling.drivetrain {
+            DrivetrainType::RearWheelDrive => 0,
+            DrivetrainType::FrontWheelDrive => 1,
+            DrivetrainType::AllWheelDrive => 2,
+        });
+        for wheel in &car.wheels {
+            bits.push(wheel.corner as u32);
+            bits.push(u32::from(wheel.is_grounded));
+            bits.push(u32::from(wheel.abs_active));
+            bits.push(u32::from(wheel.traction_control_active));
+            bits.push(u32::from(wheel.slip_low_speed));
+            bits.push(u32::from(wheel.is_steering));
+            bits.push(u32::from(wheel.is_driven));
+        }
+        bits
+    }
+
+    /// The documented finiteness policy: hostile inputs are sanitised before
+    /// they reach the simulation, and every observable state field is finite
+    /// after a real step. A NaN or infinity here is a real divergence.
+    fn assert_state_finite(car: &FourWheelVehicle, step: usize) {
+        let fields = [
+            ("position.x", car.position.x),
+            ("position.y", car.position.y),
+            ("position.z", car.position.z),
+            ("rotation.x", car.rotation.x),
+            ("rotation.y", car.rotation.y),
+            ("rotation.z", car.rotation.z),
+            ("rotation.w", car.rotation.w),
+            ("velocity.x", car.linear_velocity.x),
+            ("velocity.y", car.linear_velocity.y),
+            ("velocity.z", car.linear_velocity.z),
+            ("angular.x", car.angular_velocity.x),
+            ("angular.y", car.angular_velocity.y),
+            ("angular.z", car.angular_velocity.z),
+            ("engine_rpm", car.engine_rpm),
+        ];
+        for (name, value) in fields {
+            assert!(value.is_finite(), "step {step}: {name} is {value}");
+        }
+        for (index, wheel) in car.wheels.iter().enumerate() {
+            let fields = [
+                ("steer_angle", wheel.steer_angle),
+                ("suspension_length", wheel.current_suspension_length),
+                ("suspension_velocity", wheel.suspension_velocity),
+                ("contact.x", wheel.contact_point.x),
+                ("contact.y", wheel.contact_point.y),
+                ("contact.z", wheel.contact_point.z),
+                ("normal.x", wheel.contact_normal.x),
+                ("normal.y", wheel.contact_normal.y),
+                ("normal.z", wheel.contact_normal.z),
+                ("angular_velocity", wheel.angular_velocity),
+                ("slip_ratio", wheel.slip_ratio),
+                ("slip_angle", wheel.slip_angle),
+                ("skid_intensity", wheel.skid_intensity),
+                ("tire.raw.x", wheel.tire_force.raw.x),
+                ("tire.raw.y", wheel.tire_force.raw.y),
+                ("tire.applied.x", wheel.tire_force.applied.x),
+                ("tire.applied.y", wheel.tire_force.applied.y),
+                ("suspension_load", wheel.suspension_load),
+                ("normal_load", wheel.normal_load),
+                ("load_transfer", wheel.load_transfer),
+                ("anti_roll_load", wheel.anti_roll_load),
+                ("brake_scale", wheel.brake_scale),
+                ("traction_control_scale", wheel.traction_control_scale),
+            ];
+            for (name, value) in fields {
+                assert!(
+                    value.is_finite(),
+                    "step {step}: wheel {index} {name} is {value}"
+                );
+            }
+        }
+    }
+
+    /// The documented sanitiser domains, restated independently of the
+    /// implementation constants: a poisoned public field is recovered into
+    /// this range by the next step.
+    fn assert_handling_sanitized(handling: &HandlingConfig, step: usize) {
+        let checks = [
+            ("mass", handling.mass, 100.0, 20_000.0),
+            ("drag_coefficient", handling.drag_coefficient, 0.0, 2.0),
+            ("downforce_mult", handling.downforce_mult, 0.0, 20.0),
+            ("drive_bias_front", handling.drive_bias_front, 0.0, 1.0),
+            ("final_drive_ratio", handling.final_drive_ratio, 0.1, 20.0),
+            ("drive_force", handling.drive_force, 0.0, 1.0e6),
+            ("brake_force", handling.brake_force, 0.0, 1.0e6),
+            ("handbrake_force", handling.handbrake_force, 0.0, 1.0e6),
+            ("steering_lock", handling.steering_lock, 0.05, 1.2),
+            (
+                "suspension_stiffness",
+                handling.suspension_stiffness,
+                1000.0,
+                1.0e6,
+            ),
+            (
+                "suspension_comp_damping",
+                handling.suspension_comp_damping,
+                0.0,
+                1.0e6,
+            ),
+            (
+                "suspension_rebound_damping",
+                handling.suspension_rebound_damping,
+                0.0,
+                1.0e6,
+            ),
+            ("suspension_travel", handling.suspension_travel, 0.05, 0.5),
+            (
+                "suspension_rest_length",
+                handling.suspension_rest_length,
+                0.1,
+                1.0,
+            ),
+            (
+                "anti_roll_bar_stiffness",
+                handling.anti_roll_bar_stiffness,
+                0.0,
+                1.0e6,
+            ),
+            (
+                "tire_grip_lateral",
+                handling.tire_grip_lateral,
+                0.05,
+                2.5,
+            ),
+            (
+                "tire_grip_longitudinal",
+                handling.tire_grip_longitudinal,
+                0.05,
+                2.5,
+            ),
+            ("chassis.track", handling.chassis.track, 0.5, 4.0),
+            ("chassis.wheelbase", handling.chassis.wheelbase, 0.5, 8.0),
+            (
+                "chassis.wheel_radius",
+                handling.chassis.wheel_radius,
+                0.05,
+                1.2,
+            ),
+            (
+                "chassis.mount_height",
+                handling.chassis.mount_height,
+                0.05,
+                2.0,
+            ),
+        ];
+        for (name, value, min, max) in checks {
+            assert!(
+                value.is_finite() && (min..=max).contains(&value),
+                "step {step}: handling.{name} is {value}, outside {min}..={max}"
+            );
+        }
+        assert!(
+            (1..=6).contains(&handling.gear_count),
+            "step {step}: handling.gear_count is {}",
+            handling.gear_count
+        );
+        assert!(
+            handling.gear_ratios.iter().all(|ratio| ratio.is_finite()),
+            "step {step}: a gear ratio is not finite"
+        );
+    }
+
+    /// Independent reference of the solver's documented per-step
+    /// expectations. It keeps only the bookkeeping the docs promise (counts,
+    /// maxima, travelled distance) and asserts the contract after every step.
+    struct SolverReference {
+        simulated: usize,
+        skipped: usize,
+        grounded_samples: usize,
+        ellipse_samples: usize,
+        clamped_samples: usize,
+        abs_samples: usize,
+        tc_samples: usize,
+        max_utilization: f32,
+        max_speed: f32,
+        max_load: f32,
+        travelled: f32,
+        position: Vec3,
+    }
+
+    impl SolverReference {
+        fn new(car: &FourWheelVehicle) -> Self {
+            Self {
+                simulated: 0,
+                skipped: 0,
+                grounded_samples: 0,
+                ellipse_samples: 0,
+                clamped_samples: 0,
+                abs_samples: 0,
+                tc_samples: 0,
+                max_utilization: 0.0,
+                max_speed: 0.0,
+                max_load: 0.0,
+                travelled: 0.0,
+                position: car.position,
+            }
+        }
+
+        /// Asserts the documented contract for one `FourWheelVehicle::update`.
+        fn check(
+            &mut self,
+            car: &FourWheelVehicle,
+            frame: &Frame,
+            step: usize,
+            before_no_op: &[u32],
+            before_pose: (Vec3, Quat),
+        ) {
+            let ground = sanitized_ground(frame.ground);
+            let effective = effective_frame(frame.dt);
+            if effective <= 0.0 {
+                // A hostile frame is a no-op for the simulation (the caller-set
+                // pedals are inputs, not simulation state, so they are not in
+                // this comparison).
+                assert_eq!(
+                    state_bits(car, false),
+                    before_no_op,
+                    "step {step}: a hostile frame changed the simulation"
+                );
+                self.skipped += 1;
+                return;
+            }
+            // The same partition `update` uses; the raycast geometry below is
+            // only readable on a single-substep frame (multi-substep frames
+            // leave the wheels from their last substep, whose starting pose is
+            // intermediate state).
+            let substeps = (effective / SUBSTEP_DT).ceil().max(1.0) as usize;
+            self.simulated += 1;
+            self.travelled += (car.position - self.position).length();
+            self.position = car.position;
+
+            // Inputs land in their documented domains.
+            assert_eq!(
+                car.throttle,
+                sanitized_pedal(frame.throttle),
+                "step {step}: throttle"
+            );
+            assert_eq!(car.brake, sanitized_pedal(frame.brake), "step {step}: brake");
+            assert_eq!(
+                car.steer_input,
+                sanitized_steer(frame.steer),
+                "step {step}: steer"
+            );
+
+            assert_handling_sanitized(&car.handling, step);
+            assert_state_finite(car, step);
+
+            let handling = &car.handling;
+            // The chassis stays off the ground plane and inside the cap.
+            assert!(
+                car.position.y >= ground + 0.05 - 1.0e-5,
+                "step {step}: chassis at {} below ground {ground} + clamp",
+                car.position.y
+            );
+            let speed = car.linear_velocity.length();
+            assert!(
+                speed <= DOCUMENTED_SPEED_CAP + 1.0e-3,
+                "step {step}: speed {speed} exceeds the cap"
+            );
+            self.max_speed = self.max_speed.max(speed);
+            assert!(
+                (car.rotation.length() - 1.0).abs() < 1.0e-4,
+                "step {step}: rotation is not normalised: {}",
+                car.rotation.length()
+            );
+            assert!(
+                (800.0..=7500.0).contains(&car.engine_rpm),
+                "step {step}: engine rpm {} out of range",
+                car.engine_rpm
+            );
+            assert!(
+                (-1..=6).contains(&car.current_gear),
+                "step {step}: gear {} out of range",
+                car.current_gear
+            );
+
+            let mut total_load = 0.0f32;
+            let mut total_transfer = 0.0f32;
+            // One wheel's spring + capped damper bound: the distributed load
+            // can never exceed the sum of every wheel's base load.
+            let per_wheel_bound = handling.suspension_travel * handling.suspension_stiffness
+                + handling.mass * 9.81 / 4.0 * 10.0;
+
+            for (index, wheel) in car.wheels.iter().enumerate() {
+                assert!(
+                    (0.05..=1.0).contains(&wheel.brake_scale),
+                    "step {step}: wheel {index} brake scale {}",
+                    wheel.brake_scale
+                );
+                assert!(
+                    (0.05..=1.0).contains(&wheel.traction_control_scale),
+                    "step {step}: wheel {index} TC scale {}",
+                    wheel.traction_control_scale
+                );
+                assert!(
+                    wheel.angular_velocity.abs() <= MAX_WHEEL_SPEED + 1.0e-3,
+                    "step {step}: wheel {index} spin {}",
+                    wheel.angular_velocity
+                );
+                assert!(
+                    wheel.slip_ratio.abs() <= MAX_REPORTED_SLIP + 1.0e-5,
+                    "step {step}: wheel {index} reported slip {}",
+                    wheel.slip_ratio
+                );
+                assert!(
+                    wheel.slip_angle.abs() <= std::f32::consts::FRAC_PI_2 + 1.0e-4,
+                    "step {step}: wheel {index} slip angle {}",
+                    wheel.slip_angle
+                );
+                assert!(
+                    (0.0..=1.0).contains(&wheel.skid_intensity),
+                    "step {step}: wheel {index} skid {}",
+                    wheel.skid_intensity
+                );
+                if wheel.is_steering {
+                    assert!(
+                        wheel.steer_angle.abs() <= handling.steering_lock + 1.0e-5,
+                        "step {step}: wheel {index} steer angle {} past lock {}",
+                        wheel.steer_angle,
+                        handling.steering_lock
+                    );
+                } else {
+                    assert_eq!(wheel.steer_angle, 0.0, "step {step}: rear wheel steered");
+                }
+
+                if wheel.is_grounded {
+                    self.grounded_samples += 1;
+                    if substeps == 1 {
+                        // The raycast is restated independently: the contact
+                        // is the wheel mount (at the pose the step started
+                        // from) projected onto the plane.
+                        let (before_position, before_rotation) = before_pose;
+                        let mount = before_position
+                            + before_rotation.rotate_vector(wheel.relative_mount_point);
+                        let hit = (mount.y - ground).max(0.0);
+                        assert!(
+                            (wheel.current_suspension_length - (hit - wheel.wheel_radius)).abs()
+                                < 1.0e-4,
+                            "step {step}: wheel {index} length {} vs ray {hit} - radius {}",
+                            wheel.current_suspension_length,
+                            wheel.wheel_radius
+                        );
+                    }
+                    // The raycast compares `mount.y - (rest + radius)` with the
+                    // ground while the stored length is `(mount.y - ground) -
+                    // radius`: at kilometre-scale ground heights those two f32
+                    // expressions differ by an ulp of the coordinate, so the
+                    // extension bound carries that precision.
+                    let magnitude = car
+                        .position
+                        .y
+                        .abs()
+                        .max(ground.abs())
+                        .max(handling.suspension_rest_length);
+                    assert!(
+                        wheel.current_suspension_length
+                            <= handling.suspension_rest_length
+                                + magnitude * f32::EPSILON
+                                + 1.0e-3,
+                        "step {step}: wheel {index} extended past rest: {} > {} (ground {ground}, y {}, dt {}, radius {})",
+                        wheel.current_suspension_length,
+                        handling.suspension_rest_length,
+                        car.position.y,
+                        frame.dt,
+                        wheel.wheel_radius
+                    );
+                    assert_eq!(wheel.contact_normal, Vec3::UP);
+                    assert!(
+                        (wheel.contact_point.y - ground).abs() < 1.0e-4,
+                        "step {step}: wheel {index} contact at {} not on ground {ground}",
+                        wheel.contact_point.y
+                    );
+                    // Compression is clamped to [0, travel], so the spring
+                    // load is non-negative and the capped damper bounds it.
+                    assert!(
+                        wheel.suspension_load >= 0.0,
+                        "step {step}: wheel {index} negative suspension load {}",
+                        wheel.suspension_load
+                    );
+                    assert!(
+                        wheel.suspension_load <= per_wheel_bound + 1.0,
+                        "step {step}: wheel {index} suspension load {} unbounded",
+                        wheel.suspension_load
+                    );
+                    assert!(
+                        wheel.suspension_velocity.abs() <= 5.0 + 1.0e-3,
+                        "step {step}: wheel {index} damper velocity {}",
+                        wheel.suspension_velocity
+                    );
+                    assert!(
+                        wheel.normal_load >= 0.0,
+                        "step {step}: wheel {index} negative normal load {}",
+                        wheel.normal_load
+                    );
+                    assert!(
+                        wheel.normal_load <= 4.0 * per_wheel_bound + 1.0,
+                        "step {step}: wheel {index} normal load {} unbounded",
+                        wheel.normal_load
+                    );
+                    self.check_ellipse(car, wheel, step);
+                } else {
+                    assert_eq!(wheel.normal_load, 0.0, "step {step}: airborne load");
+                    assert_eq!(wheel.suspension_load, 0.0, "step {step}: airborne spring");
+                    assert_eq!(wheel.tire_force, TireForce::ZERO);
+                    assert_eq!(wheel.slip_ratio, 0.0, "step {step}: airborne slip");
+                    assert_eq!(wheel.slip_angle, 0.0, "step {step}: airborne angle");
+                    assert_eq!(wheel.skid_intensity, 0.0, "step {step}: airborne skid");
+                    assert_eq!(wheel.load_transfer, 0.0);
+                    assert_eq!(wheel.anti_roll_load, 0.0);
+                }
+                total_load += wheel.normal_load;
+                total_transfer += wheel.load_transfer;
+            }
+            assert!(
+                total_load <= 4.0 * per_wheel_bound + 1.0,
+                "step {step}: total normal load {total_load} unbounded"
+            );
+            self.max_load = self.max_load.max(total_load);
+            assert!(
+                total_transfer.abs() <= 1.0 + total_load * 1.0e-5,
+                "step {step}: load transfer {total_transfer} is not zero-sum"
+            );
+
+            // ABS acts only on the hydraulic service brake: with the pedal
+            // released (or ABS disabled, or reverse engaged, where the pedal
+            // is the gear selector) it can never be active. The handbrake is a
+            // mechanical lock, so a handbrake-only stop gives ABS nothing to
+            // modulate; the full scaling pin is
+            // abs_leaves_the_handbrake_locked_when_the_service_brake_is_modulating.
+            let service_brake = car.brake > 0.0 && !car.is_reversing;
+            if !service_brake || !car.abs_enabled {
+                assert!(
+                    !car.abs_active,
+                    "step {step}: ABS active without a service brake"
+                );
+                assert!(
+                    car.wheels.iter().all(|wheel| !wheel.abs_active),
+                    "step {step}: a wheel reports ABS without a service brake"
+                );
+            }
+            assert_eq!(
+                car.abs_active,
+                car.wheels.iter().any(|wheel| wheel.abs_active),
+                "step {step}: aggregate ABS flag disagrees with the wheels"
+            );
+            assert_eq!(
+                car.traction_control_active,
+                car.wheels
+                    .iter()
+                    .any(|wheel| wheel.traction_control_active),
+                "step {step}: aggregate TC flag disagrees with the wheels"
+            );
+            for wheel in &car.wheels {
+                if wheel.abs_active {
+                    self.abs_samples += 1;
+                    assert!(
+                        service_brake && car.abs_enabled,
+                        "step {step}: ABS on a wheel without a service brake"
+                    );
+                }
+                if wheel.traction_control_active {
+                    self.tc_samples += 1;
+                    // Traction control only ever cuts torque that exists.
+                    assert!(
+                        car.throttle > 0.0
+                            && wheel.is_driven
+                            && car.traction_control_enabled
+                            && car.is_engine_running,
+                        "step {step}: TC active without drive torque to cut"
+                    );
+                }
+            }
+        }
+
+        /// One grounded wheel's tire force: the applied pair stays inside the
+        /// friction ellipse, is never larger than the raw demand, keeps its
+        /// direction, and lies on the ellipse whenever the demand is clamped.
+        fn check_ellipse(&mut self, car: &FourWheelVehicle, wheel: &WheelState, step: usize) {
+            let handling = &car.handling;
+            let peak_longitudinal =
+                (wheel.normal_load * handling.tire_grip_longitudinal).max(1.0);
+            let peak_lateral = (wheel.normal_load * handling.tire_grip_lateral).max(1.0);
+            let utilisation = |force: Vec2| {
+                ((force.x / peak_longitudinal).powi(2)
+                    + (force.y / peak_lateral).powi(2))
+                .sqrt()
+            };
+            let raw = utilisation(wheel.tire_force.raw);
+            let applied = utilisation(wheel.tire_force.applied);
+            assert!(
+                applied <= 1.0 + 1.0e-4,
+                "step {step}: wheel {:?} applied utilisation {applied} > 1",
+                wheel.corner
+            );
+            assert!(
+                applied <= raw + 1.0e-3,
+                "step {step}: wheel {:?} clamp added force: raw {raw}, applied {applied}",
+                wheel.corner
+            );
+            // The applied pair is the world force projected back onto the
+            // wheel axes, so the projection round-off scales with the force.
+            let magnitude = wheel.tire_force.raw.x.abs() + wheel.tire_force.raw.y.abs();
+            assert!(
+                wheel.tire_force.applied.x.abs()
+                    <= wheel.tire_force.raw.x.abs() + magnitude * 1.0e-5 + 1.0e-3,
+                "step {step}: wheel {:?} longitudinal force grew",
+                wheel.corner
+            );
+            assert!(
+                wheel.tire_force.applied.y.abs()
+                    <= wheel.tire_force.raw.y.abs() + magnitude * 1.0e-5 + 1.0e-3,
+                "step {step}: wheel {:?} lateral force grew",
+                wheel.corner
+            );
+            let cross = wheel.tire_force.applied.x * wheel.tire_force.raw.y
+                - wheel.tire_force.applied.y * wheel.tire_force.raw.x;
+            assert!(
+                cross.abs() <= 1.0e-2 + magnitude * magnitude * 1.0e-6,
+                "step {step}: wheel {:?} clamp changed the force direction",
+                wheel.corner
+            );
+            // The handbrake lowers the rear lateral peak, so the full-grip
+            // utilisation used here can understate the solver's ellipse on
+            // those wheels: the upper bound still holds, but "on the ellipse"
+            // is only exact where both peaks agree.
+            if raw > 1.0 + 1.0e-4 && !(car.handbrake && !wheel.is_steering) {
+                self.clamped_samples += 1;
+                assert!(
+                    (applied - 1.0).abs() < 1.0e-3,
+                    "step {step}: wheel {:?} clamped force off the ellipse: {applied}",
+                    wheel.corner
+                );
+            }
+            self.ellipse_samples += 1;
+            self.max_utilization = self.max_utilization.max(applied);
+        }
+    }
+
+    /// A hostile write to public handling fields: (field index, value),
+    /// generated once per frame so both replay cars receive the same write.
+    fn hostile_loading(rng: &mut ModelRng) -> Vec<(u8, f32)> {
+        let count = rng.below(4) + 1;
+        (0..count)
+            .map(|_| (rng.below(22) as u8, hostile_axis(rng)))
+            .collect()
+    }
+
+    /// Applies a hostile loading, like a corrupt save or a debugger write.
+    fn apply_loading(car: &mut FourWheelVehicle, loading: &[(u8, f32)]) {
+        for &(field, value) in loading {
+            let handling = &mut car.handling;
+            match field {
+                0 => handling.mass = value,
+                1 => handling.drag_coefficient = value,
+                2 => handling.downforce_mult = value,
+                3 => handling.drive_force = value,
+                4 => handling.brake_force = value,
+                5 => handling.handbrake_force = value,
+                6 => handling.suspension_stiffness = value,
+                7 => handling.suspension_comp_damping = value,
+                8 => handling.suspension_rebound_damping = value,
+                9 => handling.tire_grip_longitudinal = value,
+                10 => handling.tire_grip_lateral = value,
+                11 => handling.anti_roll_bar_stiffness = value,
+                12 => handling.steering_lock = value,
+                13 => handling.chassis.track = value,
+                14 => handling.suspension_travel = value,
+                15 => handling.suspension_rest_length = value,
+                16 => handling.drive_bias_front = value,
+                17 => handling.final_drive_ratio = value,
+                18 => handling.gear_ratios[1] = value,
+                19 => handling.gear_count = value as usize,
+                20 => handling.chassis.mount_height = value,
+                _ => handling.chassis.wheel_radius = value,
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_ground_height_is_recovered_as_flat_ground() {
+        // `update` receives the ground plane height, a raw public parameter:
+        // a non-finite height is meaningless and is treated as the plane at
+        // the origin, matching the prologue's documented ground policy. Before
+        // the fix an infinite ground reached the tire torque arm
+        // (`ground_y - position.y`) and turned the rotation into NaN.
+        for hostile in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut car = settled_car(HandlingConfig::default());
+            let mut twin = car.clone();
+            car.set_inputs(0.4, 0.2, false, 0.3);
+            twin.set_inputs(0.4, 0.2, false, 0.3);
+            car.update(1.0 / 60.0, hostile);
+            twin.update(1.0 / 60.0, 0.0);
+            assert_eq!(
+                state_bits(&car, true),
+                state_bits(&twin, true),
+                "ground {hostile} must behave as the flat plane"
+            );
+        }
+    }
+
+    #[test]
+    fn solver_model_check_over_hostile_random_inputs() {
+        let mut rng = ModelRng::new(MODEL_SEED);
+        let mut reference_car = settled_car(HandlingConfig::default());
+        let mut replay_car = reference_car.clone();
+        let mut reference = SolverReference::new(&reference_car);
+
+        for step in 0..MODEL_STEPS {
+            let frame = Frame {
+                throttle: hostile_axis(&mut rng),
+                brake: hostile_axis(&mut rng),
+                steer: hostile_axis(&mut rng),
+                handbrake: rng.chance(20),
+                dt: hostile_dt(&mut rng),
+                ground: hostile_ground(&mut rng),
+            };
+            let simulated = effective_frame(frame.dt) > 0.0;
+            // Hostile handling loadings, like a corrupt save or a debugger
+            // write: only before a frame that actually steps, because a no-op
+            // frame does not re-sanitise them.
+            let loading = if simulated && step % 5 == 0 {
+                Some(hostile_loading(&mut rng))
+            } else {
+                None
+            };
+            let toggles = if simulated {
+                Some((rng.chance(75), rng.chance(75)))
+            } else {
+                None
+            };
+
+            let before = state_bits(&reference_car, false);
+            let before_pose = (reference_car.position, reference_car.rotation);
+            for car in [&mut reference_car, &mut replay_car] {
+                if let Some(loading) = &loading {
+                    apply_loading(car, loading);
+                }
+                if simulated && step % 11 == 0 {
+                    car.handling.drivetrain = match (step / 11) % 3 {
+                        0 => DrivetrainType::RearWheelDrive,
+                        1 => DrivetrainType::FrontWheelDrive,
+                        _ => DrivetrainType::AllWheelDrive,
+                    };
+                }
+                if let Some((abs_enabled, tc_enabled)) = toggles {
+                    car.abs_enabled = abs_enabled;
+                    car.traction_control_enabled = tc_enabled;
+                }
+                // Direct writes, not `set_inputs`: the solver itself must
+                // sanitise a poisoned public field.
+                car.throttle = frame.throttle;
+                car.brake = frame.brake;
+                car.steer_input = frame.steer;
+                car.handbrake = frame.handbrake;
+                car.update(frame.dt, frame.ground);
+            }
+            reference.check(&reference_car, &frame, step, &before, before_pose);
+            assert_eq!(
+                state_bits(&reference_car, true),
+                state_bits(&replay_car, true),
+                "step {step}: the same seed must replay bit-identically"
+            );
+        }
+
+        eprintln!(
+            "solver model check: {MODEL_STEPS} hostile frames ({} simulated / {} skipped), \
+             {} grounded wheel samples, {} ellipse samples ({} clamped), \
+             {} ABS wheel frames, {} TC wheel frames, max utilisation {:.7}, \
+             max load {:.1} N, max speed {:.3} m/s, travelled {:.2} m",
+            reference.simulated,
+            reference.skipped,
+            reference.grounded_samples,
+            reference.ellipse_samples,
+            reference.clamped_samples,
+            reference.abs_samples,
+            reference.tc_samples,
+            reference.max_utilization,
+            reference.max_load,
+            reference.max_speed,
+            reference.travelled,
+        );
+        assert!(
+            reference.simulated > 2000,
+            "corpus barely simulated: {}",
+            reference.simulated
+        );
+        assert!(
+            reference.skipped > 200,
+            "corpus barely skipped: {}",
+            reference.skipped
+        );
+        assert!(
+            reference.grounded_samples > 500,
+            "corpus barely loaded a wheel: {}",
+            reference.grounded_samples
+        );
+        assert!(
+            reference.clamped_samples > 20,
+            "corpus barely clamped a tire: {}",
+            reference.clamped_samples
+        );
+        assert!(
+            reference.abs_samples > 10,
+            "corpus barely exercised ABS: {}",
+            reference.abs_samples
+        );
+        assert!(
+            reference.tc_samples > 10,
+            "corpus barely exercised traction control: {}",
+            reference.tc_samples
+        );
+        assert!(
+            reference.max_speed > 1.0 && reference.travelled > 1.0,
+            "corpus barely moved: max speed {}, travelled {}",
+            reference.max_speed,
+            reference.travelled
+        );
+        assert!(reference.max_load > 1000.0);
+    }
+
+    #[test]
+    fn wheel_spin_newton_iterations_converge_monotonically_without_overshoot() {
+        // The solver has no position/impulse iteration pair; its only
+        // iterative solve is the implicit wheel-spin Newton update in
+        // `solve_wheel_spin` (three iterations per substep). In the linear part
+        // of the grip curve the residual is affine in the wheel speed, so the
+        // exact root is closed-form: iteration counts must reduce |residual|
+        // monotonically and never cross the exact solution. This is the
+        // solver's box-on-plane case - one wheel, a constant normal load and a
+        // linear tire.
+        let mut rng = ModelRng::new(MODEL_SEED ^ 0x517A_5011);
+        let mut cases = 0;
+        while cases < 200 {
+            let radius = rng.range(0.05, 1.2);
+            let forward_speed = rng.range(1.0, 50.0);
+            let v_ref = forward_speed.abs().max(SLIP_SPEED_FLOOR);
+            let grip_limit = rng.range(200.0, 40_000.0);
+            let dt = rng.range(1.0e-5, 1.0 / 60.0);
+            let drive_torque = rng.range(0.0, 10_000.0);
+            let brake_load = rng.range(0.0, 10_000.0);
+            let kappa0 = rng.range(-0.8, 0.8) * OPTIMAL_SLIP;
+            let omega0 = (forward_speed + kappa0 * v_ref) / radius;
+            let spin = WheelSpin {
+                omega0,
+                forward_speed,
+                radius,
+                grip_limit,
+                v_ref,
+                brake_load,
+                drive_torque,
+                dt,
+            };
+            // Exact root of the affine residual in the linear region:
+            // I(ω-ω0)/dt + r·G·(ω·r - v)/(v_ref·OPT) + brake - drive = 0.
+            let root = (WHEEL_INERTIA * omega0 / dt
+                + radius * grip_limit * forward_speed / (v_ref * OPTIMAL_SLIP)
+                - brake_load
+                + drive_torque)
+                / (WHEEL_INERTIA / dt
+                    + radius * radius * grip_limit / (v_ref * OPTIMAL_SLIP));
+            let kappa_root = (root * radius - forward_speed) / v_ref;
+            if kappa_root.abs() > OPTIMAL_SLIP * 0.9 || omega0.abs() > MAX_WHEEL_SPEED {
+                continue;
+            }
+            let residual = |omega: f32| {
+                let kappa = (omega * radius - forward_speed) / v_ref;
+                (WHEEL_INERTIA * (omega - omega0) / dt
+                    + radius * grip_limit * (kappa / OPTIMAL_SLIP)
+                    + brake_load
+                    - drive_torque)
+                    .abs()
+            };
+            let scale = root.abs().max(1.0);
+            let side = (omega0 - root).signum();
+            let mut previous_residual = residual(omega0);
+            let mut previous_error = (omega0 - root).abs();
+            for iterations in 1..=4 {
+                let omega = solve_wheel_spin(spin, iterations);
+                let current_residual = residual(omega);
+                let current_error = (omega - root).abs();
+                assert!(
+                    current_residual <= previous_residual * 1.001 + 0.05,
+                    "iteration {iterations} raised the residual: {} -> {}",
+                    previous_residual,
+                    current_residual
+                );
+                assert!(
+                    current_error <= previous_error * 1.001 + 1.0e-4,
+                    "iteration {iterations} raised the error: {} -> {}",
+                    previous_error,
+                    current_error
+                );
+                assert!(
+                    (omega - root) * side >= -1.0e-3 * scale,
+                    "iteration {iterations} overshot the exact solution: {} vs {}",
+                    omega,
+                    root
+                );
+                previous_residual = current_residual;
+                previous_error = current_error;
+                if iterations == 1 {
+                    // On a linear residual one Newton step is exact.
+                    assert!(
+                        current_error <= 1.0e-3 * scale,
+                        "one Newton step left error {current_error} on a linear residual"
+                    );
+                }
+            }
+            cases += 1;
+        }
+
+        // Past the grip peak the curve falls and Newton deliberately degrades
+        // to a bounded Euler step: the iteration must stay finite and inside
+        // the wheel-speed bound instead of diverging.
+        for _ in 0..200 {
+            let radius = rng.range(0.05, 1.2);
+            let forward_speed = rng.range(0.0, 30.0);
+            let v_ref = forward_speed.abs().max(SLIP_SPEED_FLOOR);
+            let spin = WheelSpin {
+                omega0: rng.range(-MAX_WHEEL_SPEED * 0.9, MAX_WHEEL_SPEED * 0.9),
+                forward_speed,
+                radius,
+                grip_limit: rng.range(200.0, 40_000.0),
+                v_ref,
+                brake_load: rng.range(-10_000.0, 10_000.0),
+                drive_torque: rng.range(-10_000.0, 10_000.0),
+                dt: rng.range(1.0e-5, 1.0 / 60.0),
+            };
+            for iterations in [0, 1, 3, 8] {
+                let omega = solve_wheel_spin(spin, iterations);
+                assert!(
+                    omega.is_finite() && omega.abs() <= MAX_WHEEL_SPEED,
+                    "{iterations} iterations diverged to {omega}"
+                );
+            }
+        }
     }
 }
