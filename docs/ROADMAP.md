@@ -1238,7 +1238,7 @@ untouched.
       peers, no server loop or matchmaking, no NAT traversal; remote entities
       lag one round trip (a co-op slice in the same module predicts the joining
       player's input, but the app does not wire it up).
-    Remaining: `.ycd` YCD-8–13 remainder and the converter lows (wave7 F6/F7
+    Remaining: none - the `.ycd` YCD-8-13 rows and the converter lows are **closed** (wave 26 re-audit: `docs/reviews/qa-ycd-reaudit.md`). For the record, wave7 F6/F7
     are fixed: inline empty values are rejected (`inline_path`,
     `prologue/src/main.rs:169-174`) and single-dash values refused
     (`next_value`, `:236-248`); smoke statistics validate against documented
