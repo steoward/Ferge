@@ -3593,16 +3593,50 @@ fn sub_list_id(list_id: u32, range: i32, offset: u32) -> Option<u32> {
     list_id.checked_add(offset)
 }
 
-/// Closes a display list on scope exit, including during unwinding, so a
-/// panic while recording cannot leave GL in list-compilation mode.
+/// Receives the end of one display-list compilation.
+///
+/// Separating the guard from the driver lets the context-gated end rule (the
+/// list is ended exactly once, and never without a current context) be pinned
+/// by a counting backend in a unit test that needs no GL context.
 #[cfg(windows)]
-struct ListEndGuard;
+trait ListEndDriver {
+    fn end_list(&mut self);
+}
+
+/// Ends the list through the GL context that is current on this thread.
+#[cfg(windows)]
+struct CurrentGlListEnd;
 
 #[cfg(windows)]
-impl Drop for ListEndGuard {
-    fn drop(&mut self) {
+impl ListEndDriver for CurrentGlListEnd {
+    fn end_list(&mut self) {
         unsafe {
             gl::glEndList();
+        }
+    }
+}
+
+/// Closes a display list on scope exit, including during unwinding, so a
+/// panic while recording cannot leave GL in list-compilation mode.
+///
+/// # Context contract
+/// List compilation belongs to the context that was current when the list was
+/// started. [`Drop`] ends the list only while a context is current on the
+/// dropping thread ([`gl::context_is_current`]); without one it skips
+/// `glEndList` instead of issuing an undefined GL call, and the list dies with
+/// its context.
+#[cfg(windows)]
+struct ListEndGuard<D: ListEndDriver> {
+    driver: D,
+}
+
+#[cfg(windows)]
+impl<D: ListEndDriver> Drop for ListEndGuard<D> {
+    fn drop(&mut self) {
+        // Context contract (see the type docs): never call GL without a
+        // current context; the list dies with the context that owns it.
+        if gl::context_is_current() {
+            self.driver.end_list();
         }
     }
 }
@@ -3646,7 +3680,7 @@ impl GlDisplayList {
         unsafe {
             gl::glNewList(self.id, mode);
             {
-                let _end = ListEndGuard;
+                let _end = ListEndGuard { driver: CurrentGlListEnd };
                 record_fn();
             }
         }
@@ -5459,6 +5493,50 @@ void main() {
             vec![(7, 3)],
             "a double release must not delete again"
         );
+    }
+
+    /// The list-end guard is the only writer of `glEndList`: dropping it
+    /// without a current context must stay silent, and with one it ends the
+    /// list exactly once.
+    #[cfg(windows)]
+    #[test]
+    fn test_list_end_guard_is_context_gated_and_exactly_once() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct CountingListEnd(Rc<Cell<usize>>);
+        impl ListEndDriver for CountingListEnd {
+            fn end_list(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        // A test thread starts without a context, but detach any context a
+        // previous test could have left on this one before asserting.
+        unsafe {
+            gl::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        assert!(!gl::context_is_current());
+        let ended = Rc::new(Cell::new(0));
+        drop(ListEndGuard {
+            driver: CountingListEnd(ended.clone()),
+        });
+        assert_eq!(
+            ended.get(),
+            0,
+            "no GL call may be issued without a current context"
+        );
+
+        let window = hidden_window("List end guard");
+        if window.init_gl_context().is_err() {
+            return; // no GPU/desktop session
+        }
+        assert!(gl::context_is_current());
+        drop(ListEndGuard {
+            driver: CountingListEnd(ended.clone()),
+        });
+        assert_eq!(ended.get(), 1, "one guard ends one list exactly once");
     }
 
     /// With a real context current, dropping the allocation deletes its lists.
