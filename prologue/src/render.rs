@@ -2025,10 +2025,12 @@ pub struct Renderer {
 
     /// Requested render scale, already sanitised ([`sanitize_render_scale`]).
     ///
-    /// The deferred targets and the 3D viewport are `window x scale` and the
-    /// presenter stretches the result back to the window. 1.0 is the identity:
-    /// the target is the window and the presenter is bypassed, so the
-    /// reference image stays byte-identical.
+    /// The deferred targets and the 3D viewport are `window x scale`. Below
+    /// 1.0 the presenter stretches the result back to the window; above 1.0
+    /// the deferred composite resolves the supersampled target down to the
+    /// window itself ([`output_size`]). 1.0 is the identity: the target is the
+    /// window and the presenter is bypassed, so the reference image stays
+    /// byte-identical.
     render_scale: f32,
     /// Off-screen colour copy the presenter stretches through.
     ///
@@ -2225,30 +2227,37 @@ fn scaled_target_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     (axis(width), axis(height))
 }
 
-/// Target size actually used for a window at `scale`.
+/// Target size actually used for a window at `scale`: `window x scale`.
 ///
-/// The scaled size is capped at the window because the presenter can only
-/// *enlarge* an image: the deferred pipeline composites straight into the
-/// default framebuffer, so a target larger than the window would be clipped to
-/// its lower-left corner rather than downsampled. Above 1.0 the scale
-/// therefore renders at native size until `GpuDeferred` exposes an output size
-/// distinct from its targets.
+/// Above 1.0 this is larger than the window and is the supersampling buffer:
+/// the deferred pipeline keeps rendering into it and its composite resolves
+/// the result down to the window ([`GpuDeferred::with_output_size`]). Below
+/// 1.0 it is the smaller image the presenter stretches back up.
 fn effective_target_size(window: (u32, u32), scale: f32) -> (u32, u32) {
-    let target = scaled_target_size(window.0, window.1, scale);
-    if target.0 <= window.0 && target.1 <= window.1 {
-        target
-    } else {
-        (window.0.max(1), window.1.max(1))
-    }
+    scaled_target_size(window.0, window.1, scale)
+}
+
+/// Size the 3D image is presented at for a `target` under `window`.
+///
+/// The composite can only write into the window, so this is the target
+/// clamped per axis: above 1.0 the supersampled target resolves down to the
+/// window, while below 1.0 the (smaller) target is presented as-is for the
+/// presenter to stretch. This is the size [`GpuDeferred::with_output_size`]
+/// gets and the size the presenter compares against the window.
+fn output_size(window: (u32, u32), target: (u32, u32)) -> (u32, u32) {
+    (target.0.min(window.0), target.1.min(window.1))
 }
 
 /// Whether the presenter has to stretch the 3D image this frame.
 ///
-/// `false` exactly when the target already is the window (scale 1.0, or a
-/// capped supersample). The 1.0 arm adds no pass at all, which is what keeps
-/// the 1280x720 reference image byte-identical to the pre-setting frame.
-fn needs_present(window: (u32, u32), target: (u32, u32)) -> bool {
-    target != window
+/// `false` exactly when the *output* size already is the window: scale 1.0,
+/// and the supersampled arm above it, where the deferred composite resolves to
+/// the window itself. Only a target below the window (scale < 1.0) is
+/// presented small and stretched here. The identity arm adds no pass at all,
+/// which is what keeps the 1280x720 reference image byte-identical to the
+/// pre-setting frame.
+fn needs_present(window: (u32, u32), output: (u32, u32)) -> bool {
+    output != window
 }
 
 /// Applies a resize request to the renderer's tracked size.
@@ -2914,7 +2923,8 @@ impl Renderer {
     /// `app::present` sees the mismatch again on the next frame and retries
     /// instead of leaving the viewport and the targets permanently out of sync.
     pub fn resize(&mut self, width: u32, height: u32) {
-        let target = effective_target_size((width, height), self.render_scale);
+        let window = (width, height);
+        let target = effective_target_size(window, self.render_scale);
         let gpu_size = self
             .gpu_deferred
             .as_ref()
@@ -2922,18 +2932,22 @@ impl Renderer {
         let mut rebuilt = None;
         let result = commit_resize(
             (self.width, self.height),
-            (width, height),
+            window,
             target,
             self.use_gpu_deferred,
             gpu_size,
-            |width, height| match GpuDeferred::new(width, height) {
-                // A fresh pipeline starts with TAA off, but `render` re-applies
-                // `self.taa` before every frame, so no restore is needed here.
-                Ok(gpu) => {
-                    rebuilt = Some(gpu);
-                    Ok(())
+            |target_width, target_height| {
+                let output = output_size(window, (target_width, target_height));
+                match GpuDeferred::new(target_width, target_height) {
+                    // A fresh pipeline starts with TAA off, but `render`
+                    // re-applies `self.taa` before every frame, so no restore
+                    // is needed here.
+                    Ok(gpu) => {
+                        rebuilt = Some(gpu.with_output_size(output.0, output.1));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
             },
         );
         if let Some(gpu) = rebuilt {
@@ -2957,12 +2971,13 @@ impl Renderer {
     /// Applies a render scale: the deferred targets and the 3D viewport become
     /// `window x scale`, and the presenter stretches the result back.
     ///
-    /// The request is sanitised ([`sanitize_render_scale`]) and capped at the
-    /// window ([`effective_target_size`]); a request above native warns,
-    /// because the presenter can only enlarge an image. Rebuilding the
-    /// deferred pipeline is transactional: on failure the old pipeline and the
-    /// old scale stay, and the menu reads the effective value back through
-    /// [`Self::render_scale`]. Returns whether the scale changed.
+    /// The request is sanitised ([`sanitize_render_scale`]). Above 1.0 the
+    /// targets are supersampled and the deferred composite resolves them down
+    /// to the window ([`output_size`]), so no presenter pass runs; below 1.0
+    /// the target is the presented image and the presenter stretches it.
+    /// Rebuilding the deferred pipeline is transactional: on failure the old
+    /// pipeline and the old scale stay, and the menu reads the effective value
+    /// back through [`Self::render_scale`]. Returns whether the scale changed.
     pub fn set_render_scale(&mut self, scale: f32) -> bool {
         let scale = sanitize_render_scale(scale);
         if scale == self.render_scale {
@@ -2970,25 +2985,28 @@ impl Renderer {
         }
         let window = (self.width.max(1) as u32, self.height.max(1) as u32);
         let target = effective_target_size(window, scale);
-        if let Some(gpu) = self.gpu_deferred.as_ref() {
-            if (gpu.width(), gpu.height()) != target {
-                match GpuDeferred::new(target.0, target.1) {
-                    Ok(fresh) => self.gpu_deferred = Some(fresh),
-                    Err(e) => {
-                        eprintln!(
-                            "[RENDER] render scale {scale:.2} refused, keeping {:.2}: {e}",
-                            self.render_scale
-                        );
-                        return false;
-                    }
+        let output = output_size(window, target);
+        let stale = self
+            .gpu_deferred
+            .as_ref()
+            .is_some_and(|gpu| (gpu.width(), gpu.height()) != target);
+        if stale {
+            match GpuDeferred::new(target.0, target.1) {
+                Ok(fresh) => self.gpu_deferred = Some(fresh.with_output_size(output.0, output.1)),
+                Err(e) => {
+                    eprintln!(
+                        "[RENDER] render scale {scale:.2} refused, keeping {:.2}: {e}",
+                        self.render_scale
+                    );
+                    return false;
                 }
             }
-        }
-        if target != scaled_target_size(window.0, window.1, scale) {
-            eprintln!(
-                "[RENDER] render scale {scale:.2} capped at the window; \
-                 supersampling needs an off-screen composite"
-            );
+        } else if let Some(gpu) = self.gpu_deferred.as_mut() {
+            // The window can change while the deferred path is off (resize
+            // then skips the rebuild), so the output may be stale even when
+            // the target matches. It is not part of the targets, so it is
+            // updated in place instead of reallocating the pipeline.
+            gpu.set_output_size(output.0, output.1);
         }
         self.render_scale = scale;
         true
@@ -3029,29 +3047,31 @@ impl Renderer {
         }
     }
 
-    /// Stretches the 3D image from the target viewport over the whole window.
+    /// Stretches the 3D image from the output viewport over the whole window.
     ///
-    /// Two blits: the target-sized region of the back buffer is copied into
+    /// Two blits: the output-sized region of the back buffer is copied into
     /// the presenter texture, then that texture is blitted over the window with
     /// `GL_LINEAR`. Bilinear is the documented filter: the 3D image is
     /// continuous shading with no readable pixel grid, so nearest would alias
     /// every edge and shimmer under motion, while the UI is drawn afterwards at
     /// native resolution and stays crisp either way.
     ///
-    /// A no-op when the target already is the window: that identity arm is
-    /// what keeps the 1.0 reference image byte-identical.
+    /// A no-op when the output already is the window: that identity arm is
+    /// what keeps the 1.0 reference image byte-identical, and it is also why a
+    /// supersampled frame (resolved to the window by the deferred composite)
+    /// adds no second pass here.
     ///
     /// # Safety
     /// Requires the GL context documented at the top of the module.
-    unsafe fn present_scaled(&mut self, target: (u32, u32)) {
+    unsafe fn present_scaled(&mut self, output: (u32, u32)) {
         let window = (self.width.max(1) as u32, self.height.max(1) as u32);
-        if !needs_present(window, target) {
+        if !needs_present(window, output) {
             return;
         }
         let Some(present) = self.present_target.as_ref() else {
             return;
         };
-        let (tw, th) = (target.0 as i32, target.1 as i32);
+        let (tw, th) = (output.0 as i32, output.1 as i32);
         let (ww, wh) = (window.0 as i32, window.1 as i32);
         // 1. Copy the rendered region out of the back buffer. Both framebuffer
         //    objects keep their default read/draw buffer (GL_BACK / attachment
@@ -3246,18 +3266,21 @@ impl Renderer {
         // the camera once and use only the finite copy below.
         let camera = sanitized_camera_view(camera);
 
-        // The 3D viewport: window x render_scale, capped at the window. The
-        // presenter only exists when the target is smaller than the window; a
-        // failed copy surface falls the frame back to native instead of
-        // drawing a corner image.
+        // The 3D viewport: window x render_scale. Above 1.0 the deferred
+        // composite resolves the supersampled target down to the window, so
+        // only a target below the window needs the presenter; a failed copy
+        // surface falls the frame back to native instead of drawing a corner
+        // image.
         let window_size = (self.width.max(1) as u32, self.height.max(1) as u32);
         let mut target = effective_target_size(window_size, self.render_scale);
-        if needs_present(window_size, target)
+        let mut output = output_size(window_size, target);
+        if needs_present(window_size, output)
             // SAFETY: `render` runs under the GL context documented at the top
             // of the module.
-            && !unsafe { self.ensure_present_target(target) }
+            && !unsafe { self.ensure_present_target(output) }
         {
             target = window_size;
+            output = window_size;
         }
 
         // Keep the deferred pipeline in sync with the TAA setting. The setter
@@ -3629,12 +3652,17 @@ impl Renderer {
                     }
                 }
                 // Everything 3D (scene, overlays and their post stack) is now
-                // in the target-sized corner of the back buffer; stretch it
+                // in the output-sized corner of the back buffer; stretch it
                 // before the 2D pass draws at native resolution.
-                unsafe { self.present_scaled(target) };
+                unsafe { self.present_scaled(output) };
                 return;
             }
         }
+
+        // The forward path draws straight into the window-sized default
+        // framebuffer and has no composite that could resolve a supersampled
+        // target, so its viewport is the presented size: the old cap, exactly.
+        let target = output;
 
         unsafe {
             gl::glViewport(0, 0, target.0 as i32, target.1 as i32);
@@ -7064,14 +7092,21 @@ mod tests {
         assert_eq!(result, Ok(None));
     }
 
-    /// The package pin: `0.5` halves the deferred targets, and `1.0` is the
+    /// The package pin: `0.5` halves the deferred targets, `1.0` is the
     /// identity arm - the target is the window and no presenter pass runs, so
-    /// the 1280x720 reference image is exactly today's.
+    /// the 1280x720 reference image is exactly today's - and above 1.0 the
+    /// target grows past the window while the output stays the window.
     #[test]
     fn render_scale_halves_the_targets_and_is_the_identity_at_one() {
         assert_eq!(scaled_target_size(1280, 720, 0.5), (640, 360));
         assert_eq!(scaled_target_size(1920, 1080, 0.5), (960, 540));
         assert_eq!(effective_target_size((1280, 720), 0.5), (640, 360));
+        // Below native the target is the output, so the presenter runs.
+        assert_eq!(
+            output_size((1280, 720), effective_target_size((1280, 720), 0.5)),
+            (640, 360)
+        );
+        assert!(needs_present((1280, 720), (640, 360)));
 
         assert_eq!(scaled_target_size(1280, 720, 1.0), (1280, 720));
         assert_eq!(effective_target_size((1280, 720), 1.0), (1280, 720));
@@ -7098,14 +7133,34 @@ mod tests {
         assert_eq!(scaled_target_size(1, 1, RENDER_SCALE_MIN), (1, 1));
     }
 
+    /// Supersampling is real now: above 1.0 the target follows the scale
+    /// instead of being capped at the window, because `GpuDeferred` has an
+    /// output size distinct from its targets and resolves the larger target
+    /// down to the window at composite time. The presenter must stay bypassed
+    /// on that arm - the composite already wrote a window-sized image - and
+    /// keep running below native, where the target is the presented image.
     #[test]
-    fn effective_render_target_never_exceeds_the_window() {
-        // The presenter can only enlarge, so values above native render at
-        // native until the deferred pipeline exposes an output size.
-        assert_eq!(effective_target_size((1280, 720), 2.0), (1280, 720));
-        assert_eq!(effective_target_size((1280, 720), 1.5), (1280, 720));
-        assert_eq!(effective_target_size((1280, 720), 0.75), (960, 540));
-        assert_eq!(effective_target_size((1280, 720), 0.25), (320, 180));
+    fn effective_render_target_follows_the_scale_and_presents_only_below_native() {
+        let window = (1280, 720);
+        // 2.0: the target is twice the window, the output is the window.
+        let target = effective_target_size(window, 2.0);
+        assert_eq!(target, (2560, 1440));
+        assert_eq!(output_size(window, target), window);
+        assert!(
+            !needs_present(window, output_size(window, target)),
+            "the supersampled target resolves to the window: no presenter pass"
+        );
+        // 1.5: the same arm at a non-integer supersample.
+        let target = effective_target_size(window, 1.5);
+        assert_eq!(target, (1920, 1080));
+        assert!(!needs_present(window, output_size(window, target)));
+        // Below native the target shrinks and the presenter stretches it.
+        for (scale, expected) in [(0.75, (960, 540)), (0.25, (320, 180))] {
+            let target = effective_target_size(window, scale);
+            assert_eq!(target, expected);
+            assert_eq!(output_size(window, target), expected);
+            assert!(needs_present(window, output_size(window, target)));
+        }
     }
 
     #[test]
