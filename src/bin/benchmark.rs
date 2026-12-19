@@ -37,8 +37,9 @@ use ow_render::renderer::{
 };
 use ow_render::material::MaterialProperty;
 use ow_render::gpu_deferred::{
-    clamp_history, cycle_accumulate, jittered_projection, motion_vector_between, resolve_cycle,
-    sanitize_color, taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuInstancedObject,
+    clamp_history, clip_in_view, cycle_accumulate, jittered_projection, motion_history_accepts,
+    motion_vector_between, orthographic_projection, resolve_cycle, sanitize_color,
+    taa_history_weight, taa_jitter, GpuCascade, GpuDeferred, GpuInstancedObject,
     GpuInstancedObjectHistory, GpuLighting, GpuMaterial, GpuObject, GpuObjectHistory,
     GpuPointLight, GpuSpotLight,
 };
@@ -5977,6 +5978,590 @@ fn parity_scene_cascaded_shadows(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     vec![cascaded_metrics]
 }
 
+/// Checkerboard quad in the xy plane: `cells` x `cells` alternating
+/// vertex-coloured squares. The high-frequency albedo is the same idea the
+/// object-motion pin uses: a wrong history texel cannot average into a flat
+/// surface, so an accepted or rejected sample is visible in the resolved image.
+fn parity_checker_quad(cells: u32, extent: f32) -> (Vec<Vertex>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for row in 0..cells {
+        for column in 0..cells {
+            let x0 = -extent + 2.0 * extent * column as f32 / cells as f32;
+            let x1 = -extent + 2.0 * extent * (column + 1) as f32 / cells as f32;
+            let y0 = -extent + 2.0 * extent * row as f32 / cells as f32;
+            let y1 = -extent + 2.0 * extent * (row + 1) as f32 / cells as f32;
+            let shade = if (row + column) % 2 == 0 { 1.0 } else { 0.0 };
+            let color = Vec4::new(shade, shade * 0.4, 1.0 - shade, 1.0);
+            let base = vertices.len() as u32;
+            for (x, y) in [(x0, y0), (x0, y1), (x1, y1), (x1, y0)] {
+                vertices.push(
+                    Vertex::new(Vec3::new(x, y, 0.0))
+                        .with_normal(Vec3::FORWARD)
+                        .with_color(color),
+                );
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    (vertices, indices)
+}
+
+/// The motion-vector rule before the clip-volume fix (`motion_vector_between`
+/// as of `a31afbb^`): only the sign of `w` is tested, so under an
+/// orthographic projection (constant `w = 1`) a point behind the camera still
+/// yields a vector with a mirrored UV. Kept as the scene's mutation control.
+fn legacy_motion_vector_between(
+    prev_view_projection: &Mat4,
+    current_view_projection: &Mat4,
+    previous_world: Vec3,
+    current_world: Vec3,
+    resolution: Vec2,
+) -> Option<(Vec2, f32)> {
+    let previous =
+        *prev_view_projection * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+    let current =
+        *current_view_projection * Vec4::new(current_world.x, current_world.y, current_world.z, 1.0);
+    if previous.w <= 1.0e-5 || current.w <= 1.0e-5 {
+        return None;
+    }
+    let prev_ndc = Vec2::new(previous.x / previous.w, previous.y / previous.w);
+    let current_ndc = Vec2::new(current.x / current.w, current.y / current.w);
+    Some((
+        Vec2::new(
+            (prev_ndc.x - current_ndc.x) * 0.5 * resolution.x,
+            (prev_ndc.y - current_ndc.y) * 0.5 * resolution.y,
+        ),
+        previous.w,
+    ))
+}
+
+/// The resolve's history acceptance before the ortho-aware clip test
+/// (`8d94c2f`): a bare `clip.w > 0.0` gate and depth agreements expressed on
+/// `clip.w`, which is a constant 1 under an orthographic projection, so the
+/// object branch accepts any valid surface the vector names.
+fn legacy_motion_history_accepts(
+    prev_view_projection: &Mat4,
+    current: Vec3,
+    previous: Option<Vec3>,
+    motion_w: f32,
+    prev_uv: Vec2,
+    inv_resolution: Vec2,
+) -> bool {
+    if !(0.0..=1.0).contains(&prev_uv.x) || !(0.0..=1.0).contains(&prev_uv.y) {
+        return false;
+    }
+    let clip = *prev_view_projection * Vec4::new(current.x, current.y, current.z, 1.0);
+    if clip.w <= 0.0 {
+        return false;
+    }
+    let Some(previous) = previous else {
+        return false;
+    };
+    let previous_clip = *prev_view_projection * Vec4::new(previous.x, previous.y, previous.z, 1.0);
+    let expected = Vec2::new(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5);
+    let velocity_error_px = Vec2::new(
+        (prev_uv.x - expected.x) / inv_resolution.x,
+        (prev_uv.y - expected.y) / inv_resolution.y,
+    )
+    .length();
+    if velocity_error_px <= 1.0 {
+        let tolerance = 0.05f32.max(0.02 * clip.w);
+        (motion_w - clip.w).abs() <= tolerance && (previous - current).length() <= tolerance
+    } else {
+        let tolerance = 0.05f32.max(0.02 * previous_clip.w.abs());
+        previous_clip.w > 0.0 && (motion_w - previous_clip.w).abs() <= tolerance
+    }
+}
+
+/// The ortho scene's view volume: 16 x 12 world units (matching the 640x480
+/// parity target's aspect) spanning `0.1..=20` in front of the camera. The far
+/// plane stays moderate on purpose: the resolve classifies a projection as
+/// orthographic from the magnitude of the previous view-projection's depth
+/// translation, which a very deep ortho range inflates past its threshold.
+const ORTHO_SCENE_HALF_WIDTH: f32 = 8.0;
+const ORTHO_SCENE_HALF_HEIGHT: f32 = 6.0;
+const ORTHO_SCENE_NEAR: f32 = 0.1;
+const ORTHO_SCENE_FAR: f32 = 20.0;
+
+/// Software reference renderer with a genuine orthographic camera: the camera
+/// library's own [`ow_render::camera::CameraType::Orthographic`] type with the
+/// same view and projection as the GPU submission (not a perspective camera
+/// with an overridden matrix).
+fn parity_ortho_reference(eye: Vec3, view: Mat4, projection: Mat4) -> DeferredRenderer {
+    let reference = DeferredRenderer::new(DeferredConfig {
+        width: PARITY_WIDTH,
+        height: PARITY_HEIGHT,
+        shadow_map_size: 1024,
+        ..DeferredConfig::default()
+    });
+    let mut camera = DeferredCamera::new_orthographic(
+        eye,
+        -ORTHO_SCENE_HALF_WIDTH,
+        ORTHO_SCENE_HALF_WIDTH,
+        -ORTHO_SCENE_HALF_HEIGHT,
+        ORTHO_SCENE_HALF_HEIGHT,
+        ORTHO_SCENE_NEAR,
+        ORTHO_SCENE_FAR,
+    );
+    camera.view_matrix = view;
+    camera.projection_matrix = projection;
+    camera.view_projection_matrix = projection * view;
+    camera.viewport = ow_render::camera::Viewport::new(0, 0, PARITY_WIDTH, PARITY_HEIGHT);
+    reference.add_camera(camera);
+    reference
+}
+
+/// Scene 8: orthographic TAA resolve and behind-camera history rejection.
+///
+/// The ortho depth rules are unit-pinned in `ow-render` (`clip_in_view`,
+/// `motion_history_accepts`, `motion_vector_between`); this drives them through
+/// real frames. A checkerboard quad crosses the camera plane in front of a wall
+/// while the orthographic camera stays fixed, so at the crossing frame the
+/// quad's previous position is behind the camera - where `clip.w` is a constant
+/// 1 and the pre-fix `w`-only rule accepted the mirrored history sample.
+///
+/// At every covered pixel whose previous position is outside the previous clip
+/// volume it asserts that `motion_vector_between` (fixed) returns `None` while
+/// its pre-fix `w`-only body returns a vector, that the resolved image equals
+/// the current lighting (no history contributed), and that the pre-fix
+/// acceptance rule would have kept history at most of them.
+///
+/// The mutation control replays the resolve for that frame with the pre-fix
+/// rule and must diverge from the shipped resolve above the unchanged MAE
+/// bound. After the quad settles, the resolved image is compared against the
+/// supersampled software reference under the same TAA bounds as the base
+/// variant, so the whole ortho depth path is checked on a frame.
+fn parity_scene_ortho_taa(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
+    let eye = Vec3::new(0.0, 0.0, 8.0);
+    let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+    let projection = Mat4::orthographic(
+        -ORTHO_SCENE_HALF_WIDTH,
+        ORTHO_SCENE_HALF_WIDTH,
+        -ORTHO_SCENE_HALF_HEIGHT,
+        ORTHO_SCENE_HALF_HEIGHT,
+        ORTHO_SCENE_NEAR,
+        ORTHO_SCENE_FAR,
+    );
+    // The resolve classifies the projection kind from the matrix's last row;
+    // the scene is only meaningful if that classifier agrees it is ortho.
+    assert!(
+        orthographic_projection(&(projection * view)),
+        "the ortho scene must be classified as orthographic by the resolve's own rule"
+    );
+    let light_dir = Vec3::new(-0.2, -0.3, -0.93).normalize();
+    let lighting = GpuLighting::new(light_dir, Vec3::ONE, eye, Vec3::ZERO);
+    let width = PARITY_WIDTH as usize;
+    let height = PARITY_HEIGHT as usize;
+    let inv_resolution = Vec2::new(1.0 / width as f32, 1.0 / height as f32);
+    let resolution = Vec2::new(width as f32, height as f32);
+
+    let (plane_vertices, plane_indices) = bench_plane_mesh(1.0);
+    let wall_model = Mat4::identity()
+        .translate(Vec3::new(0.0, 0.0, -2.0))
+        .scale(Vec3::new(20.0, 20.0, 1.0));
+    // Midway between the checker's 1.0 and 0.0 shades: the wall's settled
+    // history then lands inside the 3x3 neighbourhood box at cell edges, so
+    // the mutation control measures the blend itself instead of the clamp.
+    let wall_vertices: Vec<Vertex> = plane_vertices
+        .iter()
+        .map(|vertex| vertex.with_color(Vec4::new(0.5, 0.2, 0.5, 1.0)))
+        .collect();
+    const CHECKER_CELLS: u32 = 96;
+    const CHECKER_EXTENT: f32 = 8.0;
+    let (checker_vertices, checker_indices) =
+        parity_checker_quad(CHECKER_CELLS, CHECKER_EXTENT);
+
+    let wall = || GpuObject {
+        vertices: &wall_vertices,
+        indices: &plane_indices,
+        model: wall_model,
+        material: GpuMaterial::flat(0.5, 0.0),
+        bones: None,
+        bone_count: 0,
+    };
+    let checker = |model: Mat4| GpuObject {
+        vertices: &checker_vertices,
+        indices: &checker_indices,
+        model,
+        material: GpuMaterial::flat(0.5, 0.0),
+        bones: None,
+        bone_count: 0,
+    };
+
+    assert!(
+        !gpu.taa_enabled(),
+        "the ortho TAA scene drives TAA itself and starts with it off"
+    );
+    gpu.set_taa_enabled(true);
+    assert!(
+        gpu.taa_enabled(),
+        "TAA history targets could not be allocated"
+    );
+    gpu.reset_taa_history();
+    let mut frame = 0u32;
+    let mut previous_projection = projection;
+    // Warm-up: the wall fills a full jitter cycle of history while the quad
+    // sits behind the camera and is clipped out of the frame entirely.
+    for _ in 0..TAA_CONVERGENCE_FRAMES / 2 {
+        let objects = [GpuObjectHistory::new(wall())];
+        previous_projection = gpu.render_with_history(&objects, &view, &projection, &lighting);
+        gpu.finish();
+        frame += 1;
+    }
+    let previous_resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let previous_position = gpu.read_position();
+    let previous_view_projection = previous_projection * view;
+    let weight = taa_history_weight(frame);
+
+    // Crossing frame: the quad was behind the camera last frame (z = 12, the
+    // eye is at z = 8) and is in front now (z = 4), shifted sideways so its
+    // stored vector is an object vector, not the camera reprojection, and the
+    // wall's settled history sits at the mirrored pixel.
+    let behind_model = Mat4::translation(Vec3::new(2.0, 0.0, 12.0));
+    let crossing_model = Mat4::translation(Vec3::new(0.0, 0.0, 4.0));
+    let objects = [
+        GpuObjectHistory::new(wall()),
+        GpuObjectHistory::new(checker(crossing_model)).with_previous_model(behind_model),
+    ];
+    let crossing_projection = gpu.render_with_history(&objects, &view, &projection, &lighting);
+    gpu.finish();
+    let current_view_projection = crossing_projection * view;
+    let current = gpu.read_lighting();
+    let position = gpu.read_position();
+    let velocity = gpu.read_velocity();
+    let resolved = gpu.read_taa_resolved().expect("TAA history target");
+    let accumulation = gpu.read_taa_accumulation().expect("cycle state");
+    assert!(
+        accumulation.iter().all(|state| state.w == 0.0),
+        "the crossing frame must take the EMA path (tracked object motion), \
+         otherwise the one-frame replay below does not describe the resolve"
+    );
+
+    let inverse_crossing = crossing_model
+        .inverse()
+        .expect("a translation is invertible");
+    let previous_world_of = |current_world: Vec3| {
+        behind_model.transform_point(inverse_crossing.transform_point(current_world))
+    };
+    let previous_colors: Vec<Vec3> = previous_resolved
+        .iter()
+        .map(|pixel| Vec3::new(pixel.x, pixel.y, pixel.z))
+        .collect();
+    let neighbourhood = |x: usize, y: usize| -> (Vec3, Vec3) {
+        let centre = current[y * width + x];
+        let mut lo = Vec3::new(centre.x, centre.y, centre.z);
+        let mut hi = lo;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as usize;
+                let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as usize;
+                let neighbour = current[ny * width + nx];
+                lo = Vec3::new(
+                    lo.x.min(neighbour.x),
+                    lo.y.min(neighbour.y),
+                    lo.z.min(neighbour.z),
+                );
+                hi = Vec3::new(
+                    hi.x.max(neighbour.x),
+                    hi.y.max(neighbour.y),
+                    hi.z.max(neighbour.z),
+                );
+            }
+        }
+        (lo, hi)
+    };
+
+    let (mut behind, mut fixed_vector_some, mut legacy_vector_some) = (0usize, 0usize, 0usize);
+    let (mut legacy_accepts, mut behind_leaked, mut behind_without_vector) = (0usize, 0usize, 0usize);
+    let (mut mutation_count, mut mutation_sum) = (0usize, 0.0f64);
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            let p = position[index];
+            if p.w < 0.5 {
+                continue;
+            }
+            // Only quad fragments: the wall is a different world depth.
+            let local = inverse_crossing.transform_point(Vec3::new(p.x, p.y, p.z));
+            if local.z.abs() > 0.01
+                || local.x.abs() > CHECKER_EXTENT
+                || local.y.abs() > CHECKER_EXTENT
+            {
+                continue;
+            }
+            let world = Vec3::new(p.x, p.y, p.z);
+            let previous_world = previous_world_of(world);
+            let previous_clip = previous_view_projection
+                * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+            let current_clip = current_view_projection
+                * Vec4::new(world.x, world.y, world.z, 1.0);
+            if clip_in_view(previous_clip) || !clip_in_view(current_clip) {
+                continue;
+            }
+            behind += 1;
+            if motion_vector_between(
+                &previous_view_projection,
+                &current_view_projection,
+                previous_world,
+                world,
+                resolution,
+            )
+            .is_some()
+            {
+                fixed_vector_some += 1;
+            }
+            if legacy_motion_vector_between(
+                &previous_view_projection,
+                &current_view_projection,
+                previous_world,
+                world,
+                resolution,
+            )
+            .is_some()
+            {
+                legacy_vector_some += 1;
+            }
+            // What the shipped resolve actually did with this pixel's history.
+            let shipped_diff = (resolved[index].x - current[index].x)
+                .abs()
+                .max((resolved[index].y - current[index].y).abs())
+                .max((resolved[index].z - current[index].z).abs());
+            if shipped_diff > 1.0e-3 {
+                behind_leaked += 1;
+            }
+
+            let motion = velocity[index];
+            if motion.w < 0.5 || !motion.x.is_finite() || !motion.y.is_finite() {
+                behind_without_vector += 1;
+                continue;
+            }
+            let u = (x as f32 + 0.5) / width as f32;
+            let v = ((height - 1 - y) as f32 + 0.5) / height as f32;
+            let prev_uv = Vec2::new(
+                u + motion.x / width as f32,
+                v + motion.y / height as f32,
+            );
+            if !(0.0..=1.0).contains(&prev_uv.x) || !(0.0..=1.0).contains(&prev_uv.y) {
+                continue;
+            }
+            // Nearest fetch of the previous position: the shader filters it
+            // bilinearly, but the wall is one flat depth, so the acceptance
+            // decision below is the same either way.
+            let ix = ((prev_uv.x * width as f32) as i32).clamp(0, width as i32 - 1) as usize;
+            let iy = ((prev_uv.y * height as f32) as i32).clamp(0, height as i32 - 1) as usize;
+            let previous_surface = previous_position[(height - 1 - iy) * width + ix];
+            let previous_surface =
+                if previous_surface.w >= 0.5 && finite_vec4(previous_surface) {
+                    Some(previous_surface.xyz())
+                } else {
+                    None
+                };
+            let fixed_accept = motion_history_accepts(
+                &previous_view_projection,
+                world,
+                previous_surface,
+                motion.z,
+                prev_uv,
+                inv_resolution,
+            );
+            let legacy_accept = legacy_motion_history_accepts(
+                &previous_view_projection,
+                world,
+                previous_surface,
+                motion.z,
+                prev_uv,
+                inv_resolution,
+            );
+            if legacy_accept {
+                legacy_accepts += 1;
+            }
+            if legacy_accept && !fixed_accept {
+                // One-frame replay of the pre-fix resolve at this pixel: same
+                // history fetch, neighbourhood box and blend as the shader,
+                // only the acceptance rule differs.
+                let (lo, hi) = neighbourhood(x, y);
+                let history =
+                    sample_history_bilinear(&previous_colors, width, height, prev_uv.x, prev_uv.y);
+                let mut replayed = Vec3::new(current[index].x, current[index].y, current[index].z)
+                    * (1.0 - weight)
+                    + clamp_history(history, lo, hi) * weight;
+                replayed = clamp_history(replayed, lo, hi);
+                mutation_sum += ((replayed.x - resolved[index].x).abs()
+                    + (replayed.y - resolved[index].y).abs()
+                    + (replayed.z - resolved[index].z).abs())
+                    as f64
+                    / 3.0;
+                mutation_count += 1;
+            }
+        }
+    }
+    println!(
+        "  [ortho TAA] behind-camera covered px: {behind} | fixed motion_vector_between Some: {fixed_vector_some} | pre-fix w-only Some: {legacy_vector_some}"
+    );
+    println!(
+        "  [ortho TAA] behind-camera px: shipped resolve leaked history at {behind_leaked} | pre-fix resolve rule would have kept it at {legacy_accepts} | pixels without a stored vector {behind_without_vector}"
+    );
+    assert!(behind > 10_000, "only {behind} behind-camera pixels were covered");
+    assert_eq!(
+        behind_without_vector, 0,
+        "the geometry pass must store a valid vector for every behind-camera point under ortho \
+         (w is a constant 1), so the rejection above comes from the clip-volume test, not from an \
+         invalid vector"
+    );
+    assert_eq!(
+        fixed_vector_some, 0,
+        "the fixed clip-volume rule must reject every behind-camera point"
+    );
+    assert_eq!(
+        legacy_vector_some, behind,
+        "the pre-fix w-only rule accepts every behind-camera point (w is a constant 1)"
+    );
+    assert_eq!(
+        behind_leaked, 0,
+        "a behind-camera point contributed history to {behind_leaked} px"
+    );
+    assert!(
+        legacy_accepts * 2 > behind,
+        "only {legacy_accepts} of {behind} behind-camera px are mutation-sensitive"
+    );
+    let mutation_mae = mutation_sum / (width * height) as f64;
+    let mae_bound = ParityBounds::default().mae;
+    println!(
+        "  [ortho TAA] mutation control (pre-fix w-only rule): {mutation_count} px re-accepted history | MAE vs the shipped resolve {mutation_mae:.4} (bound {mae_bound})"
+    );
+    assert!(
+        mutation_count > 10_000,
+        "the mutation control touched only {mutation_count} px"
+    );
+    assert!(
+        mutation_mae > mae_bound,
+        "the pre-fix rule only diverges {mutation_mae:.4} (< {mae_bound}), so this scene does not exercise the fix"
+    );
+
+    // Final pose: the quad settles in front of the wall and the static-camera
+    // cycle resolve converges to the uniform jitter-phase mean.
+    gpu.reset_taa_history();
+    let final_model = Mat4::identity();
+    for _ in 0..TAA_CONVERGENCE_FRAMES {
+        let objects = [
+            GpuObjectHistory::new(wall()),
+            GpuObjectHistory::new(checker(final_model)),
+        ];
+        gpu.render_with_history(&objects, &view, &projection, &lighting);
+        gpu.finish();
+    }
+    let resolved_final = gpu.read_taa_resolved().expect("TAA history target");
+    let last_lighting = gpu.read_lighting();
+    let last_phase = (TAA_CONVERGENCE_FRAMES - 1) % taa_jitter_cycle();
+
+    let reference = parity_ortho_reference(eye, view, projection);
+    let wall_mesh = reference.register_mesh(
+        DeferredMesh::new("ortho wall")
+            .with_vertices(wall_vertices.clone())
+            .with_indices(plane_indices.clone()),
+    );
+    let checker_mesh = reference.register_mesh(
+        DeferredMesh::new("ortho checker")
+            .with_vertices(checker_vertices.clone())
+            .with_indices(checker_indices.clone()),
+    );
+    let material_id = reference.register_material(
+        DeferredMaterial::new("ortho")
+            .with_base_color(Vec4::ONE)
+            .with_roughness(0.5)
+            .with_metallic(0.0),
+    );
+    reference.add_object(RenderObject::new(wall_mesh, wall_model).with_material(material_id));
+    reference.add_object(RenderObject::new(checker_mesh, final_model).with_material(material_id));
+    reference.add_light(
+        DeferredLight::new("sun", DeferredLightType::Directional)
+            .with_direction(light_dir)
+            .with_color(Vec3::ONE)
+            .with_intensity(1.0)
+            .with_shadows(false),
+    );
+    let supersampled = software_lighting_supersampled(
+        &reference,
+        &parity_shadow_pass(1),
+        &projection,
+        true,
+        last_phase,
+    );
+    let covered = |index: usize| resolved_final[index].w >= 0.5;
+    let excluded: Vec<bool> = (0..supersampled.lighting.len())
+        .map(|index| {
+            supersampled.coverage[index] < 1.0
+                || supersampled.position_instability[index] > TAA_TEMPORAL_IDENTITY_TOLERANCE
+        })
+        .collect();
+    let mut metrics = parity_metrics_excluding(
+        "ortho TAA resolved (supersampled reference)",
+        gpu,
+        &reference,
+        &view,
+        &projection,
+        &resolved_final,
+        &supersampled.lighting,
+        &supersampled.depth,
+        &excluded,
+    );
+    // Same TAA bounds as the base variant: MAE and interior MAE keep the
+    // global gates, the rest are regression bounds for a temporal image.
+    metrics.bounds = ParityBounds {
+        p95: 0.08,
+        edge_mae: 0.03,
+        interior_max: 0.15,
+        ..ParityBounds::default()
+    };
+    println!(
+        "  [ortho TAA] asserted bounds: MAE {:.4} < {} | p95 {:.4} < {} | edge MAE {:.4} < {} | interior MAE {:.4} < {} | interior max {:.4} < {}",
+        metrics.mae,
+        metrics.bounds.mae,
+        metrics.p95,
+        metrics.bounds.p95,
+        metrics.edge_mae,
+        metrics.bounds.edge_mae,
+        metrics.interior_mae,
+        metrics.bounds.interior_mae,
+        metrics.interior_max_diff,
+        metrics.bounds.interior_max
+    );
+    let failures = metrics.failures();
+    println!(
+        "  [ortho TAA] failures() checks: {}",
+        if failures.is_empty() {
+            "none".to_string()
+        } else {
+            failures.join(" | ")
+        }
+    );
+    assert!(
+        failures.is_empty(),
+        "ortho TAA parity failed {} check(s):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+    let (taa_error, covered_count) =
+        mean_abs_difference_masked(&resolved_final, &supersampled.lighting, covered);
+    let (single_error, _) =
+        mean_abs_difference_masked(&last_lighting, &supersampled.lighting, covered);
+    println!(
+        "  [ortho TAA] vs supersampled over {covered_count} covered px: TAA MAE {taa_error:.4} | single jittered frame MAE {single_error:.4}"
+    );
+    assert!(
+        taa_error < 0.014,
+        "ortho TAA-resolved MAE {taa_error:.4} regressed past the existing 0.014 bound"
+    );
+
+    gpu.set_taa_enabled(false);
+    assert!(
+        !gpu.taa_enabled(),
+        "TAA must be off again for the remaining scenes"
+    );
+    vec![metrics]
+}
+
 fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     let mut metrics = Vec::new();
     metrics.extend(parity_scene_textured_normal_map(gpu));
@@ -5986,6 +6571,7 @@ fn focused_parity_scenes(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
     metrics.extend(parity_scene_fog(gpu));
     metrics.extend(parity_scene_skinned(gpu));
     metrics.extend(parity_scene_cascaded_shadows(gpu));
+    metrics.extend(parity_scene_ortho_taa(gpu));
     metrics
 }
 
@@ -7085,6 +7671,52 @@ mod tests {
         // Losing more than 10% of the interior sample must also trip.
         assert!(
             !surface_exclusion_failures("synthetic", 10_000, 50, 8_000, 1_000, 950).is_empty()
+        );
+    }
+
+    /// Under an orthographic projection `clip.w` is a constant 1, so the
+    /// pre-fix `w`-only rule accepts a behind-camera surface while the fixed
+    /// clip-volume rule rejects it. This is the predicate the ortho GPU scene's
+    /// mutation control replays.
+    #[test]
+    fn ortho_legacy_w_only_rule_accepts_a_behind_camera_surface() {
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 100.0);
+        let previous = projection * view;
+        assert!(orthographic_projection(&previous));
+        let inv_resolution = Vec2::new(1.0 / 640.0, 1.0 / 480.0);
+        // The fragment is in front; the surface stored at the pixel its vector
+        // names is behind the camera.
+        let front = Vec3::new(0.0, 0.0, 0.0);
+        let behind = Vec3::new(0.0, 0.0, 20.0);
+        let front_clip = previous * Vec4::new(front.x, front.y, front.z, 1.0);
+        let expected = Vec2::new(
+            front_clip.x / front_clip.w * 0.5 + 0.5,
+            front_clip.y / front_clip.w * 0.5 + 0.5,
+        );
+        // Three pixels away from the camera reprojection: an object vector.
+        let object_uv = Vec2::new(expected.x + 3.0 * inv_resolution.x, expected.y);
+        assert!(
+            legacy_motion_history_accepts(
+                &previous,
+                front,
+                Some(behind),
+                front_clip.w,
+                object_uv,
+                inv_resolution
+            ),
+            "the pre-fix rule accepts the behind-camera surface: w is a constant 1"
+        );
+        assert!(
+            !motion_history_accepts(
+                &previous,
+                front,
+                Some(behind),
+                front_clip.w,
+                object_uv,
+                inv_resolution
+            ),
+            "the fixed clip-volume rule rejects it"
         );
     }
 }
