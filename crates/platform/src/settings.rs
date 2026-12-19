@@ -26,6 +26,13 @@ pub struct VideoSettings {
     pub render_scale: f32,
     /// Temporal anti-aliasing on the deferred path (off for parity captures).
     pub taa: bool,
+    /// Draw the blended overlays into the HDR image before the TAA resolve
+    /// instead of after the post composite (`overlay_in_hdr` in the INI).
+    ///
+    /// On by default, reproducing the pre-setting image. Only honoured while
+    /// [`Self::taa`] is on: without a resolve there is no history to join, and
+    /// the legacy chain stays byte-identical.
+    pub overlay_in_hdr: bool,
 }
 
 impl Default for VideoSettings {
@@ -38,6 +45,7 @@ impl Default for VideoSettings {
             frame_cap: FrameCap::Fps60,
             render_scale: 1.0,
             taa: false,
+            overlay_in_hdr: true,
         }
     }
 }
@@ -356,6 +364,11 @@ impl EngineSettings {
         let _ = writeln!(out, "frame_cap={}", self.video.frame_cap.as_str());
         let _ = writeln!(out, "render_scale={:.2}", self.video.render_scale);
         let _ = writeln!(out, "taa={}", u8::from(self.video.taa));
+        let _ = writeln!(
+            out,
+            "overlay_in_hdr={}",
+            u8::from(self.video.overlay_in_hdr)
+        );
 
         out.push_str("\n[audio]\n");
         let _ = writeln!(out, "master_volume={:.2}", self.audio.master_volume);
@@ -505,6 +518,10 @@ impl EngineSettings {
                 }
                 ("video", "taa") => {
                     settings.video.taa = parse_bool(value).unwrap_or(settings.video.taa);
+                }
+                ("video", "overlay_in_hdr") => {
+                    settings.video.overlay_in_hdr =
+                        parse_bool(value).unwrap_or(settings.video.overlay_in_hdr);
                 }
                 ("audio", "master_volume") => {
                     if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
@@ -970,6 +987,42 @@ last_slot=0
         // A malformed value is ignored instead of failing the file.
         assert!(!EngineSettings::from_ini("[video]\ntaa=maybe\n").video.taa);
         assert!(EngineSettings::from_ini("[video]\ntaa=yes\n").video.taa);
+    }
+
+    #[test]
+    fn overlay_hdr_policy_round_trips_through_ini_with_an_on_default() {
+        let mut settings = EngineSettings::default();
+        assert!(
+            settings.video.overlay_in_hdr,
+            "the default must reproduce the pre-setting image"
+        );
+        assert!(settings.to_ini().contains("overlay_in_hdr=1"));
+
+        settings.video.overlay_in_hdr = false;
+        let text = settings.to_ini();
+        assert!(text.contains("overlay_in_hdr=0"), "{text}");
+        let parsed = EngineSettings::from_ini(&text);
+        assert!(!parsed.video.overlay_in_hdr);
+        assert_eq!(parsed, settings);
+
+        // A malformed value falls back to the documented default instead of
+        // failing the file, like every other boolean in the section.
+        assert!(
+            EngineSettings::from_ini("[video]\noverlay_in_hdr=maybe\n")
+                .video
+                .overlay_in_hdr
+        );
+        assert!(
+            !EngineSettings::from_ini("[video]\noverlay_in_hdr=off\n")
+                .video
+                .overlay_in_hdr
+        );
+        // A later malformed duplicate keeps the earlier valid value.
+        assert!(
+            !EngineSettings::from_ini("[video]\noverlay_in_hdr=0\noverlay_in_hdr=maybe\n")
+                .video
+                .overlay_in_hdr
+        );
     }
 
     #[test]

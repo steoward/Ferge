@@ -366,6 +366,8 @@ pub enum MenuItem {
     Quit,
     /// Settings-page-only toggle; never part of the main item list.
     TemporalAa,
+    /// Settings-page-only toggle for the overlay-in-HDR policy.
+    OverlayInHdr,
     /// Settings-page-only toggle for the persisted Y-axis inversion.
     InvertY,
     /// Settings-page-only rebinding entry point.
@@ -400,6 +402,7 @@ impl MenuItem {
             MenuItem::Restart => "RESTART CHECKPOINT",
             MenuItem::Quit => "QUIT TO DESKTOP",
             MenuItem::TemporalAa => "TEMPORAL AA",
+            MenuItem::OverlayInHdr => "OVERLAYS IN HDR",
             MenuItem::InvertY => "INVERT Y",
             MenuItem::Bindings => "BINDINGS",
             MenuItem::ResetBindings => "RESET DEFAULTS",
@@ -961,6 +964,8 @@ pub struct PauseMenu {
     pub sensitivity: f32,
     /// Temporal anti-aliasing toggle, mirrored into the engine settings.
     pub taa: bool,
+    /// Overlay-in-HDR policy toggle, mirrored into the engine settings.
+    pub overlay_in_hdr: bool,
     /// Inverted Y-axis toggle, mirrored into the engine settings.
     pub invert_y: bool,
     /// Master-bus EQ/limiter/bypass values edited on the AUDIO page.
@@ -1031,6 +1036,7 @@ pub struct MenuFingerprint {
     muted: bool,
     sensitivity: u32,
     taa: bool,
+    overlay_in_hdr: bool,
     invert_y: bool,
     master_bus: bool,
     eq_low_db: u32,
@@ -1089,6 +1095,7 @@ impl PauseMenu {
             muted,
             sensitivity: finite_clamp(sensitivity, 0.25, 3.0, 1.0),
             taa: false,
+            overlay_in_hdr: true,
             invert_y: false,
             master_bus: MasterBusOptions::default(),
             bindings: default_action_map(),
@@ -1299,15 +1306,26 @@ impl PauseMenu {
                 title: "VIDEO".to_string(),
                 sections: vec![SettingsSection {
                     header: "RENDERING".to_string(),
-                    rows: vec![SettingsRow {
-                        label: "TEMPORAL AA".to_string(),
-                        value: if self.taa {
-                            "ON".to_string()
-                        } else {
-                            "OFF".to_string()
+                    rows: vec![
+                        SettingsRow {
+                            label: "TEMPORAL AA".to_string(),
+                            value: if self.taa {
+                                "ON".to_string()
+                            } else {
+                                "OFF".to_string()
+                            },
+                            kind: SettingsKind::Toggle,
                         },
-                        kind: SettingsKind::Toggle,
-                    }],
+                        SettingsRow {
+                            label: "OVERLAYS IN HDR".to_string(),
+                            value: if self.overlay_in_hdr {
+                                "ON".to_string()
+                            } else {
+                                "OFF".to_string()
+                            },
+                            kind: SettingsKind::Toggle,
+                        },
+                    ],
                 }],
             },
             SettingsPage {
@@ -1393,6 +1411,7 @@ impl PauseMenu {
             .copied()
             .chain([
                 MenuItem::TemporalAa,
+                MenuItem::OverlayInHdr,
                 MenuItem::InvertY,
                 MenuItem::Bindings,
                 MenuItem::ResetBindings,
@@ -2013,6 +2032,7 @@ impl PauseMenu {
             muted: self.muted,
             sensitivity: self.sensitivity.to_bits(),
             taa: self.taa,
+            overlay_in_hdr: self.overlay_in_hdr,
             invert_y: self.invert_y,
             master_bus: self.master_bus.enabled,
             eq_low_db: self.master_bus.eq_low_db.to_bits(),
@@ -2239,6 +2259,12 @@ impl PauseMenu {
             MenuItem::TemporalAa => {
                 if enter || left || right {
                     self.taa = !self.taa;
+                    self.dirty = true;
+                }
+            }
+            MenuItem::OverlayInHdr => {
+                if enter || left || right {
+                    self.overlay_in_hdr = !self.overlay_in_hdr;
                     self.dirty = true;
                 }
             }
@@ -3165,6 +3191,53 @@ limiter=yes
     }
 
     #[test]
+    fn video_settings_page_toggles_overlay_hdr() {
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        menu.handle(tab_keys(false)); // open settings on AUDIO
+        menu.handle(MenuKeys::default());
+        menu.handle(tab_keys(false)); // AUDIO -> VIDEO
+        menu.handle(MenuKeys::default());
+
+        let page = texts(&menu, viewport);
+        for expected in ["VIDEO", "RENDERING", "OVERLAYS IN HDR", "ON"] {
+            assert!(
+                page.iter().any(|text| text == expected),
+                "missing {expected}: {page:?}"
+            );
+        }
+
+        // Row 1 is OVERLAYS IN HDR (row 0 is TEMPORAL AA); Right toggles it.
+        menu.handle(keys(false, false, true, false, false, false));
+        menu.handle(MenuKeys::default());
+        let before = menu.fingerprint(true);
+        menu.handle(keys(false, false, false, false, true, false));
+        menu.handle(MenuKeys::default());
+        assert!(!menu.overlay_in_hdr, "Right must toggle overlays out of HDR");
+        assert!(
+            menu.take_dirty(),
+            "toggling the overlay policy must flag the settings dirty"
+        );
+        assert_ne!(
+            before,
+            menu.fingerprint(true),
+            "fingerprint tracks the overlay policy"
+        );
+
+        let page = texts(&menu, viewport);
+        assert!(
+            page.iter().filter(|text| *text == "OFF").count() >= 2,
+            "both video toggles must read OFF: {page:?}"
+        );
+
+        // Enter toggles it back exactly like the other rows.
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        assert!(menu.overlay_in_hdr);
+    }
+
+    #[test]
     fn input_settings_page_reflects_and_toggles_invert_y() {
         let viewport = ow_math::Vec2::new(1280.0, 720.0);
         let mut menu = PauseMenu::new(0.8, false, 1.0);
@@ -3278,6 +3351,10 @@ limiter=yes
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.taa = true;
         assert_ne!(base, menu.fingerprint(true), "taa");
+
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.overlay_in_hdr = false;
+        assert_ne!(base, menu.fingerprint(true), "overlay_in_hdr");
 
         let mut menu = PauseMenu::new(0.8, false, 1.0);
         menu.invert_y = true;
@@ -4426,7 +4503,7 @@ limiter=yes
     fn observable(menu: &PauseMenu, action: MenuAction) -> String {
         format!(
             "open={open} selected={selected} volume={volume:08x} muted={muted} \
-             sensitivity={sensitivity:08x} taa={taa} invert_y={invert_y} bus={bus:?} \
+             sensitivity={sensitivity:08x} taa={taa} overlay={overlay} invert_y={invert_y} bus={bus:?} \
              settings_open={settings_open} page={page} row={row} front={front:?} \
              front_selected={front_selected} missions={missions:?} markers={markers:?} \
              waypoint={waypoint:?} zoom={zoom:08x} slots={slots:?} slot_mode={slot_mode:?} \
@@ -4441,6 +4518,7 @@ limiter=yes
             muted = menu.muted,
             sensitivity = menu.sensitivity.to_bits(),
             taa = menu.taa,
+            overlay = menu.overlay_in_hdr,
             invert_y = menu.invert_y,
             bus = (
                 menu.master_bus.enabled,
@@ -4563,6 +4641,7 @@ limiter=yes
                         }
                         7 => {
                             menu.taa = rng.flip();
+                            menu.overlay_in_hdr = rng.flip();
                             menu.invert_y = rng.flip();
                         }
                         8 => menu.load_bindings(&hostile_overrides(&mut rng)),
