@@ -1317,8 +1317,10 @@ void main() {
 /// accept any surface, and a point behind the camera has `w = 1`. The resolve
 /// therefore tests the whole clip volume (`clip_in_view`: `w > 0` and
 /// `abs(z) <= w`, which rejects behind-camera and past-far points on `z`), and
-/// where a depth agreement was expressed on `w` it uses the view depth
-/// recovered from `clip.z` through the projection's depth column instead. The
+/// where a depth agreement was expressed on `w` it uses the distance past the
+/// near plane recovered from `clip.z` instead (see `view_depth`: exact from
+/// the matrix, with the eye's near offset the one term a combined
+/// view-projection cannot recover). The
 /// projection kind is read from the previous view-projection's last row
 /// (`(0, 0, -1, 0)` perspective, `(0, 0, 0, 1)` ortho), never from `w` alone:
 /// `clip.w` is the dot of `(position, 1)` with that row, so `w` is independent
@@ -1444,14 +1446,30 @@ bool orthographic_projection() {
 }
 
 // View depth of a clip position, the quantity the tolerances below are
-// relative to: clip.w under a perspective projection, and under an
-// orthographic one (constant w) recovered from clip.z through the
-// projection's depth column. Positive in front of the camera.
+// relative to. Under a perspective projection it is clip.w, the exact
+// distance along the view axis. Under an orthographic one w is constant, so
+// the depth is recovered from clip.z instead:
+//
+//   clip.z = m10 * z_view + m14       (the projection is affine in z)
+//   depth past the near plane = -z_view - near
+//                             = (clip.z + 1) * (far - near) / 2
+//   far - near = 2 / length(row2.xyz) (row2 = -m10 * forward, |forward| = 1)
+//
+// so (clip.z + 1) / length(row2.xyz) is exact from the matrix alone. The
+// distance from the eye is that plus `near`, the one offset a combined
+// view-projection cannot recover: sliding the eye along the view axis and
+// shifting both planes by the same amount leaves every matrix entry
+// unchanged (the eye only appears in column 3 and the w entries, which the
+// projection's own offsets absorb). Differences between samples are exact
+// either way, which is all the tests below compare, and the tolerance is
+// scaled by this near-relative value. Positive inside the view volume,
+// negative behind the camera.
 float view_depth(vec4 clip, bool orthographic) {
     if (!orthographic) {
         return clip.w;
     }
-    return -(clip.z - u_prev_view_proj[3].z) / u_prev_view_proj[2].z;
+    return (clip.z + 1.0)
+        / length(vec3(u_prev_view_proj[0].z, u_prev_view_proj[1].z, u_prev_view_proj[2].z));
 }
 
 // GLSL 1.30 has no isnan; a value is finite when it equals itself and stays
@@ -6326,12 +6344,47 @@ pub fn orthographic_projection(view_projection: &Mat4) -> bool {
 }
 
 /// View depth of a clip position, the CPU mirror of the resolve's
-/// `view_depth`: `clip.w` under a perspective projection, and under an
-/// orthographic one (constant `w`) recovered from `clip.z` through the
-/// projection's depth column. Positive in front of the camera.
+/// `view_depth`: `clip.w` under a perspective projection (the exact distance
+/// along the view axis), and under an orthographic one (constant `w`) the
+/// distance past the near plane, recovered from `clip.z`.
+///
+/// The derivation: an orthographic projection is affine in z and a rigid view
+/// keeps `w = 1`, so `clip.z = m10 * z_view + m14` and the depth past the near
+/// plane is `-z_view - near = (clip.z + 1) * (far - near) / 2`. Row 2 of the
+/// matrix is `-m10 * forward` with `|forward| = 1`, so
+/// `far - near = 2 / |row2.xyz|` is recoverable and `(clip.z + 1) / |row2.xyz|`
+/// is exact.
+///
+/// The missing `near` is not recoverable from a combined view-projection:
+/// sliding the eye along the view axis and shifting both planes by the same
+/// amount compensates in every matrix entry (the eye only appears in column 3
+/// and the `w` entries, which the projection's offsets absorb). Differences
+/// between samples are exact regardless, which is what the TAA resolve
+/// compares, and [`view_depth_in_projection`] returns the true distance
+/// when the projection itself is available. Positive inside the view volume,
+/// negative behind the camera - the pre-fix form `-(clip.z - m14) / m10`
+/// divided by the forward axis's z and could report a front point as negative.
 pub fn view_depth(view_projection: &Mat4, clip: Vec4) -> f32 {
     if orthographic_projection(view_projection) {
-        -(clip.z - view_projection.m[14]) / view_projection.m[10]
+        let depth_scale =
+            Vec3::new(view_projection.m[2], view_projection.m[6], view_projection.m[10]).length();
+        (clip.z + 1.0) / depth_scale
+    } else {
+        clip.w
+    }
+}
+
+/// The true signed distance of a clip position in front of the camera when
+/// the projection itself is available: the camera-space z through the inverse
+/// projection, negated (the camera looks down view-space `-z`), i.e.
+/// `-(P^-1 clip).z`.
+///
+/// For an orthographic projection that is `-(clip.z - m14) / m10`; for a
+/// perspective one it equals `clip.w`, returned bit for bit from `clip.w`.
+/// This is the reference [`view_depth`] misses by exactly the near plane.
+pub fn view_depth_in_projection(projection: &Mat4, clip: Vec4) -> f32 {
+    if orthographic_projection(projection) {
+        -(clip.z - projection.m[14]) / projection.m[10]
     } else {
         clip.w
     }
@@ -7989,6 +8042,115 @@ mod tests {
         let previous_clip =
             previous * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
         assert!(!clip_in_view(previous_clip));
+    }
+
+    /// The ortho view depth the resolve compares is the exact distance past
+    /// the near plane, not a value shifted by the eye: with `near = 0` a wall
+    /// 10 in front reads exactly 10, with any near it is off by exactly that
+    /// near, a front point is positive (the pre-fix formula reported the
+    /// parity quad at z=4 as -4), and differences are exact for any view
+    /// orientation (the pre-fix formula scaled them by 1/|forward.z|).
+    #[test]
+    fn ortho_view_depth_is_exact_up_to_the_near_plane() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let wall = Vec3::new(0.0, 0.0, -2.0);
+        let quad = Vec3::new(0.0, 0.0, 4.0);
+        let behind = Vec3::new(0.0, 0.0, 12.0);
+        let clip =
+            |matrix: &Mat4, point: Vec3| *matrix * Vec4::new(point.x, point.y, point.z, 1.0);
+        let true_depth = |point: Vec3| -(view * Vec4::new(point.x, point.y, point.z, 1.0)).z;
+
+        // near = 0: the near plane is the camera plane, so the recovered depth
+        // is the true distance from the camera.
+        let projection = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.0, 20.0);
+        let previous = projection * view;
+        assert!(orthographic_projection(&previous));
+        assert!((view_depth(&previous, clip(&previous, wall)) - 10.0).abs() < 1.0e-5);
+        assert!((view_depth(&previous, clip(&previous, wall)) - true_depth(wall)).abs() < 1.0e-5);
+
+        // near = 0.1: shifted by exactly the near plane, independent of the
+        // eye and of the depth range.
+        let projection = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 20.0);
+        let previous = projection * view;
+        for point in [wall, quad] {
+            let depth = view_depth(&previous, clip(&previous, point));
+            assert!(
+                (depth - (true_depth(point) - 0.1)).abs() < 1.0e-4,
+                "{point:?}: {depth} should be {}",
+                true_depth(point) - 0.1
+            );
+            assert!(
+                depth > 0.0,
+                "a point in front must be positive: {point:?} -> {depth}"
+            );
+        }
+        // Differences between samples are exact (the TAA resolve only uses
+        // those): the wall-to-quad gap is the true 6.
+        let gap = view_depth(&previous, clip(&previous, wall))
+            - view_depth(&previous, clip(&previous, quad));
+        assert!((gap - (true_depth(wall) - true_depth(quad))).abs() < 1.0e-4);
+        // Behind the camera is negative.
+        assert!(view_depth(&previous, clip(&previous, behind)) < 0.0);
+
+        // A tilted view: differences stay exact. The pre-fix formula divided
+        // them by the forward axis's z, so it only matched for a z-aligned
+        // camera.
+        let tilted_view = Mat4::look_at(Vec3::new(3.0, 4.0, 8.0), Vec3::ZERO, Vec3::UP);
+        let tilted = projection * tilted_view;
+        assert!(orthographic_projection(&tilted));
+        let a = Vec3::new(0.4, -0.2, 0.0);
+        let b = Vec3::new(-1.0, 0.5, -3.0);
+        let true_gap = -(tilted_view * Vec4::new(a.x, a.y, a.z, 1.0)).z
+            + (tilted_view * Vec4::new(b.x, b.y, b.z, 1.0)).z;
+        let recovered =
+            view_depth(&tilted, clip(&tilted, a)) - view_depth(&tilted, clip(&tilted, b));
+        assert!(
+            (recovered - true_gap).abs() < 1.0e-3,
+            "tilted-view gap {recovered} should be {true_gap}"
+        );
+    }
+
+    /// When the projection itself is available, the depth is the true signed
+    /// distance from the camera for both projection kinds: the wall 10 in
+    /// front reads 10, a point 4 behind reads -4, and the perspective path
+    /// stays `clip.w` bit for bit from both helpers.
+    #[test]
+    fn view_depth_in_projection_is_the_true_camera_distance() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 20.0);
+        let view_projection = projection * view;
+        let wall = Vec3::new(0.0, 0.0, -2.0);
+        let behind = Vec3::new(0.0, 0.0, 12.0);
+        let clip =
+            |matrix: &Mat4, point: Vec3| *matrix * Vec4::new(point.x, point.y, point.z, 1.0);
+        // The package's pin: the wall at z=-2 with the eye at z=8 is 10 in
+        // front, and a point behind the camera is negative.
+        assert!(
+            (view_depth_in_projection(&projection, clip(&view_projection, wall)) - 10.0).abs()
+                < 1.0e-5
+        );
+        assert!(view_depth_in_projection(&projection, clip(&view_projection, behind)) < 0.0);
+        // This is the camera-space z through the inverse projection, negated,
+        // at every point and not just on the axis.
+        for point in [wall, Vec3::new(0.4, -0.2, 0.0), behind] {
+            let expected = -(view * Vec4::new(point.x, point.y, point.z, 1.0)).z;
+            let depth = view_depth_in_projection(&projection, clip(&view_projection, point));
+            assert!(
+                (depth - expected).abs() < 1.0e-4,
+                "{point:?}: {depth} vs {expected}"
+            );
+        }
+        // Perspective is unchanged: exactly clip.w, bit for bit, from both
+        // helpers.
+        let perspective = Mat4::perspective(60f32.to_radians(), 4.0 / 3.0, 0.1, 200.0);
+        let previous = perspective * view;
+        for point in [wall, Vec3::new(0.4, -0.2, 0.0), behind] {
+            let clip = clip(&previous, point);
+            assert_eq!(view_depth_in_projection(&perspective, clip), clip.w);
+            assert_eq!(view_depth(&previous, clip), clip.w);
+        }
     }
 
     #[test]
