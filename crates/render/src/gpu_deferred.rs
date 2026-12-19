@@ -1320,9 +1320,16 @@ void main() {
 /// where a depth agreement was expressed on `w` it uses the view depth
 /// recovered from `clip.z` through the projection's depth column instead. The
 /// projection kind is read from the previous view-projection's last row
-/// (`(0, 0, -1, 0)` perspective, `(0, 0, 0, 1)` ortho), never from `w` alone.
-/// A projection-kind change is a [`camera_cut`], so a frame never resolves
-/// across a switch.
+/// (`(0, 0, -1, 0)` perspective, `(0, 0, 0, 1)` ortho), never from `w` alone:
+/// `clip.w` is the dot of `(position, 1)` with that row, so `w` is independent
+/// of the position exactly when the row's xyz part is zero - the definition of
+/// an orthographic projection. Under perspective the row is the camera's
+/// forward direction, a unit vector for any rigid view. Column 3 is not a
+/// projection-kind quantity: it is the clip-space image of the origin, so it
+/// moves with the eye and the depth range (a far=100 ortho at eye z=8 reads
+/// 0.84 there, past the 0.5 threshold, while far=20 reads 0.21 - the shipped
+/// scene only passed by luck). A projection-kind change is a [`camera_cut`],
+/// so a frame never resolves across a switch.
 ///
 /// Measured on the parity scene (RX 580) against the supersampled reference
 /// (the uniform mean of the 16 jitter phases): the GPU's own uniform phase
@@ -1423,13 +1430,17 @@ bool clip_in_view(vec4 clip) {
     return clip.w > 0.0 && abs(clip.z) <= clip.w;
 }
 
-// Whether the previous view-projection is orthographic. Its last row is
-// (0, 0, -1, 0) for a perspective projection and (0, 0, 0, 1) for an
-// orthographic one: the row's xyz part is a unit vector in the first case and
-// exactly zero in the second. Testing the w entry alone would not work - on
-// a perspective view-projection it is the eye's z, not 0.
+// Whether the previous view-projection is orthographic. `clip.w` is the dot of
+// (position, 1) with the matrix's last row, so w is independent of the position
+// - the meaning of an orthographic projection here - exactly when that row's
+// xyz part is zero. Under perspective the row is the camera's forward axis
+// (unit length for a rigid view); under ortho it is (0, 0, 0, 1).
+// GLSL is column-major: the last row is [0].w, [1].w, [2].w - NOT [3].xyz.
+// Column 3 is the clip-space image of the origin and moves with the eye and
+// the depth range: at eye z=8 an ortho far=100 reads 0.84 there (past the
+// threshold, the measured misclassification) while far=20 reads 0.21.
 bool orthographic_projection() {
-    return length(u_prev_view_proj[3].xyz) < 0.5;
+    return length(vec3(u_prev_view_proj[0].w, u_prev_view_proj[1].w, u_prev_view_proj[2].w)) < 0.5;
 }
 
 // View depth of a clip position, the quantity the tolerances below are
@@ -6186,11 +6197,16 @@ pub fn clip_in_view(clip: Vec4) -> bool {
 /// Whether a view-projection matrix describes an orthographic projection,
 /// the CPU mirror of the resolve's `orthographic_projection`.
 ///
-/// The matrix's last row is `(0, 0, -1, 0)` for a perspective projection and
-/// `(0, 0, 0, 1)` for an orthographic one, so the row's xyz part is a unit
-/// vector in the first case and exactly zero in the second. The `w` entry
-/// alone does not distinguish them: on a perspective view-projection it is
-/// the eye's z, not 0.
+/// `clip.w` is the dot of `(position, 1)` with the matrix's last row, so `w` is
+/// independent of the position exactly when that row's xyz part is zero - the
+/// definition of an orthographic projection. The last row is `(0, 0, -1, 0)`
+/// for a perspective projection (the camera's forward axis, a unit vector for
+/// any rigid view) and `(0, 0, 0, 1)` for an orthographic one.
+/// [`Mat4`] is column-major (`m[column * 4 + row]`), so that row is
+/// `m[3], m[7], m[11]` - never `m[12..=14]` (column 3), which is the clip-space
+/// image of the origin and varies with the eye and the depth range rather than
+/// the projection kind. The `w` entry alone does not distinguish them either:
+/// on a perspective view-projection it is the eye's z, not 0.
 pub fn orthographic_projection(view_projection: &Mat4) -> bool {
     Vec3::new(
         view_projection.m[3],
@@ -7704,7 +7720,7 @@ mod tests {
         // The shader really carries the tested expressions.
         for line in [
             "return clip.w > 0.0 && abs(clip.z) <= clip.w;",
-            "return length(u_prev_view_proj[3].xyz) < 0.5;",
+            "return length(vec3(u_prev_view_proj[0].w, u_prev_view_proj[1].w, u_prev_view_proj[2].w)) < 0.5;",
             "if (clip_in_view(clip)) {",
             "accept = clip_in_view(previous_clip) && depth_agrees;",
         ] {
@@ -7713,6 +7729,113 @@ mod tests {
                 "the resolve no longer contains `{line}`"
             );
         }
+    }
+
+    /// The projection-kind classifier must test the matrix's last row, not its
+    /// translation column. For a column-major `mat4`, `clip.w` is
+    /// `m[3]*x + m[7]*y + m[11]*z + m[15]` - the dot with the last row - so `w`
+    /// is constant exactly when that row's xyz part is zero, which is what
+    /// "orthographic" means to the resolve. Column 3 (`m[12..=14]`) is the
+    /// clip-space image of the origin and depends on the eye and the depth
+    /// range: at eye z=8 an orthographic far=100 projection reads 0.84 there
+    /// (the measured misclassification: 47,306 px of leaked history in the
+    /// ortho parity scene) and far=20 reads 0.21, which is why the shipped
+    /// scene happened to pass. The perspective row is a unit vector at any eye.
+    #[test]
+    fn projection_kind_reads_the_last_row_not_the_translation_column() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let column = |m: &Mat4| Vec3::new(m.m[12], m.m[13], m.m[14]).length();
+        let row = |m: &Mat4| Vec3::new(m.m[3], m.m[7], m.m[11]).length();
+
+        // The measured failing case: the ortho parity view volume at far=100.
+        let deep_ortho = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 100.0) * view;
+        assert!(orthographic_projection(&deep_ortho));
+        assert!(
+            row(&deep_ortho) < 1.0e-6,
+            "an ortho last row is exactly (0, 0, 0, 1): {deep_ortho:?}"
+        );
+        assert!(
+            column(&deep_ortho) > 0.5,
+            "the translation column is directionless here: {}",
+            column(&deep_ortho)
+        );
+        // far=20 is the shipped scene: the column test only passed by accident.
+        let shipped_ortho = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 20.0) * view;
+        assert!(orthographic_projection(&shipped_ortho));
+        assert!(column(&shipped_ortho) < 0.5);
+
+        // A perspective view-projection stays perspective at any eye, including
+        // the origin, where column 3 is only the depth translation (0.2) and the
+        // column rule would call it orthographic.
+        let perspective = Mat4::perspective(60f32.to_radians(), 4.0 / 3.0, 0.1, 200.0);
+        for eye in [Vec3::ZERO, eye] {
+            let view = Mat4::look_at(eye, Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+            let view_projection = perspective * view;
+            assert!(!orthographic_projection(&view_projection));
+            assert!((row(&view_projection) - 1.0).abs() < 1.0e-5);
+        }
+        let at_origin =
+            perspective * Mat4::look_at(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0), Vec3::UP);
+        assert!(
+            column(&at_origin) < 0.5,
+            "column {} would flip the old rule the other way",
+            column(&at_origin)
+        );
+    }
+
+    /// The measured leak (47,306 px): at far=100 the old column classifier
+    /// said "perspective", so the resolve validated the tracked-vector branch
+    /// on `clip.w` - a constant 1 under ortho - and accepted the wall's
+    /// settled history for a quad that came from behind the camera. The row
+    /// classifier takes the ortho branch, which compares view depths and
+    /// rejects the 6-unit gap. This pins the decision, not the GPU run: the
+    /// parity scene itself is fixed at far=20 in `src/bin/benchmark.rs`.
+    #[test]
+    fn ortho_far_100_resolve_rejects_history_from_behind_the_camera() {
+        let eye = Vec3::new(0.0, 0.0, 8.0);
+        let view = Mat4::look_at(eye, Vec3::ZERO, Vec3::UP);
+        let previous = Mat4::orthographic(-8.0, 8.0, -6.0, 6.0, 0.1, 100.0) * view;
+        assert!(orthographic_projection(&previous));
+        let inv_resolution = Vec2::new(1.0 / 640.0, 1.0 / 480.0);
+        // The crossing frame: the quad is at z=4 now; last frame it was behind
+        // the camera at z=12. The pixel its vector names holds the wall at
+        // z=-2 (a valid, in-volume surface).
+        let current = Vec3::new(0.0, 0.0, 4.0);
+        let previous_world = Vec3::new(0.0, 0.0, 12.0);
+        let wall = Vec3::new(0.0, 0.0, -2.0);
+        let current_clip = previous * Vec4::new(current.x, current.y, current.z, 1.0);
+        let wall_clip = previous * Vec4::new(wall.x, wall.y, wall.z, 1.0);
+        assert!(clip_in_view(current_clip));
+        assert!(clip_in_view(wall_clip));
+        // Object vector: three pixels off the camera reprojection.
+        let expected = Vec2::new(
+            current_clip.x / current_clip.w * 0.5 + 0.5,
+            current_clip.y / current_clip.w * 0.5 + 0.5,
+        );
+        let object_uv = Vec2::new(expected.x + 3.0 * inv_resolution.x, expected.y);
+        // The view-depth gap the row rule sees: the quad is 4 in front, the
+        // wall 10, so 6 units - far past the 0.08 tolerance.
+        let gap = (view_depth(&previous, wall_clip) - view_depth(&previous, current_clip)).abs();
+        assert!(gap > 1.0, "unexpected depth gap {gap}");
+        assert!(
+            !motion_history_accepts(&previous, current, Some(wall), 1.0, object_uv, inv_resolution),
+            "the wall's history must not validate a fragment that came from behind the camera"
+        );
+        // The old classifier's perspective branch compared w (both 1) and
+        // accepted - the leak. Reproduce exactly that decision:
+        let tolerance = 0.05f32.max(0.02 * 1.0);
+        let perspective_branch_accepts =
+            clip_in_view(wall_clip) && (1.0 - wall_clip.w).abs() <= tolerance;
+        assert!(
+            perspective_branch_accepts,
+            "the w-based branch is the leak this test pins against"
+        );
+        // The previous world position is genuinely outside the previous clip
+        // volume: the vector should never have been treated as a valid one.
+        let previous_clip =
+            previous * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
+        assert!(!clip_in_view(previous_clip));
     }
 
     #[test]
