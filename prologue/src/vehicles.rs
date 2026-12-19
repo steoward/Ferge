@@ -3964,16 +3964,21 @@ mod tests {
     //
     // A fixed-seed xorshift corpus drives the prologue car with hostile
     // throttle / brake / handbrake / steer / ground-height / surface values
-    // and hostile dt (NaN, infinite, negative, huge, zero). An independent
-    // kinematic reference restates the documented motion contract and is
-    // asserted after every step: a non-positive or non-finite frame is a
-    // no-op, position integrates the post-step velocity exactly (one
-    // substep), the odometer counts settled ground-plane travel, speed stays
+    // and hostile dt (NaN, infinite, negative, huge, zero). A kinematic
+    // reference restates the documented motion contract and is asserted
+    // after every step: a non-positive or non-finite frame is a no-op,
+    // position integrates the post-step velocity exactly on a single-substep
+    // brake-free frame (then the documented ground-floor and kerb clamps
+    // apply), the odometer counts settled ground-plane travel, speed stays
     // inside the solver's documented cap, every observable state field stays
-    // finite and every grounded wheel stays inside its friction ellipse.
+    // finite and every grounded wheel stays inside its friction ellipse. The
+    // reference integrates its own expected position from the velocity
+    // observable instead of adopting the car's output; frames whose
+    // integration velocity is unobservable are re-anchored explicitly and
+    // the exact-integration count is asserted against a documented minimum.
     // Separate phases pin brake-to-stop, the throttle cap, steering sign,
-    // the documented reverse axis and surface recovery, and the corpus runs
-    // twice to prove bit-identical replay.
+    // the documented reverse axis and surface recovery; a separate test runs
+    // the corpus twice to prove bit-identical replay (determinism only).
     // ------------------------------------------------------------------
 
     /// Fixed seed of the whole corpus.
@@ -3983,6 +3988,23 @@ mod tests {
     /// The solver's documented hard speed bound (360 km/h). `MAX_LINEAR_SPEED`
     /// is private to `ow_gameplay`, so the documented value is restated.
     const DOCUMENTED_SPEED_CAP: f32 = 100.0;
+    /// Largest solver substep, restated from `FourWheelVehicle::update`
+    /// (private in `ow_gameplay`): longer frames are split into
+    /// `ceil(dt / SUBSTEP_DT)` steps.
+    const SUBSTEP_DT: f32 = 1.0 / 60.0;
+    /// Height the solver keeps the chassis origin above the ground plane
+    /// (`GROUND_CLAMP_HEIGHT`, private in `ow_gameplay`).
+    const GROUND_FLOOR: f32 = 0.05;
+    /// Road bound `Car::settle_step` applies to the reference SUV.
+    const ROAD_LIMIT: f32 = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
+    /// Far end of the road on the z axis, from `Car::settle_step`.
+    const ROAD_FAR_Z: f32 = -372.0;
+    /// Minimum exact-integration samples the model check must produce.
+    ///
+    /// The position identity is the strongest check in the reference, so a
+    /// corpus change that stopped producing samples must fail the test
+    /// instead of quietly turning it into a no-op.
+    const EXACT_INTEGRATION_MIN: usize = 100;
 
     /// Fixed-seed xorshift32: no dependency, identical corpus every run.
     struct ModelRng(u32);
@@ -4061,6 +4083,51 @@ mod tests {
             7 => 1.0 / 60.0,
             8 => 1.0,
             _ => rng.range(0.0, 2.0),
+        }
+    }
+
+    /// The inputs of one hostile corpus frame, as drawn.
+    struct CorpusFrame {
+        dt: f32,
+        ground: f32,
+        throttle: f32,
+        steer: f32,
+    }
+
+    /// Applies one frame of the hostile corpus to every car in `cars`.
+    ///
+    /// The frame is drawn once so two cars see identical inputs, and the
+    /// handling writes are public-field writes applied identically to each.
+    /// The corpus is a pure function of the seed and the step index.
+    fn hostile_corpus_step(step: usize, rng: &mut ModelRng, cars: &mut [&mut Car]) -> CorpusFrame {
+        let throttle = hostile_axis(rng);
+        let brake = hostile_axis(rng);
+        let steer = hostile_axis(rng);
+        let ground = hostile_ground(rng);
+        let handbrake = rng.chance(20);
+        let dt = hostile_dt(rng);
+        let surface = hostile_axis(rng);
+        let simulated = effective_frame(dt) > 0.0;
+        for car in cars.iter_mut() {
+            // The surface is a handling write; like any public handling field
+            // it is re-sanitised by the next real step. Writing it on a no-op
+            // frame would leave it unsanitised (nothing runs), so the corpus
+            // writes it only before frames that simulate.
+            if simulated && step.is_multiple_of(5) {
+                car.vehicle.handling.tire_grip_longitudinal = surface;
+                car.vehicle.handling.tire_grip_lateral = surface;
+            }
+            if simulated && step.is_multiple_of(7) {
+                car.vehicle.handling.mass = surface;
+                car.vehicle.handling.drag_coefficient = surface;
+            }
+            car.drive(dt, throttle, brake, handbrake, steer, ground);
+        }
+        CorpusFrame {
+            dt,
+            ground,
+            throttle,
+            steer,
         }
     }
 
@@ -4202,16 +4269,33 @@ mod tests {
 
     /// Independent kinematic reference for one vehicle run.
     ///
-    /// This is deliberately not a force model: it keeps only the bookkeeping
-    /// the solver documents - the previous position, the odometer that settled
-    /// ground travel must have produced and counters for the summary - and
-    /// checks the vehicle against the contract after every step.
+    /// It restates the motion contract the solver documents and keeps its own
+    /// expected position: the expectation advances by the documented
+    /// semi-implicit Euler rule from the *velocity* observable and the
+    /// documented clamps, and a value is only ever adopted after an assertion
+    /// - never copied straight from the car's position output.
+    ///
+    /// The velocity itself is the solver's output: there is no independent
+    /// force model here. On frames where the post-step clamps make the
+    /// integration velocity unobservable (a frame split into several
+    /// substeps, or a held brake that rewrites the forward velocity after
+    /// integrating), the reference asserts only invariants - no-op, ground
+    /// floor, capped horizontal travel, odometer, speed cap, finiteness,
+    /// friction ellipse - and explicitly re-anchors, counting those frames in
+    /// [`Self::reanchored`]. The exact-integration count is asserted by the
+    /// caller, so this residual circularity cannot grow silently.
     struct KinematicReference {
+        /// Expected position, advanced only by the documented rule.
         position: Vec3,
         odometer: f64,
         simulated: usize,
         skipped: usize,
+        /// Single-substep, brake-free frames where the full position contract
+        /// was asserted (exact integration plus the documented clamps).
         integrated: usize,
+        /// Frames whose integration velocity is unobservable: invariants only,
+        /// expected position re-anchored.
+        reanchored: usize,
         ellipse_samples: usize,
         max_utilization: f32,
         max_speed: f32,
@@ -4225,6 +4309,7 @@ mod tests {
                 simulated: 0,
                 skipped: 0,
                 integrated: 0,
+                reanchored: 0,
                 ellipse_samples: 0,
                 max_utilization: 0.0,
                 max_speed: 0.0,
@@ -4234,7 +4319,9 @@ mod tests {
         /// Asserts the documented contract for one `Car::drive` step.
         fn check(&mut self, car: &Car, dt: f32, ground_y: f32, step: usize) {
             let after = car.pos();
+            let ground = sanitized_ground(ground_y);
             let frame = effective_frame(dt);
+            let moved = after - self.position;
             if frame <= 0.0 {
                 // A hostile frame is a no-op for the sim and the smoothing.
                 assert_eq!(
@@ -4244,43 +4331,92 @@ mod tests {
                 self.skipped += 1;
             } else {
                 self.simulated += 1;
-                // Semi-implicit Euler: the position integrates the post-step
-                // velocity, exactly, when the frame is one substep and no
-                // boundary clamp rewrote an axis. A held brake (or handbrake)
-                // with no throttle lets the solver zero the forward velocity
-                // *after* integrating, so those frames are not an integration
-                // identity.
+                // The documented substep split (`FourWheelVehicle::update`).
+                let substeps = (frame / SUBSTEP_DT).ceil().max(1.0) as usize;
+                let velocity = car.vehicle.linear_velocity;
+                // A held brake (or handbrake) lets the solver rewrite the
+                // forward velocity *after* integrating, so the integration
+                // velocity is not observable then.
                 let brake_held = car.vehicle.brake > 0.0 || car.vehicle.handbrake;
-                if dt < (1.0 / 60.0) * 0.999 && !brake_held {
-                    let velocity = car.vehicle.linear_velocity;
-                    let limit = ROAD_HALF_WIDTH - SUV_HALF_WIDTH * 0.5;
-                    if after.x.abs() < limit - 1.0e-3 {
+                // Invariants of the documented solver, independent of the
+                // internal substep trajectory: the chassis origin never sinks
+                // below the ground floor...
+                assert!(
+                    after.y >= ground + GROUND_FLOOR,
+                    "step {step}: y {} is below the ground floor {}",
+                    after.y,
+                    ground + GROUND_FLOOR
+                );
+                // ...the kerb bounds in `Car::settle_step` keep the body on
+                // the road...
+                assert!(
+                    after.x.abs() <= ROAD_LIMIT,
+                    "step {step}: x {} left the road bound {ROAD_LIMIT}",
+                    after.x
+                );
+                assert!(
+                    after.z >= ROAD_FAR_Z,
+                    "step {step}: z {} left the road end {ROAD_FAR_Z}",
+                    after.z
+                );
+                // ...and a frame cannot move further horizontally than the
+                // documented speed cap allows: every substep integrates a
+                // velocity capped at `DOCUMENTED_SPEED_CAP`.
+                let horizontal = Vec2::new(moved.x, moved.z).length();
+                assert!(
+                    horizontal <= DOCUMENTED_SPEED_CAP * frame + 1.0e-2,
+                    "step {step}: horizontal travel {horizontal} exceeds the capped bound {}",
+                    DOCUMENTED_SPEED_CAP * frame
+                );
+                if substeps == 1 && !brake_held {
+                    // Semi-implicit Euler: one substep integrates exactly the
+                    // post-step velocity, then the documented clamps apply in
+                    // order: the ground floor on y, then the kerb bounds on
+                    // x/z in `Car::settle_step`.
+                    let raw = self.position + velocity * frame;
+                    // The floor rewrites y (and may zero a downward velocity),
+                    // so an axis sitting exactly on it is a clamp, not an
+                    // integration sample.
+                    if after.y == ground + GROUND_FLOOR {
+                        self.position.y = after.y;
+                    } else {
                         assert_eq!(
-                            after.x,
-                            self.position.x + velocity.x * dt,
-                            "step {step}: x does not integrate velocity"
-                        );
-                    }
-                    if after.z > -372.0 + 1.0e-3 {
-                        assert_eq!(
-                            after.z,
-                            self.position.z + velocity.z * dt,
-                            "step {step}: z does not integrate velocity"
-                        );
-                    }
-                    if after.y > sanitized_ground(ground_y) + 0.0501 {
-                        assert_eq!(
-                            after.y,
-                            self.position.y + velocity.y * dt,
+                            after.y, raw.y,
                             "step {step}: y does not integrate velocity"
                         );
+                        self.position.y = raw.y;
+                    }
+                    // The kerb clamps pin an axis at the road bound (and scale
+                    // its velocity), so those axes are asserted as bounds.
+                    if after.x.abs() == ROAD_LIMIT {
+                        self.position.x = after.x;
+                    } else {
+                        assert_eq!(
+                            after.x, raw.x,
+                            "step {step}: x does not integrate velocity"
+                        );
+                        self.position.x = raw.x;
+                    }
+                    if after.z == ROAD_FAR_Z {
+                        self.position.z = after.z;
+                    } else {
+                        assert_eq!(
+                            after.z, raw.z,
+                            "step {step}: z does not integrate velocity"
+                        );
+                        self.position.z = raw.z;
                     }
                     self.integrated += 1;
+                } else {
+                    // The substep trajectory and the post-clamp velocity are
+                    // not observable, so only the invariants above are
+                    // asserted and the expectation is re-anchored explicitly.
+                    self.position = after;
+                    self.reanchored += 1;
                 }
             }
             // The odometer counts the settled ground-plane travel of the step,
             // and nothing on a no-op frame.
-            let moved = after - self.position;
             if frame > 0.0 {
                 self.odometer += f64::from(Vec2::new(moved.x, moved.z).length());
             }
@@ -4310,7 +4446,6 @@ mod tests {
                 self.max_utilization = self.max_utilization.max(utilization);
                 self.ellipse_samples += 1;
             }
-            self.position = after;
         }
     }
 
@@ -4607,92 +4742,80 @@ mod tests {
         // post-step velocity verbatim; hostile throttle, steer and ground
         // values must not break that. Checked on the solver itself so no
         // kerb clamp (which rewrites velocity after integrating) interferes.
+        // The expected position is integrated here from the velocity, never
+        // adopted from the car's output.
         let mut car = settled_suv();
         let mut position = car.vehicle.position;
         for step in 0..2000 {
             let dt = rng.range(1.0e-5, (1.0 / 60.0) * 0.99);
             let throttle = hostile_axis(&mut rng);
             let steer = hostile_axis(&mut rng);
-            let ground = hostile_ground(&mut rng);
+            let ground = sanitized_ground(hostile_ground(&mut rng));
             car.vehicle.set_inputs(throttle, 0.0, false, steer);
-            car.vehicle.update(dt, sanitized_ground(ground));
+            car.vehicle.update(dt, ground);
             let velocity = car.vehicle.linear_velocity;
-            assert_eq!(
-                car.vehicle.position.x,
-                position.x + velocity.x * dt,
-                "step {step}: x does not integrate velocity"
-            );
-            assert_eq!(
-                car.vehicle.position.z,
-                position.z + velocity.z * dt,
-                "step {step}: z does not integrate velocity"
-            );
-            if car.vehicle.position.y > sanitized_ground(ground) + 0.0501 {
+            let raw = position + velocity * dt;
+            // Documented order: integrate, then raise the origin to the ground
+            // floor (which also zeroes a downward velocity). An axis already
+            // on the floor is a clamp, not an integration sample.
+            if car.vehicle.position.y == ground + GROUND_FLOOR {
+                position.y = car.vehicle.position.y;
+            } else {
                 assert_eq!(
                     car.vehicle.position.y,
-                    position.y + velocity.y * dt,
+                    raw.y,
                     "step {step}: y does not integrate velocity"
                 );
+                position.y = raw.y;
             }
+            assert_eq!(
+                car.vehicle.position.x,
+                raw.x,
+                "step {step}: x does not integrate velocity"
+            );
+            position.x = raw.x;
+            assert_eq!(
+                car.vehicle.position.z,
+                raw.z,
+                "step {step}: z does not integrate velocity"
+            );
+            position.z = raw.z;
             assert_vehicle_state_finite(&car, step);
-            position = car.vehicle.position;
         }
 
-        // --- seeded hostile corpus, replayed bit-for-bit -------------------
+        // --- seeded hostile corpus: the documented model contract ----------
+        //
+        // `KinematicReference` integrates its own expected position from the
+        // velocity observable and asserts the documented clamps; it never
+        // adopts the car's position output without an assertion. The
+        // bit-identical replay is a separate test: it proves determinism, not
+        // correctness.
         let mut reference_car = settled_suv();
-        let mut replay_car = settled_suv();
         let mut reference = KinematicReference::new(&reference_car);
         let start = reference_car.pos();
         for step in 0..VEHICLE_MODEL_STEPS {
-            let throttle = hostile_axis(&mut rng);
-            let brake = hostile_axis(&mut rng);
-            let steer = hostile_axis(&mut rng);
-            let ground = hostile_ground(&mut rng);
-            let handbrake = rng.chance(20);
-            let dt = hostile_dt(&mut rng);
-            let surface = hostile_axis(&mut rng);
-            let simulated = effective_frame(dt) > 0.0;
-            for car in [&mut reference_car, &mut replay_car] {
-                // The surface is a handling write; like any public handling
-                // field it is re-sanitised by the next real step. Writing it on
-                // a no-op frame would leave it unsanitised (nothing runs), so
-                // the corpus writes it only before frames that simulate.
-                if simulated && step % 5 == 0 {
-                    car.vehicle.handling.tire_grip_longitudinal = surface;
-                    car.vehicle.handling.tire_grip_lateral = surface;
-                }
-                if simulated && step % 7 == 0 {
-                    car.vehicle.handling.mass = surface;
-                    car.vehicle.handling.drag_coefficient = surface;
-                }
-                car.drive(dt, throttle, brake, handbrake, steer, ground);
-            }
-            reference.check(&reference_car, dt, ground, step);
+            let frame = hostile_corpus_step(step, &mut rng, &mut [&mut reference_car]);
+            reference.check(&reference_car, frame.dt, frame.ground, step);
             // The public driver fields stay in the documented sanitised
             // domain, and a hostile ground is never stored raw. A wreck
             // deliberately drops its inputs instead.
             assert_eq!(
                 reference_car.ground_y,
-                sanitized_ground(ground),
+                sanitized_ground(frame.ground),
                 "step {step}: ground height not sanitised"
             );
             if !reference_car.destroyed {
                 assert_eq!(
                     reference_car.throttle,
-                    sanitized_pedal(throttle),
+                    sanitized_pedal(frame.throttle),
                     "step {step}: throttle not sanitised"
                 );
                 assert_eq!(
                     reference_car.steer,
-                    sanitized_steer(steer),
+                    sanitized_steer(frame.steer),
                     "step {step}: steer not sanitised"
                 );
             }
-            assert_eq!(
-                state_bits(&reference_car),
-                state_bits(&replay_car),
-                "step {step}: the same seed must replay bit-identically"
-            );
         }
         assert!(
             reference.simulated > 1000,
@@ -4715,14 +4838,68 @@ mod tests {
             reference.max_speed,
             dist_xz(start, reference_car.pos())
         );
+
+        // --- exact integration: clean single-substep run --------------------
+        // The hostile corpus eventually wrecks the car, and a wreck is held on
+        // the brake, where the integration velocity is not observable. This run
+        // keeps the strongest identity exercised: every frame is a single
+        // substep, brake-free and on flat ground, so each one either integrates
+        // its post-step velocity exactly or is pinned at a documented clamp.
+        let mut clean_car = settled_suv();
+        let mut clean = KinematicReference::new(&clean_car);
+        for step in 0..600 {
+            let dt = rng.range(1.0e-5, (1.0 / 60.0) * 0.99);
+            let throttle = hostile_axis(&mut rng);
+            let steer = hostile_axis(&mut rng);
+            clean_car.drive(dt, throttle, 0.0, false, steer, 0.0);
+            clean.check(&clean_car, dt, 0.0, step);
+        }
+        // The documented minimum: the identity is the strongest check in the
+        // reference, so a corpus change that stopped producing samples fails
+        // here instead of silently turning it into a no-op.
+        assert!(
+            clean.integrated >= EXACT_INTEGRATION_MIN,
+            "exact integration ran only {} times, below the documented minimum {EXACT_INTEGRATION_MIN}",
+            clean.integrated
+        );
         eprintln!(
-            "vehicle model check: {VEHICLE_MODEL_STEPS} hostile frames ({} simulated / {} skipped), {} exact integrations, {} grounded wheel samples, max ellipse utilisation {:.7}, max speed {:.3} m/s",
+            "vehicle model check: {VEHICLE_MODEL_STEPS} hostile frames ({} simulated / {} skipped, {} exact / {} re-anchored), {} exact integrations on the clean corpus, {} grounded wheel samples, max ellipse utilisation {:.7}, max speed {:.3} m/s",
             reference.simulated,
             reference.skipped,
             reference.integrated,
+            reference.reanchored,
+            clean.integrated,
             reference.ellipse_samples,
             reference.max_utilization,
             reference.max_speed,
+        );
+    }
+
+    /// Determinism, not correctness.
+    ///
+    /// Two runs of the same seeded corpus must be bit-identical. Comparing two
+    /// runs of the same code can only prove reproducibility; the documented
+    /// contract is asserted by
+    /// [`vehicle_model_check_matches_the_kinematic_reference`].
+    #[test]
+    fn vehicle_model_replays_bit_identically() {
+        let mut first = settled_suv();
+        let mut second = settled_suv();
+        let start = first.pos();
+        let mut rng = ModelRng::new(VEHICLE_MODEL_SEED);
+        for step in 0..VEHICLE_MODEL_STEPS {
+            hostile_corpus_step(step, &mut rng, &mut [&mut first, &mut second]);
+            assert_eq!(
+                state_bits(&first),
+                state_bits(&second),
+                "step {step}: the same seed must replay bit-identically"
+            );
+        }
+        // A replay over a corpus that never moved would prove nothing.
+        assert!(
+            dist_xz(start, first.pos()) > 1.0,
+            "the corpus barely moved: {}",
+            dist_xz(start, first.pos())
         );
     }
 
