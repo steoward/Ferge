@@ -1,13 +1,17 @@
 # HLSL alongside Rust — the shader authoring path
 
 Status: **wave 19, landed; wave 23, the ground-shadow arm enabled; wave 25,
-the bloom-downsample arm enabled (2026-12-18).** Written
+the bloom-downsample arm enabled (2026-12-18).** At HEAD there are 25
+checked-in goldens under `shaders/generated/` and 25 registered `ShippedGolden`
+rows in `crates/shader/src/shipped.rs`, with two live arms:
+`HLSL_GROUND_SHADOW_ARM_ENABLED` and `HLSL_DOWNSAMPLE_ARM_ENABLED`
+(`crates/render/src/shader.rs`). Written
 before the code and kept afterwards as the contract; where this document and
 the tree disagree, the tree is what runs and the difference is a defect in this
 document. The two clauses that did not describe the shipped state in wave 19
 (derived arm not enabled, parity oracle never run) are now history: wave 23
 wired the uniform-block upload into the pass, ran the GPU oracle and enabled
-`HLSL_GROUND_SHADOW_ARM_ENABLED` for ground shadow only.
+`HLSL_GROUND_SHADOW_ARM_ENABLED` for ground shadow.
 
 ## Why two paths instead of one
 
@@ -199,7 +203,7 @@ mitigation is a test, not a promise:
 
 A per-shader owner in `docs/ROADMAP.md` was in the original draft of this
 section; it was never written and is not claimed here. What replaces it is the
-wave record's list of the six ports and their state, which a reviewer updates in
+wave record's list of the ports and their state, which a reviewer updates in
 the same commit that adds a port — weaker than an owner, but real.
 
 If the two paths ever diverge in a way the interface test cannot see, the answer

@@ -100,6 +100,27 @@ Fix: check `voices.read().len() >= cap` first (laziness preserved), then — sti
 listener/groups, then lock voices and re-check the cap before scoring/removal.
 A slightly stale snapshot is harmless for stealing heuristics.
 
+**Closure note (2026-12-19, verified at HEAD `114df66`).** Closed as already
+fixed by `d74fe2d` ("restore pre-lock stealing snapshot", 2026-12-09): the
+snapshot is again built before the voice lock. Exact acquisition sequence in
+`start_voice` (`crates/audio/src/audio_system.rs`): `voice_cap` (atomic, `:284`);
+`sounds.read()` for the sound lookup (`:299`, released at `:318`);
+`admission_priorities.read()` (`:325-330`, temporary); `voices.read()` for the
+cap pre-check (`:336`, temporary, released before the block body); then the
+steal snapshot — `sounds.read()` (`:340`, released at `:354`), `listener.read()`
+(`:355`), `groups.read()` (`:356`) — all released before `voices.write()`
+(`:362`). The only lock acquired while `voices` is held is the leaf
+`next_voice_id` in `allocate_id` (`:428` → `:154-162`). For comparison,
+`mix_interleaved` holds `groups.read()` (`:1001`) → `voices.write()` (`:1003`)
+→ `sounds.read()` (`:1004`), and takes `reverb_zones`/`reverb`/`master_bus` only
+after the voices guard is dropped (`:1146-1151`, `:1159`, `:1187`). The shared
+edge is therefore `sounds/listener/groups` → `voices`, never the reverse, and no
+path acquires the snapshot locks while holding `voices`. No test pins the
+acquisition order; the nearest pin is
+`audibility_snapshot_is_only_built_when_stealing_is_possible` (`:2115`,
+laziness and per-system counter only). `cargo test -p ow-audio --lib -j 2`:
+199 passed.
+
 ### AV2-3 [CONFIRMED, Low — residual] `doppler_pitch` can still return NaN for finite inputs
 
 `crates/audio/src/mixer.rs:198-212` screens its *inputs* for finiteness, but not
@@ -123,6 +144,20 @@ poison. Severity Low (astronomical coordinates only).
 Fix: after computing `distance`/`direction`/`radial`/`denominator`, return `1.0` if
 any is non-finite; or compute the direction with a scaled length.
 
+**Closure note (2026-12-19, verified at HEAD `114df66`).** Closed: the derived
+values are guarded in `doppler_pitch` (`crates/audio/src/mixer.rs:235-260`). A
+non-finite or degenerate `distance` returns `1.0` (`:240-242`); non-finite
+`radial`/`denominator` returns `1.0` (`:247-249`); the Mach-1 saturation still
+returns `2.0` (`:250-254`); a non-finite final pitch returns `1.0` (`:256-260`).
+Pin: `doppler_is_neutral_when_derived_values_overflow`
+(`crates/audio/src/mixer.rs:600-623`, added in `cf07146`) feeds this finding's
+exact `(3e38, …, -3e38)` hostile input and asserts `1.0`, and asserts that a
+1e20 separation with a 100 m/s approach still shifts (`> 1.0`; `Vec3::length`
+is f64-hypot scale-safe, `crates/math/src/vec.rs:96-100`, so the second quoted
+case no longer collapses to neutral). Hostile-input check:
+`cargo test -p ow-audio --lib -j 2` → 199 passed, including the randomized
+`doppler_sweep_is_bounded_and_neutral_at_degenerate_geometry` (`mixer.rs:795`).
+
 ### AV2-4 [CONFIRMED, Low — intentional change] Pitch clamp narrows the finite range
 
 `crates/audio/src/sound.rs:71-85` (`0.01..=8.0`, non-finite → `1.0`), applied in
@@ -142,6 +177,21 @@ public setters today (no API exposes a mutable `Voice`), harmless defence.
 
 Fix (optional): document the supported pitch range in `set_sound_pitch` docs
 (currently only "clamped to a finite positive range").
+
+**Closure note (2026-12-19, verified at HEAD `114df66`).** By design — the
+intentional AU-4 change, a release-note item, not a defect. Range contract:
+`Sound::MIN_PITCH = 0.01` and `MAX_PITCH = 8.0`
+(`crates/audio/src/sound.rs:71-73`); `sanitize_pitch` maps non-finite values to
+`1.0` and clamps finite ones to `MIN_PITCH..=MAX_PITCH` (`sound.rs:75-85`); and
+`AudioSystem::set_sound_pitch` documents "The supported range is `0.01..=8.0`
+(0.01 = two octaves down, 8.0 = three octaves up): finite values outside it are
+clamped to the bound … A non-finite value restores 1.0 instead of silencing the
+voice" (`crates/audio/src/audio_system.rs:569-575`) — the optional fix above is
+therefore already done. Pins: `degenerate_pitch_cannot_freeze_a_voice`
+(`audio_system.rs:1915`) and the `MIN_PITCH..=MAX_PITCH` assertion in the sound
+builder sweep (`sound.rs:402-407`). The footnotes remain accurate at HEAD: the
+voice literal starts at pitch `1.0` (`audio_system.rs:435`) and
+`AudioChannel` is still unused by `AudioSystem`.
 
 ### AV2-5 [CONFIRMED, Low — intentional change, broader than AU-6] 1 m reference alters all `min_distance < 1`
 
