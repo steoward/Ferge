@@ -213,12 +213,45 @@ impl SmokeReport {
             (ACCURACY_BOUNDS, f64::from(self.accuracy)),
             (PEDESTRIAN_BOUNDS, f64::from(self.pedestrians)),
             (VEHICLE_BOUNDS, f64::from(self.vehicles)),
-            (WANTED_PEAK_BOUNDS, f64::from(self.wanted_peak)),
-            (ACTIVITIES_BOUNDS, f64::from(self.activities_started)),
-            (INTERIORS_BOUNDS, f64::from(self.interiors_entered)),
             (WORLD_MODE_BOUNDS, world_mode_code(self.world_mode)),
         ] {
             bounds.check(value, &mut errs);
+        }
+        // The three world counters are one measurement: they are only
+        // meaningful when the free-roam phase ran, and the phase leaves them
+        // at their documented zeros when it did not. So `world_mode` decides
+        // which rule applies, and it is the same rule for both cases:
+        // - the phase ran (`Some`): every counter is a real measurement and
+        //   must lie inside its documented bounds;
+        // - the phase never ran (`None`, e.g. a run whose heist never passed,
+        //   or one that deliberately disabled the leg): every counter must be
+        //   the documented zero.
+        // Checking the bounds unconditionally would accept a report claiming
+        // counters the phase never produced; requiring the phase would reject
+        // a deliberately disabled run.
+        match self.world_mode {
+            Some(_) => {
+                for (bounds, value) in [
+                    (WANTED_PEAK_BOUNDS, f64::from(self.wanted_peak)),
+                    (ACTIVITIES_BOUNDS, f64::from(self.activities_started)),
+                    (INTERIORS_BOUNDS, f64::from(self.interiors_entered)),
+                ] {
+                    bounds.check(value, &mut errs);
+                }
+            }
+            None => {
+                for (name, value) in [
+                    ("wanted_peak", self.wanted_peak),
+                    ("activities_started", self.activities_started),
+                    ("interiors_entered", self.interiors_entered),
+                ] {
+                    if value != 0 {
+                        errs.push(format!(
+                            "free-roam counter {name}={value} but the phase never ran (world_mode is None)"
+                        ));
+                    }
+                }
+            }
         }
         // Cash only grows from the three `CASH_PILES` in `update_collect_cash`,
         // each collected once, so no smoke run can report more than their sum.
@@ -1238,6 +1271,8 @@ pub struct SmokeRun {
     ambient_mesh: MeshBuf,
     /// Free-roam leg played once the heist passes; `None` until then.
     free_roam: Option<FreeRoamDrill>,
+    /// Whether a passed heist plays the free-roam leg before the run ends.
+    free_roam_enabled: bool,
 }
 
 impl SmokeRun {
@@ -1257,6 +1292,7 @@ impl SmokeRun {
             ambient: None,
             ambient_mesh: MeshBuf::new(),
             free_roam: None,
+            free_roam_enabled: true,
         }
     }
 
@@ -1273,11 +1309,21 @@ impl SmokeRun {
         self
     }
 
+    /// Disables the post-heist free-roam leg.
+    ///
+    /// The run then ends at `Stage::Passed` exactly as it did before the leg
+    /// existed, and its report carries the all-zero world block
+    /// (`world_mode: None`), which [`SmokeReport::validate`] accepts.
+    pub fn without_free_roam(mut self) -> Self {
+        self.free_roam_enabled = false;
+        self
+    }
+
     pub fn input(&mut self, mission: &Mission, level: &Level, camera: &CameraRig) -> PlayerInput {
         self.step_ambient(mission, level, camera);
         // Once the heist passes, the world it leaves behind is played too. The
         // phase is bounded by `FREE_ROAM_PHASE_FRAMES` and reported separately.
-        if mission.stage == Stage::Passed {
+        if self.free_roam_enabled && mission.stage == Stage::Passed {
             let forward = Vec3::new(camera.yaw.sin(), 0.0, camera.yaw.cos());
             let player = mission.player.position();
             self.free_roam
@@ -1329,6 +1375,16 @@ impl SmokeRun {
         self.frames += 1;
     }
 
+    /// True when the run is over: the frame limit was reached, or the heist
+    /// passed and the free-roam leg has played out.
+    ///
+    /// The contract, in order:
+    /// - the frame limit always ends the run, even mid-phase;
+    /// - before `Stage::Passed` the run is not over;
+    /// - a run with the leg disabled ([`without_free_roam`](Self::without_free_roam))
+    ///   ends at the pass, exactly the pre-phase behaviour;
+    /// - otherwise the pass alone is not enough: the leg starts on the next
+    ///   `input` and must reach its end first.
     pub fn finished(&self, mission: &Mission) -> bool {
         if self.frames >= self.limit {
             return true;
@@ -1336,9 +1392,12 @@ impl SmokeRun {
         if mission.stage != Stage::Passed {
             return false;
         }
-        // The heist is over; the free-roam leg runs (bounded) before the run
-        // ends. On the frame the stage turns `Passed` the drill does not exist
-        // yet - it is built by the next `input` - so the run keeps going.
+        if !self.free_roam_enabled {
+            return true;
+        }
+        // On the frame the stage turns `Passed` the drill does not exist yet -
+        // it is built by the next `input` - so `None` means "not played yet",
+        // not "nothing to wait for".
         self.free_roam.as_ref().is_some_and(FreeRoamDrill::is_done)
     }
 
@@ -1455,6 +1514,16 @@ mod tests {
 
     fn mission() -> Mission {
         Mission::new(&Level::procedural())
+    }
+
+    /// A mission already in its passed state, with the stage log and cash a
+    /// pass leaves behind, so a `SmokeRun` over it validates.
+    fn passed_mission() -> Mission {
+        let mut mission = mission();
+        mission.stage = Stage::Passed;
+        mission.stage_log = SmokeReport::EXPECTED.to_vec();
+        mission.cash = CASH_REQUIRED;
+        mission
     }
 
     #[test]
@@ -1910,5 +1979,124 @@ mod tests {
         assert_eq!(run.report.activities_started, 0);
         assert_eq!(run.report.interiors_entered, 0);
         assert_eq!(run.report.world_mode, None);
+    }
+
+    #[test]
+    fn world_counters_without_a_phase_must_stay_zero() {
+        // A run with the phase deliberately disabled (or one whose heist never
+        // passed) reports the all-zero world block, and it validates.
+        let mut report = complete_report();
+        report.world_mode = None;
+        report.wanted_peak = 0;
+        report.activities_started = 0;
+        report.interiors_entered = 0;
+        assert_eq!(report.validate(), Vec::<String>::new());
+
+        // Claiming any world counter without a phase is inconsistent: the
+        // counters are only produced by the phase, and it reports `None` when
+        // it never ran. Each one is rejected and named.
+        fn rejected_without_phase(field: &str, corrupt: impl FnOnce(&mut SmokeReport)) {
+            let mut report = complete_report();
+            report.world_mode = None;
+            corrupt(&mut report);
+            let errs = report.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains(field) && e.contains("never ran")),
+                "{field}: {errs:?}"
+            );
+        }
+        rejected_without_phase("wanted_peak", |r| r.wanted_peak = 1);
+        rejected_without_phase("activities_started", |r| r.activities_started = 1);
+        rejected_without_phase("interiors_entered", |r| r.interiors_entered = 1);
+
+        // The phase can run in a world with no wanted system, activities or
+        // interiors: its documented zeros are still valid when `world_mode`
+        // says it ran.
+        let mut report = complete_report();
+        report.wanted_peak = 0;
+        report.activities_started = 0;
+        report.interiors_entered = 0;
+        assert_eq!(report.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_passed_heist_does_not_finish_until_the_free_roam_phase_completes() {
+        let level = level_fixture();
+        let mission = passed_mission();
+        let camera = street_camera();
+        let mut run = SmokeRun::new(5000, None);
+
+        // The frame the heist turns `Passed`: the leg has not run yet, so the
+        // run is not over (a pass-through would end it here).
+        assert!(
+            !run.finished(&mission),
+            "a passed heist ended the run before the free-roam leg"
+        );
+
+        let mut frames = 0u64;
+        while !run.finished(&mission) {
+            run.input(&mission, &level, &camera);
+            run.tick();
+            run.observe(&mission);
+            frames += 1;
+            assert!(
+                frames <= FREE_ROAM_PHASE_FRAMES + 1,
+                "the run did not end after the phase's own frame budget"
+            );
+        }
+
+        assert!(frames > 1, "the run ended on its first frame");
+        let drill = run.free_roam.as_ref().expect("the leg ran after the pass");
+        assert!(drill.is_done(), "the run ended before the leg completed");
+
+        let report = run.finish();
+        assert_eq!(report.errors, Vec::<String>::new(), "{}", report.summary());
+        assert_eq!(report.world_mode, Some(WorldMode::Mission));
+    }
+
+    #[test]
+    fn a_passed_run_still_finishes_at_the_frame_limit() {
+        let level = level_fixture();
+        let mission = passed_mission();
+        let camera = street_camera();
+        let mut run = SmokeRun::new(30, None);
+        for _ in 0..29 {
+            assert!(!run.finished(&mission));
+            run.input(&mission, &level, &camera);
+            run.tick();
+            run.observe(&mission);
+        }
+        // 29 frames: the leg cannot be done yet and the limit is not reached.
+        assert!(!run.finished(&mission));
+        run.tick();
+        assert!(
+            run.finished(&mission),
+            "the frame limit must end a run stuck in the free-roam leg"
+        );
+    }
+
+    #[test]
+    fn a_run_with_the_free_roam_phase_disabled_finishes_at_the_pass() {
+        let level = level_fixture();
+        let mission = passed_mission();
+        let camera = street_camera();
+        let mut run = SmokeRun::new(5000, None).without_free_roam();
+
+        // Disabled: the pass ends the run exactly as before the leg existed.
+        assert!(run.finished(&mission));
+        // And the app entry point does not build the leg.
+        run.input(&mission, &level, &camera);
+        run.tick();
+        run.observe(&mission);
+        assert!(run.free_roam.is_none(), "a disabled leg must not start");
+
+        let report = run.finish();
+        assert_eq!(report.world_mode, None);
+        assert_eq!(report.wanted_peak, 0);
+        assert_eq!(report.activities_started, 0);
+        assert_eq!(report.interiors_entered, 0);
+        // The all-zero world block of a deliberately disabled run is valid.
+        assert_eq!(report.errors, Vec::<String>::new(), "{}", report.summary());
     }
 }
