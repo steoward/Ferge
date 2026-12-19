@@ -513,3 +513,82 @@ cargo test -p ferge-prologue --lib -j 2 -- --ignored --nocapture --exact render:
 **Where the numbers come from.** No post-fix run log is committed in the tree and I re-ran nothing; the pass figures are the repair package's report. The committed record's full forms of the same probe lines are `downsample parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 1024` and `[blocks unbound] downsample vs Rust: MAE 43.830078 | differing pixels 1024 / 1024` (`:86-87`), and `ground-shadow pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | coverage rust 10919 px, hlsl 10919 px, missing 0, extra 0` (`:191`); the fix commit is `045150d`.
 
 Line numbers at HEAD: `hlsl_downsample_arm_matches_the_rust_constant` is `crates/render/src/gpu_deferred.rs:8840` (drain `:9023-9024`), `hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` is `prologue/src/render.rs:6201` (drain `:6345-6346`); this record cites `:8790`/`:8975` and `:6189`/`:6335` at `7437a73`.
+
+---
+
+## Re-capture - 2026-12-19 (HEAD `9752b35`)
+
+Appended after the correction above; nothing above is rewritten. These runs were made on the same desktop as the original captures, one test at a time.
+
+- **HEAD at capture:** `9752b35` (`9752b35469f1127217455f1cde1f6581f3c52b00`). The checkout also carried uncommitted edits by other agents (`prologue/src/render.rs`, `src/bin/benchmark.rs`); the ferge-prologue binary below was compiled with them. Their hunks in `prologue/src/render.rs` are confined to `:11-1746`, far from the oracle at `:6201-6350`.
+- **GPU:** Radeon RX 580 Series; driver `31.0.21924.61` (`Win32_VideoController`); OpenGL `4.6.0 Compatibility Profile Context 26.1.1.251211` (printed by the tests).
+- **Toolchain:** rustc/cargo 1.100.1.
+
+### `hlsl_downsample_arm_matches_the_rust_constant` - passed
+
+Assigned command:
+
+```text
+cargo test -p ow-render --lib -j 2 -- --ignored --exact hlsl_downsample_arm_matches_the_rust_constant --nocapture
+```
+
+Its libtest output:
+
+```text
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 509 filtered out; finished in 0.00s
+```
+
+With `--exact` libtest compares against the full test path, so the unqualified name selects nothing. Re-run with the full path to execute the test:
+
+```text
+cargo test -p ow-render --lib -j 2 -- --ignored --exact gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant --nocapture
+```
+
+```text
+running 1 test
+  GL version: 4.6.0 Compatibility Profile Context 26.1.1.251211
+  downsample parity (derived UBO vs Rust glUniform): MAE 0.000000 | worst channel delta 0 | differing pixels 0 / 1024
+  [blocks unbound] downsample vs Rust: MAE 43.830078 | differing pixels 1024 / 1024
+test gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 508 filtered out; finished in 0.19s
+```
+
+### `render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` - passed
+
+```text
+cargo test -p ferge-prologue --lib -j 2 -- --ignored --exact render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass --nocapture
+```
+
+```text
+running 1 test
+  GL version: 4.6.0 Compatibility Profile Context 26.1.1.251211
+  ground-shadow pass parity (derived UBO vs Rust glUniform): MAE 0.000000 | coverage rust 10919 px, hlsl 10919 px, missing 0, extra 0
+test render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1280 filtered out; finished in 0.28s
+```
+
+### `gpu_deferred::tests::overlays_join_the_taa_history_instead_of_crawling` - passed
+
+The pin is `crates/render/src/gpu_deferred.rs:9724`, with `OVERLAY_CRAWL_BOUND = 2.5` (`:9701`); it asserts the post-overlay arm crawls above the bound and the HDR arm stays below it (`:9943-9948`).
+
+```text
+cargo test -p ow-render --lib -j 2 -- --ignored --exact gpu_deferred::tests::overlays_join_the_taa_history_instead_of_crawling --nocapture
+```
+
+```text
+running 1 test
+  [overlay crawl] 1681 px footprint: post mean 4.9409 max 92 || HDR mean 1.2208 max 40 (byte diff/frame, settled cycle)
+  [overlay crawl] resolved centre: post Vec4 { x: 0.37109375, y: 0.3774414, z: 0.39013672, w: 1.0 } | HDR Vec4 { x: 0.1541748, y: 0.7548828, z: 0.23791504, w: 0.83984375 } | difference 0.3774
+  [overlay crawl] HDR composite centre: (102, 174, 120)
+test gpu_deferred::tests::overlays_join_the_taa_history_instead_of_crawling ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 508 filtered out; finished in 0.32s
+```
+
+### Not run in this capture
+
+Nothing assigned was skipped: all three tests ran and passed.
