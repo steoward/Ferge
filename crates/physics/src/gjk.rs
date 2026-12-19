@@ -1520,6 +1520,8 @@ pub fn collide<A: SupportGeometry, B: SupportGeometry>(a: &A, b: &B) -> Option<C
 
 #[cfg(test)]
 mod tests {
+    use crate::test_alloc::measure_allocations;
+
     use super::*;
 
     /// Deterministic LCG so the randomized oracles are reproducible.
@@ -2353,35 +2355,13 @@ mod tests {
         );
     }
 
-    impl Polytope {
-        /// Heap-relevant capacities of the scratch `expand` reuses. `faces`
-        /// and `kept` swap buffers on every successful expansion, so only
-        /// their combined capacity is stable; every other vector just grows.
-        /// Any increase between two snapshots is a heap allocation.
-        fn expand_capacities(&self) -> [usize; 6] {
-            [
-                self.verts.capacity(),
-                self.faces.capacity() + self.kept.capacity(),
-                self.removed.capacity(),
-                self.edges.capacity(),
-                self.sorted_edges.capacity(),
-                self.accepted.capacity(),
-            ]
-        }
-    }
-
     /// Steady state: once the polytope's scratch has grown to the working set,
-    /// a further expansion must not grow any vector - it performs no heap
-    /// allocation. On the pre-fix code the scratch vectors stayed empty (the
-    /// old `expand` allocated fresh face and boundary vectors per call), so
-    /// the warm-scratch assertion below fails there.
-    ///
-    /// A counting allocator is not available in this test binary: `cloth`'s
-    /// tests already define the crate's single `#[global_allocator]`
-    /// (`cloth.rs:1450`) and Rust allows exactly one per binary. Capacities
-    /// observe the same events for this code path - every allocation in
-    /// `expand` is a capacity growth of one of these vectors - so the pin
-    /// still fails if a per-expansion allocation comes back.
+    /// a further expansion must not perform any heap allocation. Allocations
+    /// are counted by the crate-wide probe in [`crate::test_alloc`], so this
+    /// observes real heap allocations instead of inferring them from capacity
+    /// growth. On the pre-fix code the scratch vectors stayed empty (the old
+    /// `expand` allocated fresh face and boundary vectors per call), so the
+    /// allocation-free tail assertion fails there.
     #[test]
     fn steady_state_expand_reuses_scratch_without_allocating() {
         let a = SphereSupport::new(Vec3::new(-0.21, 0.13, -0.08), 1.0);
@@ -2390,31 +2370,33 @@ mod tests {
         assert_eq!(result, GjkResult::Intersecting);
         let mut p = build_seed_polytope(&a, &b, &simplex).expect("seed polytope");
 
-        // Warm up every scratch vector, then leave the growing vertex and
-        // face storage enough headroom that the measured expansions cannot
-        // need to grow it either.
-        for step in 0..16 {
+        // Drive the polytope to its working set while recording each
+        // expansion's heap allocations: growth only happens while the scratch
+        // is still warming up, so the tail of the run must be allocation-free.
+        let mut per_expansion = Vec::new();
+        for _ in 0..64 {
             let (i, _) = p.closest_face();
-            assert!(p.expand(&a, &b, i), "warmup expansion {step} failed");
+            let (expanded, allocations) = measure_allocations(|| p.expand(&a, &b, i));
+            if !expanded {
+                break;
+            }
+            per_expansion.push(allocations);
         }
-        p.verts.reserve(128);
-        p.faces.reserve(128);
-        p.kept.reserve(128);
-
-        let before = p.expand_capacities();
         assert!(
-            before[2] > 0 && before[3] > 0 && before[4] > 0 && before[5] > 0,
-            "scratch was not exercised during warmup: {before:?}"
+            per_expansion.len() >= 16,
+            "only {} expansions - the pin would be vacuous",
+            per_expansion.len()
         );
-
-        for step in 0..16 {
-            let (i, _) = p.closest_face();
-            assert!(p.expand(&a, &b, i), "measured expansion {step} failed");
-            assert_eq!(
-                p.expand_capacities(),
-                before,
-                "expansion {step} grew a vector, i.e. allocated"
-            );
-        }
+        // Non-vacuity: the probe observed the warm-up phase allocating.
+        assert!(
+            per_expansion.iter().any(|&n| n > 0),
+            "the probe never observed an allocation during warm-up"
+        );
+        // Steady state: the last expansions reused warm scratch.
+        let tail = &per_expansion[per_expansion.len() - 8..];
+        assert!(
+            tail.iter().all(|&n| n == 0),
+            "steady-state expansions allocated: {tail:?}"
+        );
     }
 }

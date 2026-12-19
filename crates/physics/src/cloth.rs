@@ -89,6 +89,12 @@ const GRID_MAX_CELLS_PER_COLLIDER: i128 = 1024;
 /// hold. Beyond this the build and memory cost outweigh the scan it saves.
 const GRID_MAX_ENTRIES: usize = 1 << 18;
 
+/// Integer coordinate of one grid cell.
+type CellCoord = (i64, i64, i64);
+
+/// Inclusive range of grid cells: lowest and highest occupied cell.
+type CellRange = (CellCoord, CellCoord);
+
 /// Maps a world coordinate to a grid cell coordinate. Non-finite values map to
 /// zero (NaN positions never match a collider anyway); extreme finite values
 /// saturate instead of overflowing.
@@ -107,7 +113,7 @@ fn grid_axis(value: f32, inverse_cell_size: f32) -> i64 {
 }
 
 /// Number of cells in `[lo, hi]`, saturating. An inverted axis spans no cells.
-fn cell_span(lo: (i64, i64, i64), hi: (i64, i64, i64)) -> i128 {
+fn cell_span(lo: CellCoord, hi: CellCoord) -> i128 {
     let axis = |a: i64, b: i64| -> i128 { (b as i128 - a as i128 + 1).max(0) };
     axis(lo.0, hi.0)
         .saturating_mul(axis(lo.1, hi.1))
@@ -115,7 +121,7 @@ fn cell_span(lo: (i64, i64, i64), hi: (i64, i64, i64)) -> i128 {
 }
 
 /// Hash of a cell coordinate for the open-addressing table.
-fn grid_hash(key: (i64, i64, i64), mask: usize) -> usize {
+fn grid_hash(key: CellCoord, mask: usize) -> usize {
     let mut h = (key.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= (key.1 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= (key.2 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
@@ -138,7 +144,7 @@ fn grid_hash(key: (i64, i64, i64), mask: usize) -> usize {
 struct ColliderGrid {
     inverse_cell_size: f32,
     /// Coordinates of each occupied cell, indexed by cell id.
-    keys: Vec<(i64, i64, i64)>,
+    keys: Vec<CellCoord>,
     /// Open-addressing table holding cell id + 1; zero marks an empty slot.
     /// The length is a power of two and at most half full.
     table: Vec<u32>,
@@ -164,7 +170,7 @@ struct ColliderGrid {
 }
 
 impl ColliderGrid {
-    fn cell_of(&self, position: Vec3) -> (i64, i64, i64) {
+    fn cell_of(&self, position: Vec3) -> CellCoord {
         (
             grid_axis(position.x, self.inverse_cell_size),
             grid_axis(position.y, self.inverse_cell_size),
@@ -174,7 +180,7 @@ impl ColliderGrid {
 
     /// Cell range covered by an AABB, or `None` when the box covers too many
     /// cells to enumerate.
-    fn cell_range(&self, min: Vec3, max: Vec3) -> Option<((i64, i64, i64), (i64, i64, i64))> {
+    fn cell_range(&self, min: Vec3, max: Vec3) -> Option<CellRange> {
         let lo = self.cell_of(min);
         let hi = self.cell_of(max);
         if cell_span(lo, hi) > GRID_MAX_CELLS_PER_COLLIDER {
@@ -207,7 +213,7 @@ impl ColliderGrid {
 
     /// Returns the id of `key`, creating it when absent. The caller must have
     /// reserved table space with [`Self::ensure_table`].
-    fn intern(&mut self, key: (i64, i64, i64)) -> u32 {
+    fn intern(&mut self, key: CellCoord) -> u32 {
         let mask = self.table.len() - 1;
         let mut slot = grid_hash(key, mask);
         loop {
@@ -225,7 +231,7 @@ impl ColliderGrid {
         }
     }
 
-    fn find(&self, key: (i64, i64, i64)) -> Option<u32> {
+    fn find(&self, key: CellCoord) -> Option<u32> {
         if self.table.is_empty() {
             return None;
         }
@@ -984,10 +990,7 @@ fn scan_colliders_indexed(
             continue;
         }
         let mut min_index = 0usize;
-        loop {
-            let Some(cell) = grid.lookup(p.position) else {
-                break;
-            };
+        while let Some(cell) = grid.lookup(p.position) {
             let cell = cell as usize;
             let entry_start = grid.cell_start[cell] as usize;
             let entry_end = grid.cell_start[cell + 1] as usize;
@@ -1182,8 +1185,7 @@ impl Rope {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
+    use crate::test_alloc::measure_allocations;
 
     use super::*;
 
@@ -1926,59 +1928,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // Allocation probe
     // -----------------------------------------------------------------------
-
-    /// Allocator that counts allocations per thread. Counting is off until a
-    /// test enables it, so the other tests running in parallel in the same
-    /// process are unaffected.
-    struct CountingAllocator;
-
-    thread_local! {
-        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
-        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn note_allocation() {
-        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
-            if counting.get() {
-                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
-            }
-        });
-    }
-
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            note_allocation();
-            System.alloc(layout)
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            note_allocation();
-            System.alloc_zeroed(layout)
-        }
-
-        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            note_allocation();
-            System.realloc(pointer, layout, new_size)
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            System.dealloc(pointer, layout);
-        }
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-    /// Runs `work` and returns its value with the number of heap allocations
-    /// it made on this thread.
-    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
-        ALLOCATION_COUNT.with(|count| count.set(0));
-        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
-        let value = work();
-        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
-        let count = ALLOCATION_COUNT.with(Cell::get);
-        (value, count)
-    }
 
     /// Steady state: once the scratch has grown to the collider count, repeated
     /// `collide()` calls must not allocate. The pin counts real heap
