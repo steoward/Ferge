@@ -679,6 +679,15 @@ const SEED_SPREAD: [Vec3; 14] = [
 struct Polytope {
     verts: Vec<SupportPoint>,
     faces: Vec<EpaFace>,
+    // Expansion scratch, reused across `expand` calls so the steady-state EPA
+    // loop does not allocate: the surviving faces, the removed-face indices,
+    // the directed boundary edges (in traversal order and sorted for lookup)
+    // and one accept mark per distinct edge.
+    kept: Vec<EpaFace>,
+    removed: Vec<usize>,
+    edges: Vec<(usize, usize)>,
+    sorted_edges: Vec<(usize, usize)>,
+    accepted: Vec<bool>,
 }
 
 impl Polytope {
@@ -719,7 +728,15 @@ impl Polytope {
             });
         }
 
-        Some(Self { verts, faces })
+        Some(Self {
+            verts,
+            faces,
+            kept: Vec::new(),
+            removed: Vec::new(),
+            edges: Vec::new(),
+            sorted_edges: Vec::new(),
+            accepted: Vec::new(),
+        })
     }
 
     /// Whether the polytope is geometrically usable: faces exist, none is
@@ -791,37 +808,43 @@ impl Polytope {
         }
 
         // Partition first; `self.faces` is left untouched until the new
-        // surface is known to be valid, so no defensive clone is needed.
-        let mut kept: Vec<EpaFace> = Vec::with_capacity(self.faces.len());
-        let mut removed: Vec<EpaFace> = Vec::new();
-        for &f in &self.faces {
+        // surface is known to be valid, so no defensive clone is needed. The
+        // scratch vectors are cleared (not freed) and refilled, so a repeated
+        // expansion performs no heap work once they have grown.
+        self.kept.clear();
+        self.removed.clear();
+        for (index, &f) in self.faces.iter().enumerate() {
             let to_point = new_point.vertex - self.verts[f.a].vertex;
             if to_point.dot(&f.normal) > 0.0 {
-                removed.push(f);
+                self.removed.push(index);
             } else {
-                kept.push(f);
+                self.kept.push(f);
             }
         }
 
-        if removed.is_empty() {
+        if self.removed.is_empty() {
             return false;
         }
 
         // Boundary edges are directed edges of removed faces whose reverse
         // direction does not also belong to a removed face. A consistently
         // wound closed surface has each shared interior edge once in each
-        // direction, so boundary edges appear exactly once.
-        let mut boundary: Vec<(usize, usize)> = Vec::new();
-        for f in &removed {
-            for (from, to) in [(f.a, f.b), (f.b, f.c), (f.c, f.a)] {
-                let shared = removed.iter().any(|g| {
-                    (g.a == to && g.b == from) || (g.b == to && g.c == from) || (g.c == to && g.a == from)
-                });
-                if !shared && !boundary.contains(&(from, to)) {
-                    boundary.push((from, to));
-                }
-            }
+        // direction, so boundary edges appear exactly once. Edges are kept in
+        // traversal order (the stitched face order is part of the result) and
+        // a sorted copy answers the reverse-edge and duplicate queries by
+        // binary search instead of the former linear scans.
+        self.edges.clear();
+        for &index in &self.removed {
+            let f = self.faces[index];
+            self.edges
+                .extend_from_slice(&[(f.a, f.b), (f.b, f.c), (f.c, f.a)]);
         }
+        self.sorted_edges.clear();
+        self.sorted_edges.extend_from_slice(&self.edges);
+        self.sorted_edges.sort_unstable();
+        self.sorted_edges.dedup();
+        self.accepted.clear();
+        self.accepted.resize(self.sorted_edges.len(), false);
 
         let new_index = self.verts.len();
         self.verts.push(new_point);
@@ -830,12 +853,22 @@ impl Polytope {
         // direction to the surviving neighbour that already owns it. If the
         // removed face traversed it `from -> to`, the new face must traverse
         // it `to -> from`, so the new triangle is wound `(to, N, from)`.
-        for (from, to) in boundary {
+        for &(from, to) in &self.edges {
+            if self.sorted_edges.binary_search(&(to, from)).is_ok() {
+                continue;
+            }
+            let Ok(slot) = self.sorted_edges.binary_search(&(from, to)) else {
+                continue;
+            };
+            if self.accepted[slot] {
+                continue;
+            }
+            self.accepted[slot] = true;
             if from == new_index || to == new_index {
                 continue;
             }
             match face_normal(&self.verts, to, new_index, from) {
-                Some(n) => kept.push(EpaFace {
+                Some(n) => self.kept.push(EpaFace {
                     a: to,
                     b: new_index,
                     c: from,
@@ -850,11 +883,13 @@ impl Polytope {
         // If stitching produced fewer, the configuration was degenerate —
         // restore the previous surface and report failure rather than risk a
         // bogus contact from a broken mesh.
-        if kept.len() < 4 {
+        if self.kept.len() < 4 {
             return false;
         }
 
-        self.faces = kept;
+        // The stitched surface becomes the live one; the old faces become the
+        // next call's scratch.
+        std::mem::swap(&mut self.faces, &mut self.kept);
         true
     }
 }
@@ -2066,5 +2101,320 @@ mod tests {
             c.depth
         );
         assert!(c.normal.x > 0.9, "normal {:?}", c.normal);
+    }
+
+    // ------------------------------------------------------------------
+    // W27-08: scratch reuse must not change a single bit of the result.
+    // ------------------------------------------------------------------
+
+    fn vec3_bits(v: Vec3) -> [u32; 3] {
+        [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    fn face_bits(f: &EpaFace) -> (usize, usize, usize, [u32; 3], u32) {
+        (f.a, f.b, f.c, vec3_bits(f.normal), f.distance.to_bits())
+    }
+
+    fn support_point_bits(p: &SupportPoint) -> ([u32; 3], [u32; 3], [u32; 3]) {
+        (
+            vec3_bits(p.vertex),
+            vec3_bits(p.support_a),
+            vec3_bits(p.support_b),
+        )
+    }
+
+    fn closest_face_of(faces: &[EpaFace]) -> (usize, f32) {
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (i, f) in faces.iter().enumerate() {
+            if f.distance < best_d {
+                best_d = f.distance;
+                best = i;
+            }
+        }
+        (best, best_d)
+    }
+
+    /// The pre-W27-08 `expand`, kept verbatim as the oracle: it partitions into
+    /// fresh vectors and finds boundary edges with the linear scans. The pin
+    /// below requires the scratch version to reproduce every vertex, face and
+    /// contact bit after every expansion.
+    fn expand_reference<A: SupportGeometry, B: SupportGeometry>(
+        verts: &mut Vec<SupportPoint>,
+        faces: &mut Vec<EpaFace>,
+        a: &A,
+        b: &B,
+        i: usize,
+    ) -> bool {
+        let normal = faces[i].normal;
+        let new_point = minkowski_support(a, b, normal);
+
+        let must_grow = new_point.vertex.dot(&normal) - faces[i].distance
+            > Polytope::tolerance(faces[i].distance);
+        if !must_grow {
+            return false;
+        }
+
+        let mut kept: Vec<EpaFace> = Vec::with_capacity(faces.len());
+        let mut removed: Vec<EpaFace> = Vec::new();
+        for &f in faces.iter() {
+            let to_point = new_point.vertex - verts[f.a].vertex;
+            if to_point.dot(&f.normal) > 0.0 {
+                removed.push(f);
+            } else {
+                kept.push(f);
+            }
+        }
+
+        if removed.is_empty() {
+            return false;
+        }
+
+        let mut boundary: Vec<(usize, usize)> = Vec::new();
+        for f in &removed {
+            for (from, to) in [(f.a, f.b), (f.b, f.c), (f.c, f.a)] {
+                let shared = removed.iter().any(|g| {
+                    (g.a == to && g.b == from)
+                        || (g.b == to && g.c == from)
+                        || (g.c == to && g.a == from)
+                });
+                if !shared && !boundary.contains(&(from, to)) {
+                    boundary.push((from, to));
+                }
+            }
+        }
+
+        let new_index = verts.len();
+        verts.push(new_point);
+
+        for (from, to) in boundary {
+            if from == new_index || to == new_index {
+                continue;
+            }
+            match face_normal(verts, to, new_index, from) {
+                Some(n) => kept.push(EpaFace {
+                    a: to,
+                    b: new_index,
+                    c: from,
+                    distance: n.dot(&verts[to].vertex),
+                    normal: n,
+                }),
+                None => continue,
+            }
+        }
+
+        if kept.len() < 4 {
+            return false;
+        }
+
+        *faces = kept;
+        true
+    }
+
+    /// Any convex shape, so one corpus can mix spheres, boxes, capsules and
+    /// hulls through the same support-mapping path.
+    enum CorpusShape {
+        Sphere(SphereSupport),
+        Box(BoxSupport),
+        Capsule(CapsuleSupport),
+        Hull(ConvexHull),
+    }
+
+    impl SupportGeometry for CorpusShape {
+        fn support(&self, direction: Vec3) -> Vec3 {
+            match self {
+                Self::Sphere(s) => s.support(direction),
+                Self::Box(s) => s.support(direction),
+                Self::Capsule(s) => s.support(direction),
+                Self::Hull(s) => s.support(direction),
+            }
+        }
+    }
+
+    fn corpus_shape(rng: &mut Lcg, center: Vec3) -> CorpusShape {
+        match rng.next() % 4 {
+            0 => CorpusShape::Sphere(SphereSupport::new(center, rng.range(0.2, 1.6))),
+            1 => CorpusShape::Box(BoxSupport::new(
+                center,
+                Vec3::new(
+                    rng.range(0.2, 1.2),
+                    rng.range(0.2, 1.2),
+                    rng.range(0.2, 1.2),
+                ),
+            )),
+            2 => CorpusShape::Capsule(CapsuleSupport::new(
+                center + rng.vec(0.8),
+                center + rng.vec(0.8),
+                rng.range(0.2, 0.8),
+            )),
+            _ => {
+                let mut points = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    points.push(center + rng.vec(1.0));
+                }
+                CorpusShape::Hull(ConvexHull::new(points))
+            }
+        }
+    }
+
+    /// Drives the scratch `expand` and the reference in lock-step on the same
+    /// seed and requires bitwise-identical polytopes after every step.
+    fn assert_expand_matches_reference<A: SupportGeometry, B: SupportGeometry>(
+        a: &A,
+        b: &B,
+        expansions: &mut usize,
+    ) {
+        let (result, simplex) = gjk(a, b);
+        if result != GjkResult::Intersecting {
+            return;
+        }
+        let Some(mut fast) = build_seed_polytope(a, b, &simplex) else {
+            return;
+        };
+        let mut slow_verts = fast.verts.clone();
+        let mut slow_faces = fast.faces.clone();
+
+        for _ in 0..64 {
+            let (fast_i, fast_d) = fast.closest_face();
+            let (slow_i, slow_d) = closest_face_of(&slow_faces);
+            assert_eq!(
+                (fast_i, fast_d.to_bits()),
+                (slow_i, slow_d.to_bits()),
+                "closest face diverged"
+            );
+
+            let fast_ok = fast.expand(a, b, fast_i);
+            let slow_ok = expand_reference(&mut slow_verts, &mut slow_faces, a, b, slow_i);
+            assert_eq!(fast_ok, slow_ok, "expand return value diverged");
+
+            assert_eq!(fast.verts.len(), slow_verts.len(), "vertex count diverged");
+            for (fast_v, slow_v) in fast.verts.iter().zip(&slow_verts) {
+                assert_eq!(
+                    support_point_bits(fast_v),
+                    support_point_bits(slow_v),
+                    "vertex diverged"
+                );
+            }
+            assert_eq!(fast.faces.len(), slow_faces.len(), "face count diverged");
+            for (fast_f, slow_f) in fast.faces.iter().zip(&slow_faces) {
+                assert_eq!(face_bits(fast_f), face_bits(slow_f), "face diverged");
+            }
+            if !fast_ok {
+                break;
+            }
+            *expansions += 1;
+        }
+
+        // The witnesses EPA would report must be bit-identical too.
+        let (fast_i, fast_d) = fast.closest_face();
+        let (slow_i, slow_d) = closest_face_of(&slow_faces);
+        assert_eq!((fast_i, fast_d.to_bits()), (slow_i, slow_d.to_bits()));
+        let fast_face = fast.faces[fast_i];
+        let slow_face = slow_faces[slow_i];
+        assert_eq!(
+            vec3_bits(fast_face.centroid_a(&fast.verts)),
+            vec3_bits(slow_face.centroid_a(&slow_verts))
+        );
+        assert_eq!(
+            vec3_bits(fast_face.centroid_b(&fast.verts)),
+            vec3_bits(slow_face.centroid_b(&slow_verts))
+        );
+    }
+
+    #[test]
+    fn expand_matches_the_reference_stitching_on_a_corpus() {
+        // A deterministic mixed corpus: random shapes and offsets, so faces
+        // get removed in groups of several and the boundary stitching runs on
+        // non-trivial holes rather than just the tetrahedral seed.
+        let mut rng = Lcg(0x2708_5EED);
+        let mut pairs = Vec::new();
+        for _ in 0..40 {
+            let center_a = rng.vec(1.5);
+            let center_b = rng.vec(1.5);
+            pairs.push((
+                corpus_shape(&mut rng, center_a),
+                corpus_shape(&mut rng, center_b),
+            ));
+        }
+        // Deep, near-concentric spheres: the case that needs the most
+        // expansions and widest boundary holes.
+        pairs.push((
+            CorpusShape::Sphere(SphereSupport::new(Vec3::new(-0.2, 0.05, -0.1), 1.0)),
+            CorpusShape::Sphere(SphereSupport::new(Vec3::new(0.15, -0.04, 0.08), 1.1)),
+        ));
+
+        let mut expansions = 0usize;
+        for (a, b) in &pairs {
+            assert_expand_matches_reference(a, b, &mut expansions);
+        }
+        assert!(
+            expansions >= 100,
+            "corpus only exercised {expansions} expansions - the pin would be vacuous"
+        );
+    }
+
+    impl Polytope {
+        /// Heap-relevant capacities of the scratch `expand` reuses. `faces`
+        /// and `kept` swap buffers on every successful expansion, so only
+        /// their combined capacity is stable; every other vector just grows.
+        /// Any increase between two snapshots is a heap allocation.
+        fn expand_capacities(&self) -> [usize; 6] {
+            [
+                self.verts.capacity(),
+                self.faces.capacity() + self.kept.capacity(),
+                self.removed.capacity(),
+                self.edges.capacity(),
+                self.sorted_edges.capacity(),
+                self.accepted.capacity(),
+            ]
+        }
+    }
+
+    /// Steady state: once the polytope's scratch has grown to the working set,
+    /// a further expansion must not grow any vector - it performs no heap
+    /// allocation. On the pre-fix code the scratch vectors stayed empty (the
+    /// old `expand` allocated fresh face and boundary vectors per call), so
+    /// the warm-scratch assertion below fails there.
+    ///
+    /// A counting allocator is not available in this test binary: `cloth`'s
+    /// tests already define the crate's single `#[global_allocator]`
+    /// (`cloth.rs:1450`) and Rust allows exactly one per binary. Capacities
+    /// observe the same events for this code path - every allocation in
+    /// `expand` is a capacity growth of one of these vectors - so the pin
+    /// still fails if a per-expansion allocation comes back.
+    #[test]
+    fn steady_state_expand_reuses_scratch_without_allocating() {
+        let a = SphereSupport::new(Vec3::new(-0.21, 0.13, -0.08), 1.0);
+        let b = SphereSupport::new(Vec3::new(0.18, -0.11, 0.06), 1.05);
+        let (result, simplex) = gjk(&a, &b);
+        assert_eq!(result, GjkResult::Intersecting);
+        let mut p = build_seed_polytope(&a, &b, &simplex).expect("seed polytope");
+
+        // Warm up every scratch vector, then leave the growing vertex and
+        // face storage enough headroom that the measured expansions cannot
+        // need to grow it either.
+        for step in 0..16 {
+            let (i, _) = p.closest_face();
+            assert!(p.expand(&a, &b, i), "warmup expansion {step} failed");
+        }
+        p.verts.reserve(128);
+        p.faces.reserve(128);
+        p.kept.reserve(128);
+
+        let before = p.expand_capacities();
+        assert!(
+            before[2] > 0 && before[3] > 0 && before[4] > 0 && before[5] > 0,
+            "scratch was not exercised during warmup: {before:?}"
+        );
+
+        for step in 0..16 {
+            let (i, _) = p.closest_face();
+            assert!(p.expand(&a, &b, i), "measured expansion {step} failed");
+            assert_eq!(
+                p.expand_capacities(),
+                before,
+                "expansion {step} grew a vector, i.e. allocated"
+            );
+        }
     }
 }
