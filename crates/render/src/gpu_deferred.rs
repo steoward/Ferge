@@ -4422,6 +4422,12 @@ impl GpuDeferred {
                 .set_2f(self.width as f32, self.height as f32);
             bind_unit(BONE_TEXTURE_UNIT, self.bone_texture);
             let mut bone_palette: Vec<f32> = Vec::new();
+            // The object loop writes the same client-array layout for every
+            // draw: objects sharing a vertex slice (and the identity instance
+            // source) then skip the repeated attribute pointers entirely. The
+            // cache never outlives this loop, and nothing inside it rebinds
+            // the VAO or disables the arrays.
+            let vertex_layout = VertexLayoutCache::default();
             for index in 0..objects.object_count() {
                 let object = objects.object(index);
                 if object.vertices.is_empty() || object.indices.is_empty() {
@@ -4510,7 +4516,7 @@ impl GpuDeferred {
                 // Ordinary objects never use the previous-instance columns:
                 // their previous pose travels in `u_prev_view_proj` instead.
                 geometry.has_previous_instance.set_1i(0);
-                self.draw_object_arrays(object.vertices, object.indices, instancing);
+                self.draw_object_arrays(object.vertices, object.indices, instancing, &vertex_layout);
                 if instancing {
                     self.instanced_counts
                         .set(self.instanced_counts.get().with_identity_object());
@@ -4720,9 +4726,19 @@ impl GpuDeferred {
     /// once with the identity instance (attributes 9-12 read the one-element
     /// identity buffer); without it the original client-array draw runs
     /// unchanged.
-    unsafe fn draw_object_arrays(&self, vertices: &[Vertex], indices: &[u32], instancing: bool) {
+    ///
+    /// `layout` is the pass's vertex-layout cache: consecutive objects that
+    /// share a vertex slice (and instance source) skip rewriting the same
+    /// attribute pointers.
+    unsafe fn draw_object_arrays(
+        &self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        instancing: bool,
+        layout: &VertexLayoutCache,
+    ) {
         if instancing {
-            bind_vertex_layout(vertices, Some(self.identity_instance));
+            bind_vertex_layout(layout, vertices, Some(self.identity_instance));
             if let Some(draw) = draw_elements_instanced_fn() {
                 draw(
                     gl::GL_TRIANGLES,
@@ -4733,7 +4749,7 @@ impl GpuDeferred {
                 );
             }
         } else {
-            bind_vertex_layout(vertices, None);
+            bind_vertex_layout(layout, vertices, None);
             gl::glDrawElements(
                 gl::GL_TRIANGLES,
                 indices.len() as i32,
@@ -4790,6 +4806,11 @@ impl GpuDeferred {
         light_mvp: &Mat4,
     ) {
         uniforms.light_mvp.set_mat4(light_mvp);
+        // Shared by every caster of this pass: a repeated vertex slice (the
+        // same mesh submitted twice, or a posed copy reused) skips the
+        // attribute pointers. Scoped to the loop; the batch draws below bind
+        // their own VAOs and the cache is gone by then.
+        let vertex_layout = VertexLayoutCache::default();
         for index in 0..objects.object_count() {
             let object = objects.object(index);
             let vertices = posed
@@ -4800,7 +4821,7 @@ impl GpuDeferred {
                 continue;
             }
             uniforms.model.set_mat4(&object.model);
-            self.draw_object_arrays(vertices, object.indices, instancing);
+            self.draw_object_arrays(vertices, object.indices, instancing, &vertex_layout);
         }
         if !instancing {
             return;
@@ -11003,7 +11024,9 @@ mod tests {
             overlay_program.set_uniform_mat4("u_view_projection", &(*overlay_projection * view));
             overlay_program.set_uniform_2f("u_offset", offset_texels * 2.0 / size as f32, 0.0);
             overlay_program.set_uniform_4f("u_color", 0.1, 0.85, 0.2, 0.8);
-            bind_vertex_layout(&overlay_vertices, None);
+            // One bind per overlay draw, so a fresh cache is the honest scope:
+            // the disable below clears the arrays this cache would claim.
+            bind_vertex_layout(&VertexLayoutCache::default(), &overlay_vertices, None);
             gl::glDrawElements(
                 gl::GL_TRIANGLES,
                 overlay_indices.len() as i32,
@@ -13659,6 +13682,9 @@ mod tests {
         bound: Cell<u32>,
         array_buffer: Cell<u32>,
         element_buffer: Cell<u32>,
+        /// `glVertexAttribPointer` calls the mock has seen, so a cache hit
+        /// can be pinned as zero work.
+        pointer_calls: Cell<usize>,
         arrays: RefCell<std::collections::HashMap<u32, [AttribArrayState; DRAW_ATTRIBS.len()]>>,
     }
 
@@ -13705,6 +13731,7 @@ mod tests {
         }
 
         fn attrib_pointer(&self, index: u32, state: &AttribArrayState) {
+            self.pointer_calls.set(self.pointer_calls.get() + 1);
             let mut arrays = self.arrays.borrow_mut();
             let slot = &mut arrays.get_mut(&self.bound.get()).unwrap()[index as usize];
             // Like glVertexAttribPointer: the layout and the current array
@@ -13829,6 +13856,97 @@ mod tests {
             [AttribArrayState::default(); DRAW_ATTRIBS.len()],
             "the restore does not write into another VAO"
         );
+    }
+
+    /// The layout cache decides on the exact VAO state: a repeat binding
+    /// issues zero pointer calls, any changed field issues the whole layout.
+    #[test]
+    fn vertex_layout_cache_skips_repeats_and_rewrites_changes() {
+        let mock = MockVertexArray::default();
+        mock.bind_vertex_array(1);
+        let cache = VertexLayoutCache::default();
+        let vertices = [Vertex::new(Vec3::ZERO); 3];
+
+        assert!(cache.bind(&mock, &vertices, None));
+        assert_eq!(
+            mock.pointer_calls.get(),
+            8,
+            "a first binding writes all eight client attributes"
+        );
+
+        // Four more draws of the same object: before the cache that would be
+        // 4 x 8 = 32 more pointer calls, after it zero.
+        for _ in 0..4 {
+            assert!(!cache.bind(&mock, &vertices, None));
+        }
+        assert_eq!(
+            mock.pointer_calls.get(),
+            8,
+            "a repeat binding writes nothing"
+        );
+
+        // A changed array-buffer binding invalidates every client attribute.
+        mock.bind_array_buffer(5);
+        assert!(cache.bind(&mock, &vertices, None));
+        assert_eq!(
+            mock.pointer_calls.get(),
+            16,
+            "a changed array buffer rewrites all eight"
+        );
+
+        // A changed instance source rewrites the client attributes and the
+        // four instance columns: the cache is all-or-nothing.
+        mock.bind_array_buffer(0);
+        assert!(cache.bind(&mock, &vertices, Some(7)));
+        assert_eq!(
+            mock.pointer_calls.get(),
+            28,
+            "a changed instance buffer rewrites all twelve"
+        );
+
+        // A different client array is a different layout even with the same
+        // instance source; the heap array guarantees a distinct address.
+        let other = vec![Vertex::new(Vec3::ZERO); 4];
+        assert!(cache.bind(&mock, &other, Some(7)));
+        assert_eq!(mock.pointer_calls.get(), 40);
+        assert!(!cache.bind(&mock, &other, Some(7)));
+        assert_eq!(
+            mock.pointer_calls.get(),
+            40,
+            "a repeat after a change writes nothing"
+        );
+    }
+
+    /// The pure decision behind the cache: only an exact key match is
+    /// reusable, and every key field participates.
+    #[test]
+    fn vertex_layout_decision_matches_every_key_field() {
+        let bound = VertexLayoutKey {
+            vertex_array: 2,
+            array_buffer: 0,
+            vertices: 0x1000,
+            instance_buffer: Some(3),
+        };
+        assert!(
+            vertex_layout_needs_rebind(None, bound),
+            "an empty cache never matches"
+        );
+        assert!(
+            !vertex_layout_needs_rebind(Some(bound), bound),
+            "the same layout is already bound"
+        );
+        for changed in [
+            VertexLayoutKey { vertex_array: 4, ..bound },
+            VertexLayoutKey { array_buffer: 9, ..bound },
+            VertexLayoutKey { vertices: 0x2000, ..bound },
+            VertexLayoutKey { instance_buffer: None, ..bound },
+            VertexLayoutKey { instance_buffer: Some(4), ..bound },
+        ] {
+            assert!(
+                vertex_layout_needs_rebind(Some(bound), changed),
+                "a changed key field must rebind: {changed:?}"
+            );
+        }
     }
 
     #[test]
@@ -15217,10 +15335,14 @@ impl VertexArrayApi for GlVertexArrayApi {
 /// at locations 9-12 with divisor one; when it is `None` those attributes are
 /// left untouched, exactly like before instancing existed.
 ///
-/// Writes into the currently bound VAO. The frame's [`RestoreGuard`] in
-/// `render_with_bounds` snapshots that VAO beforehand, so a caller's own
-/// vertex setup survives the frame.
-unsafe fn bind_vertex_layout(vertices: &[Vertex], instance_buffer: Option<u32>) {
+/// Writes into the currently bound VAO through `api`. The frame's
+/// [`RestoreGuard`] in `render_with_bounds` snapshots that VAO beforehand, so
+/// a caller's own vertex setup survives the frame.
+fn write_vertex_layout(
+    api: &impl VertexArrayApi,
+    vertices: &[Vertex],
+    instance_buffer: Option<u32>,
+) {
     let stride = std::mem::size_of::<Vertex>() as i32;
     let base = vertices.as_ptr() as *const u8;
     for (index, components, offset) in [
@@ -15232,56 +15354,131 @@ unsafe fn bind_vertex_layout(vertices: &[Vertex], instance_buffer: Option<u32>) 
         (5, 3, 36),
         (7, 4, 80),
     ] {
-        gl::glEnableVertexAttribArray(index);
-        gl::glVertexAttribPointer(
+        api.set_attrib_enabled(index, true);
+        api.attrib_pointer(
             index,
-            components,
-            gl::GL_FLOAT,
-            false,
-            stride,
-            base.add(offset) as *const _,
+            &AttribArrayState {
+                size: components,
+                kind: gl::GL_FLOAT,
+                stride,
+                pointer: base.wrapping_add(offset) as *const _,
+                ..Default::default()
+            },
         );
     }
     // Bone indices are stored as u32; GL converts them to floats for the
     // shader (bone counts are far below the exact-integer float range).
-    gl::glEnableVertexAttribArray(8);
-    gl::glVertexAttribPointer(
+    api.set_attrib_enabled(8, true);
+    api.attrib_pointer(
         8,
-        4,
-        gl::GL_UNSIGNED_INT,
-        false,
-        stride,
-        base.add(96) as *const _,
+        &AttribArrayState {
+            size: 4,
+            kind: gl::GL_UNSIGNED_INT,
+            stride,
+            pointer: base.wrapping_add(96) as *const _,
+            ..Default::default()
+        },
     );
     if let Some(instance_buffer) = instance_buffer {
-        bind_instance_columns(instance_buffer);
+        write_instance_columns(api, instance_buffer);
     }
 }
 
 /// Points locations 9-12 at `instance_buffer`, one `vec4` column each with
-/// divisor one.
-///
-/// # Safety
-/// Requires a current OpenGL context and a buffer holding at least one matrix.
-unsafe fn bind_instance_columns(instance_buffer: u32) {
-    let previous = get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
-    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, instance_buffer);
+/// divisor one, and puts the previous array-buffer binding back.
+fn write_instance_columns(api: &impl VertexArrayApi, instance_buffer: u32) {
+    let previous = api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32;
+    api.bind_array_buffer(instance_buffer);
     let stride = std::mem::size_of::<Mat4>() as i32;
     for (location, components, offset) in INSTANCE_ATTRIB_COLUMNS {
-        gl::glEnableVertexAttribArray(location);
-        gl::glVertexAttribPointer(
+        api.set_attrib_enabled(location, true);
+        api.attrib_pointer(
             location,
-            components,
-            gl::GL_FLOAT,
-            false,
-            stride,
-            offset as *const _,
+            &AttribArrayState {
+                size: components,
+                kind: gl::GL_FLOAT,
+                stride,
+                pointer: offset as *const _,
+                ..Default::default()
+            },
         );
-        if let Some(set_divisor) = vertex_attrib_divisor_fn() {
-            set_divisor(location, 1);
-        }
+        api.set_attrib_divisor(location, 1);
     }
-    gl::glBindBuffer(gl::GL_ARRAY_BUFFER, previous);
+    api.bind_array_buffer(previous);
+}
+
+/// Identity of the vertex layout last written into a VAO.
+///
+/// Every field is something `glVertexAttribPointer` records: the VAO the
+/// state lives in, the array-buffer binding the pointers were interpreted
+/// against, the client-array base they were derived from, and the buffer
+/// behind the instance columns. A matching key means a rebind would rewrite
+/// exactly the same state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct VertexLayoutKey {
+    vertex_array: u32,
+    array_buffer: u32,
+    vertices: usize,
+    instance_buffer: Option<u32>,
+}
+
+/// Whether the layout in `cached` differs from `next` and must be written.
+fn vertex_layout_needs_rebind(cached: Option<VertexLayoutKey>, next: VertexLayoutKey) -> bool {
+    cached != Some(next)
+}
+
+/// The vertex layout last written into the bound VAO, so repeated draws of
+/// the same layout issue no attribute-pointer calls.
+///
+/// Attribute state lives inside the VAO, so the cache is only valid while
+/// nothing else changes the attribute pointers: [`disable_vertex_layout`] and
+/// [`draw_quad`] both do, which is why it is scoped to one object loop (or one
+/// overlay draw) rather than to the whole frame. The key carries the VAO and
+/// array-buffer bindings read at bind time, so a binding changed behind the
+/// cache's back turns into a miss, never a wrong draw.
+#[derive(Default)]
+struct VertexLayoutCache {
+    last: Cell<Option<VertexLayoutKey>>,
+}
+
+impl VertexLayoutCache {
+    /// Binds `vertices` (and the instance columns when `instance_buffer` is
+    /// `Some`) into the current VAO, writing nothing when that exact layout is
+    /// already bound. Returns whether the pointers were written.
+    fn bind(
+        &self,
+        api: &impl VertexArrayApi,
+        vertices: &[Vertex],
+        instance_buffer: Option<u32>,
+    ) -> bool {
+        let next = VertexLayoutKey {
+            vertex_array: api.get_integer(GL_VERTEX_ARRAY_BINDING) as u32,
+            array_buffer: api.get_integer(GL_ARRAY_BUFFER_BINDING) as u32,
+            vertices: vertices.as_ptr() as usize,
+            instance_buffer,
+        };
+        if !vertex_layout_needs_rebind(self.last.get(), next) {
+            return false;
+        }
+        write_vertex_layout(api, vertices, instance_buffer);
+        self.last.set(Some(next));
+        true
+    }
+}
+
+/// Binds the client-array layout for `vertices` and, when `instance_buffer`
+/// is `Some`, the instance matrix columns, into the bound VAO, skipping the
+/// writes when `cache` already holds exactly this layout.
+///
+/// # Safety
+/// Requires a current OpenGL context and, for the instance columns, a buffer
+/// holding at least one matrix.
+unsafe fn bind_vertex_layout(
+    cache: &VertexLayoutCache,
+    vertices: &[Vertex],
+    instance_buffer: Option<u32>,
+) {
+    cache.bind(&GlVertexArrayApi, vertices, instance_buffer);
 }
 
 unsafe fn disable_vertex_layout() {
