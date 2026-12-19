@@ -2980,6 +2980,14 @@ unsafe fn restore_blend_func(src_rgb: i32, dst_rgb: i32, src_alpha: i32, dst_alp
 pub struct GpuDeferred {
     width: i32,
     height: i32,
+    /// Size the final composite writes into the default framebuffer.
+    ///
+    /// Equal to the render target size unless [`GpuDeferred::with_output_size`]
+    /// or [`GpuDeferred::set_output_size`] changed it: the targets stay
+    /// `width` x `height` while this is the presented size (under a
+    /// supersampling render scale, the window).
+    output_width: i32,
+    output_height: i32,
     framebuffer: u32,
     albedo: u32,
     normal: u32,
@@ -3481,6 +3489,8 @@ impl GpuDeferred {
             Ok(Self {
                 width,
                 height,
+                output_width: width,
+                output_height: height,
                 framebuffer,
                 albedo,
                 normal,
@@ -3566,6 +3576,58 @@ impl GpuDeferred {
 
     pub fn height(&self) -> u32 {
         self.height as u32
+    }
+
+    /// Size the final composite presents, as `(width, height)`.
+    ///
+    /// Defaults to the render target size ([`Self::width`],
+    /// [`Self::height`]); [`Self::with_output_size`] is what makes it the
+    /// window under a supersampling render scale.
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.output_width as u32, self.output_height as u32)
+    }
+
+    pub fn output_width(&self) -> u32 {
+        self.output_width as u32
+    }
+
+    pub fn output_height(&self) -> u32 {
+        self.output_height as u32
+    }
+
+    /// Presents the frame at `width` x `height` instead of the render target
+    /// size: the pipeline keeps rendering into its own (possibly larger)
+    /// targets and the final composite resolves them down to this size.
+    ///
+    /// This is what makes render scales above 1.0 real supersampling: the
+    /// deferred targets stay at `window x scale` and the composite writes the
+    /// window-sized image into the default framebuffer, so a caller presenting
+    /// into the window has nothing left to stretch on that arm.
+    ///
+    /// The filter is a bilinear box: each output pixel is one bilinear fetch
+    /// at the centre of its source footprint. At an integer 2x reduction - the
+    /// largest scale the setting allows, 2.0 - a fetch at the footprint centre
+    /// weights the 2x2 source texels 1/4 each, i.e. exactly the box average;
+    /// other ratios get the same kernel scaled to the footprint, the standard
+    /// bilinear approximation of a box. FXAA is skipped on this arm: the
+    /// supersampled image is already anti-aliased and FXAA's edge search is
+    /// defined on a 1:1 image, so it would only blur the resolve.
+    ///
+    /// Defaults to the target size, so a caller that never sets it keeps
+    /// today's exact 1:1 composite with no extra pass.
+    pub fn with_output_size(mut self, width: u32, height: u32) -> Self {
+        self.set_output_size(width, height);
+        self
+    }
+
+    /// Sets the size the final composite presents; see [`Self::with_output_size`].
+    ///
+    /// Takes effect on the next frame and leaves the render targets and the
+    /// TAA history (both target-space) untouched. Zero extents are clamped to
+    /// one, like the constructor's.
+    pub fn set_output_size(&mut self, width: u32, height: u32) {
+        self.output_width = width.max(1) as i32;
+        self.output_height = height.max(1) as i32;
     }
 
     /// Whether instanced batches can be submitted this run.
@@ -4500,6 +4562,8 @@ impl GpuDeferred {
                 gl::glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
                 // Only errors raised by the blit itself are attributed to it.
                 let _ = take_gl_error();
+                // The destination is the output-sized default framebuffer;
+                // at the 1:1 arm this is the source rect unchanged.
                 gl::glBlitFramebuffer(
                     0,
                     0,
@@ -4507,8 +4571,8 @@ impl GpuDeferred {
                     self.height,
                     0,
                     0,
-                    self.width,
-                    self.height,
+                    self.output_width,
+                    self.output_height,
                     gl::GL_DEPTH_BUFFER_BIT,
                     gl::GL_NEAREST,
                 );
@@ -5096,16 +5160,36 @@ impl GpuDeferred {
     /// Composites the LDR image into the default framebuffer: FXAA when TAA is
     /// off, a pass-through when TAA already accumulated the image.
     ///
+    /// The composite always covers the output size ([`Self::output_size`]),
+    /// which defaults to the render target size. When the two differ the pass
+    /// instead resolves the larger target down through the bilinear box
+    /// documented on [`Self::with_output_size`] (no FXAA: a supersampled image
+    /// is already anti-aliased). At equal sizes this is exactly the 1:1 pass
+    /// it always was, with no extra draw.
+    ///
     /// # Safety
     /// Requires the GL context the frame holds.
     unsafe fn composite_ldr(&self, taa_active: bool) {
         gl::glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        gl::glViewport(0, 0, self.width, self.height);
+        gl::glViewport(0, 0, self.output_width, self.output_height);
         gl::glEnable(gl::GL_BLEND);
         gl::glBlendFunc(gl::GL_SRC_ALPHA, gl::GL_ONE_MINUS_SRC_ALPHA);
-        if use_fxaa(taa_active) {
+        let supersampled =
+            needs_output_resolve((self.width, self.height), (self.output_width, self.output_height));
+        bind_unit(0, self.ldr);
+        // One bilinear fetch per output pixel at its footprint centre is the
+        // box average at an integer reduction (2x is exact); at the 1:1 arm
+        // every fetch lands on a texel centre where the filter is irrelevant.
+        set_bound_texture_filter(if supersampled {
+            gl::GL_LINEAR
+        } else {
+            gl::GL_NEAREST
+        });
+        if supersampled {
+            self.copy_program.bind();
+            self.copy_source.set_1i(0);
+        } else if use_fxaa(taa_active) {
             self.fxaa_program.bind();
-            bind_unit(0, self.ldr);
             self.fxaa_source.set_1i(0);
             self.fxaa_inv_resolution
                 .set_2f(1.0 / self.width as f32, 1.0 / self.height as f32);
@@ -5114,7 +5198,6 @@ impl GpuDeferred {
             // would only undo the temporal resolve. Composite the LDR target
             // with the same blend state instead.
             self.copy_program.bind();
-            bind_unit(0, self.ldr);
             self.copy_source.set_1i(0);
         }
         draw_quad(&self.quad);
@@ -6517,6 +6600,16 @@ pub fn camera_cut(
         .iter()
         .any(|&index| projection.m[index] != previous_projection.m[index]);
     moved || turned || zoomed || kind_changed
+}
+
+/// Whether the final composite resolves the render target into a different
+/// output size, i.e. the supersampled arm.
+///
+/// Equal sizes keep the exact 1:1 FXAA/copy pass of every existing caller; a
+/// distinct output size swaps it for the bilinear box resolve documented on
+/// [`GpuDeferred::with_output_size`].
+fn needs_output_resolve(target: (i32, i32), output: (i32, i32)) -> bool {
+    target != output
 }
 
 /// FXAA is skipped when TAA already accumulated the image.
@@ -13571,6 +13664,182 @@ mod tests {
             }
         }
     }
+
+    /// The 1.0 arm stays the exact pass it was: the output defaults to the
+    /// target, and only a distinct output size swaps in the resolve. A scale
+    /// below 1.0 is also a 1:1 composite (the presenter enlarges it later).
+    #[test]
+    fn output_resolve_is_the_identity_at_the_target_size() {
+        // Render scale 1.0: output == target, no extra pass.
+        assert!(!needs_output_resolve((1280, 720), (1280, 720)));
+        // Render scale 0.5: the composite is still 1:1 at the smaller target.
+        assert!(!needs_output_resolve((640, 360), (640, 360)));
+        // Render scale 2.0: a 2560x1440 target resolved to the 1280x720
+        // window.
+        assert!(needs_output_resolve((2560, 1440), (1280, 720)));
+        // An output larger than the target is a plain bilinear enlargement.
+        assert!(needs_output_resolve((640, 360), (1280, 720)));
+    }
+
+    /// The supersample pin: a 2560x1440 target presented at 1280x720 (a
+    /// 1280x720 window at render scale 2.0) resolves through the bilinear box,
+    /// which at an integer 2x reduction is exactly the 2x2 average, while a
+    /// nearest fetch of the same target differs by the checker's swing. A
+    /// full supersampled frame also runs without latching a GL warning.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn supersampled_target_resolves_to_the_output_with_a_box_filter() {
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ow-render supersample probe".to_string(),
+            width: 1280,
+            height: 720,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        let gpu = GpuDeferred::new(2560, 1440)
+            .expect("GPU deferred pipeline")
+            .with_output_size(1280, 720);
+        assert_eq!((gpu.width(), gpu.height()), (2560, 1440), "the 2.0 target");
+        assert_eq!(
+            gpu.output_size(),
+            (1280, 720),
+            "the 2.0 output is the window"
+        );
+        assert!(needs_output_resolve(
+            (gpu.width, gpu.height),
+            (gpu.output_width, gpu.output_height)
+        ));
+
+        // A real supersampled frame: the G-buffer and lighting passes run at
+        // 2560x1440 and the composite at 1280x720. The scaled depth blit into
+        // the window and every other pass must leave no GL error behind.
+        let (vertices, indices) = instancing_quad();
+        let objects = [GpuObject {
+            vertices: &vertices,
+            indices: &indices,
+            model: Mat4::IDENTITY,
+            material: GpuMaterial::flat(0.5, 0.0),
+            bones: None,
+            bone_count: 0,
+        }];
+        let lighting = GpuLighting::new(
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::ONE,
+            Vec3::new(0.0, 0.0, 6.0),
+            Vec3::ZERO,
+        );
+        gpu.render(&objects, &Mat4::IDENTITY, &Mat4::IDENTITY, &lighting);
+        gpu.finish();
+        assert_eq!(
+            gpu.cascade_warnings.get(),
+            0,
+            "the supersampled frame latched a GL warning"
+        );
+
+        // Deterministic source image: a smooth ramp plus a one-texel checker.
+        // The checker makes a nearest fetch differ from the box average by
+        // ~128 levels, so the pin cannot pass without an actual downsample.
+        let (tw, th) = (gpu.width as usize, gpu.height as usize);
+        let mut pattern = vec![0u8; tw * th * 4];
+        for y in 0..th {
+            for x in 0..tw {
+                let at = (y * tw + x) * 4;
+                pattern[at] = (x * 255 / (tw - 1)) as u8;
+                pattern[at + 1] = (y * 255 / (th - 1)) as u8;
+                pattern[at + 2] = if (x + y) % 2 == 0 { 255 } else { 0 };
+                pattern[at + 3] = 255;
+            }
+        }
+        // Put it in the LDR target, where the post chain leaves the image.
+        unsafe {
+            let mut texture = 0u32;
+            gl::glGenTextures(1, &mut texture);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, texture);
+            for (parameter, value) in [
+                (gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32),
+                (gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32),
+            ] {
+                gl::glTexParameteri(gl::GL_TEXTURE_2D, parameter, value);
+            }
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                tw as i32,
+                th as i32,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                pattern.as_ptr() as *const _,
+            );
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, gpu.ldr_framebuffer);
+            gl::glViewport(0, 0, tw as i32, th as i32);
+            gl::glDisable(gl::GL_BLEND);
+            gpu.copy_program.bind();
+            bind_unit(0, texture);
+            gpu.copy_source.set_1i(0);
+            draw_quad(&gpu.quad);
+            gl::glDeleteTextures(1, &texture);
+            // The code under test: the composite at the output size.
+            gpu.composite_ldr(false);
+            gpu.finish();
+        }
+
+        let (ow, oh) = (gpu.output_width as usize, gpu.output_height as usize);
+        let mut presented = vec![0u8; ow * oh * 4];
+        unsafe {
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+            gl::glReadPixels(
+                0,
+                0,
+                ow as i32,
+                oh as i32,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                presented.as_mut_ptr() as *mut _,
+            );
+        }
+        // Integer 2x: every output pixel's footprint is a complete 2x2 block,
+        // and a bilinear fetch at its centre is their 1/4 average.
+        let (sx, sy) = (tw / ow, th / oh);
+        assert_eq!((sx, sy), (2, 2), "the pin is the integer 2x reduction");
+        let mut max_error = 0i32;
+        let mut nearest_error = 0i64;
+        for y in 0..oh {
+            for x in 0..ow {
+                for channel in 0..4 {
+                    let mut sum = 0u32;
+                    for dy in 0..sy {
+                        for dx in 0..sx {
+                            sum += pattern[((y * sy + dy) * tw + x * sx + dx) * 4 + channel]
+                                as u32;
+                        }
+                    }
+                    let boxed = ((sum + 2) / 4) as i32;
+                    let actual = presented[(y * ow + x) * 4 + channel] as i32;
+                    max_error = max_error.max((actual - boxed).abs());
+                    nearest_error +=
+                        (actual - pattern[(y * sy * tw + x * sx) * 4 + channel] as i32).abs()
+                            as i64;
+                }
+            }
+        }
+        assert!(
+            max_error <= 1,
+            "the resolve must be the box average (max error {max_error})"
+        );
+        let nearest_mean = nearest_error as f64 / (ow * oh * 4) as f64;
+        eprintln!(
+            "[SUPERSAMPLE] 2560x1440 -> 1280x720: max box error {max_error}, \
+             nearest mean {nearest_mean:.2}"
+        );
+        assert!(
+            nearest_mean > 10.0,
+            "the pattern must discriminate box from nearest (nearest mean {nearest_mean})"
+        );
+    }
 }
 
 /// The shadow-pass vertex source for one object, or `None` when it draws its
@@ -14173,6 +14442,13 @@ unsafe fn delete_cascade_targets(targets: &CascadeTargets) {
     if targets.texture != 0 {
         gl::glDeleteTextures(1, &targets.texture);
     }
+}
+
+/// Sets the minification and magnification filter of the 2D texture currently
+/// bound to the active unit.
+unsafe fn set_bound_texture_filter(filter: u32) {
+    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, filter as i32);
+    gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, filter as i32);
 }
 
 unsafe fn bind_unit(unit: u32, texture: u32) {
