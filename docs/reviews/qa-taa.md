@@ -207,8 +207,23 @@ harness. That limitation itself is TAA-04.
 > draw from the PBR program's overlay uniforms and ground shadows upload the
 > same projection through their own plan (`ground_shadow_uploads`,
 > `prologue/src/render.rs:4997`), instead of inheriting a previous frame's
-> matrices. Remaining: overlays are still drawn after the post
-> stack and get no temporal accumulation (the aliasing half of the finding).
+> matrices. At that date the aliasing half remained: overlays were still drawn
+> after the post stack and got no temporal accumulation. The 2026-12-19 note
+> below supersedes it.
+
+> **2026-12-19:** the aliasing half is closed on the default path. With TAA
+> on, the blended overlays join the HDR image before the resolve
+> (`overlays_join_hdr`, `prologue/src/render.rs:2103`, called `:3152`;
+> `c7c6739`), accumulate there and then go through the post stack
+> (`finish_overlay_frame`, `:3200`; join wiring `09eb228`); `overlay_in_hdr`
+> defaults true (`:2423`) and false keeps the legacy post-stack chain. The
+> GPU crawl pin `overlays_join_the_taa_history_instead_of_crawling`
+> (`crates/render/src/gpu_deferred.rs:9724`, bound `OVERLAY_CRAWL_BOUND = 2.5`
+> at `:9701`) recorded post 4.9409 vs HDR 1.2208 mean byte diff/frame
+> (`wave-25-gpu-gate.md:584`). What remains is G1
+> (`docs/reviews/wave-26-triage.md:78`), not "no accumulation": a moving
+> overlay has no motion of its own, so the resolve still accumulates it as
+> the surface behind it, and the crawl pin measured a static quad only.
 
 ### TAA-06 — LOW-MEDIUM — Resize/recreation and camera-cut history invalidation
 
@@ -271,8 +286,27 @@ harness. That limitation itself is TAA-04.
 > `:6557`), and `359166e` makes the static accumulation the exact uniform cycle
 > mean. `185bf24` (`gpu_deferred.rs:1290-1297`) measured the EMA phase weights
 > as NOT the limiter (raising the weight to 0.95/0.98 was worse); the
-> moving-camera EMA and its frame-rate-dependent weight remain, so that part
-> is still open.
+> moving-camera EMA and its frame-rate-dependent weight remained at that
+> date; the 2026-12-19 note below closes the weight half and names what is
+> left.
+
+> **2026-12-19:** the frame-rate-dependent half is closed - the settled
+> weight is time-aware: `taa_history_weight_at`
+> (`crates/render/src/gpu_deferred.rs:6073`) keeps the first cycle's exact
+> `n/(n+1)` running mean and rescales the settled cap to
+> `0.9^(frame_time * 60)`, used by the resolve at `:5096` with the Prologue's
+> simulated frame time (`set_taa_frame_time`, `prologue/src/render.rs:2815`;
+> `e41eea9`, `8e48e37`), pinned by
+> `taa_history_decay_is_frame_rate_independent` (`:7482`) and
+> `taa_decay_follows_simulated_time_not_presentation_rate`
+> (`prologue/src/render.rs:8272`). What remains is the EMA's per-phase
+> weighting while the camera moves: with the 16-sample cycle
+> (`TAA_JITTER_FRAMES`, `:87`) and the 0.9 cap the phase weights span
+> `0.9^15` (4.85x), bounded by
+> `taa_ema_phase_weights_stay_near_the_uniform_cycle_average` (`:7916`) -
+> partition of unity, jitter centring < 0.06 px and step-edge bias < 0.08
+> against 0.5625 for one point sample - so the skew is bounded, not
+> eliminated, and a moving camera sees it as a cycle-periodic edge residual.
 
 ### TAA-08 — LOW — RGBA16F history: EMA stall and saturation ceiling
 
@@ -298,7 +332,24 @@ harness. That limitation itself is TAA-04.
 > the replay attribution (`185bf24`, `gpu_deferred.rs:1290-1292`) measured an
 > f32 replay at the same 0.0124 and a per-frame round-trip error of ~1e-5, so
 > half-float storage is NOT the limiter (the single-history EMA was). The
-> stall/saturation robustness note remains open.
+> stall/saturation robustness note remained at that date; the 2026-12-19 note
+> below records the decision that keeps it.
+
+> **2026-12-19:** by design, not open - half-float history is a recorded
+> decision: the `create_taa_target` comment
+> (`crates/render/src/gpu_deferred.rs:12905-12921`, `e41eea9`; function
+> `:12922`) keeps both history layers RGBA16F because the replay attribution
+> measured half storage as not the limiter and the EMA stall is bounded at
+> `ulp / (2 * 0.9)` = 5 ulp (at most 0.49 % relative), while a 32F resolved
+> layer would need a second texture and sampler in the resolve, manual
+> bilinear (FP32 filtering is not core GL 3.x) and 16 more bytes per pixel.
+> `taa_half_history_stall_is_bounded` (`:7530`) pins the bound: for two ramp
+> slopes the stored half never drifts more than 5 ulp from the f32 history,
+> and the slow ramp really stalls (>= 50 frames), so the bound is not
+> vacuous. Saturation is sanitised before the write: `sanitize3`
+> (`:1452-1456`) rejects non-finite values and clamps finite ones to 60000,
+> on current (`:1470`), history (`:1559`) and the resolved output (`:1587`),
+> so the RGBA16F target can neither poison nor saturate.
 
 ### TAA-09 — LOW — Two full-resolution history targets allocated even when TAA is off
 
