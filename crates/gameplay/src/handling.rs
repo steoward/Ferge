@@ -2218,22 +2218,100 @@ mod tests {
 
     #[test]
     fn invalid_config_is_sanitized_and_gear_index_is_guarded() {
-        let mut car = FourWheelVehicle::new(HandlingConfig {
+        // Hostile config: a zero mass, more gears than the ratio array can
+        // hold, and a drive split outside its documented fraction.
+        let hostile = HandlingConfig {
             mass: 0.0,
             gear_count: 10,
             drive_bias_front: 5.0,
             ..Default::default()
-        });
-        assert!(car.handling.mass >= MIN_MASS);
-        assert!(car.handling.gear_count <= MAX_GEARS);
-        assert!((0.0..=1.0).contains(&car.handling.drive_bias_front));
+        };
+        let mut car = FourWheelVehicle::new(hostile.clone());
 
+        // The documented contract, restated without the private clamp
+        // constants so a future constant change cannot move this pin: a curb
+        // mass is finite and positive, the gear count fits the ratio array
+        // ([Reverse, 1st..n]), and the drive split is a fraction.
+        assert!(
+            car.handling.mass.is_finite() && car.handling.mass > 0.0,
+            "mass {} is not a positive finite curb mass",
+            car.handling.mass
+        );
+        assert!(
+            (1..car.handling.gear_ratios.len()).contains(&car.handling.gear_count),
+            "gear count {} does not fit the {} ratio entries",
+            car.handling.gear_count,
+            car.handling.gear_ratios.len()
+        );
+        assert!(
+            (0.0..=1.0).contains(&car.handling.drive_bias_front),
+            "drive bias {} is not a fraction",
+            car.handling.drive_bias_front
+        );
+
+        // Sanitising a sanitised config is a no-op: `step` relies on it when
+        // it re-sanitises the public handling field every frame. The struct
+        // has no `PartialEq`, so every field is compared; scalars by bit.
+        let once = sanitize_handling(hostile);
+        let twice = sanitize_handling(once.clone());
+        let scalars = |h: &HandlingConfig| {
+            [
+                h.mass,
+                h.drag_coefficient,
+                h.downforce_mult,
+                h.drive_bias_front,
+                h.final_drive_ratio,
+                h.drive_force,
+                h.brake_force,
+                h.handbrake_force,
+                h.steering_lock,
+                h.suspension_stiffness,
+                h.suspension_comp_damping,
+                h.suspension_rebound_damping,
+                h.suspension_travel,
+                h.suspension_rest_length,
+                h.anti_roll_bar_stiffness,
+                h.tire_grip_lateral,
+                h.tire_grip_longitudinal,
+            ]
+            .map(f32::to_bits)
+        };
+        assert_eq!(
+            scalars(&twice),
+            scalars(&once),
+            "a second pass moved a scalar"
+        );
+        assert_eq!(
+            twice.gear_ratios, once.gear_ratios,
+            "a second pass moved a gear ratio"
+        );
+        assert_eq!(
+            twice.gear_count, once.gear_count,
+            "a second pass moved the gear count"
+        );
+        assert_eq!(
+            twice.drivetrain, once.drivetrain,
+            "a second pass moved the drivetrain"
+        );
+        assert_eq!(
+            twice.chassis, once.chassis,
+            "a second pass moved the chassis"
+        );
+
+        // A gear index past the ratio array is the hostile path the guard
+        // exists for: indexing before clamping would panic.
+        car.handling.gear_count = 10;
+        car.current_gear = 10;
         car.set_inputs(1.0, 0.0, false, 0.0);
         for _ in 0..600 {
             car.update(1.0 / 60.0, 0.0);
         }
         assert!(all_finite(&car), "invalid config produced non-finite state");
-        assert!(car.current_gear <= MAX_GEARS as i32);
+        assert!(
+            (-1..car.handling.gear_ratios.len() as i32).contains(&car.current_gear),
+            "gear index {} outside the ratio array",
+            car.current_gear
+        );
     }
 
     #[test]

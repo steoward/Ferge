@@ -1474,9 +1474,12 @@ impl DeferredFrame {
             return;
         }
         // Copy out only the fields of the lights that own each shadow map; the
-        // light list itself is visited by reference, never cloned.
+        // light list itself is visited by reference, never cloned. The owner
+        // search runs over the same nearest-first capped set the lighting pass
+        // shades, so a map always belongs to a light that is actually sampled.
+        let eye = finite_camera_eye(renderer.get_camera(0).as_ref());
         let (directional_direction, spot_light, point_light) = renderer.with_lights(|lights| {
-            let kept = capped_lights(lights);
+            let kept = capped_lights(lights, eye);
             let directional_direction = kept
                 .iter()
                 .find(|l| l.cast_shadows && l.light_type == LightType::Directional)
@@ -2001,11 +2004,13 @@ impl DeferredFrame {
     /// instances over the result (see [`DeferredFrame::render_particles`]).
     pub fn render_lighting(&self, renderer: &Renderer, use_ssao: bool) {
         let camera = renderer.get_camera(0);
+        let eye = finite_camera_eye(camera.as_ref());
         // Read the map sizes without holding the frame locks across the
         // renderer lock: `prepare_lights` only needs the two edge lengths.
         let point_size = self.point_shadow.read().faces[0].size;
         let spot_size = self.spot_shadow.read().size;
-        let lights = renderer.with_lights(|lights| prepare_lights(lights, point_size, spot_size));
+        let lights =
+            renderer.with_lights(|lights| prepare_lights(lights, eye, point_size, spot_size));
         let gbuffer = self.gbuffer.read();
         let shadow = self.shadow.read();
         let spot_shadow = self.spot_shadow.read();
@@ -2013,7 +2018,6 @@ impl DeferredFrame {
         let mut out = self.lighting.write();
         out.clear(Vec4::ZERO);
 
-        let eye = finite_camera_eye(camera.as_ref());
         let fog = *self.fog.read();
 
         let width = gbuffer.width as usize;
@@ -2527,17 +2531,59 @@ pub const MAX_POINT_LIGHTS: usize = 4;
 /// `MAX_SPOT_LIGHTS` array.
 pub const MAX_SPOT_LIGHTS: usize = 4;
 
+/// Scale-safe distance from the camera eye to a light position.
+///
+/// Computed in `f64` from the `f32` fields: a hostile `f32::MAX` coordinate
+/// cannot overflow to infinity (which would collapse distinct lights into an
+/// `inf` tie) and subnormals keep their precision. The software selection and
+/// the GPU light ordering share this function so both paths rank the lights
+/// identically.
+pub(crate) fn light_distance(position: Vec3, eye: Vec3) -> f64 {
+    (position.x as f64 - eye.x as f64)
+        .hypot(position.y as f64 - eye.y as f64)
+        .hypot(position.z as f64 - eye.z as f64)
+}
+
+/// Sorts submission indices nearest first: distance from `eye` to each
+/// light's position, then the lower index (the light's stable id) on an exact
+/// tie.
+///
+/// `position` maps a submission index to its light position. Distance is
+/// compared with [`f64::total_cmp`], so non-finite positions still order
+/// deterministically, and the index tie-break makes the result independent of
+/// the sort algorithm.
+pub(crate) fn sort_lights_nearest_first(
+    order: &mut [usize],
+    eye: Vec3,
+    position: impl Fn(usize) -> Vec3,
+) {
+    order.sort_by(|&a, &b| {
+        light_distance(position(a), eye)
+            .total_cmp(&light_distance(position(b), eye))
+            .then(a.cmp(&b))
+    });
+}
+
 /// The lights the lighting pass can actually shade.
 ///
 /// The GPU shader has one directional light and arrays of four point and four
-/// spot lights, so only the first enabled light of each kind is kept, in
-/// enabled order. Shadow ownership and shadow-map rendering resolve over this
-/// same set: a casting light past the cap is never sampled, so its shadow map
-/// is not rendered either.
-fn capped_lights(lights: &[Light]) -> Vec<&Light> {
+/// spot lights, so at most one directional and four of each other kind are
+/// kept. Candidates are the enabled lights, ordered nearest first by distance
+/// from the camera `eye` to the light position, with exact distance ties
+/// broken by submission order (the stable id) - [`sort_lights_nearest_first`].
+/// Capping that order keeps the lights that can actually illuminate the
+/// viewer instead of an arbitrary submission prefix. Shadow ownership and
+/// shadow-map rendering resolve over this same kept set: a casting light past
+/// the cap is never sampled, so its shadow map is not rendered either.
+fn capped_lights(lights: &[Light], eye: Vec3) -> Vec<&Light> {
+    let mut candidates: Vec<usize> = (0..lights.len())
+        .filter(|&index| lights[index].enabled)
+        .collect();
+    sort_lights_nearest_first(&mut candidates, eye, |index| lights[index].position);
     let mut kept = Vec::new();
     let (mut directional, mut points, mut spots) = (0usize, 0usize, 0usize);
-    for light in lights.iter().filter(|light| light.enabled) {
+    for index in candidates {
+        let light = &lights[index];
         match light.light_type {
             LightType::Directional if directional == 0 => {
                 directional += 1;
@@ -2559,11 +2605,13 @@ fn capped_lights(lights: &[Light]) -> Vec<&Light> {
 
 /// Prepares the enabled lights once per frame.
 ///
-/// There is exactly one shadow map per light type and [`DeferredFrame::render_shadows`]
-/// fills it from the first enabled shadow-casting light of that type. Only that
-/// light is allowed to sample the map (`shadow_owner`); every later casting
-/// light is treated as unshadowed, matching the GPU shader's owner-index checks.
-/// The list is capped like the GPU's [directional; 4 point; 4 spot] uniforms.
+/// Candidates are capped nearest first from the camera `eye` (see
+/// [`capped_lights`]). There is exactly one shadow map per light type and
+/// [`DeferredFrame::render_shadows`] fills it from the nearest enabled
+/// shadow-casting light of that type. Only that light is allowed to sample the
+/// map (`shadow_owner`); every later casting light is treated as unshadowed,
+/// matching the GPU shader's owner-index checks. The list is capped like the
+/// GPU's [directional; 4 point; 4 spot] uniforms.
 ///
 /// `point_size`/`spot_size` are the shadow map edge lengths the frame renders,
 /// which turn into each light's per-unit-distance texel size (the GPU uploads
@@ -2588,8 +2636,13 @@ fn finite_camera_eye(camera: Option<&Camera>) -> Vec3 {
     }
 }
 
-fn prepare_lights(lights: &[Light], point_size: u32, spot_size: u32) -> Vec<PreparedLight> {
-    let kept = capped_lights(lights);
+fn prepare_lights(
+    lights: &[Light],
+    eye: Vec3,
+    point_size: u32,
+    spot_size: u32,
+) -> Vec<PreparedLight> {
+    let kept = capped_lights(lights, eye);
     let owner = |kind: LightType| {
         kept.iter()
             .position(|l| l.cast_shadows && l.light_type == kind)
@@ -5519,7 +5572,7 @@ mod tests {
                 .with_shadows(true),
             Light::new("spot2", LightType::Spot).with_shadows(true),
         ];
-        let prepared = prepare_lights(&lights, 256, 512);
+        let prepared = prepare_lights(&lights, Vec3::ZERO, 256, 512);
         assert_eq!(
             prepared.len(),
             3,
@@ -5570,7 +5623,7 @@ mod tests {
                 .with_shadows(true),
             spot,
         ];
-        let prepared = prepare_lights(&lights, 256, 512);
+        let prepared = prepare_lights(&lights, Vec3::ZERO, 256, 512);
         let point = &prepared[0];
         let spot = &prepared[1];
         assert!((point.shadow_texel_per_unit - 2.0 / 256.0).abs() < 1.0e-7);
@@ -5653,27 +5706,38 @@ mod tests {
         lights.push(Light::new("sun0", LightType::Directional).with_shadows(true));
         lights.push(Light::new("sun1", LightType::Directional).with_shadows(true));
 
-        let prepared = prepare_lights(&lights, 256, 512);
+        // The eye sits past the point lights, so nearest-first reverses their
+        // submission order: the four kept point lights are 5, 4, 3, 2.
+        let eye = Vec3::new(5.0, 0.0, 0.0);
+        let prepared = prepare_lights(&lights, eye, 256, 512);
         let count = |kind: LightType| prepared.iter().filter(|l| l.light_type == kind).count();
         assert_eq!(count(LightType::Directional), 1, "one directional like the GPU");
         assert_eq!(count(LightType::Point), MAX_POINT_LIGHTS);
         assert_eq!(count(LightType::Spot), MAX_SPOT_LIGHTS);
-        // The kept point lights are the first four, in order.
+        // The kept point lights are the nearest four, nearest first.
         let points: Vec<f32> = prepared
             .iter()
             .filter(|l| l.light_type == LightType::Point)
             .map(|l| l.position.x)
             .collect();
-        assert_eq!(points, vec![0.0, 1.0, 2.0, 3.0]);
-        // The only casting point/spot lights sit past the cap, so no map is
-        // sampled by them (the GPU shader never reaches those indices).
-        assert!(
-            prepared
-                .iter()
-                .filter(|l| l.light_type != LightType::Directional)
-                .all(|l| !l.shadow_owner),
-            "a light past the cap must not own a shadow map"
-        );
+        assert_eq!(points, vec![5.0, 4.0, 3.0, 2.0]);
+        // The casting point light (submission 4) is kept at nearest position 1
+        // and owns the cube map; the casting spot light (submission 4) is past
+        // the spot cap, so no map is sampled by it (the GPU shader never
+        // reaches that index).
+        let point_owners: Vec<usize> = prepared
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.light_type == LightType::Point && l.shadow_owner)
+            .map(|(position, _)| position)
+            .collect();
+        assert_eq!(point_owners, vec![1], "the kept caster owns the cube map");
+        assert_eq!(prepared[1].position.x, 4.0);
+        let spot_owners = prepared
+            .iter()
+            .filter(|l| l.light_type == LightType::Spot && l.shadow_owner)
+            .count();
+        assert_eq!(spot_owners, 0, "a spot caster past the cap owns nothing");
         assert!(
             prepared
                 .iter()
@@ -5867,23 +5931,26 @@ mod tests {
 
     /// Selection policy the brute-force reference applies.
     ///
-    /// Only [`Self::SubmissionOrder`] is the shipped contract; every other
+    /// Only [`Self::NearestFirst`] is the shipped contract; every other
     /// variant is a deliberately wrong model fed to the same checker by the
     /// mutation test.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum SelectionPolicy {
-        /// The documented contract: `capped_lights` is one linear scan in
-        /// submission order keeping the first enabled directional and the
-        /// first four enabled point/spot lights, and each type's shadow map
-        /// belongs to the first kept caster of that type. Distance is never
-        /// consulted, so equal distances cannot change the selection and the
-        /// earlier submission wins every tie. This matches the GPU, which
-        /// uploads the same first-N prefix (`gpu_deferred::point_shadow_light_index`
-        /// searches only the first `MAX_POINT_LIGHTS`); a distance-sorted cap
-        /// would make the two paths shade different lights.
+        /// Plausible but wrong: keep the first lights in submission order -
+        /// the first enabled directional and the first four enabled
+        /// point/spot lights - ignoring distance. This was the old contract;
+        /// it is now the rejected mutant, because with more lights than the
+        /// cap it can keep an arbitrary far light and drop a near one that
+        /// actually illuminates the viewer.
         SubmissionOrder,
-        /// Plausible but wrong: keep the nearest lights by distance from the
-        /// world origin, exact ties broken by the earlier submission (stable).
+        /// The documented contract: `capped_lights` orders the enabled
+        /// lights nearest first by distance from the camera eye to the light
+        /// position, exact ties broken by the earlier submission (the stable
+        /// id), and then keeps the first directional and the first four
+        /// point/spot lights of that order. Each type's shadow map belongs to
+        /// the first kept caster of that type. The GPU orders its uploaded
+        /// arrays with the identical rule
+        /// (`gpu_deferred::sort_lights_nearest_first`).
         NearestFirst,
         /// Wrong tie rule: nearest first, but exact distance ties prefer the
         /// later submission.
@@ -5917,14 +5984,19 @@ mod tests {
     }
 
     /// Scale-safe distance in f64: the reference never overflows on huge or
-    /// subnormal coordinates.
-    fn reference_distance(position: Vec3) -> f64 {
-        (position.x as f64)
-            .hypot(position.y as f64)
-            .hypot(position.z as f64)
+    /// subnormal coordinates, and measures from the camera eye exactly like
+    /// the production selection.
+    fn reference_distance(position: Vec3, eye: Vec3) -> f64 {
+        (position.x as f64 - eye.x as f64)
+            .hypot(position.y as f64 - eye.y as f64)
+            .hypot(position.z as f64 - eye.z as f64)
     }
 
-    fn reference_selection(lights: &[Light], policy: SelectionPolicy) -> ReferenceSelection {
+    fn reference_selection(
+        lights: &[Light],
+        policy: SelectionPolicy,
+        eye: Vec3,
+    ) -> ReferenceSelection {
         let mut candidates: Vec<usize> = (0..lights.len())
             .filter(|&index| lights[index].enabled)
             .collect();
@@ -5932,8 +6004,8 @@ mod tests {
             SelectionPolicy::SubmissionOrder | SelectionPolicy::LastCasterOwner => {}
             SelectionPolicy::NearestFirst | SelectionPolicy::NearestFirstLatestTie => {
                 candidates.sort_by(|&a, &b| {
-                    let order = reference_distance(lights[a].position)
-                        .total_cmp(&reference_distance(lights[b].position));
+                    let order = reference_distance(lights[a].position, eye)
+                        .total_cmp(&reference_distance(lights[b].position, eye));
                     if policy == SelectionPolicy::NearestFirstLatestTie {
                         order.then(b.cmp(&a))
                     } else {
@@ -6177,11 +6249,12 @@ mod tests {
     fn check_light_selection(
         lights: &[Light],
         policy: SelectionPolicy,
+        eye: Vec3,
         point_size: u32,
         spot_size: u32,
     ) -> Result<(), String> {
-        let reference = reference_selection(lights, policy);
-        let kept_ids: Vec<usize> = capped_lights(lights)
+        let reference = reference_selection(lights, policy, eye);
+        let kept_ids: Vec<usize> = capped_lights(lights, eye)
             .iter()
             .map(|light| {
                 lights
@@ -6196,7 +6269,7 @@ mod tests {
                 reference.kept
             ));
         }
-        let prepared = prepare_lights(lights, point_size, spot_size);
+        let prepared = prepare_lights(lights, eye, point_size, spot_size);
         if prepared.len() != reference.kept.len() {
             return Err(format!(
                 "prepared {} lights != reference {}",
@@ -6260,11 +6333,12 @@ mod tests {
     /// enabled and caster flags toggled, hostile/tied/huge/tiny/non-finite
     /// parameters) are compared against the independent brute-force reference
     /// after every set: kept ids and their order, each type's shadow owner,
-    /// every hoisted per-light constant, and no panic. The same set is checked
-    /// again in a shuffled insertion order - identities may change, because
-    /// the documented tie rule is submission order, but the per-type capacity
-    /// is invariant and the reference must agree again - and a repeated run
-    /// must be bit-identical.
+    /// every hoisted per-light constant, and no panic. The eye is random too,
+    /// so distance ordering is exercised at hostile scales. The same set is
+    /// checked again in a shuffled insertion order - identities may change,
+    /// because the tie rule falls back to submission order, but the per-type
+    /// capacity is invariant and the reference must agree again - and a
+    /// repeated run must be bit-identical.
     #[test]
     fn selection_model_check_matches_the_reference_over_random_light_sets() {
         const CASES: u32 = 256;
@@ -6275,8 +6349,8 @@ mod tests {
         let (mut lights_seen, mut entries, mut owners) = (0usize, 0usize, 0usize);
         let (mut empty, mut full) = (0usize, 0usize);
 
-        let kept_counts = |lights: &[Light]| {
-            let kept = capped_lights(lights);
+        let kept_counts = |lights: &[Light], eye: Vec3| {
+            let kept = capped_lights(lights, eye);
             let count = |kind| kept.iter().filter(|light| light.light_type == kind).count();
             [
                 count(LightType::Directional),
@@ -6297,11 +6371,12 @@ mod tests {
                 enabled(LightType::Spot).min(MAX_SPOT_LIGHTS),
             ]
         };
-        let check = |lights: &[Light], point_size: u32, spot_size: u32, context: &str| {
+        let check = |lights: &[Light], eye: Vec3, point_size: u32, spot_size: u32, context: &str| {
             let outcome = std::panic::catch_unwind(|| {
                 check_light_selection(
                     lights,
-                    SelectionPolicy::SubmissionOrder,
+                    SelectionPolicy::NearestFirst,
+                    eye,
                     point_size,
                     spot_size,
                 )
@@ -6319,39 +6394,44 @@ mod tests {
             full += usize::from(count == MAX_LIGHTS);
             let point_size = rng.pick(sizes);
             let spot_size = rng.pick(sizes);
+            let eye = hostile_light_vec3(&mut rng);
             let lights: Vec<Light> = (0..count)
                 .map(|index| random_model_light(&mut rng, index))
                 .collect();
             lights_seen += lights.len();
             let context = format!("case {case} ({} lights)", lights.len());
 
-            check(&lights, point_size, spot_size, &context);
+            check(&lights, eye, point_size, spot_size, &context);
 
-            let first: Vec<PreparedSnapshot> = prepare_lights(&lights, point_size, spot_size)
+            let first: Vec<PreparedSnapshot> = prepare_lights(&lights, eye, point_size, spot_size)
                 .iter()
                 .map(prepared_snapshot)
                 .collect();
-            let second: Vec<PreparedSnapshot> = prepare_lights(&lights, point_size, spot_size)
+            let second: Vec<PreparedSnapshot> = prepare_lights(&lights, eye, point_size, spot_size)
                 .iter()
                 .map(prepared_snapshot)
                 .collect();
             assert_eq!(first, second, "{context}: repeated preparation differs");
             entries += first.len();
             owners += first.iter().filter(|light| light.shadow_owner).count();
-            assert_eq!(kept_counts(&lights), capacity(&lights), "{context}: capacity");
+            assert_eq!(
+                kept_counts(&lights, eye),
+                capacity(&lights),
+                "{context}: capacity"
+            );
 
             let mut shuffled = lights.clone();
             rng.shuffle(&mut shuffled);
             let shuffled_context = format!("{context} shuffled");
-            check(&shuffled, point_size, spot_size, &shuffled_context);
+            check(&shuffled, eye, point_size, spot_size, &shuffled_context);
             assert_eq!(
-                kept_counts(&shuffled),
+                kept_counts(&shuffled, eye),
                 capacity(&shuffled),
                 "{shuffled_context}: capacity"
             );
             assert_eq!(
-                kept_counts(&shuffled),
-                kept_counts(&lights),
+                kept_counts(&shuffled, eye),
+                kept_counts(&lights, eye),
                 "{context}: per-type capacity must not depend on insertion order"
             );
         }
@@ -6359,6 +6439,74 @@ mod tests {
             "selection model check: {CASES} cases ({empty} empty, {full} at the 20-light max), \
              {lights_seen} lights, {entries} capped entries, {owners} shadow owners"
         );
+    }
+
+    /// selection-model: nearest-first capping is the contract and submission
+    /// order is the rejected mutant.
+    ///
+    /// With cap+1 lights whose farthest one is submitted first, the nearest
+    /// lights are kept (in nearest-first order), the shadow owner index refers
+    /// to that kept set, and exact distance ties stay in submission order.
+    #[test]
+    fn nearest_first_capping_keeps_the_nearest_lights_and_their_owner() {
+        const POINT_SIZE: u32 = 256;
+        const SPOT_SIZE: u32 = 512;
+        let eye = Vec3::new(0.0, 6.0, 10.0);
+        let point_at = |x: f32, shadows: bool| {
+            Light::new("point", LightType::Point)
+                .with_position(Vec3::new(x, 0.0, 0.0))
+                .with_shadows(shadows)
+        };
+        // Farthest first, nearest last; the only caster is submitted second
+        // (the second farthest) and is still inside the cap of four.
+        let lights: Vec<Light> = (0..5)
+            .map(|index| point_at(40.0 - index as f32 * 10.0, index == 1))
+            .collect();
+        let kept: Vec<usize> = capped_lights(&lights, eye)
+            .iter()
+            .map(|light| {
+                lights
+                    .iter()
+                    .position(|submitted| std::ptr::eq(submitted, *light))
+                    .expect("capped lights are submitted lights")
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![4, 3, 2, 1],
+            "the cap must keep the nearest four, not the first four submitted"
+        );
+        let prepared = prepare_lights(&lights, eye, POINT_SIZE, SPOT_SIZE);
+        assert_eq!(prepared.len(), MAX_POINT_LIGHTS);
+        let owner = prepared
+            .iter()
+            .position(|light| light.shadow_owner)
+            .expect("the kept caster owns the cube map");
+        assert_eq!(owner, 3, "submission 1 is the fourth nearest");
+        assert_eq!(prepared[owner].position, lights[1].position);
+
+        // A caster outside the kept set owns nothing.
+        let far_caster: Vec<Light> = (0..5)
+            .map(|index| point_at(40.0 - index as f32 * 10.0, index == 0))
+            .collect();
+        assert!(
+            prepare_lights(&far_caster, eye, POINT_SIZE, SPOT_SIZE)
+                .iter()
+                .all(|light| !light.shadow_owner),
+            "the farthest caster is dropped by the cap and must not own the map"
+        );
+
+        // Exact distance ties keep submission order, so the cap is stable.
+        let tied: Vec<Light> = (0..5).map(|_| point_at(5.0, false)).collect();
+        let tied_kept: Vec<usize> = capped_lights(&tied, eye)
+            .iter()
+            .map(|light| {
+                tied.iter()
+                    .position(|submitted| std::ptr::eq(submitted, *light))
+                    .expect("capped lights are submitted lights")
+            })
+            .collect();
+        assert_eq!(tied_kept, vec![0, 1, 2, 3], "ties keep the stable id order");
     }
 
     /// selection-model: the checker rejects a wrong tie rule or owner index.
@@ -6371,20 +6519,22 @@ mod tests {
     fn selection_model_rejects_wrong_tie_rules_and_owner_indices() {
         const POINT_SIZE: u32 = 256;
         const SPOT_SIZE: u32 = 512;
+        let eye = Vec3::ZERO;
         let point_at = |x: f32| {
             Light::new("point", LightType::Point).with_position(Vec3::new(x, 0.0, 0.0))
         };
 
         // Distance ordering: the nearest light is submitted last, so the
-        // documented submission-order cap drops it while a nearest-first cap
-        // keeps it.
+        // nearest-first cap keeps it while the rejected submission-order
+        // model drops it.
         let distance_case: Vec<Light> = (0..5)
             .map(|index| point_at(40.0 - index as f32 * 10.0))
             .collect();
         assert_eq!(
             check_light_selection(
                 &distance_case,
-                SelectionPolicy::SubmissionOrder,
+                SelectionPolicy::NearestFirst,
+                eye,
                 POINT_SIZE,
                 SPOT_SIZE
             ),
@@ -6393,12 +6543,13 @@ mod tests {
         assert!(
             check_light_selection(
                 &distance_case,
-                SelectionPolicy::NearestFirst,
+                SelectionPolicy::SubmissionOrder,
+                eye,
                 POINT_SIZE,
                 SPOT_SIZE
             )
             .is_err(),
-            "a nearest-first cap must be rejected"
+            "a submission-order cap must be rejected"
         );
 
         // Tie rule: five lights at the same distance. Stable nearest-first
@@ -6406,18 +6557,31 @@ mod tests {
         // rejected here - this case isolates the tie rule, not the ordering.
         let tie_case: Vec<Light> = (0..5).map(|_| point_at(0.0)).collect();
         assert_eq!(
-            check_light_selection(&tie_case, SelectionPolicy::SubmissionOrder, POINT_SIZE, SPOT_SIZE),
+            check_light_selection(
+                &tie_case,
+                SelectionPolicy::NearestFirst,
+                eye,
+                POINT_SIZE,
+                SPOT_SIZE
+            ),
             Ok(())
         );
         assert_eq!(
-            check_light_selection(&tie_case, SelectionPolicy::NearestFirst, POINT_SIZE, SPOT_SIZE),
+            check_light_selection(
+                &tie_case,
+                SelectionPolicy::SubmissionOrder,
+                eye,
+                POINT_SIZE,
+                SPOT_SIZE
+            ),
             Ok(()),
-            "stable nearest-first is indistinguishable from submission order on a full tie"
+            "on a full tie stable nearest-first is indistinguishable from submission order"
         );
         assert!(
             check_light_selection(
                 &tie_case,
                 SelectionPolicy::NearestFirstLatestTie,
+                eye,
                 POINT_SIZE,
                 SPOT_SIZE
             )
@@ -6425,8 +6589,8 @@ mod tests {
             "a later-wins tie rule must be rejected"
         );
 
-        // Owner index: the first casting point inside the cap owns the cube
-        // map; a non-caster before it is skipped. A last-caster rule is
+        // Owner index: the first casting point inside the kept set owns the
+        // cube map; a non-caster before it is skipped. A last-caster rule is
         // rejected even though both casters are valid lights.
         let owner_case: Vec<Light> = vec![
             point_at(1.0),
@@ -6434,13 +6598,20 @@ mod tests {
             point_at(3.0).with_shadows(true),
         ];
         assert_eq!(
-            check_light_selection(&owner_case, SelectionPolicy::SubmissionOrder, POINT_SIZE, SPOT_SIZE),
+            check_light_selection(
+                &owner_case,
+                SelectionPolicy::NearestFirst,
+                eye,
+                POINT_SIZE,
+                SPOT_SIZE
+            ),
             Ok(())
         );
         assert!(
             check_light_selection(
                 &owner_case,
                 SelectionPolicy::LastCasterOwner,
+                eye,
                 POINT_SIZE,
                 SPOT_SIZE
             )
@@ -6453,12 +6624,13 @@ mod tests {
             .map(|index| point_at(index as f32))
             .collect();
         beyond_cap.push(point_at(99.0).with_shadows(true));
-        let reference = reference_selection(&beyond_cap, SelectionPolicy::SubmissionOrder);
+        let reference = reference_selection(&beyond_cap, SelectionPolicy::NearestFirst, eye);
         assert_eq!(reference.point_owner, None, "a caster past the cap is -1");
         assert_eq!(
             check_light_selection(
                 &beyond_cap,
-                SelectionPolicy::SubmissionOrder,
+                SelectionPolicy::NearestFirst,
+                eye,
                 POINT_SIZE,
                 SPOT_SIZE
             ),
