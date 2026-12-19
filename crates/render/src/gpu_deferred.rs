@@ -10871,24 +10871,30 @@ mod tests {
     /// Residual, as the largest per-channel byte difference from the
     /// overlay-free background, under which a vacated pixel counts as
     /// cleared: below the composite's dithering and half-float history noise
-    /// on a flat wall, so the old overlay is no longer visible.
+    /// on a flat wall, so the old overlay is no longer visible. W27-18's HDR
+    /// residuals by frames since vacation were `[36, 1]` (row 6 of
+    /// `docs/reviews/wave-27-gpu-gate.md`): the frame of vacation is the peak
+    /// and the next frame is already at 1, so 6 clears the ghost with room to
+    /// spare without calling the peak itself cleared.
     const OVERLAY_MOTION_THRESHOLD: u32 = 6;
 
     /// Committed sensitivity bound for the moving overlay's residual in the
-    /// HDR arm, in bytes, on the first frame after a pixel is vacated. On the
-    /// RX 580 the post arm measures 0 (it never enters the resolve) and the
-    /// HDR arm 36, so 18 sits between them with 18 bytes of margin on each
-    /// side. Asserted in both directions: the HDR arm must exceed it (the
-    /// history really carries a vacated overlay) and the post arm must stay
-    /// under it (the negative control).
+    /// HDR arm, in bytes, on the first frame after a pixel is vacated. W27-18
+    /// measured it on the RX 580 (row 6 of
+    /// `docs/reviews/wave-27-gpu-gate.md`): the post arm peaks at 0 (it never
+    /// enters the resolve) and the HDR arm at 36, so 18 sits between them with
+    /// 18 bytes of margin on each side. Asserted in both directions: the HDR
+    /// arm must exceed it (the history really carries a vacated overlay) and
+    /// the post arm must stay under it (the negative control).
     const OVERLAY_MOTION_PEAK_BOUND: u32 = 18;
 
     /// Committed bound for how many frames a vacated pixel may keep a
-    /// residual at or above [`OVERLAY_MOTION_THRESHOLD`]. On the RX 580 the
-    /// HDR arm measures one frame (the 3x3 neighbourhood clamp drops the
-    /// ghost as soon as the overlay is more than a pixel away) and the post
-    /// arm zero; four leaves 4x headroom while still catching a regression
-    /// that let the cycle window keep a ghost for most of its 16 frames.
+    /// residual at or above [`OVERLAY_MOTION_THRESHOLD`]. W27-18 measured it
+    /// on the RX 580 (row 6 of `docs/reviews/wave-27-gpu-gate.md`): the HDR
+    /// arm clears in one frame (the 3x3 neighbourhood clamp drops the ghost
+    /// as soon as the overlay is more than a pixel away) and the post arm in
+    /// zero; four leaves 4x headroom while still catching a regression that
+    /// let the cycle window keep a ghost for most of its 16 frames.
     const OVERLAY_MOTION_PERSISTENCE_BOUND: usize = 4;
 
     /// Measures the sub-pixel crawl of a forward overlay over a
@@ -10923,15 +10929,17 @@ mod tests {
     ///
     /// # Moving-overlay policy (W26-20)
     ///
-    /// Keep the HDR join. A moving overlay's ghost clears in one frame, well
-    /// inside [`OVERLAY_MOTION_PERSISTENCE_BOUND`], so the join that removes
-    /// the static overlay's crawl stays for moving ones too. The policy
-    /// alternatives cost more than the measured defect: splitting short-lived
-    /// particles out of the HDR chain changes the `draw_overlays` order
-    /// contract, scaling overlay pixels' history weight down spends the crawl
-    /// improvement, and an overlay velocity attachment is a new per-overlay
-    /// input the blend passes do not write. Re-open the policy only with a
-    /// measurement beyond the bound.
+    /// Keep the HDR join. W27-18 measured a moving overlay on the RX 580
+    /// (row 6 of `docs/reviews/wave-27-gpu-gate.md`): the peak residual is
+    /// 36 bytes and the ghost clears in one frame, well inside
+    /// [`OVERLAY_MOTION_PERSISTENCE_BOUND`], so the join that removes the
+    /// static overlay's crawl stays for moving ones too. The policy
+    /// alternatives cost more than the measured defect - a judgement, not a
+    /// measurement: splitting short-lived particles out of the HDR chain
+    /// changes the `draw_overlays` order contract, scaling overlay pixels'
+    /// history weight down spends the crawl improvement, and an overlay
+    /// velocity attachment is a new per-overlay input the blend passes do not
+    /// write. Re-open the policy only with a measurement beyond the bound.
     #[test]
     #[ignore = "requires a GPU and a desktop session"]
     fn overlays_join_the_taa_history_instead_of_crawling() {
@@ -11403,6 +11411,109 @@ mod tests {
             error.is_clean(),
             "the overlay chain raised a GL error: {}",
             error.summary()
+        );
+    }
+
+    /// W27-19: the moving-overlay bounds are committed from a real run, so
+    /// the record that measured them stays cited next to each bound and the
+    /// constants keep agreeing with it. The record is parsed rather than
+    /// restated here, so a re-run with a different ghost fails this pin
+    /// until the bounds are re-justified.
+    #[test]
+    fn moving_overlay_bounds_match_the_committed_gpu_gate_record() {
+        const RECORD: &str = include_str!("../../../docs/reviews/wave-27-gpu-gate.md");
+        let row = RECORD
+            .split("[overlay motion]")
+            .nth(1)
+            .expect("the moving-overlay row in the committed GPU gate record");
+        let number = |text: &str, prefix: &str| -> u32 {
+            let rest = text
+                .split(prefix)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{prefix:?} in the committed record"));
+            rest.trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or_else(|_| panic!("a number after {prefix:?}"))
+        };
+        let (post, hdr) = row.split_once("||").expect("both arms in the record");
+        let post_peak = number(post, "peak ");
+        let post_persistence = number(post, "persistence ");
+        let hdr_peak = number(hdr, "peak ");
+        let hdr_persistence = number(hdr, "persistence ");
+        let recorded_peak_bound = number(hdr, "sensitivity bound ");
+        let recorded_persistence_bound = number(hdr, "persistence bound ");
+
+        assert_eq!(
+            recorded_peak_bound, OVERLAY_MOTION_PEAK_BOUND,
+            "the committed peak bound no longer matches the run that justified it"
+        );
+        assert_eq!(
+            recorded_persistence_bound as usize, OVERLAY_MOTION_PERSISTENCE_BOUND,
+            "the committed persistence bound no longer matches the run that justified it"
+        );
+        assert!(
+            post_peak < OVERLAY_MOTION_PEAK_BOUND && OVERLAY_MOTION_PEAK_BOUND < hdr_peak,
+            "the peak bound must sit between the post control ({post_peak}) and the HDR ghost ({hdr_peak})"
+        );
+        assert_eq!(post_persistence, 0, "the post arm never enters the resolve");
+        assert!(
+            hdr_persistence as usize <= OVERLAY_MOTION_PERSISTENCE_BOUND,
+            "the measured HDR linger ({hdr_persistence}) exceeds its bound"
+        );
+
+        // The residual by frames since vacation must explain the threshold:
+        // the frame of vacation is the peak, and the next frame is below it.
+        let ages_text = RECORD
+            .split("HDR max residual by frames since vacation: ")
+            .nth(1)
+            .expect("the residual-by-age line in the committed record");
+        let ages_text = &ages_text[..ages_text.find(']').expect("the closing bracket")];
+        let ages: Vec<u32> = ages_text
+            .trim_start_matches('[')
+            .split(',')
+            .map(|age| age.trim().parse().expect("an age residual"))
+            .collect();
+        assert_eq!(ages.first().copied(), Some(hdr_peak));
+        assert!(
+            ages.get(1).is_some_and(|age| *age < OVERLAY_MOTION_THRESHOLD),
+            "the frame after vacation ({:?}) must already clear the threshold {OVERLAY_MOTION_THRESHOLD}",
+            ages.get(1)
+        );
+
+        // Each bound's doc comment and the policy paragraph must name the
+        // record, so no number in them is left without a source.
+        let source = include_str!("gpu_deferred.rs");
+        let doc_before = |declaration: &str| -> &str {
+            let at = source.find(declaration).expect(declaration);
+            let before = &source[..at];
+            let start = before.rfind("\n\n").map_or(0, |blank| blank + 1);
+            &before[start..]
+        };
+        for declaration in [
+            "const OVERLAY_MOTION_THRESHOLD",
+            "const OVERLAY_MOTION_PEAK_BOUND",
+            "const OVERLAY_MOTION_PERSISTENCE_BOUND",
+        ] {
+            assert!(
+                doc_before(declaration).contains("docs/reviews/wave-27-gpu-gate.md"),
+                "{declaration} must cite the committed GPU gate record"
+            );
+        }
+        let policy = source
+            .split("# Moving-overlay policy (W26-20)")
+            .nth(1)
+            .expect("the moving-overlay policy paragraph");
+        let policy = &policy[..policy.find("#[test]").expect("the probe after the policy")];
+        assert!(
+            policy.contains("docs/reviews/wave-27-gpu-gate.md"),
+            "the policy paragraph must cite the committed GPU gate record"
+        );
+        assert!(
+            policy.contains(&hdr_peak.to_string()),
+            "the policy paragraph must state the measured peak {hdr_peak}"
         );
     }
 
