@@ -525,8 +525,9 @@ claim. At this sync:
   `docs/reviews/wave-24-triage.md` ranks the gaps and proposes 30 packages in
   five waves. All 30 have been dispatched as their dependencies freed; some are
   still running when this is read.
-- The HLSL path covers 22 ported shader stages
-  (`shaders/generated/*.glsl`) and both arms are **live**: ground shadow
+- The HLSL path covers 25 ported shader stages
+  (`shaders/generated/*.glsl`, 25 checked-in goldens) and both arms are
+  **live**: ground shadow
   (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23) and the bloom downsample
   (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), after their GPU oracles
   measured MAE 0 (ground shadow with identical coverage; downsample 0/1024
@@ -547,11 +548,12 @@ claim. At this sync:
   `async_streamer::tests::bounded_capacity_rejects_until_space_is_available`,
   a load-sensitive timeout that passes 5/5 alone and did not reproduce; it is
   recorded here rather than hidden.
-- Mechanical anchors at this sync: **4,271 `#[test]` attributes** (`crates/`
-  2741, `prologue/` 1351, root `src/`+`tests/`
-  179) and **18 `#[ignore]` attributes**. Attribute counts are not
-  passing counts. The 4,081/4,070 figures of the previous sync, the 3,342
-  count of wave 23 and the 2,885 count at `547f6d4` are superseded.
+- Mechanical anchors at `114df66`: **4,291 `#[test]` matches** (`crates/`
+  2744, `prologue/` 1368, root `src/`+`tests/` 179; four matches are prose,
+  so 4,287 attributes) and **17 `#[ignore]` attributes** (19 raw matches,
+  two prose). Attribute counts are not passing counts. The 4,271 figure this
+  paragraph used to carry, the 4,081/4,070 figures of the previous sync, the
+  3,342 count of wave 23 and the 2,885 count at `547f6d4` are superseded.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
   `opencode/subq-savant-1.4-free`. The routing plugin is tracked
@@ -687,8 +689,10 @@ untouched.
     `speedo_panel_stays_inside_the_viewport`,
     `pause_panel_origin_never_leaves_the_screen` (the 1280×720 layout is
     byte-identical and asserted by exact `Rect`/`Vec2` equality). Remaining:
-    nothing in `hud.rs`; the pause-menu **row flow** still assumes ≥460 px of
-    height (`prologue/src/menu.rs` `MENU_ITEMS`), tracked under item 25.
+    nothing in `hud.rs`; the pause-menu **row flow** that assumed ≥460 px of
+    height is closed - the compact layout scrolls a whole-item window
+    (`prologue/src/menu.rs`, pin
+    `navigation_walks_every_page_and_keeps_fit_or_refuse`, `7d008c0`).
 11. **CSM residuals — RESOLVED except the parity/perf half**: headline
     CSM-1–CSM-4 done pre-sync; CSM-7 fixed by `1500435`; wave7 F3/F8 fixed by
     `52d78a4` — the audit mirrors every generator replacement read from its own
@@ -890,10 +894,14 @@ untouched.
     `MARCH_STEP`/`MARCH_REFINE` (`:329-358`) removes the inset steps, the splat
     foam is a triangle walk (`:385`, pin `:2613`), `elapsed` is `f64` with
     `WATER_TIME_WRAP` (`:676-688`) so the phase stays exact after long runs, and
-    a const assert keeps the crest under `WATER_LEVEL`. Three residuals left the
-    water-surface layer rather than being open: F8 (per-frame `Vec<GpuObject>`)
-    needs an owned-batch submission API in `ow-render`, and F9/F11/F14 are
-    vehicle/actor state in `vehicles.rs`/`mission.rs`, tracked under items 7, 21.
+    a const assert keeps the crest under `WATER_LEVEL`. Of the residuals that
+    left the water-surface layer rather than being open, F8's per-frame
+    `Vec<GpuObject>` is now closed: `MeshBatch` owns the GPU
+    buffers across frames (`crates/render/src/gpu_mesh.rs:746`), and the water
+    pass reuses `water_batch`
+    (`prologue/src/render.rs:2015,2427,3450-3451`). F9/F11/F14 remain
+    vehicle/actor state in `vehicles.rs`/`mission.rs`, tracked under items 7,
+    21.
 17. **Animation state machine + ped animator — PARTIAL**: persisted
     per-layer machines (`f3f1bf2`) and retarget ranking (`9a72912`) landed
     pre-sync; ped-animator F14 and wave-14 F5 fixed by `a182459` — the
@@ -936,9 +944,11 @@ untouched.
     Wave 18 added three pins for the review's own coverage gaps (per-component
     authorship, the aim ease against `MAX_FRAME_DT`, and an upper-layer switch
     not stalling the locomotion layer), each proven by mutation. Remaining in
-    this area: the clip bank has no idle clip, so a stationary ped holds the
-    walk clip's first frame, and F2's asset end-to-end check needs an animation
-    GLB in the tree. The `.ycd` per-frame
+    this area: F2's asset end-to-end check needs an animation GLB in the tree.
+    The missing idle clip is no longer remaining: `complete_ped_bank`
+    synthesises it from walk as a held loop-average stance (pin
+    `complete_ped_bank_synthesises_the_missing_idle_from_walk`,
+    `prologue/src/assets.rs:3297`). The `.ycd` per-frame
     encode ceiling stays as recorded.
 18. **RESOLVED** (vehicle v2 QA2-V01–V10): implicit wheel-spin solve,
     brake-to-stop pin and per-item regression sections verified at HEAD in
@@ -1015,9 +1025,12 @@ untouched.
     documentation defect — `capsule_normal` no longer claims a unit normal it
     does not return (`prologue/src/weapons.rs`) — and confirmed that the
     destroyed-car state residual (steer/odometer/health across a wreck) belongs
-    to `vehicles.rs`/`mission.rs` here, not to the water layer. Remaining:
-    re-audit `qa-mission-weapons.md` F1/F3–F13, `qa-weapons.md` W06–W11 and
-    `qa-prologue-v2.md` F1–F6 against HEAD — untraced.
+    to `vehicles.rs`/`mission.rs` here, not to the water layer. The
+    `qa-mission-weapons.md` F1/F3–F13, `qa-weapons.md` W06–W11 and
+    `qa-prologue-v2.md` F1–F6 re-audit landed:
+    `docs/reviews/qa-item21-reaudit.md` records 24 findings, all 24 CLOSED
+    (0 open, 0 by design), each with a named pin or code cite. The pins are
+    static evidence (present and blamed), not an observed test run.
 22. **Foundations/math-platform/world-physics residuals — RESOLVED (wave 17)**:
     wave9 H1/M2/L6 and wave3 F3 landed pre-sync; the wave9 M1 clip defect is
     fixed by `3532aaf` — process-global clip ownership, release only by the
@@ -1225,11 +1238,11 @@ untouched.
       peers, no server loop or matchmaking, no NAT traversal; remote entities
       lag one round trip (a co-op slice in the same module predicts the joining
       player's input, but the app does not wire it up).
-    Remaining: wave7 F6 (Low) — CLI `=` path forms still take the value verbatim,
-    empty included (`prologue/src/main.rs:98-105`), and `next_value` still accepts
-    single-dash values (`:121-130`); wave7 F7 (Low) — smoke validation checks
-    finiteness only, no value ranges (`prologue/src/smoke.rs:62-70`); `.ycd`
-    YCD-8–13 remainder and the converter lows.
+    Remaining: `.ycd` YCD-8–13 remainder and the converter lows (wave7 F6/F7
+    are fixed: inline empty values are rejected (`inline_path`,
+    `prologue/src/main.rs:169-174`) and single-dash values refused
+    (`next_value`, `:236-248`); smoke statistics validate against documented
+    per-field ranges (`StatBounds`, `prologue/src/smoke.rs:53-83`)).
 28. **Wave-18 residuals — mostly RESOLVED, five items open by decision**:
     - **Collider tag matrix (RESOLVED, one trade-off accepted).** "Solid" was
       three different questions answered inline in three places, and one of them
@@ -1322,10 +1335,13 @@ untouched.
       constant and the GLSL literal are independently declared. That pin is now
       real. `docs/reviews/clean-room.md` and `doc-drift.md` end in
       re-verification tables.
-    - **Open, not defects:** the pause menu's row flow starts its contents at
-      `y + 106` and its rows break below roughly 460 px of height
-      (`prologue/src/menu.rs`), so a very small window clips the list rather
-      than scrolling it (package `menu-ui` in wave 23); and `security-net` #8
+    - **Pause-menu row flow (RESOLVED, wave 26).** It used to start its
+      contents at `y + 106` and break its rows below roughly 460 px of height
+      (`prologue/src/menu.rs`), so a very small window clipped the list rather
+      than scrolling it (package `menu-ui` in wave 23). The compact layout now
+      scrolls a whole-item window, pinned by
+      `navigation_walks_every_page_and_keeps_fit_or_refuse` (`7d008c0`).
+    - **Open, not defects:** `security-net` #8
       (client identity, session-id width) is now **designed, not implemented**:
       `docs/design/net-client-identity.md` (wave 23) recommends keeping the
       32-bit session id (a routing label, 1.49e-8 collision per handshake at the
