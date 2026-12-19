@@ -75,16 +75,19 @@ bool clip_in_view(float4 clip)
     return clip.w > 0.0 && abs(clip.z) <= clip.w;
 }
 
-// Whether the previous view-projection is orthographic. Its last row is
-// (0, 0, -1, 0) for a perspective projection and (0, 0, 0, 1) for an
-// orthographic one: the row's xyz part is a unit vector in the first case and
-// exactly zero in the second. Testing the w entry alone would not work - on
-// a perspective view-projection it is the eye's z, not 0.
+// Whether the previous view-projection is orthographic. `clip.w` is the dot of
+// (position, 1) with the matrix's last row, so w is independent of the position
+// - the meaning of an orthographic projection here - exactly when that row's
+// xyz part is zero. Under perspective the row is the camera's forward axis
+// (unit length for a rigid view); under ortho it is (0, 0, 0, 1).
+// HLSL indexes a matrix by ROW, so the last row is [3] - the GLSL original
+// reads [0].w, [1].w, [2].w, NOT [3].xyz. Column 3 is the clip-space image of
+// the origin and moves with the eye and the depth range: at eye z=8 an ortho
+// far=100 reads 0.84 there (past the threshold, the measured
+// misclassification) while far=20 reads 0.21.
 bool orthographic_projection()
 {
-    // GLSL indexes a matrix by COLUMN (`u_prev_view_proj[3]` is the fourth
-    // column); HLSL indexes by ROW, so the column is read through a transpose.
-    return length(transpose(u_prev_view_proj)[3].xyz) < 0.5;
+    return length(u_prev_view_proj[3].xyz) < 0.5;
 }
 
 // View depth of a clip position, the quantity the tolerances below are
