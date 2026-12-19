@@ -1758,13 +1758,25 @@ impl PopulationManager {
         }
     }
 
-    /// Delivers despawn callbacks in a deterministic entity order.
+    /// Delivers despawn callbacks in a deterministic entity order and drops
+    /// the right-of-way of every removed vehicle.
+    ///
+    /// Removals happen after `update_vehicles` (stranded recycling, despawn
+    /// radius, capacity eviction), so pruning only at the next
+    /// `update_vehicles` left a reservation pointing at a despawned id and the
+    /// intersection locked for a frame.
     fn notify_despawns(&mut self, mut entities: Vec<AmbientEntity>) {
         if entities.is_empty() {
             return;
         }
         entities.sort_unstable();
         entities.dedup();
+        for entity in &entities {
+            if let AmbientEntity::Vehicle(id) = entity {
+                self.intersection_reservations
+                    .retain(|_, holder| holder != id);
+            }
+        }
         if let Some(observer) = self.observer.as_mut() {
             for entity in entities {
                 observer.on_despawn(entity);
@@ -3489,7 +3501,7 @@ mod tests {
     // --- Authored conversion, sidewalk zones and ambient callbacks ------
 
     use std::cell::RefCell;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
 
     /// Four-way crossroads authored as nodes and directed lanes, with one
@@ -3948,6 +3960,10 @@ mod tests {
         live: BTreeSet<AmbientEntity>,
         spawned: Vec<AmbientEntity>,
         despawned: Vec<AmbientEntity>,
+        /// Every entity id ever spawned: an id may never come back.
+        ever: BTreeSet<u64>,
+        /// Spawn candidates the observer was asked about and refused.
+        refused: usize,
     }
 
     struct SharedObserver {
@@ -3958,10 +3974,15 @@ mod tests {
     impl AmbientPopulationObserver for SharedObserver {
         fn on_spawn(&mut self, spawn: AmbientSpawn<'_>) -> bool {
             if self.refuse {
+                self.list.borrow_mut().refused += 1;
                 return false;
             }
             let entity = spawn.entity();
             let mut list = self.list.borrow_mut();
+            assert!(
+                list.ever.insert(entity.id()),
+                "an entity id was reused: {entity:?}"
+            );
             assert!(
                 list.live.insert(entity),
                 "spawned a live entity twice: {entity:?}"
@@ -4191,5 +4212,990 @@ mod tests {
         );
         let live: BTreeSet<AmbientEntity> = [AmbientEntity::Vehicle(1)].into_iter().collect();
         assert_eq!(list.live, live);
+    }
+
+    // --- population-fuzz: deterministic model check of the manager ------
+    //
+    // A fixed-seed LCG drives a bounded operation sequence (update with
+    // finite / NaN / negative / huge dt, player position and forward vector;
+    // direct spawn attempt; lane re-registration; sidewalk zone change;
+    // observer refusal toggle; capacity change; direct seed) against a
+    // reference model of the manager's bookkeeping: live entity ids, each
+    // vehicle's lane and f64 progress along it, the per-intersection
+    // reservation holder and the game-owned spawn/despawn sets. After every
+    // operation the model re-derives those from the manager's public state
+    // and the observer callbacks and asserts the documented invariants.
+    // The corpus is a pure function of the seed, so a failure reproduces.
+    //
+    // Lane mutations under live traffic are limited to the same endpoints
+    // (speed limit only): the manager documents recovery for degenerate or
+    // missing lanes, not re-seating vehicles on a re-aimed lane. Empty lanes
+    // are fully re-registered, reversed or removed.
+    // ------------------------------------------------------------------
+
+    /// Tolerance for geometry recomputed in f64 from f32 inputs (m).
+    const MODEL_EPS: f64 = 1.0e-3;
+
+    fn model_below(state: &mut u64, n: usize) -> usize {
+        (lcg_next(state) % n as u64) as usize
+    }
+
+    fn model_range(state: &mut u64, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * ((lcg_next(state) % 10_001) as f32 / 10_000.0)
+    }
+
+    /// A frame delta from the hostile end of what `update` can receive, with
+    /// most draws from the sane range so traffic actually flows.
+    fn model_dt(state: &mut u64) -> f32 {
+        if model_below(state, 3) != 0 {
+            return [1.0 / 60.0, 0.05, 0.016, 0.1, 0.25][model_below(state, 5)];
+        }
+        match model_below(state, 12) {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            3 => -0.5,
+            4 => 0.0,
+            5 => 1.0e30,
+            6 => 1.0e-9,
+            7 => 0.25,
+            8 => 0.2,
+            9 => 1.0 / 60.0,
+            10 => f32::MIN_POSITIVE,
+            _ => model_range(state, -1.0, 0.3),
+        }
+    }
+
+    /// A player position from the hostile end of what `update` can receive,
+    /// with most draws near the crossroads.
+    fn model_player(state: &mut u64) -> Vec3 {
+        if model_below(state, 3) != 0 {
+            return match model_below(state, 3) {
+                0 => Vec3::ZERO,
+                _ => Vec3::new(
+                    model_range(state, -70.0, 70.0),
+                    0.0,
+                    model_range(state, -70.0, 70.0),
+                ),
+            };
+        }
+        match model_below(state, 12) {
+            0 => Vec3::new(f32::NAN, 0.0, model_range(state, -80.0, 80.0)),
+            1 => Vec3::new(model_range(state, -80.0, 80.0), 0.0, f32::NAN),
+            2 => Vec3::new(f32::NAN, f32::NAN, f32::NAN),
+            3 => Vec3::new(3.0e38, 0.0, -3.0e38),
+            4 => Vec3::new(-3.0e38, 0.0, 3.0e38),
+            5 => Vec3::new(f32::INFINITY, 0.0, 0.0),
+            6 => Vec3::new(0.0, 0.0, f32::NEG_INFINITY),
+            _ => Vec3::new(
+                model_range(state, -120.0, 120.0),
+                0.0,
+                model_range(state, -120.0, 120.0),
+            ),
+        }
+    }
+
+    fn model_forward(state: &mut u64) -> Vec3 {
+        if model_below(state, 2) == 0 {
+            return match model_below(state, 4) {
+                0 => Vec3::FORWARD,
+                1 => Vec3::new(1.0, 0.0, 0.0),
+                2 => Vec3::new(0.0, 0.0, -1.0),
+                _ => Vec3::new(
+                    model_range(state, -1.0, 1.0),
+                    0.0,
+                    model_range(state, -1.0, 1.0),
+                ),
+            };
+        }
+        match model_below(state, 8) {
+            0 => Vec3::ZERO,
+            1 => Vec3::new(f32::NAN, 0.0, 1.0),
+            2 => Vec3::new(1.0e30, 0.0, -1.0e30),
+            3 => Vec3::new(0.0, 0.0, -1.0),
+            _ => Vec3::new(
+                model_range(state, -1.0, 1.0),
+                0.0,
+                model_range(state, -1.0, 1.0),
+            ),
+        }
+    }
+
+    /// A span / width from the hostile end of what a sidewalk zone can carry.
+    fn model_span(state: &mut u64) -> f32 {
+        match model_below(state, 8) {
+            0 => f32::NAN,
+            1 => -5.0,
+            2 => 0.0,
+            3 => 1.0e9,
+            4 => f32::INFINITY,
+            5 => f32::MIN_POSITIVE,
+            _ => model_range(state, -10.0, 80.0),
+        }
+    }
+
+    /// One vehicle in the reference model: the lane it is on, its progress
+    /// along that lane in f64 and the geometry generation it was measured on.
+    #[derive(Clone, Copy)]
+    struct ModelVehicle {
+        lane: u32,
+        progress: f64,
+        generation: u64,
+    }
+
+    /// Independent reference model of the manager's lane and reservation
+    /// bookkeeping. The spawn/despawn sets live in [`AmbientList`].
+    #[derive(Default)]
+    struct PopulationModel {
+        vehicles: BTreeMap<u64, ModelVehicle>,
+        lane_generation: HashMap<u32, u64>,
+        reservations: BTreeMap<u32, u64>,
+    }
+
+    impl PopulationModel {
+        fn bump_lane(&mut self, lane_id: u32) {
+            *self.lane_generation.entry(lane_id).or_insert(0) += 1;
+        }
+
+        fn generation(&self, lane_id: u32) -> u64 {
+            self.lane_generation.get(&lane_id).copied().unwrap_or(0)
+        }
+    }
+
+    /// Corpus counters, asserted at the end so an edit cannot silently stop
+    /// exercising an operation.
+    #[derive(Default)]
+    struct ModelCounts {
+        updates: usize,
+        positive_updates: usize,
+        non_positive_dt: usize,
+        hostile_player: usize,
+        spawn_attempts: usize,
+        refused_spawns: usize,
+        seeds: usize,
+        lane_writes: usize,
+        lane_removals: usize,
+        sidewalk_writes: usize,
+        sidewalk_accepted: usize,
+        sidewalk_rejected: usize,
+        refusal_toggles: usize,
+        capacity_changes: usize,
+        reservation_grants: usize,
+        reservation_releases: usize,
+        max_vehicles: usize,
+        max_pedestrians: usize,
+    }
+
+    /// Distance along a lane, its length and the signed lateral offset of
+    /// `position`, evaluated independently in f64 from the node positions.
+    /// `None` when the lane is missing or has no usable geometry.
+    fn model_progress(
+        network: &RoadNetwork,
+        lane_id: u32,
+        position: Vec3,
+    ) -> Option<(f64, f64, f64)> {
+        let lane = network.lanes.get(&lane_id)?;
+        let start = network.nodes.get(&lane.start_node_id)?.position;
+        let end = network.nodes.get(&lane.end_node_id)?.position;
+        if !is_finite(start) || !is_finite(end) || !is_finite(position) {
+            return None;
+        }
+        let (sx, sy, sz) = (f64::from(start.x), f64::from(start.y), f64::from(start.z));
+        let (ex, ey, ez) = (f64::from(end.x), f64::from(end.y), f64::from(end.z));
+        let (dx, dy, dz) = (ex - sx, ey - sy, ez - sz);
+        let length = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !length.is_finite() || length <= 1.0e-3 {
+            return None;
+        }
+        let (ux, uy, uz) = (dx / length, dy / length, dz / length);
+        let (px, py, pz) = (
+            f64::from(position.x) - sx,
+            f64::from(position.y) - sy,
+            f64::from(position.z) - sz,
+        );
+        let progress = px * ux + py * uy + pz * uz;
+        // Horizontal right-hand side, matching `right_of`.
+        let lateral = px * uz - pz * ux;
+        Some((progress, length, lateral))
+    }
+
+    /// Independent restatement of the documented sidewalk-zone policy.
+    fn model_zone(network: &RoadNetwork, zone: &SidewalkZone) -> Option<SidewalkZone> {
+        let lane = network.lanes.get(&zone.lane_id)?;
+        let start = network.nodes.get(&lane.start_node_id)?.position;
+        let end = network.nodes.get(&lane.end_node_id)?.position;
+        let length = (end - start).length();
+        if !length.is_finite() || length <= 1.0e-3 {
+            return None;
+        }
+        if !zone.start.is_finite() || !zone.end.is_finite() || !zone.width.is_finite() {
+            return None;
+        }
+        if zone.width <= 0.0 || zone.end <= zone.start {
+            return None;
+        }
+        let start = zone.start.max(0.0);
+        let end = zone.end.min(length);
+        if end <= start {
+            return None;
+        }
+        Some(SidewalkZone {
+            id: zone.id,
+            lane_id: zone.lane_id,
+            side: zone.side,
+            start,
+            end,
+            width: zone.width,
+        })
+    }
+
+    /// Reservation invariants: the holder of every intersection is a live
+    /// vehicle, no vehicle holds two intersections at once, and the holder's
+    /// lane still touches the reserved node. Returns the number of grants and
+    /// releases since the last call.
+    fn check_reservations(
+        manager: &PopulationManager,
+        model: &mut PopulationModel,
+    ) -> (usize, usize) {
+        let vehicle_ids: BTreeSet<u64> = manager.vehicles.iter().map(|v| v.id).collect();
+        let mut holders = BTreeSet::new();
+        let mut current = BTreeMap::new();
+        for (node_id, holder) in &manager.intersection_reservations {
+            assert!(
+                manager
+                    .road_network
+                    .nodes
+                    .get(node_id)
+                    .is_some_and(|node| node.is_intersection),
+                "reservation for non-intersection node {node_id}"
+            );
+            assert!(
+                vehicle_ids.contains(holder),
+                "intersection {node_id} reserved by despawned vehicle {holder}"
+            );
+            assert!(
+                holders.insert(*holder),
+                "vehicle {holder} holds more than one intersection"
+            );
+            let vehicle = manager
+                .vehicles
+                .iter()
+                .find(|vehicle| vehicle.id == *holder)
+                .expect("holder is live");
+            if let Some(lane) = manager.road_network.lanes.get(&vehicle.current_lane_id) {
+                assert!(
+                    lane.start_node_id == *node_id || lane.end_node_id == *node_id,
+                    "reservation {node_id} held from lane {} which does not touch it",
+                    lane.id
+                );
+            }
+            current.insert(*node_id, *holder);
+        }
+        let grants = current
+            .iter()
+            .filter(|(node, holder)| model.reservations.get(node) != Some(holder))
+            .count();
+        let releases = model
+            .reservations
+            .keys()
+            .filter(|node| !current.contains_key(node))
+            .count();
+        model.reservations = current;
+        (grants, releases)
+    }
+
+    /// Per-vehicle placement on its lane, recomputed in f64: progress inside
+    /// the lane, the documented lane offset, and progress never moving
+    /// backwards while the lane geometry is unchanged.
+    fn check_lanes(manager: &PopulationManager, model: &mut PopulationModel) {
+        let mut seen = BTreeSet::new();
+        for vehicle in &manager.vehicles {
+            seen.insert(vehicle.id);
+            let Some((progress, length, lateral)) = model_progress(
+                &manager.road_network,
+                vehicle.current_lane_id,
+                vehicle.position,
+            ) else {
+                continue;
+            };
+            assert!(
+                progress >= -MODEL_EPS && progress <= length + MODEL_EPS,
+                "vehicle {} off lane {}: progress {progress} / {length}",
+                vehicle.id,
+                vehicle.current_lane_id
+            );
+            let lane = &manager.road_network.lanes[&vehicle.current_lane_id];
+            let offset = f64::from(lane.lane_offset());
+            assert!(
+                (lateral - offset).abs() <= 1.0e-2,
+                "vehicle {} lateral {lateral} != lane offset {offset} (lane {}, position {:?})",
+                vehicle.id,
+                vehicle.current_lane_id,
+                vehicle.position
+            );
+            let generation = model.generation(vehicle.current_lane_id);
+            if let Some(previous) = model.vehicles.get(&vehicle.id) {
+                if previous.lane == vehicle.current_lane_id && previous.generation == generation {
+                    assert!(
+                        progress >= previous.progress - 1.0e-2,
+                        "vehicle {} moved backwards on lane {}: {progress} < {}",
+                        vehicle.id,
+                        vehicle.current_lane_id,
+                        previous.progress
+                    );
+                }
+            }
+            model.vehicles.insert(
+                vehicle.id,
+                ModelVehicle {
+                    lane: vehicle.current_lane_id,
+                    progress,
+                    generation,
+                },
+            );
+        }
+        model.vehicles.retain(|id, _| seen.contains(id));
+    }
+
+    /// No two vehicles on the same lane closer than the documented bumper
+    /// gap, measured along the lane in f64.
+    fn check_vehicle_gaps(manager: &PopulationManager) {
+        for (index, a) in manager.vehicles.iter().enumerate() {
+            for b in manager.vehicles.iter().skip(index + 1) {
+                if a.current_lane_id != b.current_lane_id {
+                    continue;
+                }
+                let Some((pa, _, _)) =
+                    model_progress(&manager.road_network, a.current_lane_id, a.position)
+                else {
+                    continue;
+                };
+                let Some((pb, _, _)) =
+                    model_progress(&manager.road_network, b.current_lane_id, b.position)
+                else {
+                    continue;
+                };
+                let gap = (pa - pb).abs() - f64::from(VEHICLE_LENGTH);
+                assert!(
+                    gap >= f64::from(MIN_GAP) - 0.05,
+                    "vehicles {} and {} on lane {} are {gap} m apart bumper-to-bumper",
+                    a.id,
+                    b.id,
+                    a.current_lane_id
+                );
+            }
+        }
+    }
+
+    /// At most one vehicle inside each intersection cell, like the crossroads
+    /// fixture.
+    fn check_intersection_cells(manager: &PopulationManager) {
+        for node in manager
+            .road_network
+            .nodes
+            .values()
+            .filter(|node| node.is_intersection)
+        {
+            let occupants = manager
+                .vehicles
+                .iter()
+                .filter(|vehicle| {
+                    (vehicle.position - node.position).length() < INTERSECTION_CELL_RADIUS
+                })
+                .count();
+            assert!(
+                occupants <= 1,
+                "intersection {} has {occupants} vehicles inside the cell",
+                node.id
+            );
+        }
+    }
+
+    /// Mirrors a directly seeded entity into the game-owned list, exactly like
+    /// the callbacks would have.
+    fn mirror_seed(list: &Rc<RefCell<AmbientList>>, entity: AmbientEntity) {
+        let mut list = list.borrow_mut();
+        assert!(
+            list.ever.insert(entity.id()),
+            "seed id {} reused",
+            entity.id()
+        );
+        assert!(
+            list.live.insert(entity),
+            "seeded a live entity twice: {entity:?}"
+        );
+        list.spawned.push(entity);
+    }
+
+    /// Full post-operation check: reservations, lanes, gaps, intersection
+    /// cells, the callback delta and the population invariants.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_population(
+        label: &str,
+        manager: &PopulationManager,
+        list: &Rc<RefCell<AmbientList>>,
+        model: &mut PopulationModel,
+        counts: &mut ModelCounts,
+        before_live: &BTreeSet<AmbientEntity>,
+        despawned_before: usize,
+    ) {
+        let (grants, releases) = check_reservations(manager, model);
+        counts.reservation_grants += grants;
+        counts.reservation_releases += releases;
+        check_lanes(manager, model);
+        check_vehicle_gaps(manager);
+        check_intersection_cells(manager);
+
+        let list = list.borrow();
+        let removed: BTreeSet<AmbientEntity> =
+            before_live.difference(&list.live).copied().collect();
+        let reported_slice = &list.despawned[despawned_before..];
+        let reported: BTreeSet<AmbientEntity> = reported_slice.iter().copied().collect();
+        assert_eq!(
+            reported.len(),
+            reported_slice.len(),
+            "{label}: a despawn was reported twice"
+        );
+        assert_eq!(
+            reported, removed,
+            "{label}: despawn callbacks diverged from the removed entities"
+        );
+
+        let mut ids = BTreeSet::new();
+        for vehicle in &manager.vehicles {
+            assert!(
+                ids.insert(vehicle.id),
+                "{label}: duplicate id {}",
+                vehicle.id
+            );
+            assert!(
+                is_finite(vehicle.position),
+                "{label}: vehicle {} position {:?}",
+                vehicle.id,
+                vehicle.position
+            );
+            assert!(
+                is_finite(vehicle.velocity),
+                "{label}: vehicle {} velocity {:?}",
+                vehicle.id,
+                vehicle.velocity
+            );
+            assert!(
+                vehicle.speed.is_finite() && vehicle.speed >= 0.0,
+                "{label}: vehicle {} speed {}",
+                vehicle.id,
+                vehicle.speed
+            );
+        }
+        for pedestrian in &manager.pedestrians {
+            assert!(
+                ids.insert(pedestrian.id),
+                "{label}: pedestrian id {} collides with another entity",
+                pedestrian.id
+            );
+            assert!(
+                is_finite(pedestrian.position),
+                "{label}: pedestrian {} position {:?}",
+                pedestrian.id,
+                pedestrian.position
+            );
+            assert!(
+                is_finite(pedestrian.velocity),
+                "{label}: pedestrian {} velocity {:?}",
+                pedestrian.id,
+                pedestrian.velocity
+            );
+        }
+
+        let actual: BTreeSet<AmbientEntity> = manager.ambient_entities().collect();
+        assert_eq!(
+            actual.len(),
+            manager.vehicles.len() + manager.pedestrians.len(),
+            "{label}: ambient entities repeat"
+        );
+        assert_eq!(
+            actual, list.live,
+            "{label}: ambient list diverged from the manager"
+        );
+
+        for entity in &list.spawned {
+            let live = list.live.contains(entity);
+            let despawns = list
+                .despawned
+                .iter()
+                .filter(|other| *other == entity)
+                .count();
+            assert!(
+                (live && despawns == 0) || (!live && despawns == 1),
+                "{label}: {entity:?} live={live} despawn callbacks={despawns}"
+            );
+        }
+        for entity in &list.live {
+            assert!(
+                list.spawned.contains(entity),
+                "{label}: {entity:?} is live but was never spawned"
+            );
+        }
+        for entity in &list.despawned {
+            assert!(
+                !list.live.contains(entity),
+                "{label}: {entity:?} was despawned but is still live"
+            );
+        }
+    }
+
+    /// A vehicle removed by the manager must release its intersection
+    /// reservation in the same frame. The next `update_vehicles` used to be
+    /// the only prune, so a despawned holder kept the intersection locked (and
+    /// the table pointed at a dead id) until then.
+    #[test]
+    fn despawned_reservation_holder_releases_right_of_way() {
+        let network = intersection_network();
+        let mut manager = PopulationManager::new(PopulationConfig::default(), network);
+        let (list, observer) = shared_observer(false);
+        manager.set_observer(Some(Box::new(observer)));
+        place_on_lane(&mut manager, 1, 10, 90.0, 5.0);
+        mirror_seed(&list, AmbientEntity::Vehicle(1));
+        manager.intersection_reservations.insert(0, 1);
+        manager.config.max_vehicles = 0;
+
+        manager.update(DT, Vec3::ZERO, Vec3::FORWARD);
+
+        assert!(manager.vehicles.is_empty(), "the holder should be evicted");
+        assert!(
+            manager.intersection_reservations.is_empty(),
+            "a despawned vehicle kept the intersection reservation"
+        );
+        assert_eq!(
+            list.borrow().despawned,
+            vec![AmbientEntity::Vehicle(1)],
+            "the eviction must be reported exactly once"
+        );
+    }
+
+    #[test]
+    fn population_manager_matches_reference_model() {
+        const STEPS: usize = 400;
+
+        let mut rng = 0x5EED_2026_0BAD_F00Du64;
+        let authored = authored_crossroads();
+        let config = PopulationConfig {
+            spawn_inner_radius: 35.0,
+            spawn_outer_radius: 110.0,
+            despawn_radius: 140.0,
+            max_vehicles: 6,
+            max_pedestrians: 8,
+        };
+        let mut manager = PopulationManager::from_authored(config, &authored);
+        let (list, observer) = shared_observer(false);
+        manager.set_observer(Some(Box::new(observer)));
+        let mut refuse = false;
+        let mut model = PopulationModel::default();
+        let mut counts = ModelCounts::default();
+        // Queue one vehicle on every approach so the intersection has real
+        // contention from the first update.
+        for (offset, lane_id) in [10u32, 11, 12, 13].into_iter().enumerate() {
+            let id = offset as u64 + 1;
+            place_on_lane(&mut manager, id, lane_id, 50.0, 5.0);
+            mirror_seed(&list, AmbientEntity::Vehicle(id));
+        }
+        let mut next_seed_id = 5u64;
+
+        for step in 0..STEPS {
+            let before_live: BTreeSet<AmbientEntity> = manager.ambient_entities().collect();
+            let despawned_before = list.borrow().despawned.len();
+            match model_below(&mut rng, 100) {
+                0..=49 => {
+                    let dt = model_dt(&mut rng);
+                    let player = model_player(&mut rng);
+                    let forward = model_forward(&mut rng);
+                    manager.update(dt, player, forward);
+                    counts.updates += 1;
+                    let effective = if dt.is_finite() {
+                        dt.clamp(0.0, MAX_FRAME_DT)
+                    } else {
+                        0.0
+                    };
+                    if effective > 0.0 {
+                        counts.positive_updates += 1;
+                    } else {
+                        counts.non_positive_dt += 1;
+                    }
+                    assert!(
+                        manager.spawn_timer.is_finite(),
+                        "spawn timer poisoned by dt {dt:?}"
+                    );
+                    if is_finite(player) {
+                        assert!(
+                            manager.vehicles.len() <= manager.config.max_vehicles,
+                            "step {step}: vehicle count {} exceeds capacity {}",
+                            manager.vehicles.len(),
+                            manager.config.max_vehicles
+                        );
+                        assert!(
+                            manager.pedestrians.len() <= manager.config.max_pedestrians,
+                            "step {step}: pedestrian count {} exceeds capacity {}",
+                            manager.pedestrians.len(),
+                            manager.config.max_pedestrians
+                        );
+                        let radius = f64::from(manager.config.despawn_radius) + 1.0e-2;
+                        for position in manager
+                            .vehicles
+                            .iter()
+                            .map(|vehicle| vehicle.position)
+                            .chain(
+                                manager
+                                    .pedestrians
+                                    .iter()
+                                    .map(|pedestrian| pedestrian.position),
+                            )
+                        {
+                            let distance = f64::from((position - player).length());
+                            assert!(
+                                distance <= radius,
+                                "step {step}: entity escaped the despawn radius: {distance}"
+                            );
+                        }
+                    } else {
+                        counts.hostile_player += 1;
+                        let after: BTreeSet<AmbientEntity> = manager.ambient_entities().collect();
+                        assert!(
+                            after.is_subset(&before_live),
+                            "step {step}: a non-finite player position spawned entities"
+                        );
+                    }
+                }
+                50..=59 => {
+                    if model_below(&mut rng, 4) == 0 {
+                        // Restore the authored crossroads so the corpus cannot
+                        // erode the graph into one with no way through.
+                        for node in &authored.nodes {
+                            manager.road_network.add_node(
+                                node.id,
+                                node.position,
+                                node.is_intersection,
+                            );
+                        }
+                        for lane in &authored.lanes {
+                            if !manager.road_network.lanes.contains_key(&lane.id) {
+                                manager.road_network.add_lane(
+                                    lane.id,
+                                    lane.start_node,
+                                    lane.end_node,
+                                    lane.speed_limit_kmh,
+                                );
+                                model.bump_lane(lane.id);
+                            }
+                        }
+                        counts.lane_writes += 1;
+                    } else {
+                        let entry = authored.lanes[model_below(&mut rng, authored.lanes.len())];
+                        let occupied = manager
+                            .vehicles
+                            .iter()
+                            .any(|vehicle| vehicle.current_lane_id == entry.id);
+                        if !manager.road_network.lanes.contains_key(&entry.id) {
+                            manager.road_network.add_lane(
+                                entry.id,
+                                entry.start_node,
+                                entry.end_node,
+                                entry.speed_limit_kmh,
+                            );
+                            model.bump_lane(entry.id);
+                            counts.lane_writes += 1;
+                        } else if occupied {
+                            // The line may not move under a vehicle: only the
+                            // limit changes, with the endpoints it has right now.
+                            let lane = manager.road_network.lanes.get(&entry.id).unwrap();
+                            let (start_node, end_node) = (lane.start_node_id, lane.end_node_id);
+                            let limit = match model_below(&mut rng, 5) {
+                                0 => 0.0,
+                                1 => f32::NAN,
+                                2 => -10.0,
+                                3 => 1.0e30,
+                                _ => model_range(&mut rng, 5.0, 80.0),
+                            };
+                            manager
+                                .road_network
+                                .add_lane(entry.id, start_node, end_node, limit);
+                            counts.lane_writes += 1;
+                        } else {
+                            match model_below(&mut rng, 4) {
+                                0 => {
+                                    manager.road_network.lanes.remove(&entry.id);
+                                    model.bump_lane(entry.id);
+                                    counts.lane_removals += 1;
+                                }
+                                1 => {
+                                    manager.road_network.add_lane(
+                                        entry.id,
+                                        entry.end_node,
+                                        entry.start_node,
+                                        entry.speed_limit_kmh,
+                                    );
+                                    model.bump_lane(entry.id);
+                                    counts.lane_writes += 1;
+                                }
+                                2 => {
+                                    // Re-adding a node must keep its lanes.
+                                    let node =
+                                        authored.nodes[model_below(&mut rng, authored.nodes.len())];
+                                    manager.road_network.add_node(
+                                        node.id,
+                                        node.position,
+                                        node.is_intersection,
+                                    );
+                                    counts.lane_writes += 1;
+                                }
+                                _ => {
+                                    let limit = if model_below(&mut rng, 2) == 0 {
+                                        f32::NAN
+                                    } else {
+                                        model_range(&mut rng, 0.0, 60.0)
+                                    };
+                                    manager.road_network.add_lane(
+                                        entry.id,
+                                        entry.start_node,
+                                        entry.end_node,
+                                        limit,
+                                    );
+                                    counts.lane_writes += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                60..=67 => {
+                    let lane_ids: Vec<u32> = manager.road_network.lanes.keys().copied().collect();
+                    let zones: Vec<SidewalkZone> = (0..1 + model_below(&mut rng, 4))
+                        .map(|_| {
+                            let lane_id = if lane_ids.is_empty() || model_below(&mut rng, 6) == 0 {
+                                9999
+                            } else {
+                                lane_ids[model_below(&mut rng, lane_ids.len())]
+                            };
+                            SidewalkZone {
+                                id: model_below(&mut rng, 4) as u32,
+                                lane_id,
+                                side: if model_below(&mut rng, 2) == 0 {
+                                    SidewalkSide::Left
+                                } else {
+                                    SidewalkSide::Right
+                                },
+                                start: model_span(&mut rng),
+                                end: model_span(&mut rng),
+                                width: model_span(&mut rng),
+                            }
+                        })
+                        .collect();
+                    let expected: Vec<SidewalkZone> = zones
+                        .iter()
+                        .filter_map(|zone| model_zone(&manager.road_network, zone))
+                        .collect();
+                    let report = manager.set_sidewalks(zones.clone());
+                    assert_eq!(
+                        report.accepted + report.rejected,
+                        zones.len(),
+                        "step {step}: every zone must be accounted for"
+                    );
+                    assert_eq!(
+                        report.accepted,
+                        expected.len(),
+                        "step {step}: set_sidewalks report diverged"
+                    );
+                    assert_eq!(
+                        manager.sidewalks(),
+                        expected.as_slice(),
+                        "step {step}: kept sidewalk zones diverged"
+                    );
+                    counts.sidewalk_writes += 1;
+                    counts.sidewalk_accepted += report.accepted;
+                    counts.sidewalk_rejected += report.rejected;
+                }
+                68..=72 => {
+                    refuse = !refuse;
+                    manager.set_observer(Some(Box::new(SharedObserver {
+                        list: list.clone(),
+                        refuse,
+                    })));
+                    counts.refusal_toggles += 1;
+                }
+                73..=82 => {
+                    manager.config.max_vehicles =
+                        [0usize, 1, 2, 4, 6, 12, 20][model_below(&mut rng, 7)];
+                    manager.config.max_pedestrians =
+                        [0usize, 1, 3, 5, 8, 16][model_below(&mut rng, 6)];
+                    counts.capacity_changes += 1;
+                }
+                83..=91 => {
+                    let player = model_player(&mut rng);
+                    let forward = model_forward(&mut rng);
+                    let next_before = manager.next_entity_id;
+                    let vehicles_before = manager.vehicles.len();
+                    let pedestrians_before = manager.pedestrians.len();
+                    let refused_before = list.borrow().refused;
+                    manager.attempt_spawn(player, forward);
+                    counts.spawn_attempts += 1;
+                    if refuse {
+                        assert_eq!(
+                            manager.next_entity_id, next_before,
+                            "step {step}: a refused spawn consumed an id"
+                        );
+                        assert_eq!(manager.vehicles.len(), vehicles_before);
+                        assert_eq!(manager.pedestrians.len(), pedestrians_before);
+                    }
+                    counts.refused_spawns += list.borrow().refused - refused_before;
+                }
+                _ => {
+                    let id = next_seed_id;
+                    if model_below(&mut rng, 2) == 0 {
+                        let mut lane_ids: Vec<u32> =
+                            manager.road_network.lanes.keys().copied().collect();
+                        lane_ids.sort_unstable();
+                        // Prefer queueing at the stop line of an approach whose
+                        // downstream lane is clear: the next positive update
+                        // then has to arbitrate right-of-way.
+                        let approach = lane_ids.iter().copied().find(|lane_id| {
+                            let Some(lane) = manager.road_network.lanes.get(lane_id) else {
+                                return false;
+                            };
+                            let is_approach = manager
+                                .road_network
+                                .nodes
+                                .get(&lane.end_node_id)
+                                .is_some_and(|node| node.is_intersection);
+                            if !is_approach || lane.speed_limit_mps() <= 0.0 {
+                                return false;
+                            }
+                            if manager
+                                .vehicles
+                                .iter()
+                                .any(|vehicle| vehicle.current_lane_id == *lane_id)
+                            {
+                                return false;
+                            }
+                            choose_next_lane(&manager.road_network, *lane_id).is_some_and(
+                                |next_id| {
+                                    manager.vehicles.iter().all(|vehicle| {
+                                        vehicle.current_lane_id != next_id
+                                            || model_progress(
+                                                &manager.road_network,
+                                                next_id,
+                                                vehicle.position,
+                                            )
+                                            .is_none_or(|(progress, _, _)| {
+                                                progress >= f64::from(INTERSECTION_CLEARANCE)
+                                            })
+                                    })
+                                },
+                            )
+                        });
+                        let lane_id =
+                            approach.unwrap_or(lane_ids[model_below(&mut rng, lane_ids.len())]);
+                        let Some((_, _, length)) = lane_frame(&manager.road_network, lane_id)
+                        else {
+                            continue;
+                        };
+                        let progress = if Some(lane_id) == approach {
+                            (length - 10.0).max(1.0)
+                        } else {
+                            model_range(&mut rng, 10.0, (length - 20.0).max(10.0))
+                        };
+                        let speed = model_range(&mut rng, 0.0, 9.0);
+                        let clear = manager.vehicles.iter().all(|vehicle| {
+                            vehicle.current_lane_id != lane_id
+                                || model_progress(&manager.road_network, lane_id, vehicle.position)
+                                    .is_none_or(|(other, _, _)| {
+                                        (other - f64::from(progress)).abs()
+                                            > f64::from(VEHICLE_LENGTH + MIN_GAP + 1.0)
+                                    })
+                        });
+                        if !clear {
+                            continue;
+                        }
+                        place_on_lane(&mut manager, id, lane_id, progress, speed);
+                        mirror_seed(&list, AmbientEntity::Vehicle(id));
+                    } else {
+                        let position = Vec3::new(
+                            model_range(&mut rng, -120.0, 120.0),
+                            0.0,
+                            model_range(&mut rng, -120.0, 120.0),
+                        );
+                        let target = position
+                            + Vec3::new(
+                                model_range(&mut rng, -20.0, 20.0),
+                                0.0,
+                                model_range(&mut rng, -20.0, 20.0),
+                            );
+                        manager.pedestrians.push(test_ped(id, position, target));
+                        mirror_seed(&list, AmbientEntity::Pedestrian(id));
+                    }
+                    next_seed_id += 1;
+                    counts.seeds += 1;
+                }
+            }
+            verify_population(
+                &format!("step {step}"),
+                &manager,
+                &list,
+                &mut model,
+                &mut counts,
+                &before_live,
+                despawned_before,
+            );
+            counts.max_vehicles = counts.max_vehicles.max(manager.vehicles.len());
+            counts.max_pedestrians = counts.max_pedestrians.max(manager.pedestrians.len());
+        }
+
+        let list = list.borrow();
+        assert!(counts.updates > 0);
+        assert!(counts.positive_updates > 0, "no positive dt update");
+        assert!(counts.non_positive_dt > 0, "no hostile dt was exercised");
+        assert!(counts.hostile_player > 0, "no hostile player position");
+        assert!(counts.spawn_attempts > 0);
+        assert!(
+            counts.refused_spawns > 0,
+            "observer refusal must be exercised"
+        );
+        assert!(!list.despawned.is_empty(), "no despawn was observed");
+        assert!(counts.seeds > 0, "no entity was seeded");
+        assert!(counts.lane_writes > 0);
+        assert!(counts.lane_removals > 0, "no lane was removed");
+        assert!(counts.sidewalk_writes > 0);
+        assert!(counts.sidewalk_accepted > 0, "no zone was kept");
+        assert!(counts.sidewalk_rejected > 0, "no hostile zone was rejected");
+        assert!(counts.refusal_toggles > 0);
+        assert!(counts.capacity_changes > 0);
+        assert!(
+            counts.reservation_grants > 0,
+            "no intersection was ever reserved"
+        );
+        assert!(
+            counts.reservation_releases > 0,
+            "no reservation was ever released"
+        );
+        println!(
+            "population model check: {STEPS} steps, {} updates ({} positive, {} non-positive dt), {} hostile player positions, {} spawn attempts, {} spawns accepted ({} seeded), {} refused, {} despawns, {} lane writes ({} removals), {} sidewalk writes ({} zones kept / {} rejected), {} refusal toggles, {} capacity changes, {} reservation grants / {} releases, max {} vehicles / {} pedestrians",
+            counts.updates,
+            counts.positive_updates,
+            counts.non_positive_dt,
+            counts.hostile_player,
+            counts.spawn_attempts,
+            list.spawned.len() - counts.seeds,
+            counts.seeds,
+            counts.refused_spawns,
+            list.despawned.len(),
+            counts.lane_writes,
+            counts.lane_removals,
+            counts.sidewalk_writes,
+            counts.sidewalk_accepted,
+            counts.sidewalk_rejected,
+            counts.refusal_toggles,
+            counts.capacity_changes,
+            counts.reservation_grants,
+            counts.reservation_releases,
+            counts.max_vehicles,
+            counts.max_pedestrians,
+        );
     }
 }
