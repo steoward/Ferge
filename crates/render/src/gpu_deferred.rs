@@ -6198,7 +6198,8 @@ pub fn motion_vector(
 /// (`v_prev_clip` from the previous transform, `gl_Position` from the current
 /// one), so a [`GpuObjectHistory`] pin can compare the stored vector against
 /// it. [`motion_vector`] is the special case of one point for both frames.
-/// Returns `None` when either projection puts its point behind the camera.
+/// Returns `None` when either projection puts its point outside the clip
+/// volume (behind the camera or past the near/far range).
 pub fn motion_vector_between(
     prev_view_projection: &Mat4,
     current_view_projection: &Mat4,
@@ -6210,7 +6211,13 @@ pub fn motion_vector_between(
         *prev_view_projection * Vec4::new(previous_world.x, previous_world.y, previous_world.z, 1.0);
     let current =
         *current_view_projection * Vec4::new(current_world.x, current_world.y, current_world.z, 1.0);
-    if previous.w <= 1.0e-5 || current.w <= 1.0e-5 {
+    // The clip-volume test, not just the sign of `w`: under an orthographic
+    // projection `w` is a constant 1, so a point behind the camera has a
+    // positive `w` and a mirrored NDC that may still land on screen - its
+    // clip `z` is what rejects it. This is the resolve's rule
+    // (`TAA_FRAGMENT`'s `clip_in_view`) and the one `reproject_previous`
+    // already applies.
+    if !clip_in_view(previous) || !clip_in_view(current) {
         return None;
     }
     let prev_ndc = Vec2::new(previous.x / previous.w, previous.y / previous.w);
@@ -7385,6 +7392,73 @@ mod tests {
         // A reprojection that leaves the screen is rejected like the shader.
         assert!(reproject_with_velocity(Vec2::new(0.5, 0.5), Vec2::new(1000.0, 0.0), inv_resolution)
             .is_none());
+    }
+
+    /// Under an orthographic projection `clip.w` is a constant 1, so a
+    /// w-only guard accepts a point behind the camera and emits a mirrored
+    /// vector; the clip-volume test on `clip.z` is what rejects it, on the
+    /// previous and the current clip alike.
+    #[test]
+    fn ortho_motion_vector_rejects_a_behind_camera_point() {
+        let resolution = Vec2::new(320.0, 240.0);
+        let view = Mat4::look_at(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO, Vec3::UP);
+        let projection = Mat4::orthographic(-5.0, 5.0, -5.0, 5.0, 0.1, 100.0);
+        let view_projection = projection * view;
+        let front = Vec3::new(0.0, 0.0, 0.0);
+        // 12 units behind the camera, but inside the orthographic x/y box.
+        let behind = Vec3::new(0.0, 0.0, 20.0);
+        let behind_clip = view_projection * Vec4::new(behind.x, behind.y, behind.z, 1.0);
+        assert!(
+            (behind_clip.w - 1.0).abs() < 1.0e-6,
+            "an orthographic projection keeps w constant: {behind_clip:?}"
+        );
+        assert!(
+            behind_clip.z.abs() > behind_clip.w,
+            "the point is outside the clip volume: {behind_clip:?}"
+        );
+        // The w-only guard accepted it: the mirrored NDC is finite and lands
+        // on screen, which is exactly why w alone cannot be the test.
+        let mirrored = Vec2::new(
+            behind_clip.x / behind_clip.w * 0.5 + 0.5,
+            behind_clip.y / behind_clip.w * 0.5 + 0.5,
+        );
+        assert!((0.0..=1.0).contains(&mirrored.x) && (0.0..=1.0).contains(&mirrored.y));
+
+        // Behind in both frames...
+        assert_eq!(
+            motion_vector(&view_projection, &view_projection, behind, resolution),
+            None,
+            "a behind-camera point must not produce a motion vector"
+        );
+        // ...and behind in only one of them: each clip is tested.
+        assert_eq!(
+            motion_vector_between(
+                &view_projection,
+                &view_projection,
+                behind,
+                front,
+                resolution
+            ),
+            None,
+            "a behind-camera previous point must not produce a motion vector"
+        );
+        assert_eq!(
+            motion_vector_between(
+                &view_projection,
+                &view_projection,
+                front,
+                behind,
+                resolution
+            ),
+            None,
+            "a behind-camera current point must not produce a motion vector"
+        );
+        // A point in front of both cameras still produces its vector.
+        let (velocity, previous_w) =
+            motion_vector(&view_projection, &view_projection, front, resolution)
+                .expect("a point in front of the camera");
+        assert_eq!(velocity, Vec2::ZERO);
+        assert!((previous_w - 1.0).abs() < 1.0e-6);
     }
 
     #[test]
