@@ -225,6 +225,21 @@ harness. That limitation itself is TAA-04.
 > overlay has no motion of its own, so the resolve still accumulates it as
 > the surface behind it, and the crawl pin measured a static quad only.
 
+> **2026-12-20:** the moving-overlay policy is named here as a claim, not a
+> logged run: the `# Moving-overlay policy (W26-20)` doc comment
+> (`crates/render/src/gpu_deferred.rs:10903-10915`) keeps the HDR join because
+> a moving overlay's ghost is claimed to clear in one frame, well inside
+> `OVERLAY_MOTION_PERSISTENCE_BOUND = 4` frames (`:10871`), under
+> `OVERLAY_MOTION_THRESHOLD = 6` bytes (`:10854`) and
+> `OVERLAY_MOTION_PEAK_BOUND = 18` bytes (`:10863`). Those bounds - and the
+> RX 580 figures recorded in their doc comments (HDR 36 / post 0 bytes peak,
+> HDR 1 / post 0 frames linger) - are doc-comment numbers, not a run made
+> here: `overlays_join_the_taa_history_instead_of_crawling` (`:10916`) is
+> `#[ignore]`d (`:10915`), and W27-18 runs it. At HEAD `41298f9` the
+> 2026-12-19 note's `:9724`/`:9701` locators no longer resolve to this probe;
+> the live ones are the test at `:10916` and `OVERLAY_CRAWL_BOUND` at
+> `:10848`.
+
 ### TAA-06 — LOW-MEDIUM — Resize/recreation and camera-cut history invalidation
 
 - **Where:** `crates/render/src/gpu_deferred.rs:1019` (size fixed at
@@ -308,6 +323,17 @@ harness. That limitation itself is TAA-04.
 > against 0.5625 for one point sample - so the skew is bounded, not
 > eliminated, and a moving camera sees it as a cycle-periodic edge residual.
 
+> **2026-12-20:** the moving-camera weighting has been measured (`64ba77a`,
+> "render: bound the moving-camera TAA phase skew and pin a moving parity
+> scene"): a phase-normalised running mean was implemented and measured
+> *worse* than the EMA on the moving parity scene - MAE 0.0199 against 0.0136,
+> p95 0.1191 against 0.0861 - as recorded in the `# Moving-camera weighting`
+> doc comment (`crates/render/src/gpu_deferred.rs:1417-1432`). The EMA stays
+> the moving-camera weighting and the skew remains bounded, not eliminated,
+> by `taa_ema_phase_weights_stay_near_the_uniform_cycle_average` (`:9003`;
+> the 2026-12-19 note's `:7916` locator no longer resolves to it at HEAD
+> `41298f9`).
+
 ### TAA-08 — LOW — RGBA16F history: EMA stall and saturation ceiling
 
 - **Where:** `crates/render/src/gpu_deferred.rs:2994` (history targets are
@@ -350,6 +376,17 @@ harness. That limitation itself is TAA-04.
 > (`:1452-1456`) rejects non-finite values and clamps finite ones to 60000,
 > on current (`:1470`), history (`:1559`) and the resolved output (`:1587`),
 > so the RGBA16F target can neither poison nor saturate.
+
+> **2026-12-20:** the decision comment cited above moved: `:12905-12921` is
+> dead at HEAD `41298f9` (it now holds an unrelated `GpuMaterial` test). The
+> surviving text is the `create_taa_target` doc comment at
+> `crates/render/src/gpu_deferred.rs:14532-14548`, specifically `:14544-14546`
+> for the second-texture/sampler, manual-bilinear and 16-bytes-per-pixel
+> argument; the function itself is at `:14549`. The 2026-12-19 note's other
+> `gpu_deferred.rs` locators no longer resolve either: the stall pin
+> `taa_half_history_stall_is_bounded` is `:8617`, and `sanitize3` is `:1510`
+> with call sites `:1526` (current), `:1533` (neighbours), `:1615` (history)
+> and `:1643` (resolved output).
 
 ### TAA-09 — LOW — Two full-resolution history targets allocated even when TAA is off
 
