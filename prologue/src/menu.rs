@@ -1181,6 +1181,17 @@ impl PauseMenu {
         self.front_message = None;
     }
 
+    /// Leaves the settings view, dropping the capture it owned.
+    ///
+    /// A capture is a mode of the settings page: once another screen replaces
+    /// that page the pending key capture has no row to land on, and it would
+    /// silently rebind an action on the next key press instead of navigating
+    /// the screen the player is looking at.
+    fn leave_settings(&mut self) {
+        self.settings_open = false;
+        self.capturing = false;
+    }
+
     /// The settings pages, rebuilt from the live option values.
     fn settings_pages(&self) -> Vec<SettingsPage> {
         let sensitivity_fraction =
@@ -1414,7 +1425,7 @@ impl PauseMenu {
     /// Opens the main menu and the pause surface with it.
     pub fn open_main_menu(&mut self) {
         self.open = true;
-        self.settings_open = false;
+        self.leave_settings();
         self.front = FrontScreen::MainMenu;
         self.front_selected = 0;
         self.front_message = None;
@@ -1423,7 +1434,7 @@ impl PauseMenu {
     /// Opens MISSION SELECT. The list comes from [`PauseMenu::set_missions`].
     pub fn open_mission_select(&mut self) {
         self.open = true;
-        self.settings_open = false;
+        self.leave_settings();
         self.front = FrontScreen::MissionSelect;
         self.front_selected = 0;
         self.front_message = None;
@@ -1432,7 +1443,7 @@ impl PauseMenu {
     /// Opens the MAP. Markers come from [`PauseMenu::set_map_markers`].
     pub fn open_map(&mut self) {
         self.open = true;
-        self.settings_open = false;
+        self.leave_settings();
         self.front = FrontScreen::Map;
         self.front_selected = 0;
         self.front_message = None;
@@ -1441,7 +1452,7 @@ impl PauseMenu {
     /// Opens the slot browser and refreshes it from `slots`.
     pub fn open_slots<S: SlotStore + ?Sized>(&mut self, mode: SlotMode, slots: &S) {
         self.open = true;
-        self.settings_open = false;
+        self.leave_settings();
         self.front = FrontScreen::Slots;
         self.slot_mode = mode;
         self.front_selected = 0;
@@ -2043,6 +2054,10 @@ impl PauseMenu {
         keys: MenuKeys,
         mut services: MenuServices<'_>,
     ) -> MenuAction {
+        // `selected` is a public field: clamp it before any branch indexes or
+        // wraps it, so a hostile write never survives a frame - even while the
+        // menu is closed or another screen owns the input.
+        self.selected = self.selected.min(MENU_ITEMS.len() - 1);
         let esc_key = keys.esc && !self.prev.esc;
         let up_key = keys.up && !self.prev.up;
         let down_key = keys.down && !self.prev.down;
@@ -2162,9 +2177,7 @@ impl PauseMenu {
             return self.handle_front(up, down, left, right, enter, &mut services);
         }
 
-        // Clamp first: `selected` is public, so a hostile caller can set it
-        // past the list and the wrap arithmetic below would overflow.
-        self.selected = self.selected.min(MENU_ITEMS.len() - 1);
+        // The frame-wide clamp above keeps this wrap arithmetic in range.
         if up {
             self.selected = (self.selected + MENU_ITEMS.len() - 1) % MENU_ITEMS.len();
         }
@@ -4059,6 +4072,747 @@ limiter=yes
         assert!(
             !menu.is_capturing(),
             "a capture must not consume keys while the menu is hidden"
+        );
+    }
+
+    #[test]
+    fn opening_another_screen_drops_a_capture() {
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        open_input_page(&mut menu);
+        select_row(&mut menu, 2);
+        menu.handle(keys(false, false, false, false, false, true));
+        menu.handle(MenuKeys::default());
+        assert!(menu.is_capturing(), "Enter on BINDINGS starts a capture");
+
+        // The capture belongs to the settings page; replacing that page with
+        // another screen must not leave it consuming keys invisibly.
+        menu.open_main_menu();
+        menu.handle(MenuKeys::default());
+        assert!(
+            !menu.is_capturing(),
+            "a capture must not outlive the settings page it was opened on"
+        );
+    }
+
+    // -- Deterministic hostile sweep ---------------------------------------
+    //
+    // A fixed-seed xorshift drives the menu's public inputs through their
+    // hostile classes (inconsistent key frames, reserved keys, unknown vkeys,
+    // simultaneous capture, huge selections, duplicate/many items, poisoned
+    // sliders, garbage binding overrides, degenerate viewports and rapid
+    // open/close/capture interleavings). Every frame re-checks the menu's
+    // invariants; the per-frame observable dump makes a same-seed replay
+    // comparable bit for bit. A failure names the seed and step, so it
+    // reproduces exactly.
+
+    /// Deterministic xorshift64 generator: the same seed replays the same run.
+    struct SweepRng(u64);
+
+    impl SweepRng {
+        fn new(seed: u64) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+
+        fn chance(&mut self, one_in: u64) -> bool {
+            self.next_u64().is_multiple_of(one_in)
+        }
+
+        fn flip(&mut self) -> bool {
+            self.next_u64() & 1 != 0
+        }
+
+        /// A float from the raw bit space, biased toward the hostile classes.
+        fn hostile_f32(&mut self) -> f32 {
+            match self.below(10) {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => -0.0,
+                4 => f32::MAX,
+                5 => f32::MIN,
+                6 => f32::MIN_POSITIVE,
+                7 => f32::EPSILON,
+                _ => f32::from_bits(self.next_u64() as u32),
+            }
+        }
+    }
+
+    /// A string with every class of hostile content a caller can hand over.
+    fn hostile_text(rng: &mut SweepRng, max_chars: usize) -> String {
+        let len = rng.below(max_chars + 1);
+        (0..len)
+            .map(|_| match rng.below(10) {
+                0 => '\n',
+                1 => '\u{7}',
+                2 => '\u{0}',
+                3 => 'é',
+                4 => '中',
+                5 => ' ',
+                6 => '-',
+                _ => char::from(b'a' + rng.below(26) as u8),
+            })
+            .collect()
+    }
+
+    /// A selection index from every hostile class: past the end, saturated,
+    /// absurdly large and ordinary.
+    fn hostile_index(rng: &mut SweepRng) -> usize {
+        match rng.below(8) {
+            0 => usize::MAX,
+            1 => usize::MAX - rng.below(4),
+            2 => 1_000_000,
+            3 => 0,
+            _ => rng.next_u64() as usize,
+        }
+    }
+
+    /// One hostile key frame.
+    ///
+    /// Covers everything held, everything released, every bit (including
+    /// vkeys no `Key` knows), reserved keys, pad buttons and - while a capture
+    /// is open - several keys (reserved, pad and usable) in the same frame.
+    /// The discrete fields are sometimes scrambled independently of `held`,
+    /// because they are public and a caller can set them out of sync.
+    fn hostile_keys(rng: &mut SweepRng, capturing: bool) -> MenuKeys {
+        let held = match rng.below(14) {
+            0 => 0,
+            1 => (1u128 << 91) - 1,
+            2 => u128::MAX,
+            3 => 1u128 << Key::Escape.key_code(),
+            4 => (1u128 << Key::Enter.key_code()) | (1u128 << Key::Escape.key_code()),
+            5 => (1u128 << Key::GamepadA.key_code()) | (1u128 << Key::GamepadB.key_code()),
+            6 => (1u128 << Key::Tab.key_code()) | (1u128 << Key::ShiftLeft.key_code()),
+            7 => (1u128 << Key::F.key_code()) | (1u128 << Key::J.key_code()),
+            8 => 1u128 << 127,
+            9 => 1u128 << 91,
+            _ => (rng.next_u64() as u128) & (rng.next_u64() as u128),
+        };
+        let mut keys = MenuKeys::from_held(held);
+        if capturing && rng.chance(2) {
+            keys.held |= 1u128 << Key::Escape.key_code();
+            keys.held |= 1u128 << Key::GamepadA.key_code();
+            keys.held |= 1u128 << Key::K.key_code();
+        }
+        if rng.chance(3) {
+            keys.esc = rng.flip();
+            keys.up = rng.flip();
+            keys.down = rng.flip();
+            keys.left = rng.flip();
+            keys.right = rng.flip();
+            keys.enter = rng.flip();
+            keys.tab = rng.flip();
+            keys.shift = rng.flip();
+        }
+        keys
+    }
+
+    /// Persisted overrides with unknown actions, shared keys, pad keys,
+    /// reserved keys, unknown keys, empty names and oversized names.
+    fn hostile_overrides(rng: &mut SweepRng) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for _ in 0..rng.below(6) {
+            let action = match rng.below(9) {
+                0 => Action::ALL[rng.below(Action::ALL.len())].name(),
+                1 => REBINDABLE_ACTIONS[rng.below(REBINDABLE_ACTIONS.len())].name(),
+                2 => "not_an_action".to_string(),
+                3 => format!("custom:{}", rng.below(9)),
+                4 => "A".repeat(64 + rng.below(4096)),
+                5 => "jump".to_string(),
+                6 => String::new(),
+                _ => hostile_text(rng, 16),
+            };
+            let key = match rng.below(12) {
+                0 => match Key::from_key_code(rng.below(91) as u32) {
+                    Some(key) => key.name().to_string(),
+                    None => "not_a_key".to_string(),
+                },
+                1 => "gamepad_a".to_string(),
+                2 => "f".to_string(),
+                3 => "not_a_key".to_string(),
+                4 => "K".repeat(64 + rng.below(4096)),
+                5 => "j".to_string(),
+                6 => "space".to_string(),
+                7 => "escape".to_string(),
+                8 => "tab".to_string(),
+                9 => String::new(),
+                _ => hostile_text(rng, 12),
+            };
+            map.insert(action, key);
+        }
+        map
+    }
+
+    /// A viewport from every hostile class: degenerate, 1x1, reference,
+    /// compact floor, non-finite, huge, negative and random.
+    fn hostile_viewport(rng: &mut SweepRng) -> ow_math::Vec2 {
+        match rng.below(16) {
+            0 => ow_math::Vec2::new(0.0, 0.0),
+            1 => ow_math::Vec2::new(1.0, 1.0),
+            2 => ow_math::Vec2::new(320.0, 200.0),
+            3 => ow_math::Vec2::new(1280.0, 720.0),
+            4 => ow_math::Vec2::new(1280.0, crate::hud::PAUSE_MIN_VIEWPORT_H),
+            5 => ow_math::Vec2::new(f32::NAN, 720.0),
+            6 => ow_math::Vec2::new(1280.0, f32::NAN),
+            7 => ow_math::Vec2::new(f32::INFINITY, f32::INFINITY),
+            8 => ow_math::Vec2::new(f32::NEG_INFINITY, 240.0),
+            9 => ow_math::Vec2::new(1e30, 1e30),
+            10 => ow_math::Vec2::new(f32::MAX, f32::MAX),
+            11 => ow_math::Vec2::new(-32.0, -32.0),
+            12 => ow_math::Vec2::new(0.0, 720.0),
+            13 => ow_math::Vec2::new(1280.0, 0.0),
+            _ => ow_math::Vec2::new(rng.hostile_f32(), rng.hostile_f32()),
+        }
+    }
+
+    /// Every number a laid-out command carries must be finite.
+    fn assert_finite_commands(commands: &[crate::ui::UiCommand], viewport: ow_math::Vec2) {
+        use crate::ui::UiCommand;
+        for command in commands {
+            let numbers: Vec<f32> = match command {
+                UiCommand::Rect { rect, color } => {
+                    vec![rect.x, rect.y, rect.w, rect.h, color[0], color[1], color[2], color[3]]
+                }
+                UiCommand::Outline {
+                    rect,
+                    width,
+                    color,
+                } => vec![
+                    rect.x, rect.y, rect.w, rect.h, *width, color[0], color[1], color[2], color[3],
+                ],
+                UiCommand::Text {
+                    position,
+                    scale,
+                    color,
+                    ..
+                } => vec![
+                    position.x,
+                    position.y,
+                    *scale,
+                    color[0],
+                    color[1],
+                    color[2],
+                    color[3],
+                ],
+                UiCommand::TextRight {
+                    right,
+                    y,
+                    scale,
+                    color,
+                    ..
+                } => vec![*right, *y, *scale, color[0], color[1], color[2], color[3]],
+                UiCommand::TextCentered {
+                    center_x,
+                    y,
+                    scale,
+                    color,
+                    ..
+                } => vec![*center_x, *y, *scale, color[0], color[1], color[2], color[3]],
+            };
+            for number in numbers {
+                assert!(
+                    number.is_finite(),
+                    "{command:?} carries a non-finite number on {viewport:?}"
+                );
+            }
+        }
+    }
+
+    /// Lays the current screen out for `viewport` and hit-tests hostile
+    /// pointer positions (non-finite, far outside the panel, huge).
+    fn check_layout(menu: &PauseMenu, viewport: ow_math::Vec2) {
+        let tree = menu.model(true).tree(viewport);
+        let commands = tree.layout(viewport);
+        if viewport.x.is_finite() && viewport.y.is_finite() {
+            assert_finite_commands(&commands, viewport);
+        }
+        for point in [
+            ow_math::Vec2::new(f32::NAN, f32::NAN),
+            ow_math::Vec2::new(f32::INFINITY, f32::NEG_INFINITY),
+            ow_math::Vec2::new(1e30, -1e30),
+            ow_math::Vec2::new(-1.0, -1.0),
+            ow_math::Vec2::new(viewport.x * 0.5, viewport.y * 0.5),
+            ow_math::Vec2::new(viewport.x + 1e6, viewport.y + 1e6),
+        ] {
+            if let Some(rect) = tree.hit_test(viewport, point) {
+                assert!(
+                    rect.x.is_finite()
+                        && rect.y.is_finite()
+                        && rect.w.is_finite()
+                        && rect.h.is_finite(),
+                    "hit {rect:?} for {point:?} on {viewport:?}"
+                );
+            }
+        }
+    }
+
+    /// State invariants every frame must leave behind.
+    fn check_menu_invariants(menu: &PauseMenu) {
+        assert!(
+            menu.binding_action < REBINDABLE_ACTIONS.len(),
+            "binding action {} is past {}",
+            menu.binding_action,
+            REBINDABLE_ACTIONS.len()
+        );
+        assert!(menu.missions.len() <= FRONT_LIST_MAX);
+        assert!(menu.map_markers.len() <= FRONT_LIST_MAX);
+        assert!(menu.slot_views.len() <= MAX_SLOTS);
+        if let Some(index) = menu.active_waypoint {
+            assert!(index < menu.map_markers.len(), "waypoint {index} is gone");
+        }
+        let rows = menu.front_row_count();
+        if rows > 0 {
+            assert!(
+                menu.front_selected < rows,
+                "front selection {} is past {rows} rows",
+                menu.front_selected
+            );
+        }
+        if menu.settings_open() {
+            let router = menu.settings();
+            assert!(!router.pages().is_empty());
+            assert!(router.page_index() < router.pages().len());
+            assert!(router.selected() < router.row_count().max(1));
+        }
+        // The pause selection is recovered by every frame, whichever screen
+        // owns the input.
+        assert!(
+            menu.selected < MENU_ITEMS.len(),
+            "pause selection {} is past {} items",
+            menu.selected,
+            MENU_ITEMS.len()
+        );
+        // A capture is a mode of the settings page and never outlives it or
+        // the menu that owns it.
+        assert!(!menu.is_capturing() || menu.settings_open());
+        assert!(!menu.is_capturing() || menu.open);
+        // Sliders always render a finite fraction in range.
+        for page in menu.settings().pages() {
+            for row in page.rows() {
+                if let SettingsKind::Slider { value } = row.kind {
+                    assert!(
+                        value.is_finite() && (0.0..=1.0).contains(&value),
+                        "{} renders a hostile slider fraction {value}",
+                        row.label
+                    );
+                }
+            }
+        }
+        let alpha = menu.fade_alpha();
+        assert!(
+            alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+            "fade {alpha}"
+        );
+        let zoom = menu.map_zoom();
+        assert!(
+            zoom.is_finite() && (MAP_ZOOM_MIN..=MAP_ZOOM_MAX).contains(&zoom),
+            "map zoom {zoom}"
+        );
+    }
+
+    /// One exact, replayable description of the whole menu state after a frame.
+    fn observable(menu: &PauseMenu, action: MenuAction) -> String {
+        format!(
+            "open={open} selected={selected} volume={volume:08x} muted={muted} \
+             sensitivity={sensitivity:08x} taa={taa} invert_y={invert_y} bus={bus:?} \
+             settings_open={settings_open} page={page} row={row} front={front:?} \
+             front_selected={front_selected} missions={missions:?} markers={markers:?} \
+             waypoint={waypoint:?} zoom={zoom:08x} slots={slots:?} slot_mode={slot_mode:?} \
+             capturing={capturing} binding_action={binding_action} message={message:?} \
+             bindings={bindings:?} load_report={load_report:?} reset_armed={reset_armed} \
+             bindings_reset={bindings_reset} touched={touched:?} edges={edges:?} \
+             prev={prev:?} fade={fade:?} fingerprint={fingerprint:?} action={action:?} \
+             command={command:?} dirty={dirty}",
+            open = menu.open,
+            selected = menu.selected,
+            volume = menu.master_volume.to_bits(),
+            muted = menu.muted,
+            sensitivity = menu.sensitivity.to_bits(),
+            taa = menu.taa,
+            invert_y = menu.invert_y,
+            bus = (
+                menu.master_bus.enabled,
+                menu.master_bus.eq_low_db.to_bits(),
+                menu.master_bus.eq_mid_db.to_bits(),
+                menu.master_bus.eq_high_db.to_bits(),
+                menu.master_bus.limiter,
+                menu.master_bus.limiter_threshold.to_bits(),
+            ),
+            settings_open = menu.settings_open,
+            page = menu.settings_page,
+            row = menu.settings_selected,
+            front = menu.screen(),
+            front_selected = menu.front_selected,
+            missions = menu.missions,
+            markers = menu.map_markers,
+            waypoint = menu.active_waypoint,
+            zoom = menu.map_zoom.to_bits(),
+            slots = menu.slot_views,
+            slot_mode = menu.slot_mode,
+            capturing = menu.capturing,
+            binding_action = menu.binding_action,
+            message = menu.binding_message,
+            // `bindings_snapshot` is sorted; `ActionMap`'s Debug prints a
+            // HashMap whose order is not stable between instances.
+            bindings = menu.bindings.bindings_snapshot(),
+            load_report = menu.binding_load_report,
+            reset_armed = menu.reset_armed,
+            bindings_reset = menu.bindings_reset,
+            touched = menu.binding_touched,
+            edges = menu.binding_edges,
+            prev = menu.prev,
+            fade = menu.fade,
+            fingerprint = menu.fingerprint(true),
+            action = action,
+            command = menu.command,
+            dirty = menu.dirty,
+        )
+    }
+
+    /// What a seeded run actually covered, so a silent no-op run is caught.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct SweepCoverage {
+        frames: usize,
+        layouts: usize,
+        capturing: usize,
+        settings: usize,
+        front_main: usize,
+        front_mission: usize,
+        front_map: usize,
+        front_slots: usize,
+        waypoints: usize,
+        commands: usize,
+        actions: usize,
+        dirty: usize,
+        closed: usize,
+    }
+
+    /// One seeded run: `steps` hostile frames, invariants checked every frame.
+    fn run_sweep(seed: u64, steps: usize) -> (Vec<String>, SweepCoverage) {
+        let mut rng = SweepRng::new(seed);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        let mut slots = FakeSlots::with_saved(3, b"CHECKPOINT");
+        let mut session = FakeSession::new(b"LIVE");
+        let mut persisted: BTreeMap<String, String> = BTreeMap::new();
+        let mut coverage = SweepCoverage::default();
+        let mut lines = Vec::with_capacity(steps);
+
+        for step in 0..steps {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..1 + rng.below(3) {
+                    match rng.below(17) {
+                        0 => menu.open = rng.flip(),
+                        1 => menu.set_selected(hostile_index(&mut rng)),
+                        2 => menu.selected = hostile_index(&mut rng),
+                        3 => {
+                            let count = rng.below(13);
+                            menu.set_missions(
+                                (0..count)
+                                    .map(|_| MissionEntry {
+                                        title: if rng.chance(2) {
+                                            "DUPLICATE".to_string()
+                                        } else {
+                                            hostile_text(&mut rng, 30)
+                                        },
+                                        detail: hostile_text(&mut rng, 20),
+                                        locked: rng.flip(),
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        4 => {
+                            let count = rng.below(13);
+                            menu.set_map_markers(
+                                (0..count)
+                                    .map(|_| MapMarker {
+                                        name: if rng.chance(2) {
+                                            "DUPLICATE".to_string()
+                                        } else {
+                                            hostile_text(&mut rng, 30)
+                                        },
+                                        detail: hostile_text(&mut rng, 20),
+                                        position: (rng.hostile_f32(), rng.hostile_f32()),
+                                    })
+                                    .collect(),
+                            );
+                        }
+                        5 => {
+                            menu.master_volume = rng.hostile_f32();
+                            menu.sensitivity = rng.hostile_f32();
+                            menu.muted = rng.flip();
+                        }
+                        6 => {
+                            menu.master_bus.eq_low_db = rng.hostile_f32();
+                            menu.master_bus.eq_mid_db = rng.hostile_f32();
+                            menu.master_bus.eq_high_db = rng.hostile_f32();
+                            menu.master_bus.limiter_threshold = rng.hostile_f32();
+                            menu.master_bus.limiter = rng.flip();
+                            menu.master_bus.enabled = rng.flip();
+                        }
+                        7 => {
+                            menu.taa = rng.flip();
+                            menu.invert_y = rng.flip();
+                        }
+                        8 => menu.load_bindings(&hostile_overrides(&mut rng)),
+                        9 => {
+                            menu.merge_binding_overrides(&mut persisted);
+                            if persisted.len() > 32 {
+                                persisted.clear();
+                            }
+                        }
+                        10 => match rng.below(6) {
+                            0 => menu.open_main_menu(),
+                            1 => menu.open_mission_select(),
+                            2 => menu.open_map(),
+                            3 => menu.open_slots(SlotMode::Load, &slots),
+                            4 => menu.open_slots(SlotMode::Save, &slots),
+                            _ => menu.refresh_slots(&slots),
+                        },
+                        11 => menu.advance_fade(rng.hostile_f32()),
+                        12 => {
+                            let _ = menu.take_command();
+                            let _ = menu.take_dirty();
+                        }
+                        13 => {
+                            // Start a capture through the real navigation path,
+                            // then sometimes yank the settings page out from
+                            // under it: the capture must not survive that.
+                            open_input_page(&mut menu);
+                            select_row(&mut menu, 2);
+                            let _ = menu.handle(keys(false, false, false, false, false, true));
+                            let _ = menu.handle(MenuKeys::default());
+                            if rng.flip() {
+                                match rng.below(4) {
+                                    0 => menu.open_main_menu(),
+                                    1 => menu.open_mission_select(),
+                                    2 => menu.open_map(),
+                                    _ => menu.open_slots(SlotMode::Save, &slots),
+                                }
+                            }
+                        }
+                        14 => {
+                            let mask = (rng.next_u64() as u128) & (rng.next_u64() as u128);
+                            let input =
+                                menu.resolve_input(|key| mask & (1u128 << key.key_code()) != 0);
+                            for value in [input.forward, input.right] {
+                                assert!(value.is_finite(), "resolved axis {value}");
+                            }
+                        }
+                        15 => {
+                            // Directed interleaving: a real waypoint, mission
+                            // or slot activation, so the data-carrying
+                            // commands are always exercised, not only when
+                            // the random keys happen to line up.
+                            match rng.below(3) {
+                                0 => {
+                                    if menu.map_markers().is_empty() {
+                                        menu.set_map_markers(vec![MapMarker {
+                                            name: "FUZZ".to_string(),
+                                            detail: String::new(),
+                                            position: (0.0, 0.0),
+                                        }]);
+                                    }
+                                    menu.open_map();
+                                    let _ = menu.handle(MenuKeys::default());
+                                    let _ = menu.handle(keys(
+                                        false, false, false, false, false, true,
+                                    ));
+                                    let _ = menu.handle(MenuKeys::default());
+                                }
+                                1 => {
+                                    menu.open_mission_select();
+                                    if menu.missions.iter().all(|mission| mission.locked) {
+                                        menu.set_missions(vec![MissionEntry {
+                                            title: "FUZZ".to_string(),
+                                            detail: String::new(),
+                                            locked: false,
+                                        }]);
+                                    }
+                                    if let Some(index) = menu
+                                        .missions()
+                                        .iter()
+                                        .position(|mission| !mission.locked)
+                                    {
+                                        menu.set_selected(index);
+                                        let _ = menu.handle(MenuKeys::default());
+                                        let _ = menu.handle(keys(
+                                            false, false, false, false, false, true,
+                                        ));
+                                        let _ = menu.handle(MenuKeys::default());
+                                    }
+                                }
+                                _ => {
+                                    menu.open_slots(SlotMode::Save, &slots);
+                                    let _ = menu.handle(MenuKeys::default());
+                                    let _ = menu.handle_with(
+                                        keys(false, false, false, false, false, true),
+                                        services(&mut slots, &mut session),
+                                    );
+                                    let _ = menu.handle(MenuKeys::default());
+                                }
+                            }
+                        }
+                        _ => {
+                            let keys = hostile_keys(&mut rng, menu.is_capturing());
+                            let _ = menu.handle(keys);
+                        }
+                    }
+                }
+
+                let keys = hostile_keys(&mut rng, menu.is_capturing());
+                let action = menu.handle_with(keys, services(&mut slots, &mut session));
+                check_menu_invariants(&menu);
+
+                let viewport = if step % 3 == 0 {
+                    let viewport = hostile_viewport(&mut rng);
+                    check_layout(&menu, viewport);
+                    coverage.layouts += 1;
+                    Some(viewport)
+                } else {
+                    None
+                };
+
+                coverage.frames += 1;
+                coverage.capturing += usize::from(menu.is_capturing());
+                coverage.settings += usize::from(menu.settings_open());
+                coverage.front_main += usize::from(menu.front == FrontScreen::MainMenu);
+                coverage.front_mission += usize::from(menu.front == FrontScreen::MissionSelect);
+                coverage.front_map += usize::from(menu.front == FrontScreen::Map);
+                coverage.front_slots += usize::from(menu.front == FrontScreen::Slots);
+                coverage.waypoints += usize::from(menu.active_waypoint.is_some());
+                coverage.commands += usize::from(menu.command.is_some());
+                coverage.actions += usize::from(action != MenuAction::None);
+                coverage.dirty += usize::from(menu.dirty);
+                coverage.closed += usize::from(!menu.open);
+
+                let mut line = observable(&menu, action);
+                if let Some(viewport) = viewport {
+                    line.push_str(&format!(" viewport={viewport:?}"));
+                }
+                line
+            }));
+            match outcome {
+                Ok(line) => lines.push(line),
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .map(|text| text.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-string panic>".to_string());
+                    panic!("hostile sweep panicked at seed {seed:#x} step {step}: {message}");
+                }
+            }
+        }
+        (lines, coverage)
+    }
+
+    /// Frames each seeded sweep runs.
+    const SWEEP_STEPS: usize = 256;
+
+    #[test]
+    fn hostile_menu_sweep_never_panics_and_keeps_its_invariants() {
+        for seed in [0x1, 0x2, 0x3, 0x4] {
+            let (lines, coverage) = run_sweep(seed, SWEEP_STEPS);
+            assert_eq!(lines.len(), SWEEP_STEPS, "seed {seed:#x}");
+            assert_eq!(coverage.frames, SWEEP_STEPS);
+            assert!(coverage.layouts > 0, "seed {seed:#x} never laid out a screen");
+        }
+    }
+
+    #[test]
+    fn hostile_menu_sweep_replays_bit_exactly() {
+        const SEED: u64 = 0x00C0_FFEE_1984_2E71;
+        let first = run_sweep(SEED, SWEEP_STEPS);
+        let second = run_sweep(SEED, SWEEP_STEPS);
+        assert_eq!(first, second, "the same seed must replay bit-exactly");
+        assert_ne!(
+            first,
+            run_sweep(SEED ^ 1, SWEEP_STEPS),
+            "a different seed must drive a different run"
+        );
+
+        // The run is not vacuous: it really visited the hostile surfaces.
+        let coverage = first.1;
+        assert!(coverage.capturing > 0, "the sweep never held a capture");
+        assert!(coverage.settings > 0, "the sweep never opened settings");
+        assert!(coverage.front_main > 0, "the sweep never opened the main menu");
+        assert!(coverage.front_mission > 0, "the sweep never opened missions");
+        assert!(coverage.front_map > 0, "the sweep never opened the map");
+        assert!(coverage.front_slots > 0, "the sweep never opened the slots");
+        assert!(coverage.waypoints > 0, "the sweep never set a waypoint");
+        assert!(coverage.commands > 0, "the sweep never queued a command");
+        assert!(coverage.actions > 0, "the sweep never returned an action");
+        assert!(coverage.dirty > 0, "the sweep never edited an option");
+        assert!(coverage.closed > 0, "the sweep never closed the menu");
+    }
+
+    /// Exact digest of the default pause screen's 1280x720 command stream.
+    ///
+    /// The stream is flattened with `Debug`, which round-trips every f32 and
+    /// string exactly, then folded with FNV-1a; `(count, digest)` therefore
+    /// pins every command, not a tolerance. The anchors below name the content
+    /// so a failure report is readable.
+    const DEFAULT_720_COMMANDS: usize = 25;
+    const DEFAULT_720_DIGEST: u64 = 0x4873_124e_ade3_24b9;
+
+    #[test]
+    fn default_pause_command_stream_at_1280x720_is_unchanged() {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+        let viewport = ow_math::Vec2::new(1280.0, 720.0);
+        let mut menu = PauseMenu::new(0.8, false, 1.0);
+        menu.open = true;
+        let commands = menu.model(true).tree(viewport).layout(viewport);
+
+        let mut digest = FNV_OFFSET;
+        let mut stream = String::new();
+        for command in &commands {
+            let line = format!("{command:?}\n");
+            for byte in line.bytes() {
+                digest ^= u64::from(byte);
+                digest = digest.wrapping_mul(FNV_PRIME);
+            }
+            stream.push_str(&line);
+        }
+
+        assert_eq!(
+            commands.len(),
+            DEFAULT_720_COMMANDS,
+            "the default pause command count moved"
+        );
+        assert_eq!(
+            digest, DEFAULT_720_DIGEST,
+            "the default 1280x720 pause command stream moved"
+        );
+
+        // Readable anchors: the panel, the title, the selected row and its
+        // value, and the footer still describe the same screen.
+        assert!(stream.contains("text: \"PAUSED\""), "{stream}");
+        assert!(stream.contains("text: \"PROLOGUE - LUDENDORFF 2004\""));
+        assert!(stream.contains("text: \"RESUME\""));
+        assert!(stream.contains("text: \"80%\""));
+        assert!(stream.contains("text: \"1.00X\""));
+        assert!(stream.contains("UP/DOWN SELECT   LEFT/RIGHT ADJUST   ENTER CONFIRM"));
+        assert_eq!(
+            commands.first(),
+            Some(&crate::ui::UiCommand::Rect {
+                rect: crate::hud::pause_panel_rect(viewport),
+                color: [0.035, 0.04, 0.05, 0.94],
+            }),
+            "the panel must stay the first command"
         );
     }
 
