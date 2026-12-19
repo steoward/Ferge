@@ -9,17 +9,29 @@
 
 use std::time::Instant;
 
-use ow_math::Vec3;
+use ow_math::{Vec2, Vec3};
+use ow_world::navigation::NavBakeConfig;
 
+use crate::activities::SideActivities;
 use crate::ambient::{
     AmbientConfig, AmbientLife, DEFAULT_MAX_PEDESTRIANS, DEFAULT_MAX_VEHICLES,
 };
 use crate::camera::{wrap_angle, CameraRig};
 use crate::collision::dist_xz;
+use crate::free_roam::{
+    DriveControls, FreeRoam, FreeRoamConfig, MissionMarker, Refusal, WorldMode,
+};
 use crate::geom::MeshBuf;
 use crate::input::PlayerInput;
-use crate::level::{Level, CASH_PILES, CASH_REQUIRED, CASH_TOTAL, TRAIN_TRIGGER, VAULT_DOOR_Z};
-use crate::mission::{Mission, Stage};
+use crate::interiors::{Interior, InteriorDoor, InteriorSession, InteriorSet};
+use crate::level::{
+    BoxCollider, ColliderTag, District, Level, Portal, Sector, CASH_PILES, CASH_REQUIRED,
+    CASH_TOTAL, SUV_SPAWN, TRAIN_TRIGGER, VAULT_DOOR_Z,
+};
+use crate::mission::{Mission, MissionDirector, Stage};
+use crate::missions::{content_registry, STEALTH_MISSION_ID};
+use crate::navigator::Navigator as PathNavigator;
+use crate::wanted::{Crime, MAX_STARS};
 use crate::weapons::has_los;
 
 /// Result of a scripted run.
@@ -46,6 +58,23 @@ pub struct SmokeReport {
     pub accuracy: f32,
     /// Simulated seconds: `0.0..=f32::MAX` (see [`ELAPSED_BOUNDS`]).
     pub elapsed: f32,
+    /// Highest wanted level the free-roam phase reached: `0..=MAX_STARS`
+    /// (see [`WANTED_PEAK_BOUNDS`]). Zero when the phase never ran or the
+    /// world it hosted had no wanted system.
+    pub wanted_peak: u32,
+    /// Activities started from the free-roam world: `0..=1` per phase (see
+    /// [`ACTIVITIES_BOUNDS`]). Zero when the phase never ran or no activity
+    /// was registered.
+    pub activities_started: u32,
+    /// Interiors entered through a portal: `0..=1` per phase (see
+    /// [`INTERIORS_BOUNDS`]). Zero when the phase never ran or the hosted
+    /// interior set was empty.
+    pub interiors_entered: u32,
+    /// Highest world mode the free-roam phase reached, `None` when it never
+    /// ran. `Mission` outranks `FreeRoam`, so a full phase reports `Mission`
+    /// (it starts a mission from a marker) even though it returns to free
+    /// roam afterwards. See [`WORLD_MODE_BOUNDS`].
+    pub world_mode: Option<WorldMode>,
     pub screenshot: Option<String>,
     pub errors: Vec<String>,
 }
@@ -110,6 +139,47 @@ const PEDESTRIAN_BOUNDS: StatBounds =
 /// reason as [`PEDESTRIAN_BOUNDS`].
 const VEHICLE_BOUNDS: StatBounds = StatBounds::new("vehicles", 0.0, DEFAULT_MAX_VEHICLES as f64);
 
+/// Most activities one free-roam phase starts: it starts one and abandons it
+/// before the mission marker ([`FreeRoamDrill`]).
+const MAX_ACTIVITIES_STARTED: u32 = 1;
+
+/// Most interiors one free-roam phase enters: its fixture owns one interior
+/// ([`InteriorDrill`]).
+const MAX_INTERIORS_ENTERED: u32 = 1;
+
+/// `wanted_peak` is the highest `Wanted::level()` the free-roam phase saw.
+/// Levels are whole stars capped at [`MAX_STARS`]; `0` is the calm state a
+/// phase that never reported a crime (or ran without a wanted system) keeps.
+const WANTED_PEAK_BOUNDS: StatBounds = StatBounds::new("wanted_peak", 0.0, MAX_STARS as f64);
+
+/// `activities_started` counts successful world activity starts; the phase
+/// starts at most one ([`MAX_ACTIVITIES_STARTED`]).
+const ACTIVITIES_BOUNDS: StatBounds =
+    StatBounds::new("activities_started", 0.0, MAX_ACTIVITIES_STARTED as f64);
+
+/// `interiors_entered` counts portal crossings into an interior; the phase's
+/// fixture declares one ([`MAX_INTERIORS_ENTERED`]).
+const INTERIORS_BOUNDS: StatBounds =
+    StatBounds::new("interiors_entered", 0.0, MAX_INTERIORS_ENTERED as f64);
+
+/// `world_mode` is encoded by [`world_mode_code`]: `0` when the phase never
+/// ran, `1` for free roam and `2` for a mission started from a marker.
+const WORLD_MODE_BOUNDS: StatBounds = StatBounds::new("world_mode", 0.0, 2.0);
+
+/// Numeric code of a reported world mode, the value [`WORLD_MODE_BOUNDS`]
+/// checks: `0` = never ran, `1` = free roam, `2` = mission.
+///
+/// The match is exhaustive on purpose: a new [`WorldMode`] variant must be
+/// given a code here (and a bound) instead of silently passing as one of the
+/// existing ones.
+fn world_mode_code(mode: Option<WorldMode>) -> f64 {
+    match mode {
+        None => 0.0,
+        Some(WorldMode::FreeRoam) => 1.0,
+        Some(WorldMode::Mission) => 2.0,
+    }
+}
+
 impl SmokeReport {
     /// Stage order the mission must produce for a successful run.
     pub const EXPECTED: [Stage; 11] = [
@@ -143,6 +213,10 @@ impl SmokeReport {
             (ACCURACY_BOUNDS, f64::from(self.accuracy)),
             (PEDESTRIAN_BOUNDS, f64::from(self.pedestrians)),
             (VEHICLE_BOUNDS, f64::from(self.vehicles)),
+            (WANTED_PEAK_BOUNDS, f64::from(self.wanted_peak)),
+            (ACTIVITIES_BOUNDS, f64::from(self.activities_started)),
+            (INTERIORS_BOUNDS, f64::from(self.interiors_entered)),
+            (WORLD_MODE_BOUNDS, world_mode_code(self.world_mode)),
         ] {
             bounds.check(value, &mut errs);
         }
@@ -187,7 +261,7 @@ impl SmokeReport {
 
     pub fn summary(&self) -> String {
         format!(
-            "frames={} wall={:.2}s sim={:.1}s stage={:?} cash=${} kills={} acc={:.0}% peds={} vehicles={}",
+            "frames={} wall={:.2}s sim={:.1}s stage={:?} cash=${} kills={} acc={:.0}% peds={} vehicles={} world={:?} wanted_peak={} activities={} interiors={}",
             self.frames,
             self.wall_seconds,
             self.elapsed,
@@ -196,13 +270,18 @@ impl SmokeReport {
             self.cops_killed,
             self.accuracy * 100.0,
             self.pedestrians,
-            self.vehicles
+            self.vehicles,
+            self.world_mode,
+            self.wanted_peak,
+            self.activities_started,
+            self.interiors_entered
         )
     }
 }
 
 /// Frame budget for a full run. The mission itself takes roughly 90 simulated
-/// seconds when played at speed; the run stops early once it passes.
+/// seconds when played at speed; the run stops early once the heist passes and
+/// its free-roam phase has played.
 pub const DEFAULT_SMOKE_FRAMES: u64 = 9000;
 
 const STEP: f32 = crate::FIXED_DT;
@@ -610,6 +689,529 @@ fn drive(mission: &Mission, level: &Level) -> PlayerInput {
 }
 
 // ---------------------------------------------------------------------------
+// Free-roam phase
+// ---------------------------------------------------------------------------
+//
+// The heist is one run in a world that outlives it: the app hosts `FreeRoam`,
+// `SideActivities` and `InteriorSession` beside the mission. The smoke run used
+// to stop at `Stage::Passed`, so that half of the game was only covered by
+// module tests. This phase plays it inside the real `--smoke` run: once the
+// heist passes, the harness enters a free-roam world, commits a crime, loses
+// the police, takes a car, pins a waypoint, crosses an interior portal, opens
+// its door and starts a mission from a world marker, then returns to free roam.
+//
+// It is reported in its own fields, never as a stage: `EXPECTED` stays the
+// 11-stage heist contract exactly as it was.
+
+/// Frames the free-roam phase may take before it stops trying.
+///
+/// The phase is deterministic and takes a few hundred frames (the police
+/// escape alone needs the wanted module's 4 s evasion delay plus the heat
+/// decay); the budget only stops a phase stuck on a regression. It is
+/// independent of `--frames`: the run's own frame limit still truncates it.
+pub const FREE_ROAM_PHASE_FRAMES: u64 = 1200;
+
+/// Fixed ambient seed of the phase's world, so a run replays exactly.
+pub const FREE_ROAM_SEED: u64 = 0x5EED_F00D;
+
+/// Frames the drill drives the entered vehicle for.
+const DRILL_DRIVE_FRAMES: u32 = 10;
+
+/// One step of the free-roam phase, in play order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrillStep {
+    /// Build the hosted world, its activities and its mission markers.
+    EnterWorld,
+    /// Report a crime and let the wanted system escalate.
+    CommitCrime,
+    /// Lose the police and let the heat decay to zero.
+    EscapePolice,
+    /// Get into the parked SUV and drive it one beat.
+    EnterVehicle,
+    /// Start a side activity (and abandon it).
+    StartActivity,
+    /// Pin a waypoint on the map.
+    SetWaypoint,
+    /// Cross an interior portal and open the door inside.
+    EnterInterior,
+    /// Start a mission from a world marker.
+    StartMission,
+    /// End that mission and return to free roam.
+    ReturnToFreeRoam,
+    /// Phase over.
+    Done,
+}
+
+impl DrillStep {
+    fn name(self) -> &'static str {
+        match self {
+            Self::EnterWorld => "enter-world",
+            Self::CommitCrime => "commit-crime",
+            Self::EscapePolice => "escape-police",
+            Self::EnterVehicle => "enter-vehicle",
+            Self::StartActivity => "start-activity",
+            Self::SetWaypoint => "set-waypoint",
+            Self::EnterInterior => "enter-interior",
+            Self::StartMission => "start-mission",
+            Self::ReturnToFreeRoam => "return-to-free-roam",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// The interior half of the phase: a street portal into a shop whose back
+/// door is a real `Door` collider, plus the session and navigator that open it.
+///
+/// Built from the same pieces an app test uses ([`District`], [`Sector`],
+/// [`Portal`], [`InteriorSet`], [`InteriorSession`], [`PathNavigator`]) around
+/// a small deterministic room, so the phase proves the portal crossing and the
+/// door retag without depending on a loaded manifest.
+struct InteriorDrill {
+    district: District,
+    session: InteriorSession,
+    nav: PathNavigator,
+    /// Where the player stands to trigger the street portal.
+    entrance: Vec3,
+}
+
+impl InteriorDrill {
+    fn new(set: InteriorSet) -> Self {
+        let mut level = Level::empty();
+        level.bounds_min = Vec3::new(-10.0, -5.0, -10.0);
+        level.bounds_max = Vec3::new(10.0, 5.0, 10.0);
+        // A room split by a wall whose only gap is the door at collider 3.
+        level.colliders.push(BoxCollider::floor(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(8.0, 0.5, 8.0),
+        ));
+        level.colliders.push(BoxCollider::solid(
+            Vec3::new(-4.5, 1.0, 2.0),
+            Vec3::new(3.5, 1.0, 0.5),
+        ));
+        level.colliders.push(BoxCollider::solid(
+            Vec3::new(4.5, 1.0, 2.0),
+            Vec3::new(3.5, 1.0, 0.5),
+        ));
+        level.colliders.push(BoxCollider {
+            center: Vec3::new(0.0, 1.0, 2.0),
+            half: Vec3::new(1.0, 1.0, 0.5),
+            tag: ColliderTag::Door,
+            id: 0,
+        });
+
+        let entrance = Vec3::new(0.0, 0.0, -6.0);
+        let arrival = Vec3::new(0.0, 0.0, -3.0);
+        let mut district = District::single_sector(level, "street");
+        district.sectors[0].portals.push(Portal {
+            name: "shop_in".to_string(),
+            from: entrance,
+            to: arrival,
+            target: "shop".to_string(),
+            radius: 1.0,
+        });
+        district.sectors.push(Sector {
+            name: "shop".to_string(),
+            bounds: None,
+            batches: 0..0,
+            colliders: 0..0,
+            markers: 0..0,
+            spawn_points: Vec::new(),
+            portals: vec![Portal {
+                name: "shop_out".to_string(),
+                from: arrival,
+                to: entrance,
+                target: "street".to_string(),
+                radius: 1.0,
+            }],
+        });
+        let nav = PathNavigator::new(&district.level, NavBakeConfig::default());
+        Self {
+            district,
+            session: InteriorSession::new(set),
+            nav,
+            entrance,
+        }
+    }
+
+    /// Crosses the street portal and opens the shop door.
+    ///
+    /// Returns whether an interior was entered: an empty set still crosses
+    /// the portal, but no interior owns the arrived sector, which is the
+    /// documented zero.
+    fn cross(&mut self) -> Result<bool, String> {
+        let transition = self
+            .session
+            .poll(self.entrance, &self.district)
+            .ok_or("the interior portal did not trigger")?;
+        let entered = transition.interior.is_some();
+        if entered {
+            let update = self
+                .session
+                .set_door(
+                    "shop",
+                    "back",
+                    true,
+                    &mut self.district.level,
+                    &mut self.nav,
+                )
+                .map_err(|error| format!("the interior door failed: {error}"))?;
+            if !update.changed {
+                return Err("the interior door was already open".to_string());
+            }
+            if self.session.door_is_open("shop", "back", &self.district.level) != Some(true) {
+                return Err("the interior door did not report open".to_string());
+            }
+        }
+        Ok(entered)
+    }
+}
+
+/// The interior the phase enters: one shop sector with a back door.
+fn shop_interior_set() -> InteriorSet {
+    InteriorSet::from_interiors(vec![Interior {
+        id: "shop".to_string(),
+        name: "Corner Shop".to_string(),
+        sectors: vec!["shop".to_string()],
+        doors: vec![InteriorDoor {
+            name: "back".to_string(),
+            sector: "shop".to_string(),
+            collider: 3,
+        }],
+    }])
+}
+
+/// The free-roam leg of a smoke run, driven one frame at a time after the
+/// heist passes.
+///
+/// The harness hosts its own world instead of reaching into the app's: the
+/// smoke input entry point only receives the mission, the level and the
+/// camera, and the app's `FreeRoam` instance is not among them. The modules
+/// exercised are exactly the ones the app hosts - the same `FreeRoam` tick,
+/// activity host, mission launcher and interior session - so a passing phase
+/// is real evidence that the world half of the game works, not a mock.
+struct FreeRoamDrill {
+    step: DrillStep,
+    /// Frames this drill has run; bounded by [`FREE_ROAM_PHASE_FRAMES`].
+    frame: u64,
+    /// Configuration of the hosted world.
+    config: FreeRoamConfig,
+    /// The hosted world, built on the first frame.
+    world: Option<FreeRoam>,
+    /// Side activities registered into `world`.
+    activities: SideActivities,
+    /// Mission markers registered into `world`.
+    markers: Vec<MissionMarker>,
+    /// Interiors the fixture enters.
+    interior_set: InteriorSet,
+    /// The interior fixture, built when its step runs.
+    interior: Option<InteriorDrill>,
+    /// The launcher a mission marker starts its mission on, kept alive while
+    /// the world is in `WorldMode::Mission`.
+    launcher: Option<MissionDirector<Mission>>,
+    /// Highest wanted level reached.
+    wanted_peak: u32,
+    /// Activities started successfully.
+    activities_started: u32,
+    /// Interiors entered through a portal.
+    interiors_entered: u32,
+    /// Highest world mode reached (`Mission` outranks `FreeRoam`).
+    world_mode: Option<WorldMode>,
+    /// Unexpected states; they fail the run through the report's errors.
+    problems: Vec<String>,
+}
+
+impl FreeRoamDrill {
+    /// The shipped drill: a live world with the default modules and the fixed
+    /// seed, the default activity catalog, a mission marker and the shop
+    /// interior.
+    fn live() -> Self {
+        Self::with_modules(
+            FreeRoamConfig {
+                ambient_config: AmbientConfig {
+                    seed: FREE_ROAM_SEED,
+                    ..AmbientConfig::default()
+                },
+                ..FreeRoamConfig::default()
+            },
+            SideActivities::new(),
+            vec![MissionMarker::new(
+                STEALTH_MISSION_ID,
+                "Stealth job",
+                SUV_SPAWN,
+                3.0,
+            )],
+            shop_interior_set(),
+        )
+    }
+
+    /// A drill over a world with no wanted system, no ambient life, no
+    /// activities or markers and no interiors: every reported counter stays at
+    /// its documented zero while the phase still runs to `Done`.
+    fn quiet() -> Self {
+        Self::with_modules(
+            FreeRoamConfig {
+                wanted: false,
+                ambient: false,
+                ..FreeRoamConfig::default()
+            },
+            SideActivities::from_catalog(Vec::new()),
+            Vec::new(),
+            InteriorSet::default(),
+        )
+    }
+
+    fn with_modules(
+        config: FreeRoamConfig,
+        activities: SideActivities,
+        markers: Vec<MissionMarker>,
+        interior_set: InteriorSet,
+    ) -> Self {
+        Self {
+            step: DrillStep::EnterWorld,
+            frame: 0,
+            config,
+            world: None,
+            activities,
+            markers,
+            interior_set,
+            interior: None,
+            launcher: None,
+            wanted_peak: 0,
+            activities_started: 0,
+            interiors_entered: 0,
+            world_mode: None,
+            problems: Vec::new(),
+        }
+    }
+
+    /// Whether the phase has played every step (or gave up on its budget).
+    fn is_done(&self) -> bool {
+        self.step == DrillStep::Done
+    }
+
+    /// One frame of the phase; `player` is the heist player's feet position
+    /// and `forward` the camera heading, exactly like the ambient step.
+    fn advance(&mut self, level: &Level, player: Vec3, forward: Vec3) {
+        if self.is_done() {
+            return;
+        }
+        self.frame += 1;
+        if self.frame > FREE_ROAM_PHASE_FRAMES {
+            self.problem(format!(
+                "the free-roam phase did not finish in {FREE_ROAM_PHASE_FRAMES} frames (stopped at {})",
+                self.step.name()
+            ));
+            self.step = DrillStep::Done;
+            return;
+        }
+        match self.step {
+            DrillStep::EnterWorld => self.enter_world(level),
+            DrillStep::CommitCrime => self.commit_crime(player, forward),
+            DrillStep::EscapePolice => self.escape_police(player, forward),
+            DrillStep::EnterVehicle => self.enter_vehicle(),
+            DrillStep::StartActivity => self.start_activity(),
+            DrillStep::SetWaypoint => self.set_waypoint(),
+            DrillStep::EnterInterior => self.enter_interior(),
+            DrillStep::StartMission => self.start_mission(),
+            DrillStep::ReturnToFreeRoam => self.return_to_free_roam(),
+            DrillStep::Done => {}
+        }
+    }
+
+    fn problem(&mut self, message: impl Into<String>) {
+        self.problems.push(message.into());
+    }
+
+    /// Records the highest world mode seen: entering a mission must not be
+    /// hidden by the later return to free roam.
+    fn record_mode(&mut self, mode: WorldMode) {
+        let rank = |mode| match mode {
+            WorldMode::FreeRoam => 1,
+            WorldMode::Mission => 2,
+        };
+        if self.world_mode.is_none_or(|seen| rank(mode) > rank(seen)) {
+            self.world_mode = Some(mode);
+        }
+    }
+
+    fn enter_world(&mut self, level: &Level) {
+        let mut world = FreeRoam::new(level, self.config.clone());
+        self.activities.register(&mut world);
+        for marker in &self.markers {
+            world.add_mission_marker(*marker);
+        }
+        self.record_mode(world.mode());
+        self.world = Some(world);
+        self.step = DrillStep::CommitCrime;
+    }
+
+    fn commit_crime(&mut self, player: Vec3, forward: Vec3) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        world.update(STEP, player, forward, false);
+        let crime = world.commit_crime(Crime::Gunfire);
+        world.on_gunshot(player);
+        match crime {
+            Ok(level) => {
+                self.wanted_peak = self.wanted_peak.max(level);
+                self.step = DrillStep::EscapePolice;
+            }
+            // A world built without a wanted system: the documented zero.
+            Err(Refusal::NoWantedSystem) => self.step = DrillStep::EscapePolice,
+            Err(refusal) => {
+                self.problem(format!("the free-roam crime was refused: {refusal}"));
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn escape_police(&mut self, player: Vec3, forward: Vec3) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        // The police lose sight of the player: the search centre stays where
+        // the crime was reported and the heat decays from here.
+        world.update(STEP, player, forward, true);
+        let cleared = world.wanted().is_none_or(|wanted| wanted.level() == 0);
+        if cleared {
+            self.step = DrillStep::EnterVehicle;
+        }
+    }
+
+    fn enter_vehicle(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let marker = crate::vehicles::spawn_markers()[0];
+        let entry = world.enter_vehicle(marker.pos);
+        let empty_catalog = world.vehicles().is_empty();
+        match entry {
+            Ok(_) => {
+                for _ in 0..DRILL_DRIVE_FRAMES {
+                    let controls = DriveControls {
+                        throttle: 0.5,
+                        ..DriveControls::default()
+                    };
+                    if world.drive(STEP, controls, 0.0).is_err() {
+                        self.problem("the entered vehicle refused to drive".to_string());
+                        self.step = DrillStep::Done;
+                        return;
+                    }
+                }
+                self.step = DrillStep::StartActivity;
+            }
+            Err(Refusal::NoVehicle) if empty_catalog => self.step = DrillStep::StartActivity,
+            Err(refusal) => {
+                self.problem(format!("the free-roam vehicle was refused: {refusal}"));
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn start_activity(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let registered = !world.activities().is_empty();
+        let player = world.player_position();
+        match self.activities.start(world, player) {
+            Ok(_id) => {
+                if self.activities.abandon(world).is_none() {
+                    self.problem("the started activity was not abandoned".to_string());
+                }
+                self.activities_started = self.activities_started.saturating_add(1);
+                self.step = DrillStep::SetWaypoint;
+            }
+            // No activity registered: the documented zero.
+            Err(_) if !registered => self.step = DrillStep::SetWaypoint,
+            Err(error) => {
+                self.problem(format!("the free-roam activity was refused: {error}"));
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn set_waypoint(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        match world.set_waypoint(Vec2::new(SUV_SPAWN.x, SUV_SPAWN.z), 1) {
+            Ok(()) => self.step = DrillStep::EnterInterior,
+            Err(refusal) => {
+                self.problem(format!("the free-roam waypoint was refused: {refusal}"));
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn enter_interior(&mut self) {
+        let set = self.interior_set.clone();
+        match self
+            .interior
+            .get_or_insert_with(|| InteriorDrill::new(set))
+            .cross()
+        {
+            Ok(true) => {
+                self.interiors_entered = self.interiors_entered.saturating_add(1);
+                self.step = DrillStep::StartMission;
+            }
+            // Empty interior set: the portal crosses, no interior is entered.
+            Ok(false) => self.step = DrillStep::StartMission,
+            Err(error) => {
+                self.problem(error);
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn start_mission(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let registered = !world.markers().is_empty();
+        let player = world.player_position();
+        let mut launcher = content_registry();
+        let started = world.use_marker(player, &mut launcher);
+        let mode = world.mode();
+        match started {
+            Ok(_id) => {
+                self.launcher = Some(launcher);
+                self.record_mode(mode);
+                if mode != WorldMode::Mission {
+                    self.problem("the world did not enter its mission mode".to_string());
+                }
+                self.step = DrillStep::ReturnToFreeRoam;
+            }
+            // No mission marker registered: the documented zero.
+            Err(_) if !registered => self.step = DrillStep::ReturnToFreeRoam,
+            Err(refusal) => {
+                self.problem(format!(
+                    "the free-roam mission marker was refused: {refusal}"
+                ));
+                self.step = DrillStep::Done;
+            }
+        }
+    }
+
+    fn return_to_free_roam(&mut self) {
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let ended = world.end_mission(true);
+        let mode = world.mode();
+        if self.launcher.is_some() && ended.is_none() {
+            self.problem("the started mission did not end".to_string());
+        }
+        if mode != WorldMode::FreeRoam {
+            self.problem("the world did not return to free roam".to_string());
+        }
+        self.record_mode(mode);
+        self.step = DrillStep::Done;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Run bookkeeping
 // ---------------------------------------------------------------------------
 
@@ -634,6 +1236,8 @@ pub struct SmokeRun {
     ambient: Option<AmbientLife>,
     /// Dynamic actor geometry of the most recent ambient draw.
     ambient_mesh: MeshBuf,
+    /// Free-roam leg played once the heist passes; `None` until then.
+    free_roam: Option<FreeRoamDrill>,
 }
 
 impl SmokeRun {
@@ -652,6 +1256,7 @@ impl SmokeRun {
             shot_taken: false,
             ambient: None,
             ambient_mesh: MeshBuf::new(),
+            free_roam: None,
         }
     }
 
@@ -670,6 +1275,15 @@ impl SmokeRun {
 
     pub fn input(&mut self, mission: &Mission, level: &Level, camera: &CameraRig) -> PlayerInput {
         self.step_ambient(mission, level, camera);
+        // Once the heist passes, the world it leaves behind is played too. The
+        // phase is bounded by `FREE_ROAM_PHASE_FRAMES` and reported separately.
+        if mission.stage == Stage::Passed {
+            let forward = Vec3::new(camera.yaw.sin(), 0.0, camera.yaw.cos());
+            let player = mission.player.position();
+            self.free_roam
+                .get_or_insert_with(FreeRoamDrill::live)
+                .advance(level, player, forward);
+        }
         self.nav.sample(mission, level, camera)
     }
 
@@ -716,7 +1330,16 @@ impl SmokeRun {
     }
 
     pub fn finished(&self, mission: &Mission) -> bool {
-        self.frames >= self.limit || mission.stage == Stage::Passed
+        if self.frames >= self.limit {
+            return true;
+        }
+        if mission.stage != Stage::Passed {
+            return false;
+        }
+        // The heist is over; the free-roam leg runs (bounded) before the run
+        // ends. On the frame the stage turns `Passed` the drill does not exist
+        // yet - it is built by the next `input` - so the run keeps going.
+        self.free_roam.as_ref().is_some_and(FreeRoamDrill::is_done)
     }
 
     /// Records the post-frame mission state.
@@ -730,6 +1353,7 @@ impl SmokeRun {
         self.report.accuracy = mission.accuracy();
         self.report.elapsed = mission.total_time;
         self.record_ambient_counts();
+        self.record_free_roam();
 
         if std::env::var_os("FERGE_SMOKE_TRACE").is_some()
             && (self.frames.is_multiple_of(60) || mission.stage == Stage::Passed)
@@ -765,7 +1389,11 @@ impl SmokeRun {
         self.report.frames = self.frames;
         self.report.wall_seconds = self.started.elapsed().as_secs_f64();
         self.record_ambient_counts();
+        self.record_free_roam();
         self.report.errors = self.report.validate();
+        if let Some(drill) = &self.free_roam {
+            self.report.errors.extend(drill.problems.iter().cloned());
+        }
         self.report
     }
 
@@ -778,6 +1406,18 @@ impl SmokeRun {
         self.report.pedestrians = count_u32(ambient.pedestrian_count());
         self.report.vehicles = count_u32(ambient.vehicle_count());
     }
+
+    /// Copies the free-roam phase's counters into the report (all zero when
+    /// the phase never ran, e.g. a run that never passed the heist).
+    fn record_free_roam(&mut self) {
+        let Some(drill) = &self.free_roam else {
+            return;
+        };
+        self.report.wanted_peak = drill.wanted_peak;
+        self.report.activities_started = drill.activities_started;
+        self.report.interiors_entered = drill.interiors_entered;
+        self.report.world_mode = drill.world_mode;
+    }
 }
 
 /// Population count as the report's `u32`; a count past `u32::MAX` saturates
@@ -789,6 +1429,7 @@ fn count_u32(count: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::PLAYER_SPAWN;
 
     /// Minimal report for a run that passed every invariant.
     fn complete_report() -> SmokeReport {
@@ -803,6 +1444,10 @@ mod tests {
             vehicles: 1,
             accuracy: 0.5,
             elapsed: 90.0,
+            wanted_peak: 1,
+            activities_started: 1,
+            interiors_entered: 1,
+            world_mode: Some(WorldMode::Mission),
             screenshot: None,
             errors: Vec::new(),
         }
@@ -973,6 +1618,10 @@ mod tests {
         report.cash = CASH_REQUIRED;
         report.pedestrians = 0;
         report.vehicles = 0;
+        report.wanted_peak = 0;
+        report.activities_started = 0;
+        report.interiors_entered = 0;
+        report.world_mode = None;
         assert_eq!(report.validate(), Vec::<String>::new());
 
         let mut report = complete_report();
@@ -983,7 +1632,44 @@ mod tests {
         report.cash = CASH_TOTAL;
         report.pedestrians = DEFAULT_MAX_PEDESTRIANS as u32;
         report.vehicles = DEFAULT_MAX_VEHICLES as u32;
+        report.wanted_peak = MAX_STARS;
+        report.activities_started = MAX_ACTIVITIES_STARTED;
+        report.interiors_entered = MAX_INTERIORS_ENTERED;
+        report.world_mode = Some(WorldMode::Mission);
         assert_eq!(report.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn free_roam_counters_respect_their_bounds() {
+        // max and one past it for every numeric counter.
+        for (value, valid) in [
+            (MAX_STARS, true),
+            (MAX_STARS + 1, false),
+            (u32::MAX, false),
+        ] {
+            assert_range("wanted_peak", |r| r.wanted_peak = value, valid);
+        }
+        for (value, valid) in [
+            (MAX_ACTIVITIES_STARTED, true),
+            (MAX_ACTIVITIES_STARTED + 1, false),
+        ] {
+            assert_range("activities_started", |r| r.activities_started = value, valid);
+        }
+        for (value, valid) in [
+            (MAX_INTERIORS_ENTERED, true),
+            (MAX_INTERIORS_ENTERED + 1, false),
+        ] {
+            assert_range("interiors_entered", |r| r.interiors_entered = value, valid);
+        }
+        // Every mode the enum can hold has a code inside the documented range;
+        // the encoding maps `None` to the minimum and `Mission` to the maximum.
+        assert_eq!(world_mode_code(None), WORLD_MODE_BOUNDS.min);
+        assert_eq!(world_mode_code(Some(WorldMode::Mission)), WORLD_MODE_BOUNDS.max);
+        for mode in [None, Some(WorldMode::FreeRoam), Some(WorldMode::Mission)] {
+            let mut errs = Vec::new();
+            WORLD_MODE_BOUNDS.check(world_mode_code(mode), &mut errs);
+            assert!(errs.is_empty(), "{mode:?}: {errs:?}");
+        }
     }
 
     #[test]
@@ -1134,5 +1820,95 @@ mod tests {
             counts(seed),
             "the same seed must replay the same counts"
         );
+    }
+
+    // -- Free-roam phase ---------------------------------------------------
+
+    /// Plays the drill to its end against a procedural level.
+    fn play(drill: &mut FreeRoamDrill) {
+        let level = level_fixture();
+        for _ in 0..FREE_ROAM_PHASE_FRAMES {
+            if drill.is_done() {
+                break;
+            }
+            drill.advance(&level, PLAYER_SPAWN, Vec3::FORWARD);
+        }
+    }
+
+    fn level_fixture() -> Level {
+        Level::procedural()
+    }
+
+    #[test]
+    fn a_passed_heist_plays_the_free_roam_phase() {
+        let level = level_fixture();
+        let mut mission = mission();
+        // The run is over: the report must still validate, and the world leg
+        // runs after it.
+        mission.stage = Stage::Passed;
+        mission.stage_log = SmokeReport::EXPECTED.to_vec();
+        mission.cash = CASH_REQUIRED;
+        let mut run = SmokeRun::new(2000, None);
+        drive_frames(&mut run, &mission, &level, &street_camera(), 800);
+
+        let report = run.finish();
+        assert_eq!(report.errors, Vec::<String>::new(), "{}", report.summary());
+        assert_eq!(report.wanted_peak, 1, "{}", report.summary());
+        assert_eq!(report.activities_started, 1, "{}", report.summary());
+        assert_eq!(report.interiors_entered, 1, "{}", report.summary());
+        assert_eq!(report.world_mode, Some(WorldMode::Mission));
+        // The 11-stage contract is untouched: the phase is not a stage.
+        assert_eq!(report.stages, SmokeReport::EXPECTED);
+    }
+
+    #[test]
+    fn the_free_roam_phase_replays_exactly() {
+        let replay = || {
+            let mut drill = FreeRoamDrill::live();
+            play(&mut drill);
+            (
+                drill.wanted_peak,
+                drill.activities_started,
+                drill.interiors_entered,
+                drill.world_mode,
+                drill.problems.clone(),
+            )
+        };
+        let first = replay();
+        assert_eq!(
+            first.3,
+            Some(WorldMode::Mission),
+            "the phase must start a mission from a marker"
+        );
+        for counter in [first.0, first.1, first.2] {
+            assert!(counter > 0, "a live phase leaves no counter at zero: {first:?}");
+        }
+        assert!(first.4.is_empty(), "{:?}", first.4);
+        assert_eq!(first, replay(), "the fixed seed must replay exactly");
+    }
+
+    #[test]
+    fn an_empty_world_reports_the_documented_zeros() {
+        let mut drill = FreeRoamDrill::quiet();
+        play(&mut drill);
+        assert!(drill.is_done(), "the quiet phase still finishes");
+        assert!(drill.problems.is_empty(), "{:?}", drill.problems);
+        assert_eq!(drill.wanted_peak, 0);
+        assert_eq!(drill.activities_started, 0);
+        assert_eq!(drill.interiors_entered, 0);
+        assert_eq!(drill.world_mode, Some(WorldMode::FreeRoam));
+    }
+
+    #[test]
+    fn the_free_roam_phase_waits_for_the_heist_to_pass() {
+        let level = level_fixture();
+        let mission = mission();
+        let mut run = SmokeRun::new(300, None);
+        drive_frames(&mut run, &mission, &level, &street_camera(), 300);
+        assert!(run.free_roam.is_none(), "the phase started before the pass");
+        assert_eq!(run.report.wanted_peak, 0);
+        assert_eq!(run.report.activities_started, 0);
+        assert_eq!(run.report.interiors_entered, 0);
+        assert_eq!(run.report.world_mode, None);
     }
 }
