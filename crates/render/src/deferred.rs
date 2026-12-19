@@ -5736,6 +5736,736 @@ mod tests {
         assert!(both_lit.x > 0.0);
     }
 
+    // -- Light selection model ---------------------------------------------
+
+    /// Deterministic xorshift32 used by the light-selection model check.
+    struct SelectionRng(u32);
+
+    impl SelectionRng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        /// Uniform in `[0, 1)`.
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 * (1.0 / (1u32 << 24) as f32)
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+
+        /// Fisher-Yates shuffle: the same light set in another insertion order.
+        fn shuffle<T>(&mut self, values: &mut [T]) {
+            for i in (1..values.len()).rev() {
+                let j = (self.next_u32() as usize) % (i + 1);
+                values.swap(i, j);
+            }
+        }
+    }
+
+    /// Values a hostile caller can feed a light parameter: both signed zeros,
+    /// subnormals, huge and tiny magnitudes, the cone boundaries, both
+    /// infinities and NaN.
+    const HOSTILE_LIGHT_F32: &[f32] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        2.0,
+        10.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::EPSILON,
+        1.0e-30,
+        -1.0e-30,
+        1.0e30,
+        -1.0e30,
+        1.0e38,
+        -1.0e38,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        30.0,
+        45.0,
+        90.0,
+        180.0,
+        -180.0,
+        360.0,
+    ];
+
+    /// Tied values: a few magnitudes so random lights collide often (equal
+    /// positions, ranges, angles and therefore equal distances).
+    const TIED_LIGHT_F32: &[f32] = &[0.0, 1.0, 2.0, 10.0];
+
+    /// One hostile `f32`: a curated edge value, a tied value, a log-uniform
+    /// magnitude spanning subnormals to `f32::MAX`, or an ordinary number.
+    fn hostile_light_f32(rng: &mut SelectionRng) -> f32 {
+        match rng.next_u32() % 4 {
+            0 => rng.pick(HOSTILE_LIGHT_F32),
+            1 => rng.pick(TIED_LIGHT_F32),
+            2 => {
+                let magnitude = 10.0f32.powf(rng.range(-38.0, 38.0));
+                if (rng.next_u32() & 1) == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            }
+            _ => rng.range(-4.0, 4.0),
+        }
+    }
+
+    fn hostile_light_vec3(rng: &mut SelectionRng) -> Vec3 {
+        Vec3::new(
+            hostile_light_f32(rng),
+            hostile_light_f32(rng),
+            hostile_light_f32(rng),
+        )
+    }
+
+    /// Random light: mixed type, toggled enabled/caster flags and hostile
+    /// parameters. The builders repair the values, so the selection sees the
+    /// same sanitized fields a real caller would submit.
+    fn random_model_light(rng: &mut SelectionRng, index: usize) -> Light {
+        let light_type = match rng.next_u32() % 10 {
+            0 => LightType::Directional,
+            1..=5 => LightType::Point,
+            6..=8 => LightType::Spot,
+            _ => LightType::Area,
+        };
+        Light::new(format!("model {index}"), light_type)
+            .with_position(hostile_light_vec3(rng))
+            .with_direction(hostile_light_vec3(rng))
+            .with_color(hostile_light_vec3(rng))
+            .with_intensity(hostile_light_f32(rng))
+            .with_range(hostile_light_f32(rng))
+            .with_cone_angles(hostile_light_f32(rng), hostile_light_f32(rng))
+            .with_shadows((rng.next_u32() & 1) == 1)
+            .with_shadow_map_size(rng.next_u32() % 4096)
+            .with_shadow_bias(hostile_light_f32(rng))
+            .with_enabled(!rng.next_u32().is_multiple_of(5))
+    }
+
+    /// Selection policy the brute-force reference applies.
+    ///
+    /// Only [`Self::SubmissionOrder`] is the shipped contract; every other
+    /// variant is a deliberately wrong model fed to the same checker by the
+    /// mutation test.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum SelectionPolicy {
+        /// The documented contract: `capped_lights` is one linear scan in
+        /// submission order keeping the first enabled directional and the
+        /// first four enabled point/spot lights, and each type's shadow map
+        /// belongs to the first kept caster of that type. Distance is never
+        /// consulted, so equal distances cannot change the selection and the
+        /// earlier submission wins every tie. This matches the GPU, which
+        /// uploads the same first-N prefix (`gpu_deferred::point_shadow_light_index`
+        /// searches only the first `MAX_POINT_LIGHTS`); a distance-sorted cap
+        /// would make the two paths shade different lights.
+        SubmissionOrder,
+        /// Plausible but wrong: keep the nearest lights by distance from the
+        /// world origin, exact ties broken by the earlier submission (stable).
+        NearestFirst,
+        /// Wrong tie rule: nearest first, but exact distance ties prefer the
+        /// later submission.
+        NearestFirstLatestTie,
+        /// Right selection, wrong owner index: the last kept caster of a type
+        /// owns its map instead of the first.
+        LastCasterOwner,
+    }
+
+    /// Brute-force reference selection, written from the documented contract
+    /// without calling `capped_lights`/`prepare_lights`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReferenceSelection {
+        /// Indices into the submitted list, in shaded order.
+        kept: Vec<usize>,
+        directional_owner: Option<usize>,
+        point_owner: Option<usize>,
+        spot_owner: Option<usize>,
+    }
+
+    impl ReferenceSelection {
+        /// Position in `kept` of the owner; `None` is the documented -1.
+        fn owner(&self, kind: LightType) -> Option<usize> {
+            match kind {
+                LightType::Directional => self.directional_owner,
+                LightType::Point => self.point_owner,
+                LightType::Spot => self.spot_owner,
+                LightType::Area => None,
+            }
+        }
+    }
+
+    /// Scale-safe distance in f64: the reference never overflows on huge or
+    /// subnormal coordinates.
+    fn reference_distance(position: Vec3) -> f64 {
+        (position.x as f64)
+            .hypot(position.y as f64)
+            .hypot(position.z as f64)
+    }
+
+    fn reference_selection(lights: &[Light], policy: SelectionPolicy) -> ReferenceSelection {
+        let mut candidates: Vec<usize> = (0..lights.len())
+            .filter(|&index| lights[index].enabled)
+            .collect();
+        match policy {
+            SelectionPolicy::SubmissionOrder | SelectionPolicy::LastCasterOwner => {}
+            SelectionPolicy::NearestFirst | SelectionPolicy::NearestFirstLatestTie => {
+                candidates.sort_by(|&a, &b| {
+                    let order = reference_distance(lights[a].position)
+                        .total_cmp(&reference_distance(lights[b].position));
+                    if policy == SelectionPolicy::NearestFirstLatestTie {
+                        order.then(b.cmp(&a))
+                    } else {
+                        order.then(a.cmp(&b))
+                    }
+                });
+            }
+        }
+        let mut kept = Vec::new();
+        let (mut directional, mut points, mut spots) = (0usize, 0usize, 0usize);
+        for index in candidates {
+            match lights[index].light_type {
+                LightType::Directional if directional == 0 => {
+                    directional = 1;
+                    kept.push(index);
+                }
+                LightType::Point if points < MAX_POINT_LIGHTS => {
+                    points += 1;
+                    kept.push(index);
+                }
+                LightType::Spot if spots < MAX_SPOT_LIGHTS => {
+                    spots += 1;
+                    kept.push(index);
+                }
+                _ => {}
+            }
+        }
+        let mut reference = ReferenceSelection {
+            kept,
+            directional_owner: None,
+            point_owner: None,
+            spot_owner: None,
+        };
+        for kind in [LightType::Directional, LightType::Point, LightType::Spot] {
+            let casters: Vec<usize> = reference
+                .kept
+                .iter()
+                .enumerate()
+                .filter(|(_, &index)| {
+                    lights[index].cast_shadows && lights[index].light_type == kind
+                })
+                .map(|(position, _)| position)
+                .collect();
+            let owner = match policy {
+                SelectionPolicy::LastCasterOwner => casters.last().copied(),
+                _ => casters.first().copied(),
+            };
+            match kind {
+                LightType::Directional => reference.directional_owner = owner,
+                LightType::Point => reference.point_owner = owner,
+                LightType::Spot => reference.spot_owner = owner,
+                LightType::Area => {}
+            }
+        }
+        reference
+    }
+
+    /// Bit image of one prepared light, comparable across runs.
+    #[derive(Clone, Debug, PartialEq)]
+    struct PreparedSnapshot {
+        light_type: LightType,
+        direction: [u32; 3],
+        position: [u32; 3],
+        radiance: [u32; 3],
+        range: u32,
+        outer_cosine: u32,
+        inner_cosine: u32,
+        cast_shadows: bool,
+        shadow_owner: bool,
+        shadow_bias: u32,
+        shadow_texel_per_unit: u32,
+    }
+
+    fn prepared_snapshot(light: &PreparedLight) -> PreparedSnapshot {
+        let bits = |v: Vec3| [v.x, v.y, v.z].map(f32::to_bits);
+        PreparedSnapshot {
+            light_type: light.light_type,
+            direction: bits(light.direction),
+            position: bits(light.position),
+            radiance: bits(light.radiance),
+            range: light.range.to_bits(),
+            outer_cosine: light.outer_cosine.to_bits(),
+            inner_cosine: light.inner_cosine.to_bits(),
+            cast_shadows: light.cast_shadows,
+            shadow_owner: light.shadow_owner,
+            shadow_bias: light.shadow_bias.to_bits(),
+            shadow_texel_per_unit: light.shadow_texel_per_unit.to_bits(),
+        }
+    }
+
+    /// Independent recomputation of a prepared light's axis.
+    fn reference_direction(light: &Light) -> Vec3 {
+        let axis = if light.light_type == LightType::Directional {
+            -light.direction
+        } else {
+            light.direction
+        };
+        // `Vec3::normalize` is documented scale-safe (zero and non-finite
+        // vectors come back unchanged); mirror it in f64.
+        let (x, y, z) = (axis.x as f64, axis.y as f64, axis.z as f64);
+        let largest = x.abs().max(y.abs()).max(z.abs());
+        if largest == 0.0 || !largest.is_finite() {
+            return axis;
+        }
+        let (x, y, z) = (x / largest, y / largest, z / largest);
+        let length = x.hypot(y).hypot(z);
+        if length > 0.0 {
+            Vec3::new(
+                (x / length) as f32,
+                (y / length) as f32,
+                (z / length) as f32,
+            )
+        } else {
+            axis
+        }
+    }
+
+    /// Degrees to cosine in f64, independent of the production f32 helpers.
+    fn reference_cosine(degrees: f32) -> f32 {
+        ((degrees as f64) * std::f64::consts::PI / 180.0).cos() as f32
+    }
+
+    /// `color * intensity` with the documented non-finite product repair.
+    fn reference_radiance(light: &Light) -> Vec3 {
+        let channel = |color: f32, intensity: f32| {
+            let product = (color as f64 * intensity as f64) as f32;
+            if product.is_finite() {
+                product
+            } else {
+                0.0
+            }
+        };
+        Vec3::new(
+            channel(light.color.x, light.intensity),
+            channel(light.color.y, light.intensity),
+            channel(light.color.z, light.intensity),
+        )
+    }
+
+    /// One shadow texel per unit of receiver distance, re-derived from the
+    /// light and the map edge lengths.
+    fn reference_texel_per_unit(light: &Light, point_size: u32, spot_size: u32) -> f32 {
+        match light.light_type {
+            // A cube face spans 90 degrees: 2 * tan(45°) / size.
+            LightType::Point => 2.0 / point_size.max(1) as f32,
+            LightType::Spot => {
+                let cosine = reference_cosine(light.outer_cone_angle).clamp(-1.0, 1.0) as f64;
+                let fov = (2.0 * cosine.acos()).clamp(0.1, 3.0);
+                (2.0 * (fov * 0.5).tan() / spot_size.max(1) as f64) as f32
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn close(actual: f32, expected: f32, tolerance: f32) -> bool {
+        let scale = actual.abs().max(expected.abs()).max(1.0);
+        (actual - expected).abs() <= tolerance * scale
+    }
+
+    /// Compares one prepared light with its source: every hoisted constant is
+    /// recomputed independently.
+    fn check_prepared_light(
+        source: &Light,
+        prepared: &PreparedLight,
+        point_size: u32,
+        spot_size: u32,
+        context: &str,
+    ) -> Result<(), String> {
+        if prepared.light_type != source.light_type {
+            return Err(format!(
+                "{context}: type {:?} != {:?}",
+                prepared.light_type, source.light_type
+            ));
+        }
+        if prepared.position != source.position {
+            return Err(format!(
+                "{context}: position {:?} != {:?}",
+                prepared.position, source.position
+            ));
+        }
+        let direction = reference_direction(source);
+        if !close(prepared.direction.x, direction.x, 1.0e-5)
+            || !close(prepared.direction.y, direction.y, 1.0e-5)
+            || !close(prepared.direction.z, direction.z, 1.0e-5)
+        {
+            return Err(format!(
+                "{context}: direction {:?} != reference {direction:?}",
+                prepared.direction
+            ));
+        }
+        let radiance = reference_radiance(source);
+        if !close(prepared.radiance.x, radiance.x, 1.0e-6)
+            || !close(prepared.radiance.y, radiance.y, 1.0e-6)
+            || !close(prepared.radiance.z, radiance.z, 1.0e-6)
+        {
+            return Err(format!(
+                "{context}: radiance {:?} != reference {radiance:?}",
+                prepared.radiance
+            ));
+        }
+        if prepared.range != source.range {
+            return Err(format!(
+                "{context}: range {} != {}",
+                prepared.range, source.range
+            ));
+        }
+        let outer = reference_cosine(source.outer_cone_angle);
+        if !close(prepared.outer_cosine, outer, 1.0e-5) {
+            return Err(format!(
+                "{context}: outer cosine {} != reference {outer}",
+                prepared.outer_cosine
+            ));
+        }
+        let inner = reference_cosine(source.inner_cone_angle);
+        if !close(prepared.inner_cosine, inner, 1.0e-5) {
+            return Err(format!(
+                "{context}: inner cosine {} != reference {inner}",
+                prepared.inner_cosine
+            ));
+        }
+        if prepared.cast_shadows != source.cast_shadows {
+            return Err(format!("{context}: cast_shadows"));
+        }
+        if prepared.shadow_bias != source.shadow_bias {
+            return Err(format!("{context}: shadow bias"));
+        }
+        let texel = reference_texel_per_unit(source, point_size, spot_size);
+        if !close(prepared.shadow_texel_per_unit, texel, 1.0e-5) {
+            return Err(format!(
+                "{context}: texel per unit {} != reference {texel}",
+                prepared.shadow_texel_per_unit
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compares the real selection with the reference under `policy`.
+    ///
+    /// `Err` carries the first mismatch; the mutation test asserts that wrong
+    /// policies are rejected here while the documented one is accepted.
+    fn check_light_selection(
+        lights: &[Light],
+        policy: SelectionPolicy,
+        point_size: u32,
+        spot_size: u32,
+    ) -> Result<(), String> {
+        let reference = reference_selection(lights, policy);
+        let kept_ids: Vec<usize> = capped_lights(lights)
+            .iter()
+            .map(|light| {
+                lights
+                    .iter()
+                    .position(|submitted| std::ptr::eq(submitted, *light))
+                    .expect("capped_lights must return submitted lights")
+            })
+            .collect();
+        if kept_ids != reference.kept {
+            return Err(format!(
+                "kept ids {kept_ids:?} != reference {:?}",
+                reference.kept
+            ));
+        }
+        let prepared = prepare_lights(lights, point_size, spot_size);
+        if prepared.len() != reference.kept.len() {
+            return Err(format!(
+                "prepared {} lights != reference {}",
+                prepared.len(),
+                reference.kept.len()
+            ));
+        }
+        for (position, prepared) in prepared.iter().enumerate() {
+            let source = &lights[reference.kept[position]];
+            let expected_owner = reference.owner(prepared.light_type) == Some(position);
+            if prepared.shadow_owner != expected_owner {
+                return Err(format!(
+                    "prepared[{position}] ({:?}) owner {} != reference {expected_owner}",
+                    prepared.light_type, prepared.shadow_owner
+                ));
+            }
+            check_prepared_light(
+                source,
+                prepared,
+                point_size,
+                spot_size,
+                &format!("prepared[{position}]"),
+            )?;
+        }
+        // At most one owner per type, it is a selected caster, and a type with
+        // no selected caster has none (-1) even when casters exist past the cap.
+        for kind in [LightType::Directional, LightType::Point, LightType::Spot] {
+            let owners: Vec<usize> = prepared
+                .iter()
+                .enumerate()
+                .filter(|(_, light)| light.light_type == kind && light.shadow_owner)
+                .map(|(position, _)| position)
+                .collect();
+            match reference.owner(kind) {
+                Some(expected) => {
+                    if owners.len() != 1 || owners[0] != expected {
+                        return Err(format!(
+                            "{kind:?} owners {owners:?} != [{expected}]"
+                        ));
+                    }
+                    if !prepared[expected].cast_shadows {
+                        return Err(format!("{kind:?} owner at {expected} is not a caster"));
+                    }
+                }
+                None => {
+                    if !owners.is_empty() {
+                        return Err(format!(
+                            "{kind:?} owners {owners:?} but the reference has none (-1)"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// selection-model: deterministic model check of light capping and shadow
+    /// ownership.
+    ///
+    /// Random light sets (0..=20 lights, mixed point/spot/directional/area,
+    /// enabled and caster flags toggled, hostile/tied/huge/tiny/non-finite
+    /// parameters) are compared against the independent brute-force reference
+    /// after every set: kept ids and their order, each type's shadow owner,
+    /// every hoisted per-light constant, and no panic. The same set is checked
+    /// again in a shuffled insertion order - identities may change, because
+    /// the documented tie rule is submission order, but the per-type capacity
+    /// is invariant and the reference must agree again - and a repeated run
+    /// must be bit-identical.
+    #[test]
+    fn selection_model_check_matches_the_reference_over_random_light_sets() {
+        const CASES: u32 = 256;
+        const MAX_LIGHTS: usize = 20;
+        let sizes: &[u32] = &[0, 1, 64, 256, 512, 4096];
+
+        let mut rng = SelectionRng::new(0x5E1E_C7A2);
+        let (mut lights_seen, mut entries, mut owners) = (0usize, 0usize, 0usize);
+        let (mut empty, mut full) = (0usize, 0usize);
+
+        let kept_counts = |lights: &[Light]| {
+            let kept = capped_lights(lights);
+            let count = |kind| kept.iter().filter(|light| light.light_type == kind).count();
+            [
+                count(LightType::Directional),
+                count(LightType::Point),
+                count(LightType::Spot),
+            ]
+        };
+        let capacity = |lights: &[Light]| {
+            let enabled = |kind| {
+                lights
+                    .iter()
+                    .filter(|light| light.enabled && light.light_type == kind)
+                    .count()
+            };
+            [
+                enabled(LightType::Directional).min(1),
+                enabled(LightType::Point).min(MAX_POINT_LIGHTS),
+                enabled(LightType::Spot).min(MAX_SPOT_LIGHTS),
+            ]
+        };
+        let check = |lights: &[Light], point_size: u32, spot_size: u32, context: &str| {
+            let outcome = std::panic::catch_unwind(|| {
+                check_light_selection(
+                    lights,
+                    SelectionPolicy::SubmissionOrder,
+                    point_size,
+                    spot_size,
+                )
+            });
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => panic!("{context}: {message}"),
+                Err(_) => panic!("{context}: selection panicked"),
+            }
+        };
+
+        for case in 0..CASES {
+            let count = (rng.next_u32() as usize) % (MAX_LIGHTS + 1);
+            empty += usize::from(count == 0);
+            full += usize::from(count == MAX_LIGHTS);
+            let point_size = rng.pick(sizes);
+            let spot_size = rng.pick(sizes);
+            let lights: Vec<Light> = (0..count)
+                .map(|index| random_model_light(&mut rng, index))
+                .collect();
+            lights_seen += lights.len();
+            let context = format!("case {case} ({} lights)", lights.len());
+
+            check(&lights, point_size, spot_size, &context);
+
+            let first: Vec<PreparedSnapshot> = prepare_lights(&lights, point_size, spot_size)
+                .iter()
+                .map(prepared_snapshot)
+                .collect();
+            let second: Vec<PreparedSnapshot> = prepare_lights(&lights, point_size, spot_size)
+                .iter()
+                .map(prepared_snapshot)
+                .collect();
+            assert_eq!(first, second, "{context}: repeated preparation differs");
+            entries += first.len();
+            owners += first.iter().filter(|light| light.shadow_owner).count();
+            assert_eq!(kept_counts(&lights), capacity(&lights), "{context}: capacity");
+
+            let mut shuffled = lights.clone();
+            rng.shuffle(&mut shuffled);
+            let shuffled_context = format!("{context} shuffled");
+            check(&shuffled, point_size, spot_size, &shuffled_context);
+            assert_eq!(
+                kept_counts(&shuffled),
+                capacity(&shuffled),
+                "{shuffled_context}: capacity"
+            );
+            assert_eq!(
+                kept_counts(&shuffled),
+                kept_counts(&lights),
+                "{context}: per-type capacity must not depend on insertion order"
+            );
+        }
+        println!(
+            "selection model check: {CASES} cases ({empty} empty, {full} at the 20-light max), \
+             {lights_seen} lights, {entries} capped entries, {owners} shadow owners"
+        );
+    }
+
+    /// selection-model: the checker rejects a wrong tie rule or owner index.
+    ///
+    /// The existing pins are hand-picked spot checks; each mutant below is a
+    /// policy they do not distinguish (no >cap set with distinct distances, no
+    /// all-tied set, no two in-cap casters of one type), so the model itself
+    /// must reject it.
+    #[test]
+    fn selection_model_rejects_wrong_tie_rules_and_owner_indices() {
+        const POINT_SIZE: u32 = 256;
+        const SPOT_SIZE: u32 = 512;
+        let point_at = |x: f32| {
+            Light::new("point", LightType::Point).with_position(Vec3::new(x, 0.0, 0.0))
+        };
+
+        // Distance ordering: the nearest light is submitted last, so the
+        // documented submission-order cap drops it while a nearest-first cap
+        // keeps it.
+        let distance_case: Vec<Light> = (0..5)
+            .map(|index| point_at(40.0 - index as f32 * 10.0))
+            .collect();
+        assert_eq!(
+            check_light_selection(
+                &distance_case,
+                SelectionPolicy::SubmissionOrder,
+                POINT_SIZE,
+                SPOT_SIZE
+            ),
+            Ok(())
+        );
+        assert!(
+            check_light_selection(
+                &distance_case,
+                SelectionPolicy::NearestFirst,
+                POINT_SIZE,
+                SPOT_SIZE
+            )
+            .is_err(),
+            "a nearest-first cap must be rejected"
+        );
+
+        // Tie rule: five lights at the same distance. Stable nearest-first
+        // agrees with submission order, so only the reversed-tie mutant is
+        // rejected here - this case isolates the tie rule, not the ordering.
+        let tie_case: Vec<Light> = (0..5).map(|_| point_at(0.0)).collect();
+        assert_eq!(
+            check_light_selection(&tie_case, SelectionPolicy::SubmissionOrder, POINT_SIZE, SPOT_SIZE),
+            Ok(())
+        );
+        assert_eq!(
+            check_light_selection(&tie_case, SelectionPolicy::NearestFirst, POINT_SIZE, SPOT_SIZE),
+            Ok(()),
+            "stable nearest-first is indistinguishable from submission order on a full tie"
+        );
+        assert!(
+            check_light_selection(
+                &tie_case,
+                SelectionPolicy::NearestFirstLatestTie,
+                POINT_SIZE,
+                SPOT_SIZE
+            )
+            .is_err(),
+            "a later-wins tie rule must be rejected"
+        );
+
+        // Owner index: the first casting point inside the cap owns the cube
+        // map; a non-caster before it is skipped. A last-caster rule is
+        // rejected even though both casters are valid lights.
+        let owner_case: Vec<Light> = vec![
+            point_at(1.0),
+            point_at(2.0).with_shadows(true),
+            point_at(3.0).with_shadows(true),
+        ];
+        assert_eq!(
+            check_light_selection(&owner_case, SelectionPolicy::SubmissionOrder, POINT_SIZE, SPOT_SIZE),
+            Ok(())
+        );
+        assert!(
+            check_light_selection(
+                &owner_case,
+                SelectionPolicy::LastCasterOwner,
+                POINT_SIZE,
+                SPOT_SIZE
+            )
+            .is_err(),
+            "a last-caster owner index must be rejected"
+        );
+
+        // A caster past the cube cap owns nothing: the documented -1.
+        let mut beyond_cap: Vec<Light> = (0..MAX_POINT_LIGHTS)
+            .map(|index| point_at(index as f32))
+            .collect();
+        beyond_cap.push(point_at(99.0).with_shadows(true));
+        let reference = reference_selection(&beyond_cap, SelectionPolicy::SubmissionOrder);
+        assert_eq!(reference.point_owner, None, "a caster past the cap is -1");
+        assert_eq!(
+            check_light_selection(
+                &beyond_cap,
+                SelectionPolicy::SubmissionOrder,
+                POINT_SIZE,
+                SPOT_SIZE
+            ),
+            Ok(())
+        );
+    }
+
     // -- SSAO --------------------------------------------------------------
 
     #[test]
