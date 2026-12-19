@@ -2649,13 +2649,26 @@ mod tests {
 
     /// A hostile coordinate for painted rectangle geometry.
     ///
-    /// Finite coordinates stay far below `3e38`: `ColliderGrid::build_from`
-    /// (`collision.rs`) computes `(span / GRID_CELL).ceil() as usize + 1`, and a
-    /// saturating cast plus one overflows there for coordinates near `f32::MAX`.
-    /// That is collision's defect, not the level's, so this corpus does not
-    /// encode it; it is reported to the Lead instead.
+    /// The finite extremes at `±3e38` (and the `f32::MAX`/`MIN` pair) are the
+    /// coordinates that used to overflow `ColliderGrid::build_from`
+    /// (`collision.rs`): the f32 span between opposite extremes is infinite and
+    /// `(span / GRID_CELL).ceil() as usize + 1` panicked in debug. Collision now
+    /// computes the span in f64, caps the cells per axis and clamps the extent
+    /// to the world bounds, filing outside colliders under the edge cells, so
+    /// they are ordinary hostile input here: the model below restates the level
+    /// rule (non-finite boxes are skipped; a finite extreme on a bounded grid
+    /// covers no sample) and the corpus cross-checks the result like any other
+    /// paint.
     fn hostile_geometry(rng: &mut ModelRng) -> f32 {
-        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3)]
+        [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            3.0e38,
+            -3.0e38,
+            f32::MAX,
+            f32::MIN,
+        ][rng.below(7)]
     }
 
     /// The documented tag matrix, restated independently of the predicates:
@@ -2947,6 +2960,7 @@ mod tests {
         overshoot_paints: usize,
         offgrid_paints: usize,
         hostile_paints: usize,
+        extreme_paints: usize,
         removed_paints: usize,
         rebuilds: usize,
         sample_writes: usize,
@@ -3015,7 +3029,7 @@ mod tests {
     ) {
         trim_colliders(level, model, rng);
         let (min, max) = (model.bounds_min, model.bounds_max);
-        let mode = rng.below(8);
+        let mode = rng.below(9);
         let mut half = Vec3::new(rng.range(0.2, 6.0), rng.range(0.05, 1.5), rng.range(0.2, 6.0));
         let mut center = Vec3::new(
             rng.range(min.x + half.x + 0.5, max.x - half.x - 0.5),
@@ -3043,8 +3057,26 @@ mod tests {
                 center = Vec3::new(min.x - 40.0, rng.range(0.0, 3.0), min.z - 40.0);
             }
             4 => half.y = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3)],
-            5 => center.x = hostile_geometry(rng),
-            6 => center.z = hostile_geometry(rng),
+            5 => {
+                center.x = hostile_geometry(rng);
+                if center.x.is_finite() {
+                    counts.extreme_paints += 1;
+                }
+            }
+            6 => {
+                center.z = hostile_geometry(rng);
+                if center.z.is_finite() {
+                    counts.extreme_paints += 1;
+                }
+            }
+            8 => {
+                // Opposite finite extremes on both axes in one box: each
+                // coordinate is finite while the f32 span between them
+                // overflows to infinity.
+                center.x = 3.0e38;
+                center.z = -3.0e38;
+                counts.extreme_paints += 1;
+            }
             _ => half = Vec3::new(500.0, rng.range(0.1, 1.0), 500.0),
         }
         let id = rng.below(4) as u8;
@@ -3063,7 +3095,7 @@ mod tests {
             1 => counts.inverted_paints += 1,
             2 => counts.overshoot_paints += 1,
             3 => counts.offgrid_paints += 1,
-            4..=6 => counts.hostile_paints += 1,
+            4..=6 | 8 => counts.hostile_paints += 1,
             _ => {}
         }
     }
@@ -3770,6 +3802,10 @@ mod tests {
         assert!(counts.overshoot_paints > 0);
         assert!(counts.offgrid_paints > 0);
         assert!(counts.hostile_paints > 0);
+        assert!(
+            counts.extreme_paints > 0,
+            "the corpus never registered a finite extreme (±3e38) collider"
+        );
         assert!(counts.removed_paints > 0);
         assert!(counts.rebuilds > 0);
         assert!(counts.sample_writes > 0);
@@ -3834,5 +3870,224 @@ mod tests {
             counts.rays,
             counts.ray_hits,
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Extreme collider registration
+    // ------------------------------------------------------------------
+
+    /// Bit-level snapshot of the query surface the extreme registration must
+    /// leave untouched. Every float is compared by bit pattern, so a change in
+    /// the last mantissa bit fails instead of hiding behind an epsilon.
+    fn query_snapshot(level: &Level) -> Vec<u64> {
+        fn push_option(bits: &mut Vec<u64>, value: Option<f32>) {
+            bits.push(value.map_or(u64::MAX, |v| u64::from(v.to_bits())));
+        }
+        fn push_vec(bits: &mut Vec<u64>, value: Vec3) {
+            bits.extend([value.x, value.y, value.z].map(|v| u64::from(v.to_bits())));
+        }
+
+        let mut bits = Vec::new();
+        // Ground probes through the collider index (the accelerator path).
+        for (from, step) in [
+            (Vec3::new(0.0, 5.0, 0.0), 10.0),
+            (Vec3::new(6.0, 5.0, 2.0), 10.0),
+            (Vec3::new(-10.0, 2.0, -10.0), 1.0),
+            (Vec3::new(0.0, 0.5, 0.0), 0.0),
+            (Vec3::new(30.0, 5.0, 30.0), 10.0),
+            (Vec3::new(f32::NAN, 5.0, 0.0), 10.0),
+        ] {
+            push_option(&mut bits, crate::collision::ground_below(level, from, step));
+        }
+        // Level-level collider + terrain probes.
+        for probe in [
+            Vec3::new(0.0, 5.0, 0.0),
+            Vec3::new(6.0, 5.0, 2.0),
+            Vec3::new(-10.0, 2.0, -10.0),
+            Vec3::new(0.0, 0.5, 0.0),
+        ] {
+            push_option(&mut bits, level.ground_height(probe, 10.0));
+        }
+        // Terrain surface and normal.
+        for (x, z) in [
+            (0.0f32, 0.0f32),
+            (-6.0, -6.0),
+            (19.9, 9.9),
+            (-20.0, -15.0),
+            (f32::NAN, 0.0),
+            (21.0, 0.0),
+        ] {
+            push_option(&mut bits, level.terrain_height(x, z));
+            match level.ground_normal(x, z) {
+                Some(normal) => push_vec(&mut bits, normal),
+                None => bits.extend([u64::MAX; 3]),
+            }
+        }
+        // Rays through the accelerator.
+        for (origin, dir, max_dist) in [
+            (Vec3::new(-10.0, 1.0, 0.0), Vec3::RIGHT, 100.0),
+            (Vec3::new(0.0, 5.0, 0.0), Vec3::DOWN, 20.0),
+            (Vec3::new(0.0, 1.0, -10.0), Vec3::BACKWARD, 100.0),
+            (Vec3::new(0.0, 3.0, 0.0), Vec3::new(1.0, 1.0, 1.0), 50.0),
+        ] {
+            match crate::collision::raycast_level(level, origin, dir, max_dist) {
+                Some(hit) => {
+                    bits.push(u64::from(hit.t.to_bits()));
+                    push_vec(&mut bits, hit.point);
+                    push_vec(&mut bits, hit.normal);
+                }
+                None => bits.extend([u64::MAX; 7]),
+            }
+        }
+        // Capsule moves.
+        for (feet, delta) in [
+            (Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(4.0, 0.5, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+            (Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, -5.0, 0.0)),
+        ] {
+            let mut capsule = crate::collision::Capsule::new(feet, 0.35, 1.8);
+            let result = crate::collision::move_capsule(level, &mut capsule, delta);
+            bits.push(u64::from(result.hit_wall));
+            bits.push(u64::from(result.hit_ceiling));
+            bits.push(u64::from(result.grounded));
+            push_option(&mut bits, result.ground);
+            push_vec(&mut bits, capsule.feet);
+        }
+        bits
+    }
+
+    /// The terrain shape and content, as a comparable key.
+    fn terrain_key(level: &Level) -> Option<(usize, u32, usize, u64)> {
+        level.terrain.as_ref().map(|terrain| {
+            let field = terrain.heightfield();
+            (
+                field.resolution,
+                field.cell_size.to_bits(),
+                field.heights.len(),
+                terrain.signature(),
+            )
+        })
+    }
+
+    /// The `±3e38` collider used to be skipped by this corpus because it
+    /// overflowed `ColliderGrid::build_from`. Collision now computes the span
+    /// in f64, caps the cells per axis and clamps the extent to the world
+    /// bounds, filing outside colliders under the edge cells, so the hostile
+    /// box is registered alongside normal colliders here and held to the
+    /// documented policy:
+    ///
+    /// * (a) building the index does not panic,
+    /// * (b) every query about the normal colliders is bit-identical,
+    /// * (c) a probe at the hostile coordinate still finds the box (edge cell,
+    ///   not dropped) and the grid is not swallowed (normal answers survive
+    ///   and long rays still reach the extremes),
+    /// * (d) the level's memory stays bounded: the terrain grid keeps its
+    ///   exact shape and the collider list grows by exactly the boxes added.
+    ///
+    /// The accelerator's internal cell budget is private to `collision.rs`;
+    /// `hostile_collider_extents_are_clamped_and_bounded` pins it there.
+    #[test]
+    fn extreme_colliders_register_without_changing_normal_queries() {
+        let mut level = Level::empty();
+        level.bounds_min = Vec3::new(-20.0, -5.0, -15.0);
+        level.bounds_max = Vec3::new(20.0, 10.0, 10.0);
+        level.colliders = vec![
+            BoxCollider::floor(Vec3::new(-6.0, 0.0, -6.0), Vec3::new(8.0, 0.5, 6.0)),
+            BoxCollider::solid(Vec3::new(6.0, 1.0, 2.0), Vec3::new(1.5, 1.0, 1.5)),
+            BoxCollider::solid(Vec3::new(0.0, 1.0, -10.0), Vec3::new(1.0, 1.0, 1.0)),
+        ];
+        level.rebuild_terrain();
+
+        // Opposite finite extremes on one axis each, a mixed pair (opposite
+        // extremes on both axes in one box) and a Floor so the terrain bake
+        // also sees a finite extreme.
+        let hostile = [
+            BoxCollider::solid(Vec3::new(3.0e38, 1.0, 0.0), Vec3::splat(1.0)),
+            BoxCollider::solid(Vec3::new(-3.0e38, 1.0, 0.0), Vec3::splat(1.0)),
+            BoxCollider::solid(Vec3::new(3.0e38, 1.0, -3.0e38), Vec3::splat(1.0)),
+            BoxCollider::solid(Vec3::new(-3.0e38, 1.0, 3.0e38), Vec3::splat(1.0)),
+            BoxCollider::floor(Vec3::new(3.0e38, 0.0, 0.0), Vec3::splat(1.0)),
+        ];
+        let probe_at = |level: &Level, collider: &BoxCollider| {
+            let at = Vec3::new(collider.center.x, 5.0, collider.center.z);
+            crate::collision::ground_below(level, at, 10.0)
+        };
+
+        let baseline_bits = query_snapshot(&level);
+        let baseline_terrain = terrain_key(&level);
+        let baseline_colliders = level.colliders.len();
+        for collider in &hostile {
+            assert_eq!(
+                probe_at(&level, collider),
+                None,
+                "the hostile-free level already answers at {:?}",
+                collider.center
+            );
+        }
+
+        level.colliders.extend(hostile.iter().cloned());
+        level.rebuild_terrain();
+        // (a) No panic: this builds the collider index, whose sizing used to
+        // overflow on the span between opposite extremes.
+        let _ = crate::collision::level_collision_revision(&level);
+
+        // (b) Every normal query is bit-identical to the hostile-free level.
+        assert_eq!(
+            query_snapshot(&level),
+            baseline_bits,
+            "registering extreme colliders changed a normal query"
+        );
+
+        // (d) Memory: the terrain grid keeps its exact shape and content, so
+        // the hostile boxes added no samples, and the collider list grew by
+        // exactly the registered boxes.
+        assert_eq!(
+            terrain_key(&level),
+            baseline_terrain,
+            "the hostile Floor changed or resized the terrain field"
+        );
+        assert_eq!(level.colliders.len(), baseline_colliders + hostile.len());
+
+        // (c) Documented policy: outside colliders are filed under the edge
+        // cells, never dropped. A probe at their own coordinate clamps to the
+        // same edge cell and finds them; the hostile-free level found nothing
+        // there (asserted just above).
+        for collider in &hostile {
+            let at = Vec3::new(collider.center.x, 5.0, collider.center.z);
+            let mut expected: Option<f32> = None;
+            for other in &hostile {
+                let (cmin, cmax) = (other.min(), other.max());
+                if at.x >= cmin.x && at.x <= cmax.x && at.z >= cmin.z && at.z <= cmax.z {
+                    expected = Some(expected.map_or(cmax.y, |best| best.max(cmax.y)));
+                }
+            }
+            assert_eq!(
+                probe_at(&level, collider),
+                expected,
+                "collider at {:?} was lost",
+                collider.center
+            );
+        }
+        // The edge cell only answers for the box that produced it: the corner
+        // no hostile box covers stays empty.
+        assert_eq!(
+            crate::collision::ground_below(&level, Vec3::new(-3.0e38, 5.0, -3.0e38), 10.0),
+            None,
+            "an edge cell swallowed the opposite extreme"
+        );
+
+        // The grid is not swallowed: from the normal side, a ray crosses the
+        // whole world and still reaches the extreme box (the floor does not
+        // block rays, the solid does).
+        for (dir, x) in [(Vec3::RIGHT, 3.0e38f32), (Vec3::LEFT, -3.0e38)] {
+            let hit =
+                crate::collision::raycast_level(&level, Vec3::new(0.0, 1.0, 0.0), dir, f32::MAX)
+                    .unwrap_or_else(|| panic!("ray {dir:?} missed the extreme collider at {x}"));
+            assert!(
+                hit.t > 1.0e38,
+                "ray {dir:?} stopped early at {} instead of reaching {x}",
+                hit.t
+            );
+        }
     }
 }
