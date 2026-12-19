@@ -293,6 +293,42 @@ impl WeatherPreset {
     }
 }
 
+/// Tunables of the weather step. [`WeatherRules::CONTRACT`] is what the
+/// engine ships; the model-check mutation harness drives the same step with
+/// one field changed to prove the reference model does not share these
+/// numbers with the implementation.
+#[derive(Clone, Copy)]
+struct WeatherRules {
+    /// Rain rate above which the surface wets instead of drying.
+    rain_threshold: f32,
+    /// Wetness gained per second per unit rain rate.
+    accumulation: f32,
+    /// Wetness lost per second in daylight.
+    drying_day: f32,
+    /// Wetness lost per second at night.
+    drying_night: f32,
+    /// Multiplier on the transition clock (one = documented speed).
+    progress_rate: f32,
+    /// Upper bound of the transition clock.
+    progress_ceiling: f32,
+    /// Bounds of the wetness fraction.
+    wetness_floor: f32,
+    wetness_ceiling: f32,
+}
+
+impl WeatherRules {
+    const CONTRACT: Self = Self {
+        rain_threshold: 0.05,
+        accumulation: 0.1,
+        drying_day: 0.03,
+        drying_night: 0.01,
+        progress_rate: 1.0,
+        progress_ceiling: 1.0,
+        wetness_floor: 0.0,
+        wetness_ceiling: 1.0,
+    };
+}
+
 /// Complete environment management system simulating day/night and dynamic weather.
 pub struct EnvironmentSystem {
     pub time: TimeOfDay,
@@ -307,6 +343,8 @@ pub struct EnvironmentSystem {
     /// when a transition is retargeted mid-way, so a weather change never
     /// snaps the atmosphere.
     blend_from: WeatherProfile,
+    /// Weather-step tunables: [`WeatherRules::CONTRACT`] in production.
+    rules: WeatherRules,
 }
 
 impl Default for EnvironmentSystem {
@@ -326,6 +364,7 @@ impl EnvironmentSystem {
             surface_wetness: 0.0,
             wind_direction: Vec3::new(1.0, 0.0, 0.2).normalize(),
             blend_from: WeatherPreset::Clear.profile(),
+            rules: WeatherRules::CONTRACT,
         }
     }
 
@@ -384,14 +423,14 @@ impl EnvironmentSystem {
 
         if self.transition_progress < 1.0 {
             let step = if self.transition_duration.is_finite() && self.transition_duration > 0.0 {
-                dt / self.transition_duration
+                dt / self.transition_duration * self.rules.progress_rate
             } else {
                 // Degenerate duration: complete on the next update.
                 1.0
             };
             let next = self.transition_progress + step;
             self.transition_progress = if next.is_finite() {
-                next.clamp(0.0, 1.0)
+                next.clamp(0.0, self.rules.progress_ceiling)
             } else {
                 1.0
             };
@@ -411,14 +450,21 @@ impl EnvironmentSystem {
         // Wetness accumulates in rain and dries under direct sun
         let rain_rate = self.blended_profile().rain_rate;
 
-        if rain_rate > 0.05 {
-            self.surface_wetness = (self.surface_wetness + rain_rate * 0.1 * dt).min(1.0);
+        if rain_rate > self.rules.rain_threshold {
+            self.surface_wetness =
+                (self.surface_wetness + rain_rate * self.rules.accumulation * dt).min(1.0);
         } else {
             // Evaporation drying rate
-            let drying_rate = if self.time.is_daytime() { 0.03 } else { 0.01 };
+            let drying_rate = if self.time.is_daytime() {
+                self.rules.drying_day
+            } else {
+                self.rules.drying_night
+            };
             self.surface_wetness = (self.surface_wetness - drying_rate * dt).max(0.0);
         }
-        self.surface_wetness = self.surface_wetness.clamp(0.0, 1.0);
+        self.surface_wetness = self
+            .surface_wetness
+            .clamp(self.rules.wetness_floor, self.rules.wetness_ceiling);
     }
 
     /// Computes the complete evaluated atmosphere state for the current frame.
@@ -1009,14 +1055,38 @@ mod tests {
         a == b || (a - b).abs() <= tolerance
     }
 
+    // The weather reference is written from the documented contract, not
+    // from the implementation's code.
+    //
+    // The module docs promise a smooth blend from the displayed weather to
+    // the target over `duration` seconds, the target displayed exactly at
+    // the end, and puddle wetness that accumulates in rain and evaporates
+    // when it is dry - faster in daylight ("dries under direct sun"). Those
+    // sentences fix the shape but not the tuning, so the reference states
+    // the tuning as a specification in its own units: seconds to soak the
+    // road, seconds to dry it. The implementation expresses the same
+    // behaviour as per-second rates, so a wrong rate on either side is a
+    // diff between two different expressions instead of the same literal
+    // edited twice.
+    const SOAK_SECONDS: f64 = 10.0;
+    const DAY_DRY_SECONDS: f64 = 100.0 / 3.0;
+    const NIGHT_DRY_SECONDS: f64 = 100.0;
+    /// Rain below this is a trace, not rain: a tenth of the lightest real
+    /// shower (the Rain preset's 0.8).
+    const TRACE_RAIN: f64 = 0.05;
+    /// Minimum transition length installed by `set_weather`.
+    const MIN_TRANSITION_SECONDS: f64 = 0.1;
+
     /// Reference weather state: blend weights over `PRESETS`, transition
-    /// progress and surface wetness.
+    /// progress and surface wetness. `completed` is the last preset a
+    /// finished transition displayed - the projection `current_weather`
+    /// must equal.
     struct WeatherModel {
         from: [f64; 8],
         target: usize,
         progress: f64,
         duration: f64,
-        current: usize,
+        completed: usize,
         wetness: f64,
     }
 
@@ -1029,7 +1099,7 @@ mod tests {
                 target: preset_index(WeatherPreset::Clear),
                 progress: 1.0,
                 duration: 15.0,
-                current: preset_index(WeatherPreset::Clear),
+                completed: preset_index(WeatherPreset::Clear),
                 wetness: 0.0,
             }
         }
@@ -1040,7 +1110,8 @@ mod tests {
             weights
         }
 
-        /// Effective blend weights displayed this frame.
+        /// Effective blend weights displayed this frame: linear in progress,
+        /// with a hostile progress read as complete.
         fn displayed(&self) -> [f64; 8] {
             let t = if self.progress.is_finite() {
                 self.progress.clamp(0.0, 1.0)
@@ -1055,6 +1126,8 @@ mod tests {
             weights
         }
 
+        /// A weather change re-bases the blend on what is displayed and
+        /// restarts the transition clock with the requested duration.
         fn set_weather(&mut self, target: WeatherPreset, duration: f32) {
             let target = preset_index(target);
             if self.target == target {
@@ -1063,55 +1136,65 @@ mod tests {
             self.from = self.displayed();
             self.target = target;
             self.duration = if duration.is_finite() {
-                f64::from(duration).max(0.1)
+                f64::from(duration).max(MIN_TRANSITION_SECONDS)
             } else {
-                0.1
+                MIN_TRANSITION_SECONDS
             };
             self.progress = 0.0;
         }
 
+        /// Advance one frame of `dt` seconds; `daytime` is the clock's
+        /// verdict, which only selects the evaporation rate.
         fn update(&mut self, dt: f32, daytime: bool) {
+            // A frame is its finite non-negative part: hostile frame times
+            // are no-ops, never rewinds or poison.
             let dt = if dt.is_finite() {
                 f64::from(dt.max(0.0))
             } else {
                 0.0
             };
+
+            // Public fields are repaired to the state they represent: an
+            // unusable progress is a transition that cannot continue, and
+            // an unusable wetness reads as dry.
+            self.progress = if self.progress.is_finite() {
+                self.progress.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             if !self.wetness.is_finite() {
                 self.wetness = 0.0;
             }
-            if !self.progress.is_finite() {
-                self.progress = 1.0;
-                self.current = self.target;
-                self.from = Self::one_hot(self.target);
-            }
-            self.progress = self.progress.clamp(0.0, 1.0);
+
+            // The transition is a clock: it advances by dt/duration and
+            // stops at 1, where the target is displayed exactly.
             if self.progress < 1.0 {
-                let step = if self.duration.is_finite() && self.duration > 0.0 {
-                    dt / self.duration
+                let rate = if self.duration.is_finite() && self.duration > 0.0 {
+                    1.0 / self.duration
                 } else {
-                    1.0
+                    // Degenerate duration: finish on this frame.
+                    f64::INFINITY
                 };
-                let next = self.progress + step;
-                self.progress = if next.is_finite() {
-                    next.clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                self.progress = (self.progress + dt * rate).min(1.0);
             }
-            // A fully progressed transition displays the target exactly, so
-            // the bookkeeping must agree even when progress was forced to 1
-            // through the public field.
             if self.progress >= 1.0 {
                 self.progress = 1.0;
-                self.current = self.target;
+                self.completed = self.target;
                 self.from = Self::one_hot(self.target);
             }
+
+            // Puddle: a downpour soaks the surface in SOAK_SECONDS; sun and
+            // night evaporate it at their own time constants.
             let rain = dot_weights(&self.displayed(), &MODEL_RAIN);
-            if rain > 0.05 {
-                self.wetness = (self.wetness + rain * 0.1 * dt).min(1.0);
+            if rain > TRACE_RAIN {
+                self.wetness = (self.wetness + dt * rain / SOAK_SECONDS).min(1.0);
             } else {
-                let drying = if daytime { 0.03 } else { 0.01 };
-                self.wetness = (self.wetness - drying * dt).max(0.0);
+                let drying = if daytime {
+                    1.0 / DAY_DRY_SECONDS
+                } else {
+                    1.0 / NIGHT_DRY_SECONDS
+                };
+                self.wetness = (self.wetness - dt * drying).max(0.0);
             }
             self.wetness = self.wetness.clamp(0.0, 1.0);
         }
@@ -1202,6 +1285,78 @@ mod tests {
             atmosphere.sun_intensity,
             sun_elevation * 1.5 * profile.sun_intensity_mult
         );
+    }
+
+    /// First disagreement between the implementation's transition
+    /// bookkeeping and the model, if any.
+    fn progress_disagreement(env: &EnvironmentSystem, model: &WeatherModel) -> Option<String> {
+        if !close(f64::from(env.transition_progress), model.progress, 1.0e-4) {
+            return Some(format!(
+                "progress {} != model {}",
+                env.transition_progress, model.progress
+            ));
+        }
+        // At the end of a transition the f32 clock and the f64 model may
+        // complete one frame apart (ten f32 0.1 steps sum to exactly 1,
+        // while the f64 sum is one ulp below); both orders are legal, so
+        // the bookkeeping is only compared while both sides agree on
+        // whether the transition is done.
+        let env_done = env.transition_progress >= 1.0;
+        let model_done = model.progress >= 1.0;
+        if env_done == model_done && env.current_weather != PRESETS[model.completed] {
+            return Some(format!(
+                "current weather {:?} != model {:?}",
+                env.current_weather, PRESETS[model.completed]
+            ));
+        }
+        None
+    }
+
+    /// First disagreement between the implementation's wetness and the
+    /// model, if any. `sanitized` is true when the state came out of
+    /// `update`, which promises a bounded wetness; after a direct field
+    /// write only the atmosphere readout contract is checked.
+    fn wetness_disagreement(
+        env: &EnvironmentSystem,
+        model: &WeatherModel,
+        sanitized: bool,
+    ) -> Option<String> {
+        // Readout contract: the atmosphere reports the raw field clamped to
+        // [0, 1], and a non-finite field as dry.
+        let atmosphere = env.evaluate_atmosphere();
+        let expected_atmosphere = if env.surface_wetness.is_finite() {
+            env.surface_wetness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if atmosphere.surface_wetness != expected_atmosphere {
+            return Some(format!(
+                "atmosphere wetness {} != clamped field {}",
+                atmosphere.surface_wetness, expected_atmosphere
+            ));
+        }
+        if !sanitized {
+            return None;
+        }
+        if !(env.surface_wetness.is_finite() && (0.0..=1.0).contains(&env.surface_wetness)) {
+            return Some(format!(
+                "wetness out of range after update: {}",
+                env.surface_wetness
+            ));
+        }
+        let rain = dot_weights(&model.displayed(), &MODEL_RAIN);
+        // Exactly at the trace threshold f32 and f64 arithmetic may
+        // legally pick different branches; everywhere else they must agree.
+        if (rain - TRACE_RAIN).abs() <= 1.0e-5 {
+            return None;
+        }
+        if (f64::from(env.surface_wetness) - model.wetness).abs() >= 2.0e-4 {
+            return Some(format!(
+                "wetness {} != model {} (rain {rain})",
+                env.surface_wetness, model.wetness
+            ));
+        }
+        None
     }
 
     /// Cross-check the public readouts against the model after every step.
@@ -1328,46 +1483,17 @@ mod tests {
             atmosphere.fog_end
         );
 
-        // Wetness: the raw field may be hostile after a direct write, but
-        // `evaluate_atmosphere` always reports it clamped; after an update the
-        // field itself is bounded and matches the model unless the rain rate
-        // sits on the 0.05 accumulation threshold where f32 and f64 may
-        // legally pick different branches.
-        let expected_atmo_wetness = if env.surface_wetness.is_finite() {
-            env.surface_wetness.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        assert_eq!(atmosphere.surface_wetness, expected_atmo_wetness);
-        if wetness_sanitized {
-            assert!(
-                env.surface_wetness.is_finite() && (0.0..=1.0).contains(&env.surface_wetness),
-                "wetness out of range after update: {}",
-                env.surface_wetness
-            );
-            if (expected_rain - 0.05).abs() > 1.0e-4 {
-                assert!(
-                    (f64::from(env.surface_wetness) - weather.wetness).abs() < 2.0e-4,
-                    "wetness {} != model {}",
-                    env.surface_wetness,
-                    weather.wetness
-                );
-            } else {
-                counts.threshold_skips += 1;
-            }
+        if let Some(disagreement) = wetness_disagreement(env, weather, wetness_sanitized) {
+            panic!("{disagreement}");
+        }
+        if wetness_sanitized && (expected_rain - TRACE_RAIN).abs() <= 1.0e-5 {
+            counts.threshold_skips += 1;
         }
 
         // Transition bookkeeping is a projection of the model state.
-        assert!(
-            close(f64::from(env.transition_progress), weather.progress, 1.0e-4),
-            "progress {} != model {}",
-            env.transition_progress,
-            weather.progress
-        );
-        assert_eq!(
-            env.current_weather, PRESETS[weather.current],
-            "current weather bookkeeping"
-        );
+        if let Some(disagreement) = progress_disagreement(env, weather) {
+            panic!("{disagreement}");
+        }
     }
 
     /// One clock-moving operation: the exact model advances and the wrapped
@@ -1427,7 +1553,7 @@ mod tests {
         // branched on (post-update, like the implementation).
         let rain = env.evaluate_atmosphere().rain_intensity;
         if wet_before.is_finite() && (0.0..=1.0).contains(&wet_before) {
-            if rain > 0.05 {
+            if rain > TRACE_RAIN as f32 {
                 assert!(
                     env.surface_wetness >= wet_before,
                     "rain dried the surface: {wet_before} -> {}",
@@ -1682,6 +1808,204 @@ mod tests {
             counts.dry_steps,
             counts.threshold_skips,
             counts.max_clock_drift,
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // weather-rule mutation harness
+    //
+    // The model above is only worth its lines if it disagrees with the
+    // implementation when the implementation is wrong. Each case below
+    // installs the production weather step with exactly one shipped rule
+    // changed (`EnvironmentSystem::rules`), runs a scenario that exercises
+    // that rule, and requires the independent model to reject the result.
+    // A surviving mutant means the model still shares that number with the
+    // implementation. The shipped rules are never modified: every case
+    // starts from a fresh system, so there is nothing to restore.
+    // ------------------------------------------------------------------
+
+    /// Every mutant rule the model must reject: one shipped value changed.
+    fn weather_rule_mutants() -> Vec<(&'static str, WeatherRules)> {
+        let contract = WeatherRules::CONTRACT;
+        vec![
+            (
+                "rain threshold 0.05 -> 0.06",
+                WeatherRules {
+                    rain_threshold: 0.06,
+                    ..contract
+                },
+            ),
+            (
+                "accumulation 0.1 -> 0.2",
+                WeatherRules {
+                    accumulation: 0.2,
+                    ..contract
+                },
+            ),
+            (
+                "day drying 0.03 -> 0.02",
+                WeatherRules {
+                    drying_day: 0.02,
+                    ..contract
+                },
+            ),
+            (
+                "night drying 0.01 -> 0.02",
+                WeatherRules {
+                    drying_night: 0.02,
+                    ..contract
+                },
+            ),
+            (
+                "drying rates swapped",
+                WeatherRules {
+                    drying_day: 0.01,
+                    drying_night: 0.03,
+                    ..contract
+                },
+            ),
+            (
+                "transition rate x1.5",
+                WeatherRules {
+                    progress_rate: 1.5,
+                    ..contract
+                },
+            ),
+            (
+                "transition ceiling 1.0 -> 0.9",
+                WeatherRules {
+                    progress_ceiling: 0.9,
+                    ..contract
+                },
+            ),
+            (
+                "wetness ceiling 1.0 -> 0.5",
+                WeatherRules {
+                    wetness_ceiling: 0.5,
+                    ..contract
+                },
+            ),
+            (
+                "wetness floor 0.0 -> 0.1",
+                WeatherRules {
+                    wetness_floor: 0.1,
+                    ..contract
+                },
+            ),
+        ]
+    }
+
+    /// One frame of the implementation (with `env.rules` installed) mirrored
+    /// into the model; returns the first disagreement.
+    fn mutant_frame(
+        env: &mut EnvironmentSystem,
+        model: &mut WeatherModel,
+        dt: f32,
+    ) -> Option<String> {
+        env.update(dt);
+        model.update(dt, env.time.is_daytime());
+        if let Some(disagreement) = progress_disagreement(env, model) {
+            return Some(disagreement);
+        }
+        wetness_disagreement(env, model, true)
+    }
+
+    /// Runs the six scenarios that between them exercise every mutant rule
+    /// and returns evidence for the first disagreement, or None when the
+    /// model accepted the mutant.
+    fn mutation_evidence(rules: WeatherRules) -> Option<String> {
+        // A live 10 s transition: progress rate and ceiling.
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 12.0;
+        env.set_weather(WeatherPreset::Rain, 10.0);
+        let mut model = WeatherModel::new();
+        model.set_weather(WeatherPreset::Rain, 10.0);
+        for _ in 0..20 {
+            if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+                return Some(format!("live transition: {disagreement}"));
+            }
+        }
+
+        // Rain at 0.8 * 0.07 = 0.056: just above the trace threshold, which
+        // catches the threshold and the accumulation rate.
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 12.0;
+        env.set_weather(WeatherPreset::Rain, 100.0);
+        env.transition_progress = 0.06;
+        env.surface_wetness = 0.5;
+        let mut model = WeatherModel::new();
+        model.set_weather(WeatherPreset::Rain, 100.0);
+        model.progress = 0.06;
+        model.wetness = 0.5;
+        if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+            return Some(format!("trace rain: {disagreement}"));
+        }
+
+        // Day drying and night drying: the only scenarios that see each
+        // evaporation rate on a half-wet surface.
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 12.0;
+        env.surface_wetness = 0.5;
+        let mut model = WeatherModel::new();
+        model.wetness = 0.5;
+        if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+            return Some(format!("day drying: {disagreement}"));
+        }
+
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 0.0;
+        env.surface_wetness = 0.5;
+        let mut model = WeatherModel::new();
+        model.wetness = 0.5;
+        if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+            return Some(format!("night drying: {disagreement}"));
+        }
+
+        // A soaked surface in a downpour: the wetness ceiling.
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 12.0;
+        env.set_weather(WeatherPreset::Thunderstorm, 0.1);
+        env.transition_progress = 1.0;
+        env.surface_wetness = 0.95;
+        let mut model = WeatherModel::new();
+        model.set_weather(WeatherPreset::Thunderstorm, 0.1);
+        model.progress = 1.0;
+        model.wetness = 0.95;
+        if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+            return Some(format!("wetness ceiling: {disagreement}"));
+        }
+
+        // An almost dry road at noon: the wetness floor.
+        let mut env = EnvironmentSystem::new();
+        env.rules = rules;
+        env.time.hours = 12.0;
+        env.surface_wetness = 0.005;
+        let mut model = WeatherModel::new();
+        model.wetness = 0.005;
+        if let Some(disagreement) = mutant_frame(&mut env, &mut model, 1.0) {
+            return Some(format!("wetness floor: {disagreement}"));
+        }
+
+        None
+    }
+
+    #[test]
+    fn the_reference_model_rejects_every_mutated_weather_rule() {
+        let mut survivors = Vec::new();
+        for (label, rules) in weather_rule_mutants() {
+            match mutation_evidence(rules) {
+                Some(evidence) => println!("mutation caught: {label} ({evidence})"),
+                None => survivors.push(label),
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "the model accepted mutated implementation rules: {survivors:?}"
         );
     }
 }
