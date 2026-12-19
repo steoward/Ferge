@@ -289,3 +289,35 @@ row through the `BufWriter` (`crates/render/src/rasterizer.rs:233-243`,
   not run because `prologue/` was being edited by other packages.
 - HEAD moved during the audit; every finding names its symbol or test next to
   the line range so it can be re-located after the next commit.
+
+---
+
+## 2026-12-20 addendum - four rows have since closed (W27-05)
+
+Dated re-check at HEAD `41298f9`. The audit above is kept verbatim: its
+"STILL OPEN (in part)" verdicts were correct at `6da5f90`, and this addendum
+supersedes four of them without rewriting them. No benchmark was run for this
+addendum either, so timing stays **unmeasurable** exactly as stated in
+"Method and limits" - the evidence is code structure, not frame numbers.
+
+| # | Row (performance.md) | Verdict at `41298f9` | Evidence |
+|---|---|---|---|
+| 5 | Prologue dynamic geometry | FIXED | `gun_mesh()` is a `OnceLock` template (`prologue/src/actors.rs:638-642`, `6b0f304`); the fallback humanoid is cached per palette (`actors.rs:683-688`, `6b0f304`) |
+| 8 | HUD/UI rebuilt from scratch every frame | FIXED | one `GL_QUADS` draw per text run from a reused buffer (`prologue/src/hud.rs:253-261`, `d0ca3d6`); pin `batching_turns_one_draw_per_glyph_into_one_per_run` (`hud.rs:3734`) |
+| 10 | Streaming managers rebuild + sort every frame | FIXED | desired-set/sort scratch reused and the sort skipped when its input is unchanged (`crates/world/src/streaming.rs:321-327,611-628`, `79ca64f`); pin `steady_state_updates_do_not_allocate` (`streaming.rs:1652`) |
+| 25 | BMP export writes 3 bytes per pixel call | FIXED (already recorded above, `:67,260-266`) | one reused BGR row per row (`crates/render/src/rasterizer.rs:233-243`, `888917f`); pin `bmp_export_is_byte_identical_to_the_per_pixel_encoding` (`rasterizer.rs:2348`) |
+
+Still open at `41298f9`, with current line numbers (the older numbers above
+have drifted):
+
+| # | Row | Verdict | Current evidence |
+|---|---|---|---|
+| 2 | Software deferred spawns ~13 scoped thread batches/frame | STILL OPEN (in part) | cached `worker_bands` `crates/render/src/deferred.rs:660-669`; scoped spawn `:679-697`; six cube faces serial `:1648-1650` |
+| 6 | GPU deferred CPU overhead | STILL OPEN (in part) | uniform cache `crates/platform/src/window.rs:3151,3459`; palette scratch `gpu_deferred.rs:4424,4470`; per-object `bind_vertex_layout` `:4725,4736` (body `:15223`) |
+| 9 | `PhysicsWorld` O(n²), unwired `SpatialHash`, linear dedup, EPA allocation | STILL OPEN (in part) | broadphase wired `crates/physics/src/world.rs:414-418`; generation dedup `SpatialHash::query` `broadphase.rs:255` (`query_marks` `:274`); EPA `kept`/`removed` `gjk.rs:795-796`, `boundary` `:814`, shared-edge/boundary scans `:817,820` |
+| 22 | `read_many` polls with 1 ms sleeps, streamer per batch | STILL OPEN (in part) | condvar wait `prologue/src/assets.rs:1962-1980`, pin `:3020`; `AsyncStreamer::new` per call `:1948` |
+| 23 | Particle build / skinning APIs allocate per call | STILL OPEN (in part) | `build_vertices_into` `crates/render/src/particles.rs:544`; allocating wrappers `:557-560`; `apply_skinning` `crates/animation/src/skinning.rs:261-272` |
+| 24 | Cloth collision is particles x colliders | STILL OPEN (in part) | lane-mask scan `crates/physics/src/cloth.rs:570-608` (`a16fb3f`), but the union AABB is still the only broadphase (`:393-432`) and there is no per-collider index; scalar scan `:549-559`, lane retest `:588-606` |
+
+New counts: **10 rows re-audited - 4 FIXED (5, 8, 10, 25), 6 STILL OPEN
+(in part) (2, 6, 9, 22, 23, 24).**

@@ -11,18 +11,20 @@
 > | 2. Software deferred spawns ~13 scoped thread batches/frame | Partial — still open in part | `0c29a45` cached `worker_bands()` only. No persistent pool (scoped threads kept by design); point cube still rasterizes 6 faces serially — still open |
 > | 3. Software rasterizer per-mesh allocation + per-fragment waste | Fixed | `660616e` (scratch reuse, fused depth test, incremental edges); `48ccce2` (span rasterization, specialized sampler) |
 > | 4. Renderer getters deep-clone meshes/lights under lock | Fixed | `bb7cd78` (borrowed accessors, short stats lock); `1b0b1df` (deferred/raster passes migrated) |
-> | 5. Prologue dynamic geometry (normal matrix, fallback meshes, retarget alloc) | Partial — still open in part | `fcbbba9` hoisted normal matrix; `cbae37d` skips retarget allocation on a miss. Fallback gun/wheel meshes still rebuilt per frame — still open |
+> | 5. Prologue dynamic geometry (normal matrix, fallback meshes, retarget alloc) | Fixed (2026-12-20) | `fcbbba9` hoisted normal matrix; `cbae37d` skips retarget allocation on a miss; `6b0f304` makes `gun_mesh()` a `OnceLock` template (`prologue/src/actors.rs:638-642`) and caches the fallback humanoid per palette (`actors.rs:683-688`) |
 > | 6. GPU deferred CPU overhead (uniform lookup, `format!`, VAO, bone palette) | Partial — still open in part | `7716d20` (uniform locations resolved once; one reused bone-palette scratch buffer). Vertex layout still bound per object — still open |
 > | 7. Prologue collision/LOS full collider scans | Fixed | `71ab6ee` (spatial collider index, LOS memoisation, single-pass capsule) |
-> | 8. HUD/UI rebuilt from scratch every frame | Partial — still open in part | `8dbbe24` (cached HUD layout); `8cc115c` (HUD allocation reuse); `2bb52bc` (pause cache). One `glBegin/glEnd` per glyph remains — still open |
+> | 8. HUD/UI rebuilt from scratch every frame | Fixed (2026-12-20) | `8dbbe24` (cached HUD layout); `8cc115c` (HUD allocation reuse); `2bb52bc` (pause cache); `d0ca3d6` batches a text run into one draw from a reused buffer (`prologue/src/hud.rs:253-261`, pin `:3734`) |
 > | 9. `PhysicsWorld` O(n²), unwired `SpatialHash`, linear dedup, EPA allocation | Partial — still open in part | `673b29c` (broadphase wired into `PhysicsWorld`); `f3795cb` (deterministic broadphase). EPA still allocates per expansion — still open |
-> | 10. Streaming managers rebuild + sort every frame | Partial — still open in part | `bb7cd78` (texture-streamer focus skip, cached VRAM accounting, eviction cursor). `StreamingManager` still re-allocates/re-sorts per update — still open |
+> | 10. Streaming managers rebuild + sort every frame | Fixed (2026-12-20) | `bb7cd78` (texture-streamer focus skip, cached VRAM accounting, eviction cursor); `79ca64f` reuses the desired-set/sort scratch and skips the sort when its input is unchanged (`crates/world/src/streaming.rs:321-327,611-628`, pin `:1652`) |
 > | Also-ran: navigation wrappers allocate full-grid `NavScratch` | Fixed | `37fd6fc` (thread-local reusable scratch) |
 > | Also-ran: RPF reader unbuffered, per-lookup copies/clones | Fixed | `90fcf58` (buffered RPF I/O, allocation-free hashed path lookup) |
 > | Also-ran: `read_many` polls with 1 ms sleeps, streamer per batch | Still open | Underlying streamer is condvar-based (`a8668f7`, `640c795`), but Prologue `read_many` still sleep-polls and spawns per batch |
 > | Also-ran: particle build / skinning APIs allocate per call | Partial — still open in part | `e061616` (particles `build_vertices_into`). Allocating skinning convenience wrappers remain (hot path uses out-parameter variants) — still open in part |
 > | Also-ran: cloth collision is particles × colliders | Still open | `b625d17` fixed cloth correctness/substep clamping only; nested loop remains |
-> | Also-ran: BMP export writes 3 bytes per pixel call | Still open | No fixing commit; per-pixel `write_all` remains (through a `BufWriter`) |
+> | Also-ran: BMP export writes 3 bytes per pixel call | Fixed (2026-12-20) | `888917f` writes one reused BGR row per row (`crates/render/src/rasterizer.rs:233-243`, pin `:2348`); already recorded fixed in `performance-reaudit.md:67,260-266` |
+>
+> **2026-12-20 refresh (W27-05):** rows 5, 8, 10 and the BMP also-ran were re-checked at HEAD `41298f9` and are marked fixed above; their earlier "still open" verdicts were correct at `f5608c3`, and the original review text below this banner is unchanged. No benchmark was run - the evidence is code structure (commits and `file:line` pins), so timing stays unmeasurable. The other rows' statuses are untouched.
 
 # Performance review: engine hot paths
 
