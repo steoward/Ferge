@@ -1137,6 +1137,51 @@ impl TaaHistory {
     }
 }
 
+/// The free-roam foot cop palette: coat, trousers, skin, hair.
+const FREE_ROAM_COP_PALETTE: [Vec4; 4] = [
+    Vec4::new(0.11, 0.15, 0.32, 1.0),
+    Vec4::new(0.08, 0.09, 0.12, 1.0),
+    Vec4::new(0.72, 0.55, 0.43, 1.0),
+    Vec4::new(0.09, 0.07, 0.06, 1.0),
+];
+
+/// The free-roam foot cop's fallback humanoid, built once for the process.
+///
+/// Rebuild key: none. The palette is the constant [`FREE_ROAM_COP_PALETTE`],
+/// whose 16 `f32` bit patterns never change, so - exactly like the actor
+/// fallback cache - one template serves every frame. The cop's position and
+/// yaw are applied as the draw transform and are deliberately not baked into
+/// the mesh. If the palette ever becomes per-cop, key the cache by its exact
+/// colour bits instead of dropping this one.
+fn free_roam_cop_body() -> &'static MeshBuf {
+    use std::sync::OnceLock;
+
+    static BODY: OnceLock<MeshBuf> = OnceLock::new();
+    BODY.get_or_init(|| {
+        #[cfg(test)]
+        COP_BODY_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        geom::build_fallback_humanoid(FREE_ROAM_COP_PALETTE)
+    })
+}
+
+/// Test-only build counter: a steady frame must not rebuild the cop template.
+#[cfg(test)]
+static COP_BODY_BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Appends one free-roam foot cop's body and records its draw run.
+fn append_free_roam_cop_body(
+    out: &mut MeshBuf,
+    runs: &mut Vec<render::ActorRun>,
+    id: u64,
+    position: Vec3,
+    yaw: f32,
+) {
+    let model = geom::trs(position, yaw, Vec3::ONE);
+    let start = out.indices.len();
+    out.append_transformed(free_roam_cop_body(), &model, Vec4::ONE);
+    record_actor_run(out, runs, id, model, start);
+}
+
 /// Records the index range `start..` of `out` as one entity's dynamic run.
 ///
 /// A build that emitted nothing records no run, so the entity simply has no
@@ -1752,6 +1797,7 @@ impl App {
             settings.input.mouse_sensitivity,
         );
         menu.taa = settings.video.taa;
+        menu.overlay_in_hdr = settings.video.overlay_in_hdr;
         menu.invert_y = settings.input.invert_y;
         menu.master_bus = MasterBusOptions::from_ini(&settings_text);
         // Defaults live in code; the file only carries the player's overrides.
@@ -1762,6 +1808,11 @@ impl App {
         let (taa, taa_refusal) = settle_taa_request(settings.video.taa, renderer.taa_supported());
         menu.taa = taa;
         renderer.set_taa_enabled(taa);
+        // The overlay policy has no path gate: every rendering path can keep the
+        // overlays in the legacy chain. Applying the persisted value is a no-op
+        // unless it differs from the renderer default, so startup never drops
+        // history it does not have to.
+        renderer.set_overlay_in_hdr(settings.video.overlay_in_hdr);
         if let Some(message) = taa_refusal {
             // The forward/fallback path has no TAA consumer: keep the menu
             // honest for this run instead of showing an ON row that does
@@ -2076,6 +2127,11 @@ impl App {
             if let Some(taa) = taa_persist {
                 self.settings.video.taa = taa;
             }
+            // The overlay policy is always honourable, so the row is the
+            // preference: a change requests one history drop, re-applying the
+            // same value none.
+            self.renderer.set_overlay_in_hdr(self.menu.overlay_in_hdr);
+            self.settings.video.overlay_in_hdr = self.menu.overlay_in_hdr;
             self.input.set_invert_y(self.menu.invert_y);
             self.persist_settings();
         }
@@ -3081,25 +3137,11 @@ impl App {
         // the fallback humanoid in police colours, one stable run per agent so
         // its history follows the cop instead of its list slot.
         if self.systems.enabled(SystemId::Actors) && !self.free_roam_police.cops().is_empty() {
-            let body = geom::build_fallback_humanoid([
-                Vec4::new(0.11, 0.15, 0.32, 1.0),
-                Vec4::new(0.08, 0.09, 0.12, 1.0),
-                Vec4::new(0.72, 0.55, 0.43, 1.0),
-                Vec4::new(0.09, 0.07, 0.06, 1.0),
-            ]);
-            for cop in self.free_roam_police.cops() {
-                let model = geom::trs(cop.agent.position, cop.agent.yaw, Vec3::ONE);
-                let start = self.renderer.dyn_actors.indices.len();
-                self.renderer
-                    .dyn_actors
-                    .append_transformed(&body, &model, Vec4::ONE);
-                record_actor_run(
-                    &self.renderer.dyn_actors,
-                    &mut self.renderer.dyn_actor_runs,
-                    cop.id,
-                    model,
-                    start,
-                );
+            let cops = self.free_roam_police.cops();
+            let out = &mut self.renderer.dyn_actors;
+            let runs = &mut self.renderer.dyn_actor_runs;
+            for cop in cops {
+                append_free_roam_cop_body(out, runs, cop.id, cop.agent.position, cop.agent.yaw);
             }
         }
         // One run per vehicle: local-space geometry plus its own model, so a
@@ -8655,6 +8697,117 @@ mod tests {
         ));
         assert!(!free_roam_police_active(WorldMode::FreeRoam, Stage::Failed));
         assert!(!free_roam_police_active(WorldMode::Mission, Stage::Passed));
+    }
+
+    // -- Free-roam cop fallback template -----------------------------------
+
+    /// FNV-1a over the exact bits of one mesh: every vertex field and every
+    /// index. Any changed bit changes the digest.
+    fn mesh_digest(mesh: &MeshBuf) -> u64 {
+        fn mix(hash: &mut u64, bits: u32) {
+            *hash ^= u64::from(bits);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fn fold_vec2(hash: &mut u64, v: ow_math::Vec2) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+        }
+        fn fold_vec3(hash: &mut u64, v: Vec3) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+            mix(hash, v.z.to_bits());
+        }
+        fn fold_vec4(hash: &mut u64, v: Vec4) {
+            mix(hash, v.x.to_bits());
+            mix(hash, v.y.to_bits());
+            mix(hash, v.z.to_bits());
+            mix(hash, v.w.to_bits());
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for v in &mesh.verts {
+            fold_vec3(&mut hash, v.position);
+            fold_vec3(&mut hash, v.normal);
+            fold_vec3(&mut hash, v.tangent);
+            fold_vec3(&mut hash, v.bitangent);
+            fold_vec4(&mut hash, v.color);
+            fold_vec2(&mut hash, v.uv0);
+            fold_vec2(&mut hash, v.uv1);
+            fold_vec4(&mut hash, v.bone_weights);
+            for i in v.bone_indices {
+                mix(&mut hash, i);
+            }
+        }
+        for i in &mesh.indices {
+            mix(&mut hash, *i);
+        }
+        hash
+    }
+
+    /// Chains one frame digest into a running one.
+    fn chain(hash: u64, frame: u64) -> u64 {
+        (hash ^ frame).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
+    /// Three foot cops with distinct ids and poses, as the draw path sees them.
+    const TEST_COPS: [(u64, Vec3, f32); 3] = [
+        (7, Vec3::new(1.0, 0.0, 2.0), 0.3),
+        (8, Vec3::new(-2.0, 0.0, 0.5), -1.1),
+        (9, Vec3::new(0.25, 0.0, -3.0), 2.7),
+    ];
+
+    /// Running digest of 120 frames drawn through the cached cop template.
+    /// Captured from the pre-cache rebuild path (a fresh humanoid per frame);
+    /// the cache must return exactly the same bits every frame.
+    const REFERENCE_COP_FRAMES_DIGEST: u64 = 18175482735997703565;
+
+    /// The cop humanoid is one template for the process: 120 steady frames
+    /// rebuild nothing, and every frame's draw buffer is bit-for-bit the
+    /// pre-cache rebuild path.
+    #[test]
+    fn steady_free_roam_cop_frames_reuse_one_template_and_draw_the_same_buffer() {
+        // Force the cache first so the build counter cannot move afterwards
+        // because of another test running in parallel.
+        let first = free_roam_cop_body();
+        let builds = COP_BODY_BUILDS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut out = MeshBuf::new();
+        let mut runs = Vec::new();
+        let mut cached = 0xcbf2_9ce4_8422_2325u64;
+        let mut rebuilt = 0xcbf2_9ce4_8422_2325u64;
+        for _ in 0..120 {
+            // The production path: the cached template, one run per cop.
+            out.clear();
+            runs.clear();
+            for &(id, position, yaw) in &TEST_COPS {
+                append_free_roam_cop_body(&mut out, &mut runs, id, position, yaw);
+            }
+            assert_eq!(runs.len(), TEST_COPS.len(), "one run per cop");
+            cached = chain(cached, mesh_digest(&out));
+
+            // The pre-cache code, verbatim: a fresh humanoid every frame.
+            out.clear();
+            runs.clear();
+            let body = geom::build_fallback_humanoid(FREE_ROAM_COP_PALETTE);
+            for &(id, position, yaw) in &TEST_COPS {
+                let model = geom::trs(position, yaw, Vec3::ONE);
+                let start = out.indices.len();
+                out.append_transformed(&body, &model, Vec4::ONE);
+                record_actor_run(&out, &mut runs, id, model, start);
+            }
+            rebuilt = chain(rebuilt, mesh_digest(&out));
+        }
+
+        assert_eq!(
+            COP_BODY_BUILDS.load(std::sync::atomic::Ordering::Relaxed),
+            builds,
+            "120 steady free-roam frames rebuilt the cop template"
+        );
+        assert!(std::ptr::eq(first, free_roam_cop_body()));
+        assert_eq!(
+            cached, rebuilt,
+            "the cached cop draw differs from the rebuild path"
+        );
+        assert_eq!(cached, REFERENCE_COP_FRAMES_DIGEST);
     }
 
     #[test]
