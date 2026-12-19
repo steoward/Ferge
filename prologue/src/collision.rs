@@ -37,9 +37,11 @@ const GRID_CELL: f32 = 4.0;
 /// Colliders are grown by this much when inserted so inclusive boundary tests
 /// (such as `ground_below`'s point containment) still find them.
 const GRID_PAD: f32 = 1e-3;
-/// Upper bound on grid resolution. Real levels are a few hundred metres wide,
-/// so this is only a guard against pathological data; queries stay correct
-/// when it clamps, they just see more candidates per cell.
+/// Upper bound on grid resolution, and with it the index's memory budget: at
+/// most `MAX_GRID_CELLS_PER_AXIS²` cells are ever allocated, whatever the
+/// collider coordinates are. Real levels are a few hundred metres wide, so
+/// this is only a guard against pathological data; queries stay correct when
+/// it clamps, they just see more candidates per cell.
 const MAX_GRID_CELLS_PER_AXIS: usize = 512;
 /// Maximum terrain rise a moving capsule steps onto, in metres.
 const MAX_STEP: f32 = 0.5;
@@ -98,13 +100,22 @@ pub struct MoveResult {
 
 /// Bucketed XZ index over the visible colliders, stored as a compressed grid:
 /// `starts[cell]..starts[cell + 1]` slices `items` for that cell.
+///
+/// The index is an accelerator, never the source of truth. Its extent is
+/// capped at [`MAX_GRID_CELLS_PER_AXIS`]² cells and clamped to the level's
+/// world bounds, so a hostile coordinate can neither resize it nor drag its
+/// origin out of the f32 range where a cell is still representable. Colliders
+/// outside the clamped extent are filed under the edge cells rather than
+/// dropped: a probe at the same coordinate lands in the same edge cell, so it
+/// still finds them. If even that degenerates, the grid stays empty and every
+/// query uses the exact linear scan.
 #[derive(Default)]
 struct ColliderGrid {
     min_x: f32,
     min_z: f32,
     nx: usize,
     nz: usize,
-    starts: Vec<u32>,
+    starts: Vec<usize>,
     items: Vec<u32>,
     /// Indices into `Level::colliders` covered by this grid, ascending. The
     /// empty-grid fallback scans exactly this list, so it also carries the
@@ -161,10 +172,31 @@ impl ColliderGrid {
         min_z -= GRID_PAD;
         max_x += GRID_PAD;
         max_z += GRID_PAD;
-        let nx = (((max_x - min_x) / GRID_CELL).ceil() as usize + 1)
-            .clamp(1, MAX_GRID_CELLS_PER_AXIS);
-        let nz = (((max_z - min_z) / GRID_CELL).ceil() as usize + 1)
-            .clamp(1, MAX_GRID_CELLS_PER_AXIS);
+        // The index only needs to cover the world. Clamping the extent to the
+        // level bounds keeps a hostile coordinate from dragging the origin out
+        // to f32::MAX, where adding the grid's own width is absorbed and the
+        // ray clip collapses. Colliders outside the bounds are still inserted
+        // below -- `cell_span` files them under the edge cells -- so a query at
+        // the same coordinate lands in the same edge cell and still finds them.
+        let (min_x, max_x) = clamp_extent(min_x, max_x, level.bounds_min.x, level.bounds_max.x);
+        let (min_z, max_z) = clamp_extent(min_z, max_z, level.bounds_min.z, level.bounds_max.z);
+        let nx = axis_cells(min_x, max_x);
+        let nz = axis_cells(min_z, max_z);
+        // `collect_ray` rebuilds the grid's far edge as `min + cells * GRID_CELL`
+        // in f32. At extreme magnitudes the addition is absorbed and the grid
+        // degenerates to a point, which would hide every collider from ray
+        // queries. Reject the accelerator instead (the documented empty-grid
+        // state): every query then uses the exact linear scan. The `<=` form
+        // also rejects a NaN edge.
+        let far_x = min_x + nx as f32 * GRID_CELL;
+        let far_z = min_z + nz as f32 * GRID_CELL;
+        if far_x <= min_x || far_z <= min_z || !far_x.is_finite() || !far_z.is_finite() {
+            return Self {
+                visible,
+                fingerprint,
+                ..Self::default()
+            };
+        }
         let cells = nx * nz;
 
         // Count, prefix-sum, then fill: no per-cell Vec allocations.
@@ -181,14 +213,14 @@ impl ColliderGrid {
             }
         }
         let mut starts = Vec::with_capacity(cells + 1);
-        let mut total = 0u32;
+        let mut total = 0usize;
         starts.push(0);
         for &count in &counts {
-            total += count;
+            total += count as usize;
             starts.push(total);
         }
         let mut cursor = starts[..cells].to_vec();
-        let mut items = vec![0u32; total as usize];
+        let mut items = vec![0u32; total];
         for &index in &visible {
             let c = &level.colliders[index as usize];
             let (cmin, cmax) = (c.min(), c.max());
@@ -197,7 +229,7 @@ impl ColliderGrid {
             for z in z0..=z1 {
                 for x in x0..=x1 {
                     let slot = &mut cursor[z * nx + x];
-                    items[*slot as usize] = index;
+                    items[*slot] = index;
                     *slot += 1;
                 }
             }
@@ -230,8 +262,8 @@ impl ColliderGrid {
             let row = z * self.nx;
             for x in x0..=x1 {
                 let cell = row + x;
-                let start = self.starts[cell] as usize;
-                let end = self.starts[cell + 1] as usize;
+                let start = self.starts[cell];
+                let end = self.starts[cell + 1];
                 out.extend_from_slice(&self.items[start..end]);
             }
         }
@@ -334,8 +366,8 @@ impl ColliderGrid {
         let mut guard = 0usize;
         loop {
             let cell = cz * self.nx + cx;
-            let from = self.starts[cell] as usize;
-            let to = self.starts[cell + 1] as usize;
+            let from = self.starts[cell];
+            let to = self.starts[cell + 1];
             out.extend_from_slice(&self.items[from..to]);
             if (cx == end_x && cz == end_z) || guard > self.nx + self.nz + 2 {
                 break;
@@ -359,6 +391,32 @@ impl ColliderGrid {
         }
         out.sort_unstable();
         out.dedup();
+    }
+}
+
+/// Cells along one axis covering `[min, max]`.
+///
+/// The span is computed in f64 and capped before the integer conversion. Two
+/// finite f32 ends near the opposite extremes differ by more than f32::MAX, so
+/// the f32 span is infinite, and `(span / GRID_CELL).ceil() as usize + 1` then
+/// overflowed: a debug panic, and in release a wrapped count that made the grid
+/// empty or wrong. The f64 difference of two f32 values is exact, and the cap
+/// is applied as a float, so the cast always lands in `1..=MAX`.
+fn axis_cells(min: f32, max: f32) -> usize {
+    let span = max as f64 - min as f64;
+    let cells = (span / GRID_CELL as f64).ceil() + 1.0;
+    cells.clamp(1.0, MAX_GRID_CELLS_PER_AXIS as f64) as usize
+}
+
+/// Clamps an extent to the world bounds on one axis when the bounds are usable
+/// (finite and ordered). Garbage bounds are ignored; the grid's
+/// representability check decides afterwards whether the raw extent is
+/// indexable at all.
+fn clamp_extent(lo: f32, hi: f32, bound_lo: f32, bound_hi: f32) -> (f32, f32) {
+    if bound_lo.is_finite() && bound_hi.is_finite() && bound_lo <= bound_hi {
+        (lo.clamp(bound_lo, bound_hi), hi.clamp(bound_lo, bound_hi))
+    } else {
+        (lo, hi)
     }
 }
 
@@ -1901,6 +1959,114 @@ mod tests {
         // Explicit invalidation keeps working.
         invalidate_collision_index();
         assert!(ground_below(&level, Vec3::new(0.0, 5.0, 0.0), 10.0).is_some());
+    }
+
+    /// A collider coordinate near `f32::MAX` must not overflow the grid sizing.
+    ///
+    /// `(span / GRID_CELL).ceil() as usize + 1` saturated the cast for a span
+    /// that overflows f32 to infinity, and the `+ 1` then panicked in debug
+    /// (release wrapped it, leaving the grid empty or wrong). The span is now
+    /// computed in f64 and capped, and the extent is clamped to the world
+    /// bounds: a box outside the bounds is filed under the edge cells, never
+    /// dropped, so it still answers at its own coordinate while it changes
+    /// nothing for the normal colliders and never grows the index past its
+    /// memory budget.
+    #[test]
+    fn hostile_collider_extents_are_clamped_and_bounded() {
+        let normal = vec![
+            BoxCollider::floor(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.5, 2.0)),
+            BoxCollider::solid(Vec3::new(5.0, 1.0, 0.0), Vec3::new(0.5, 1.0, 2.0)),
+        ];
+        let base = test_level(normal.clone());
+        let mut colliders = normal;
+        colliders.push(BoxCollider::solid(Vec3::new(3e38, 1.0, 0.0), Vec3::splat(1.0)));
+        colliders.push(BoxCollider::solid(Vec3::new(-3e38, 1.0, 0.0), Vec3::splat(1.0)));
+        let level = test_level(colliders);
+
+        // No panic while building, and the index stays within its budget: at
+        // most MAX² cells and one item per (collider, spanned cell) pair.
+        let grid = ColliderGrid::build(&level, collider_fingerprint(&level));
+        let max_cells = MAX_GRID_CELLS_PER_AXIS * MAX_GRID_CELLS_PER_AXIS;
+        assert!(grid.nx >= 1 && grid.nx <= MAX_GRID_CELLS_PER_AXIS);
+        assert!(grid.nz >= 1 && grid.nz <= MAX_GRID_CELLS_PER_AXIS);
+        assert_eq!(grid.starts.len(), grid.nx * grid.nz + 1);
+        assert!(grid.items.len() <= level.colliders.len() * max_cells);
+
+        // Every query about the normal colliders answers exactly as in the
+        // hostile-free level.
+        for (from, step) in [
+            (Vec3::new(0.0, 5.0, 0.0), 10.0),
+            (Vec3::new(5.0, 5.0, 0.0), 10.0),
+            (Vec3::new(-3.0, 2.0, 1.0), 1.0),
+        ] {
+            assert_eq!(
+                ground_below(&level, from, step),
+                ground_below(&base, from, step),
+                "ground probe {from:?} changed"
+            );
+        }
+        for (origin, dir, max_dist) in [
+            (Vec3::new(-10.0, 1.0, 0.0), Vec3::RIGHT, 100.0),
+            (Vec3::new(0.0, 5.0, 0.0), Vec3::DOWN, 20.0),
+            (Vec3::new(0.0, 1.0, -10.0), Vec3::BACKWARD, 100.0),
+        ] {
+            assert_eq!(
+                raycast_level(&level, origin, dir, max_dist).map(|h| (h.t, h.point, h.normal)),
+                raycast_level(&base, origin, dir, max_dist).map(|h| (h.t, h.point, h.normal)),
+                "ray {origin:?} {dir:?} changed"
+            );
+        }
+        for (feet, delta) in [
+            (Vec3::new(0.0, 0.5, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(4.0, 0.5, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+            (Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.0, -5.0, 0.0)),
+        ] {
+            let mut got = Capsule::new(feet, 0.35, 1.8);
+            let mut want = got;
+            let a = move_capsule(&level, &mut got, delta);
+            let b = move_capsule(&base, &mut want, delta);
+            assert_eq!(got.feet, want.feet, "capsule {feet:?} moved differently");
+            assert_eq!(
+                (
+                    a.hit_wall,
+                    a.hit_ceiling,
+                    a.grounded,
+                    a.ground.map(f32::to_bits)
+                ),
+                (
+                    b.hit_wall,
+                    b.hit_ceiling,
+                    b.grounded,
+                    b.ground.map(f32::to_bits)
+                )
+            );
+        }
+
+        // The documented policy: the hostile boxes are filed under the edge
+        // cells, never dropped. A probe at their own coordinate clamps to the
+        // same edge cell and finds them; the hostile-free level finds nothing.
+        for x in [3e38f32, -3e38] {
+            let at = Vec3::new(x, 5.0, 0.0);
+            assert_eq!(ground_below(&base, at, 10.0), None);
+            assert_eq!(
+                ground_below(&level, at, 10.0),
+                Some(2.0),
+                "collider at {x} lost"
+            );
+        }
+
+        // Long rays from the normal side reach them too. The floor does not
+        // block rays, so the hostile box is the only thing on the path.
+        let far = test_level(vec![
+            BoxCollider::floor(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.5, 2.0)),
+            BoxCollider::solid(Vec3::new(3e38, 1.0, 0.0), Vec3::splat(1.0)),
+            BoxCollider::solid(Vec3::new(-3e38, 1.0, 0.0), Vec3::splat(1.0)),
+        ]);
+        for dir in [Vec3::RIGHT, Vec3::LEFT] {
+            let hit = raycast_level(&far, Vec3::new(0.0, 1.0, 0.0), dir, f32::MAX)
+                .unwrap_or_else(|| panic!("ray {dir:?} missed the clamped collider"));
+            assert!(hit.t > 1.0e38, "ray {dir:?} stopped early at {}", hit.t);
+        }
     }
 
     // -- capsule ------------------------------------------------------------
