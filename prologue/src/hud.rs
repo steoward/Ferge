@@ -181,32 +181,132 @@ pub unsafe fn wedge(cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, se
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
+//
+// A text run is one draw call: the glyph quads of the whole run are collected
+// into a reused buffer and submitted inside a single `glBegin(GL_QUADS)` /
+// `glEnd` pair. The quad order is the historical per-glyph order (character,
+// then column, then row), so the batched stream is exactly the concatenation
+// of the old one-`glBegin`-per-glyph draws.
 
-pub unsafe fn char_at(c: char, x: f32, y: f32, scale: f32, color: [f32; 4]) {
-    let g = glyph(c);
-    gl::glColor4f(color[0], color[1], color[2], color[3]);
-    gl::glBegin(gl::GL_QUADS);
-    for (col, &bits) in g.iter().enumerate() {
+/// One glyph quad in submission order: `[x0, y0, x1, y1]`.
+type Quad = [f32; 4];
+
+thread_local! {
+    /// Reused vertex buffer for a text run, so batching allocates nothing.
+    static TEXT_QUADS: std::cell::RefCell<Vec<Quad>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Appends one glyph's lit-pixel quads at origin `(x, y)` to `out`.
+fn push_char_quads(c: char, x: f32, y: f32, scale: f32, out: &mut Vec<Quad>) {
+    for (col, &bits) in glyph(c).iter().enumerate() {
         for row in 0..7i32 {
             if bits & (1 << row) != 0 {
                 let px = x + col as f32 * scale;
                 let py = y + row as f32 * scale;
-                gl::glVertex2f(px, py);
-                gl::glVertex2f(px + scale, py);
-                gl::glVertex2f(px + scale, py + scale);
-                gl::glVertex2f(px, py + scale);
+                out.push([px, py, px + scale, py + scale]);
             }
         }
+    }
+}
+
+/// Appends a whole text run's quads to `out`, in per-glyph draw order.
+fn push_text_quads(s: &str, x: f32, y: f32, scale: f32, out: &mut Vec<Quad>) {
+    let mut cx = x;
+    for c in s.chars() {
+        push_char_quads(c, cx, y, scale, out);
+        cx += CHAR_W * scale;
+    }
+}
+
+/// Submits `quads` as one `GL_QUADS` batch: the single draw call of a run.
+///
+/// An empty batch is skipped entirely (a run of spaces used to emit one empty
+/// `glBegin`/`glEnd` per glyph). Every primitive in this module sets its own
+/// colour before drawing, so not touching the colour state here is not
+/// observable.
+unsafe fn submit_quads(quads: &[Quad], color: [f32; 4]) {
+    if quads.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    QUAD_DRAWS.with(|draws| draws.set(draws.get() + 1));
+    gl::glColor4f(color[0], color[1], color[2], color[3]);
+    gl::glBegin(gl::GL_QUADS);
+    for quad in quads {
+        gl::glVertex2f(quad[0], quad[1]);
+        gl::glVertex2f(quad[2], quad[1]);
+        gl::glVertex2f(quad[2], quad[3]);
+        gl::glVertex2f(quad[0], quad[3]);
     }
     gl::glEnd();
 }
 
+/// Draws one character as a single text run.
+pub unsafe fn char_at(c: char, x: f32, y: f32, scale: f32, color: [f32; 4]) {
+    let mut buf = [0u8; 4];
+    text(c.encode_utf8(&mut buf), x, y, scale, color);
+}
+
+/// Draws a text run: every glyph quad goes into one reused buffer and the run
+/// is submitted as one `GL_QUADS` draw.
 pub unsafe fn text(s: &str, x: f32, y: f32, scale: f32, color: [f32; 4]) {
-    let mut cx = x;
-    for c in s.chars() {
-        char_at(c, cx, y, scale, color);
-        cx += CHAR_W * scale;
-    }
+    #[cfg(test)]
+    capture_text_run(s, x, y, scale, color);
+    TEXT_QUADS.with(|buffer| {
+        let mut quads = buffer.borrow_mut();
+        quads.clear();
+        push_text_quads(s, x, y, scale, &mut quads);
+        submit_quads(&quads, color);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Batch submissions made by [`submit_quads`] on this thread: the batching
+    /// pin's draw-call counter.
+    static QUAD_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Text runs captured from the real [`text`] path while armed by
+    /// [`with_text_capture`].
+    static TEXT_CAPTURE: std::cell::RefCell<Option<Vec<TextRun>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One text run as [`text`] received it, for the bit-identical pins.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+struct TextRun {
+    text: String,
+    x: f32,
+    y: f32,
+    scale: f32,
+    color: [f32; 4],
+}
+
+#[cfg(test)]
+fn capture_text_run(s: &str, x: f32, y: f32, scale: f32, color: [f32; 4]) {
+    TEXT_CAPTURE.with(|capture| {
+        if let Some(runs) = capture.borrow_mut().as_mut() {
+            runs.push(TextRun {
+                text: s.to_string(),
+                x,
+                y,
+                scale,
+                color,
+            });
+        }
+    });
+}
+
+/// Runs `f` while capturing every text run it draws, and returns them.
+#[cfg(test)]
+fn with_text_capture<T>(f: impl FnOnce() -> T) -> (T, Vec<TextRun>) {
+    TEXT_CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
+    let value = f();
+    let runs = TEXT_CAPTURE
+        .with(|capture| capture.borrow_mut().take())
+        .unwrap_or_default();
+    (value, runs)
 }
 
 pub unsafe fn text_shadow(s: &str, x: f32, y: f32, scale: f32, color: [f32; 4]) {
@@ -3398,6 +3498,289 @@ mod tests {
         assert_eq!(glyph('a'), glyph('A'));
         assert_eq!(glyph('?'), [0x02, 0x01, 0x51, 0x09, 0x06]);
         assert_eq!(glyph('\u{2603}'), [0x7F, 0x41, 0x41, 0x41, 0x7F]);
+    }
+
+    // -- Text batching -----------------------------------------------------
+    //
+    // A text run used to be one `glBegin(GL_QUADS)`/`glEnd` per glyph. It is
+    // now one batch per run. These pins prove both halves: the vertex stream is
+    // bit-identical to the per-glyph stream, and the draw-call count dropped.
+
+    /// The pre-batching vertex stream, re-implemented literally: one
+    /// `glBegin(GL_QUADS)` per character, the same four vertices per lit pixel
+    /// in the same order. Batching must not move a single vertex relative to
+    /// this.
+    fn legacy_text_vertices(s: &str, x: f32, y: f32, scale: f32) -> Vec<[f32; 2]> {
+        let mut out = Vec::new();
+        let mut cx = x;
+        for c in s.chars() {
+            for (col, &bits) in glyph(c).iter().enumerate() {
+                for row in 0..7i32 {
+                    if bits & (1 << row) != 0 {
+                        let px = cx + col as f32 * scale;
+                        let py = y + row as f32 * scale;
+                        out.push([px, py]);
+                        out.push([px + scale, py]);
+                        out.push([px + scale, py + scale]);
+                        out.push([px, py + scale]);
+                    }
+                }
+            }
+            cx += CHAR_W * scale;
+        }
+        out
+    }
+
+    /// The batched run's vertices, unrolled from its quads in submission order.
+    fn batched_text_vertices(s: &str, x: f32, y: f32, scale: f32) -> Vec<[f32; 2]> {
+        let mut quads = Vec::new();
+        push_text_quads(s, x, y, scale, &mut quads);
+        quads
+            .iter()
+            .flat_map(|q| [[q[0], q[1]], [q[2], q[1]], [q[2], q[3]], [q[0], q[3]]])
+            .collect()
+    }
+
+    /// Bit-identical means bit-identical: compare the raw f32 patterns, so a
+    /// `-0.0`/`0.0` flip or a last-ulp change fails too.
+    fn assert_run_is_bit_identical(run: &TextRun) {
+        let before = legacy_text_vertices(&run.text, run.x, run.y, run.scale);
+        let after = batched_text_vertices(&run.text, run.x, run.y, run.scale);
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "{:?} changed its vertex count",
+            run.text
+        );
+        for (index, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(
+                (a[0].to_bits(), a[1].to_bits()),
+                (b[0].to_bits(), b[1].to_bits()),
+                "vertex {index} of {:?} moved",
+                run.text
+            );
+        }
+    }
+
+    fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    }
+
+    /// FNV-1a over every run descriptor (text, position, scale, colour) and
+    /// every vertex bit pattern: the full command/vertex digest.
+    fn digest_runs(runs: &[TextRun]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for run in runs {
+            hash = fnv1a(hash, run.text.as_bytes());
+            hash = fnv1a(hash, &[0xff]); // run separator
+            for value in [run.x, run.y, run.scale] {
+                hash = fnv1a(hash, &value.to_bits().to_le_bytes());
+            }
+            for value in run.color {
+                hash = fnv1a(hash, &value.to_bits().to_le_bytes());
+            }
+            let mut quads = Vec::new();
+            push_text_quads(&run.text, run.x, run.y, run.scale, &mut quads);
+            for quad in quads {
+                for value in quad {
+                    hash = fnv1a(hash, &value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        hash
+    }
+
+    /// Pinned full digest of the 1280x720 reference frame's text runs.
+    const REFERENCE_FRAME_DIGEST: u64 = 0x05ac_3654_7b3d_3df8;
+    /// Pinned full digest of the wrapped paragraph's lines.
+    const WRAPPED_STRING_DIGEST: u64 = 0xed2a_3ec3_49fe_d00c;
+
+    /// A 1280x720 HUD frame with every overlay live: retained panels, wanted
+    /// stars, hit markers, damage vignette, speedo, minimap, subtitle, prompt,
+    /// status line and ammo gauge.
+    fn reference_frame() -> (HudState<'static>, HudExtras) {
+        const BLIPS: &[(f32, f32, u8)] = &[
+            (12.0, -40.0, crate::hud::MinimapLayout::BLIP_OBJECTIVE),
+            (-80.0, 15.0, crate::hud::MinimapLayout::BLIP_POLICE),
+            (250.0, 250.0, crate::hud::MinimapLayout::BLIP_ENEMY),
+        ];
+        let state = HudState {
+            win_w: 1280.0,
+            win_h: 720.0,
+            objective: "GET THE CAR",
+            objective_sub: Some("FOLLOW THE ROAD"),
+            subtitle: Some("BRAD: Get in the car."),
+            money: 1_234_567,
+            money_required: 2_000_000,
+            health: 42.0,
+            max_health: 100.0,
+            ammo: 96,
+            magazine: 12,
+            weapon: "PISTOL",
+            cops_remaining: 7,
+            wanted: 3,
+            speed_kmh: 128.0,
+            in_vehicle: true,
+            fps: 60.0,
+            elapsed: 754.0,
+            crosshair_spread: 0.5,
+            show_crosshair: true,
+            interact_prompt: Some("PRESS E TO OPEN"),
+            heading_deg: 90.0,
+            player_yaw: 1.25,
+            blips: BLIPS,
+        };
+        let mut extras = HudExtras {
+            damage: 0.9,
+            wanted_exact: Some(3.5),
+            ammo: Some(AmmoGauge::new(12, 30, 96).reloading(0.4)),
+            ..HudExtras::default()
+        };
+        extras.hits.hit(false);
+        extras.hits.hit(true);
+        (state, extras)
+    }
+
+    /// 1280x720 is the reference frame contract. Every text run of a full
+    /// frame is checked vertex-for-vertex against the pre-batching stream, and
+    /// the whole frame's text is pinned by digest.
+    #[test]
+    fn the_1280x720_reference_frame_is_bit_identical_after_batching() {
+        let (state, mut extras) = reference_frame();
+        let (drew, runs) = with_text_capture(|| unsafe { draw_with_extras(&state, &mut extras) });
+        assert!(drew);
+        assert!(runs.len() >= 20, "only {} text runs captured", runs.len());
+        // The frame really exercises the overlays, not just the panels.
+        assert!(runs.iter().any(|run| run.text.contains("FPS")));
+        assert!(runs.iter().any(|run| run.text == "BRAD: Get in the car."));
+        assert!(runs.iter().any(|run| run.text == "12 / 96"));
+        assert!(runs.iter().any(|run| run.text == "PRESS E TO OPEN"));
+        let per_glyph: usize = runs.iter().map(|run| run.text.chars().count()).sum();
+        assert!(
+            per_glyph >= runs.len() * 4,
+            "{per_glyph} per-glyph draws -> {} batched runs",
+            runs.len()
+        );
+        for run in &runs {
+            assert_run_is_bit_identical(run);
+        }
+        assert_eq!(
+            digest_runs(&runs),
+            REFERENCE_FRAME_DIGEST,
+            "the 1280x720 reference frame text moved"
+        );
+    }
+
+    /// A long string wrapped by the real paragraph layout at 1280x720: each
+    /// wrapped line is a separate run, checked and digested like the frame.
+    #[test]
+    fn a_long_wrapped_string_is_bit_identical_after_batching() {
+        use crate::ui::{UiCommand, UiTree, Widget};
+        let viewport = Vec2::new(1280.0, 720.0);
+        let long = "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG WHILE THE \
+                    SLOW GREEN TURTLE CROSSES THE WIDE RIVER AND THE WIND \
+                    CARRIES THE LAST LEAVES OF AUTUMN ACROSS THE EMPTY \
+                    ROAD TOWARD THE DISTANT HILLS WHERE THE OLD MILL \
+                    STILL TURNS IN THE COLD MORNING AIR";
+        let tree = UiTree::new(Widget::Paragraph {
+            text: long.to_string(),
+            scale: 1.2,
+            color: [0.9, 0.9, 0.9, 1.0],
+            max_width: 420.0,
+        });
+        let lines: Vec<(String, Vec2, f32, [f32; 4])> = tree
+            .layout(viewport)
+            .into_iter()
+            .filter_map(|command| match command {
+                UiCommand::Text {
+                    text,
+                    position,
+                    scale,
+                    color,
+                } => Some((text, position, scale, color)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lines.len() >= 4,
+            "the paragraph must wrap: {} line(s)",
+            lines.len()
+        );
+        let ((), runs) = with_text_capture(|| {
+            for (line, position, scale, color) in &lines {
+                // Safe: GL entry points are no-ops without a context in tests.
+                unsafe { text(line, position.x, position.y, *scale, *color) };
+            }
+        });
+        assert_eq!(runs.len(), lines.len());
+        for run in &runs {
+            assert_run_is_bit_identical(run);
+        }
+        assert_eq!(
+            digest_runs(&runs),
+            WRAPPED_STRING_DIGEST,
+            "the wrapped string's text moved"
+        );
+    }
+
+    /// Before: one `glBegin/glEnd` per character (`char_at` per glyph). After:
+    /// one per run. The counter comes from the real submission path.
+    #[test]
+    fn batching_turns_one_draw_per_glyph_into_one_per_run() {
+        for run in [
+            "PROLOGUE - LUDENDORFF 2004",
+            "HOSTILES: 12   $1,234,567   60 FPS   00:12",
+            "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG 0123456789",
+        ] {
+            let per_glyph = run.chars().count();
+            QUAD_DRAWS.with(|draws| draws.set(0));
+            // Safe: GL entry points are no-ops without a context in tests.
+            unsafe { text(run, 10.0, 20.0, 1.0, [1.0, 1.0, 1.0, 1.0]) };
+            let batched = QUAD_DRAWS.with(|draws| draws.get());
+            assert_eq!(batched, 1, "{run:?} must be one draw call");
+            assert!(
+                per_glyph > batched,
+                "{run:?}: {per_glyph} per-glyph draws did not drop below {batched}"
+            );
+        }
+        // An empty run (or one with no lit pixels) submits nothing at all.
+        for run in ["", "   "] {
+            QUAD_DRAWS.with(|draws| draws.set(0));
+            unsafe { text(run, 0.0, 0.0, 1.0, [1.0; 4]) };
+            assert_eq!(QUAD_DRAWS.with(|draws| draws.get()), 0, "{run:?}");
+        }
+        // `char_at` keeps its contract: one glyph, one batch.
+        QUAD_DRAWS.with(|draws| draws.set(0));
+        unsafe { char_at('A', 0.0, 0.0, 2.0, [1.0; 4]) };
+        assert_eq!(QUAD_DRAWS.with(|draws| draws.get()), 1);
+    }
+
+    /// Hostile run inputs keep the exact old vertex stream, including the NaN
+    /// payloads the arithmetic produces.
+    #[test]
+    fn batching_is_bit_identical_for_hostile_run_inputs() {
+        for (text, x, y, scale) in [
+            ("", f32::NAN, 0.0, 1.0),
+            ("A", f32::INFINITY, f32::NEG_INFINITY, 1.0),
+            ("HELLO", -0.0, 0.0, 0.0),
+            ("HELLO", 0.0, 0.0, -2.0),
+            ("HELLO", 1e30, -1e30, 1e30),
+            ("\u{2603}\u{1F600}", 3.0, 4.0, f32::NAN),
+        ] {
+            let run = TextRun {
+                text: text.to_string(),
+                x,
+                y,
+                scale,
+                color: [1.0; 4],
+            };
+            assert_run_is_bit_identical(&run);
+        }
     }
 
     fn approx(actual: f32, expected: f32) {
