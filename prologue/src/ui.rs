@@ -8224,32 +8224,16 @@ mod tests {
                     && marker.x <= layout.rect.x + layout.rect.w + slack
                     && marker.y >= layout.rect.y - slack
                     && marker.y <= layout.rect.y + layout.rect.h + slack;
-                let finite_world = world.x.is_finite() && world.y.is_finite();
-                let all_nan = world.x.is_nan() && world.y.is_nan();
-                if finite_world || all_nan {
-                    assert!(
-                        marker.x.is_finite() && marker.y.is_finite() && inside,
-                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
-                        layout.rect
-                    );
-                } else if world.x.is_nan() || world.y.is_nan() {
-                    // Cross-scope defect in `hud::clamp_to_rect`: a mixed NaN
-                    // point whose finite axis is the rect centre comes back
-                    // (NaN, NaN) through `0 * inf`; any other point pins.
-                    assert!(
-                        (marker.x.is_finite() && marker.y.is_finite() && inside)
-                            || (marker.x.is_nan() && marker.y.is_nan()),
-                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
-                        layout.rect
-                    );
-                } else {
-                    // An infinite axis has no bearing: it must pin to an edge.
-                    assert!(
-                        marker.x.is_finite() && marker.y.is_finite() && inside,
-                        "case {case}: marker {marker:?} for {world:?} leaves {:?}",
-                        layout.rect
-                    );
-                }
+                // One policy for every input class: finite points clamp by
+                // bearing, an infinite axis pins to its edge, a NaN axis reads
+                // as the rect centre (all-NaN falls back to the top edge). The
+                // marker must therefore always be finite and inside the rect;
+                // a regression in `hud::clamp_to_rect` fails here too.
+                assert!(
+                    marker.x.is_finite() && marker.y.is_finite() && inside,
+                    "case {case}: marker {marker:?} for {world:?} leaves {:?}",
+                    layout.rect
+                );
                 let (waypoint, _) = layout.waypoint_marker(world);
                 assert!(
                     waypoint.x.to_bits() == marker.x.to_bits()
