@@ -1524,4 +1524,430 @@ mod tests {
         }
         assert!(peak <= 1.0, "the limiter bounds the hostile chain: {peak}");
     }
+
+    // -- Hostile-input sweep ------------------------------------------------
+
+    /// xorshift32: deterministic, dependency-free, identical on every run.
+    struct Rng(u32);
+
+    impl Rng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+            values[(self.next_u32() as usize) % values.len()]
+        }
+
+        fn coin(&mut self) -> bool {
+            self.next_u32() & 1 == 0
+        }
+    }
+
+    /// The numeric worst cases a caller can write into the public surface.
+    const HOSTILE: [f32; 16] = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0e30,
+        -1.0e30,
+        1.0e-30,
+        0.5,
+    ];
+
+    /// Rates across and beyond the documented `MIN_SAMPLE_RATE..=MAX` range.
+    const RATES: [f32; 17] = [
+        f32::NAN,
+        0.0,
+        -48_000.0,
+        1.0,
+        8.0,
+        11.0,
+        MIN_SAMPLE_RATE - 1.0,
+        MIN_SAMPLE_RATE,
+        22_050.0,
+        44_100.0,
+        48_000.0,
+        96_000.0,
+        192_000.0,
+        MAX_SAMPLE_RATE,
+        MAX_SAMPLE_RATE + 1.0,
+        f32::MAX,
+        f32::INFINITY,
+    ];
+
+    /// Buffer shapes the sweep feeds the bus, beyond single random values.
+    #[derive(Clone, Copy, Debug)]
+    enum Buffer {
+        Random,
+        Silence,
+        Dc,
+        Impulses,
+        Denormal,
+        Huge,
+        Tone,
+    }
+
+    const BUFFERS: [Buffer; 7] = [
+        Buffer::Random,
+        Buffer::Silence,
+        Buffer::Dc,
+        Buffer::Impulses,
+        Buffer::Denormal,
+        Buffer::Huge,
+        Buffer::Tone,
+    ];
+
+    fn buffer_frame(rng: &mut Rng, buffer: Buffer, index: usize) -> (f32, f32) {
+        match buffer {
+            Buffer::Random => (rng.pick(&HOSTILE), rng.pick(&HOSTILE)),
+            Buffer::Silence => (0.0, 0.0),
+            Buffer::Dc => (0.5, -0.25),
+            Buffer::Impulses => {
+                if index.is_multiple_of(37) {
+                    (1.0e6, -1.0e6)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            Buffer::Denormal => (f32::MIN_POSITIVE, -f32::MIN_POSITIVE),
+            Buffer::Huge => (f32::MAX, -f32::MAX),
+            Buffer::Tone => {
+                let sample = (index as f32 * 0.05).sin() * 0.5;
+                (sample, -sample)
+            }
+        }
+    }
+
+    /// Writes hostile values into every public section setting.
+    fn hostile_config(rng: &mut Rng, bus: &mut MasterBus) {
+        for band in EqBand::ALL {
+            let filter = bus.eq_mut(band);
+            filter.configure(rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE));
+            filter.set_enabled(rng.coin());
+        }
+        bus.compressor_mut().set_settings(CompressorSettings {
+            enabled: rng.coin(),
+            threshold_db: rng.pick(&HOSTILE),
+            ratio: rng.pick(&HOSTILE),
+            attack_seconds: rng.pick(&HOSTILE),
+            release_seconds: rng.pick(&HOSTILE),
+            knee_db: rng.pick(&HOSTILE),
+            makeup_db: rng.pick(&HOSTILE),
+        });
+        bus.limiter_mut().set_enabled(rng.coin());
+        bus.limiter_mut().set_threshold(rng.pick(&HOSTILE));
+    }
+
+    /// The invariants the public getters must keep after any hostile write.
+    fn assert_bus_invariants(bus: &MasterBus) {
+        assert!(
+            (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&bus.sample_rate()),
+            "rate {} escaped the documented range",
+            bus.sample_rate()
+        );
+        for band in EqBand::ALL {
+            let filter = bus.eq(band);
+            let max_frequency = (bus.sample_rate() * 0.45).max(MIN_FREQUENCY_HZ);
+            assert!(
+                (MIN_FREQUENCY_HZ..=max_frequency).contains(&filter.frequency_hz()),
+                "band {band:?} frequency {} outside 10..={max_frequency}",
+                filter.frequency_hz()
+            );
+            assert!(
+                filter.gain_db().abs() <= MAX_GAIN_DB,
+                "band {band:?} gain {}",
+                filter.gain_db()
+            );
+            assert!(
+                (MIN_Q..=MAX_Q).contains(&filter.q()),
+                "band {band:?} Q {}",
+                filter.q()
+            );
+            let coefficients = filter.coefficients();
+            for coefficient in [
+                coefficients.b0,
+                coefficients.b1,
+                coefficients.b2,
+                coefficients.a1,
+                coefficients.a2,
+            ] {
+                assert!(
+                    coefficient.is_finite(),
+                    "band {band:?} coefficient {coefficient}"
+                );
+            }
+            assert!(
+                coefficients.pole_radius() < 1.0,
+                "band {band:?} unstable: pole radius {}",
+                coefficients.pole_radius()
+            );
+        }
+        let settings = bus.compressor().settings();
+        assert!((-96.0..=24.0).contains(&settings.threshold_db));
+        assert!((1.0..=20.0).contains(&settings.ratio));
+        assert!((1.0e-4..=2.0).contains(&settings.attack_seconds));
+        assert!((1.0e-3..=10.0).contains(&settings.release_seconds));
+        assert!((0.0..=24.0).contains(&settings.knee_db));
+        assert!((-24.0..=24.0).contains(&settings.makeup_db));
+        assert!((0.05..=0.99).contains(&bus.limiter().threshold()));
+    }
+
+    /// One seeded run over every rate: each case resets, proves a zero buffer
+    /// is exact silence, then processes changing hostile configs and returns a
+    /// bit transcript for the replay check.
+    fn run_master_bus_hostile_sweep(seed: u32) -> Vec<u32> {
+        const CASES_PER_RATE: usize = 6;
+        const FRAMES_PER_CASE: usize = 256;
+        const RECONFIGURE_EVERY: usize = 32;
+
+        let zero_frames = FADE_SAMPLES as usize;
+        let ceiling = LIMITER_CEILING as f32 + 1.0e-6;
+        let mut rng = Rng::new(seed);
+        let mut transcript = Vec::new();
+        for rate in RATES {
+            let mut bus = MasterBus::new(rate);
+            assert_bus_invariants(&bus);
+            for case in 0..CASES_PER_RATE {
+                hostile_config(&mut rng, &mut bus);
+                assert_bus_invariants(&bus);
+                // Cleared memory: a zero buffer must come out as exact
+                // silence whatever the configuration.
+                bus.reset();
+                for frame in 0..zero_frames {
+                    let (left, right) = bus.process_frame(0.0, 0.0);
+                    assert_eq!(
+                        (left, right),
+                        (0.0, 0.0),
+                        "rate {rate} case {case} zero frame {frame}"
+                    );
+                    transcript.push(left.to_bits());
+                    transcript.push(right.to_bits());
+                }
+
+                let buffer = rng.pick(&BUFFERS);
+                // Frames since any section was last active. Once it exceeds a
+                // full fade the chain is in pure bypass and must be
+                // bit-identical to its input (including NaN/inf).
+                let mut quiet_frames = 0usize;
+                for frame in 0..FRAMES_PER_CASE {
+                    if frame > 0 && frame.is_multiple_of(RECONFIGURE_EVERY) {
+                        if rng.coin() {
+                            hostile_config(&mut rng, &mut bus);
+                            assert_bus_invariants(&bus);
+                        } else {
+                            // Toggle one band mid-stream, keeping its settings.
+                            let band = rng.pick(&EqBand::ALL);
+                            let filter = bus.eq_mut(band);
+                            let enabled = filter.enabled();
+                            filter.set_enabled(!enabled);
+                        }
+                    }
+                    let (input_left, input_right) = buffer_frame(&mut rng, buffer, frame);
+                    if bus.is_active() {
+                        quiet_frames = 0;
+                    } else {
+                        quiet_frames += 1;
+                    }
+                    let (left, right) = bus.process_frame(input_left, input_right);
+                    transcript.push(left.to_bits());
+                    transcript.push(right.to_bits());
+
+                    // No invented non-finite values: anything non-finite is
+                    // the documented bypass passthrough, and a finite input
+                    // always comes out finite.
+                    for (input, output) in
+                        [(input_left, left), (input_right, right)]
+                    {
+                        if input.is_finite() {
+                            assert!(
+                                output.is_finite(),
+                                "rate {rate} case {case} frame {frame}: {input} -> {output}"
+                            );
+                        } else {
+                            assert!(
+                                output.is_finite() || output.to_bits() == input.to_bits(),
+                                "rate {rate} case {case} frame {frame}: \
+                                 {input} became {output}"
+                            );
+                        }
+                    }
+                    if quiet_frames > zero_frames {
+                        assert_eq!(
+                            (left.to_bits(), right.to_bits()),
+                            (input_left.to_bits(), input_right.to_bits()),
+                            "rate {rate} case {case} frame {frame}: \
+                             pure bypass must be bit-identical"
+                        );
+                    }
+                    if bus.limiter().enabled() {
+                        assert!(
+                            left.abs() <= ceiling && right.abs() <= ceiling,
+                            "rate {rate} case {case} frame {frame}: \
+                             ({left}, {right}) escaped the limiter ceiling {ceiling}"
+                        );
+                    }
+                    let compressor = bus.compressor();
+                    let gain = compressor.current_gain();
+                    assert!(
+                        gain.is_finite() && (1.0e-6..=1.0).contains(&gain),
+                        "rate {rate} case {case} frame {frame}: envelope {gain}"
+                    );
+                    let meter = compressor.gain_reduction_db();
+                    assert!(
+                        meter.is_finite() && (0.0..=120.0).contains(&meter),
+                        "rate {rate} case {case} frame {frame}: meter {meter}"
+                    );
+                }
+            }
+        }
+        transcript
+    }
+
+    #[test]
+    fn hostile_master_bus_sweep_stays_finite_and_bounded() {
+        let transcript = run_master_bus_hostile_sweep(0x0BAD_5EED);
+        assert_eq!(
+            transcript.len(),
+            RATES.len() * 6 * (FADE_SAMPLES as usize + 256) * 2
+        );
+    }
+
+    #[test]
+    fn the_hostile_master_bus_sweep_is_deterministic() {
+        let first = run_master_bus_hostile_sweep(0xA5A5_5EED);
+        assert_eq!(
+            first,
+            run_master_bus_hostile_sweep(0xA5A5_5EED),
+            "the same seed must replay bit-exactly"
+        );
+        assert_ne!(
+            first,
+            run_master_bus_hostile_sweep(0xA5A5_5EEE),
+            "the seed must select the cases"
+        );
+    }
+
+    #[test]
+    fn toggling_a_band_mid_stream_follows_the_documented_fade() {
+        // The dry/wet blend ramps by exactly 1/FADE_SAMPLES per sample, so
+        // during a toggle the output must be the linear blend of the bypassed
+        // and the fully filtered signal: no step beyond that ramp can appear.
+        let corpus = [
+            0.0f32,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            0.25,
+            -0.25,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+        ];
+        let configurations = [
+            (200.0f32, 12.0f32, std::f32::consts::FRAC_1_SQRT_2),
+            (f32::NAN, f32::INFINITY, f32::NAN),
+            (-1.0e9, 1.0e9, 20.0),
+            (1_000.0, -24.0, MIN_Q),
+            (f32::MAX, -f32::MAX, f32::MAX),
+        ];
+        for rate in [22.05f32, 44_100.0, 48_000.0, 192_000.0, 768_000.0] {
+            for band in EqBand::ALL {
+                for (frequency, gain, q) in configurations {
+                    let mut fully = Biquad::new(band, rate);
+                    fully.configure(frequency, gain, q);
+                    fully.set_enabled(true);
+                    let mut bypassed = Biquad::new(band, rate);
+                    bypassed.configure(frequency, gain, q);
+                    let mut toggled = Biquad::new(band, rate);
+                    toggled.configure(frequency, gain, q);
+
+                    // The filter state is independent of the bypass, so all
+                    // three stay in lockstep while warming up.
+                    let mut index = 0usize;
+                    for _ in 0..2_000 {
+                        let value = corpus[index % corpus.len()];
+                        index += 1;
+                        fully.process_mono(value);
+                        bypassed.process_mono(value);
+                        toggled.process_mono(value);
+                    }
+
+                    toggled.set_enabled(true);
+                    for step in 1..=FADE_SAMPLES as usize {
+                        let value = corpus[index % corpus.len()];
+                        index += 1;
+                        let filtered = fully.process_mono(value);
+                        let dry = bypassed.process_mono(value);
+                        let blended = toggled.process_mono(value);
+                        let mix = step as f32 / FADE_SAMPLES;
+                        let expected = saturate(dry + (filtered - dry) * mix);
+                        assert!(
+                            (blended - expected).abs()
+                                <= 1.0e-5 * (1.0 + expected.abs()),
+                            "rate {rate} band {band:?} f {frequency} g {gain} q {q} \
+                             step {step}: {blended} != {expected}"
+                        );
+                        // A convex blend can never overshoot its endpoints.
+                        assert!(
+                            blended.abs()
+                                <= dry.abs().max(filtered.abs()) + 1.0e-6,
+                            "rate {rate} band {band:?} step {step}: \
+                             {blended} overshot ({dry}, {filtered})"
+                        );
+                    }
+                    // The fade completed: the output is the filtered signal.
+                    let value = corpus[index % corpus.len()];
+                    index += 1;
+                    assert_eq!(
+                        toggled.process_mono(value).to_bits(),
+                        fully.process_mono(value).to_bits(),
+                        "rate {rate} band {band:?}: fade did not land on the wet signal"
+                    );
+
+                    // Disabling ramps back down to exact bypass.
+                    toggled.set_enabled(false);
+                    for step in (0..FADE_SAMPLES as usize).rev() {
+                        let value = corpus[index % corpus.len()];
+                        index += 1;
+                        let filtered = fully.process_mono(value);
+                        let dry = bypassed.process_mono(value);
+                        let blended = toggled.process_mono(value);
+                        let mix = step as f32 / FADE_SAMPLES;
+                        let expected = saturate(dry + (filtered - dry) * mix);
+                        assert!(
+                            (blended - expected).abs()
+                                <= 1.0e-5 * (1.0 + expected.abs()),
+                            "rate {rate} band {band:?} disable step {step}: \
+                             {blended} != {expected}"
+                        );
+                    }
+                    let value = corpus[index % corpus.len()];
+                    assert_eq!(
+                        toggled.process_mono(value).to_bits(),
+                        value.to_bits(),
+                        "rate {rate} band {band:?}: disable did not restore bypass"
+                    );
+                }
+            }
+        }
+    }
 }
