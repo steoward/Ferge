@@ -22,7 +22,8 @@ implemented, tested and merged.
   `(role, epoch, sequence)` and the transport reuses sequence numbers for
   retransmissions and ACK-only datagrams. The wire version was bumped as the
   design's option 1: a tagged datagram uses magic `FGT2`, an unkeyed channel
-  keeps `FGT1` (the prologue netplay path has no session key), and
+  keeps `FGT1` (the plain in-process netplay constructors have no session
+  key; production netplay uses the authenticated path, see below), and
   `PROTOCOL_VERSION = 4` refuses v3 peers loudly instead of serving them an
   unauthenticated header; v2 stays the documented legacy path and never
   receives tagged datagrams. Pins (`header_auth_tests`, `crates/net/src/transport.rs`):
@@ -33,8 +34,10 @@ implemented, tested and merged.
   control, and a measured tag cost (16 bytes; CPU next to a ChaCha20-Poly1305
   seal of the same payload). Scope stated in the design: this protects
   post-handshake datagrams; HELLO/challenge/WELCOME stay end-to-end protected
-  by the transcript but not per frame, and no production code composes a
-  session over the transport yet, so netplay remains plain.
+  by the transcript but not per frame. The closing claim that netplay stayed
+  plain is superseded: production netplay now composes a session over the
+  transport (`NetplaySession::new_authenticated`, `prologue/src/app.rs:415`,
+  `af67f96`/`8ae431f`), while an unkeyed channel still uses `FGT1`.
 
 - **Wave 21 — the in-band rekey is deleted, not repaired** (`security-net` #7;
   record: `docs/reviews/wave-20-net.md` §#7, contract:
@@ -581,19 +584,21 @@ findings in the archived audit below. See the [FreePi handoff](FREEPI_HANDOFF.md
 
 | Audit item | Change | Remaining scope |
 |---|---|---|
-| 7 | The two wheel sizes share lazy meshes. Hidden attached wheels skip initialization. The odometer and phase reduction use `f64`. | Consumers assigning an `f32` to the public odometer must convert it. |
+| 7 | The two wheel sizes share lazy meshes. Hidden attached wheels skip initialization. The odometer and phase reduction use `f64`. | Consumers assigning an `f32` to the public odometer must convert it (`prologue/src/vehicles.rs:415`; the internal step widens at `:749-755`). |
 | 13 | VM snapshots now bind to the serialized program using a cached SHA-256 digest. Changed bytecode, strings and native declarations fail before restore. | Hosts constructing snapshots must supply the new fingerprint and keep native implementations compatible. |
 | 14 | Vehicle skeleton candidates use an eight-byte, case-insensitive tag including NUL. Deterministic boundary tests replace a timing ratio. The display loader can substitute zero for non-finite UV components and logs the count. | Strict cache readers still reject every non-finite component. Other assembly findings need review. |
 | 15 | The Blender exporter includes both chunk headers in the total GLB length. The export smoke test checks header length and chunk boundaries. | Regenerate old malformed exports before use. The Rust container reader remains strict. |
-| 17 | The animation API documents the parent-order precondition and invalid-input panic. | State-machine and animator findings remain. |
-| 22 | Native windows are thread-affine. Compile-fail tests cover both traits. Cloth collision reuses its expanded bounds. | Other platform and physics findings remain. |
-| 23 | Deferred rendering returns the exact projection to overlays. BMP output reuses one row. TAA documentation explains clipping and rejection. | Author detail and wrinkle controls from assets. |
-| 24 | Level rays already used world distances and terrain triangle traversal. Extreme finite input scales and near-unit cutoffs now have tests. | Review LOS invalidation and remaining integration cases. |
-| 27 | Path flags reject empty values and missing values before short flags. Smoke validation checks durations and accuracy bounds. | Two-peer gameplay, converter and tooling work remain. |
+| 17 | The animation API documents the parent-order precondition and invalid-input panic. | None: `qa-state-machine.md` is traced closed (wave 18, item 17), and the F2 end-to-end GLB check exists (`prologue/src/skinned.rs:4888`, pin `tracked_animation_glb_drives_the_animator_and_the_skinned_path`). |
+| 22 | Native windows are thread-affine. Compile-fail tests cover both traits. Cloth collision reuses its expanded bounds. | None: the platform/physics remainder was traced resolved in wave 17 (item 22; `888917f` removed the `Send`/`Sync` impls, `3532aaf` fixed clip ownership, compile-fail pins `crates/platform/src/window.rs:514-522`). |
+| 23 | Deferred rendering returns the exact projection to overlays. BMP output reuses one row. TAA documentation explains clipping and rejection. | None: detail/wrinkle controls are authored from glTF material extras (`GltfMaterialExtras`, `crates/asset/src/model.rs:283-330`, wave 17) and carried to the deferred and forward paths (`crates/render/src/deferred.rs:2911`, `bacf659`; `a25cffd`). |
+| 24 | Level rays already used world distances and terrain triangle traversal. Extreme finite input scales and near-unit cutoffs now have tests. | None: LOS invalidation and the remaining integration cases were traced in wave 17 (item 24; memo fingerprint `prologue/src/collision.rs:483-549`, cop LOS cache `prologue/src/actors.rs:939-952`). |
+| 27 | Path flags reject empty values and missing values before short flags. Smoke validation checks durations and accuracy bounds. | None: two-peer co-op netplay exists (`prologue/src/netplay.rs`), the converter lows are closed (`docs/reviews/qa-ycd-reaudit.md:192-211`, fixed by `e24fe62`), the `.ycd` YCD-8-13 rows are closed in the same re-audit, and the tooling items are recorded fixed in item 27 (`.opencode/tests/ferge-routing.test.mjs`, `tools/gta_live_probe.ps1`). |
 
-The current network protocol is v3 with legacy v2 support. At `07c0f75`
-the server constructors still default to `hello_cookie: false`. The cookie
-challenge is enforced for v3 when configured. See item 12 for follow-up.
+The current network protocol is v4 (`crates/net/src/auth.rs:49`) with legacy
+v2 support (`:58`); v3 peers are refused. The HELLO cookie challenge is on by
+default for servers (`crates/net/src/session.rs:421,1405`) and never applies
+to v2 peers; `Session::without_hello_cookie`/`SessionTable::without_hello_cookie`
+turn it off. See item 12.
 The separate [blocked items](#blocked-or-out-of-scope) still apply.
 
 ## Archived ranked audit at `64ebff1`
@@ -1237,19 +1242,26 @@ untouched.
       Win32 registration or process lookup unless `-AllowInteractive` is passed,
       so a read-only probe cannot key the running game; `status` is untouched and
       `tools/measure_engine_processes.ps1` states its non-intrusive contract.
-    - **Minimal 2-peer multiplayer exists.** `prologue/src/netplay.rs` drives two
-      `NetplaySession`s over `ow_net`'s reliable channel: host-authoritative
-      snapshot deltas against a running baseline, a peer that applies them to a
-      caller-owned entity list (`apply_remote`), a fixed-tick counter driven from
-      the caller's clock, bounded local input, typed errors
+    - **Two-peer co-op netplay is wired into the app.** `prologue/src/netplay.rs`
+      drives two `NetplaySession`s over `ow_net`'s reliable channel:
+      host-authoritative snapshot deltas against a running baseline, a peer that
+      applies them to a caller-owned entity list (`apply_remote`), a fixed-tick
+      counter driven from the caller's clock, bounded local input, typed errors
       (`NetplayError`/`NetplayEvent`) and a `NetplayMode::Disabled` path that
-      leaves single-player untouched. Two-peer convergence is pinned in-module
-      and from outside the crate (`prologue/tests/netplay_tests.rs`,
-      3 tests), including the in-process deterministic transport
-      (`NetplaySession::pair`). Its module doc states the limits plainly: two
-      peers, no server loop or matchmaking, no NAT traversal; remote entities
-      lag one round trip (a co-op slice in the same module predicts the joining
-      player's input, but the app does not wire it up).
+      leaves single-player untouched. Production code constructs the
+      authenticated session (`NetplaySession::new_authenticated`,
+      `prologue/src/app.rs:415`, `af67f96`), runs the co-op host/join driver
+      (`prologue/src/app.rs:363-500`, `8ae431f`) and ships authoritative co-op
+      combat with predicted weapons and forged-report rejection (`2dedbe8`);
+      `--netplay` selects the mode. Two-peer convergence is pinned in-module and
+      from outside the crate (`prologue/tests/netplay_tests.rs`, 3 tests),
+      including the in-process deterministic transport (`NetplaySession::pair`)
+      and the authenticated driver pin
+      `the_authenticated_netplay_driver_replicates_the_host_world`
+      (`prologue/src/app.rs:8624`). The remaining limits are stated as limits,
+      not defects: two peers only, no server loop or matchmaking, no NAT
+      traversal (`prologue/src/netplay.rs:100-129`), and remote entities lag one
+      round trip.
     Remaining: none - the `.ycd` YCD-8-13 rows and the converter lows are **closed** (wave 26 re-audit: `docs/reviews/qa-ycd-reaudit.md`). For the record, wave7 F6/F7
     are fixed: inline empty values are rejected (`inline_path`,
     `prologue/src/main.rs:169-174`) and single-dash values refused
@@ -1320,7 +1332,7 @@ untouched.
       `+∞` leak as an extent), L-03 (`reuse_optional_string`'s `None` arm freed
       the buffer the function exists to reuse) and M-01 (`hud.rs:5-7` claimed "a
       steady HUD allocates nothing per frame", which was not true of the code).
-    - **Netplay consumer boundary (RESOLVED, latent).** One packet from anyone
+    - **Netplay consumer boundary (RESOLVED; was latent).** One packet from anyone
       who can reach the port could end a session through **three** independent
       paths: the transport error (closed in P4), `drain_transport` fatalising
       every recorded `TransportError` (a plain garbage datagram arrives as
@@ -1332,9 +1344,13 @@ untouched.
       keeps its `connected = false` and its error. Also fixed: `Ed25519Identity`
       existed but was never re-exported from `crates/net/src/lib.rs`, so the
       documented surface offered the `Identity` trait with no production
-      implementor. **Still open:** nothing in-tree constructs a
-      `NetplaySession` outside its tests, so this is a latent defect on a public
-      surface, not one the running game can hit.
+      implementor. The boundary is no longer latent: production code constructs
+      the session (`NetplaySession::new_authenticated`,
+      `prologue/src/app.rs:415`), and the drop-versus-fatal split is pinned by
+      `a_rejected_datagram_does_not_end_the_session`,
+      `a_delta_the_snapshot_cannot_apply_is_dropped_not_fatal` and
+      `only_dead_channel_conditions_stay_fatal`
+      (`prologue/src/netplay.rs:3602-3833`).
     - **Documentation claims audit (RESOLVED).** `README.md`, `COMPARISON.md`
       and `BENCHMARKS.md` carried claims that were false as written: "0
       warnings" (the workspace build emits one while a lane is mid-edit, so no
