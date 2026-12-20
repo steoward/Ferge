@@ -552,8 +552,11 @@ impl ParticleSystem {
 
     /// Snapshot for a renderer, one vertex per live particle.
     ///
-    /// Allocating convenience wrapper around [`Self::build_vertices_into`];
-    /// hot paths should pass their own buffer instead.
+    /// Allocating convenience wrapper around [`Self::build_vertices_into`]:
+    /// every call allocates one fresh `Vec` sized for the live particles, so a
+    /// per-frame caller should pass its own buffer to the `_into` form
+    /// instead.
+    #[must_use]
     pub fn build_vertices(&self) -> Vec<ParticleVertex> {
         let mut vertices = Vec::with_capacity(self.alive_count());
         self.build_vertices_into(&mut vertices);
@@ -1249,6 +1252,47 @@ mod tests {
         system.build_vertices_into(&mut buffer);
         assert_eq!(buffer.len(), 2);
         assert_eq!(buffer.capacity(), capacity);
+    }
+
+    /// The allocating wrapper's contract, pinned structurally.
+    ///
+    /// A counting-allocator probe is not available in this crate's test
+    /// binary: `deferred.rs` already declares the process's single
+    /// `#[global_allocator]`, and two are not allowed. The observable contract
+    /// is still checkable: `build_vertices` allocates a fresh, exact-size
+    /// buffer on every call (two live results never share storage), while
+    /// `build_vertices_into` reuses the caller's allocation without touching
+    /// the heap once its capacity fits.
+    #[test]
+    fn build_vertices_allocates_per_call_and_the_into_form_reuses() {
+        let mut system = ParticleSystem::new(config());
+        system.emit(Vec3::ZERO, 8);
+        assert_eq!(system.alive_count(), 8);
+
+        let first = system.build_vertices();
+        let second = system.build_vertices();
+        assert_eq!(first.len(), system.alive_count());
+        assert_eq!(
+            first.capacity(),
+            system.alive_count(),
+            "the wrapper sizes the buffer for exactly the live set"
+        );
+        assert_ne!(
+            first.as_ptr(),
+            second.as_ptr(),
+            "each call returns a fresh allocation"
+        );
+
+        let mut buffer = Vec::with_capacity(system.alive_count());
+        system.build_vertices_into(&mut buffer);
+        let (pointer, capacity) = (buffer.as_ptr(), buffer.capacity());
+        system.build_vertices_into(&mut buffer);
+        assert_eq!(
+            (buffer.as_ptr(), buffer.capacity()),
+            (pointer, capacity),
+            "the _into form must reuse the caller's allocation"
+        );
+        assert_eq!(buffer, first, "both forms agree on the vertices");
     }
 
     /// `alive_count` and the vertex builders agree on the live set even while

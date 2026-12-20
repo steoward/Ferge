@@ -258,6 +258,11 @@ pub fn apply_skinning_normals(
 }
 
 /// Convenience wrapper: skin both positions and normals.
+///
+/// Allocates two exact-size vectors, one per output. Hot paths should
+/// preallocate and call [`apply_skinning_positions`] and
+/// [`apply_skinning_normals`] with their own buffers instead.
+#[must_use]
 pub fn apply_skinning(
     skin: &Skin,
     base_positions: &[Vec3],
@@ -776,5 +781,96 @@ mod tests {
             "half turn lost: {:?}",
             rotation.rotate_vector(Vec3::new(1.0, 0.0, 0.0))
         );
+    }
+
+    // -- Allocation probe ---------------------------------------------------
+    //
+    // `apply_skinning` is the allocating convenience wrapper. Counting is per
+    // thread and off until a pin enables it, so the other tests running in
+    // parallel in this process are unaffected.
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
+        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn note_allocation() {
+        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_allocation();
+            System.realloc(pointer, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Runs `work` and returns its value with the number of heap allocations
+    /// it made on this thread.
+    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATION_COUNT.with(|count| count.set(0));
+        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
+        let value = work();
+        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
+        let count = ALLOCATION_COUNT.with(Cell::get);
+        (value, count)
+    }
+
+    /// The wrapper's allocation is real and exactly one buffer per output;
+    /// the out-parameter path allocates nothing once its buffers exist.
+    #[test]
+    fn apply_skinning_allocates_two_buffers_and_the_out_parameter_path_none() {
+        let skin = Skin::new(vec![influence(0, 0.5), influence(1, 0.5)]);
+        let matrices = vec![translation(1.0, 2.0, 3.0), Mat4::identity()];
+        let base = [Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)];
+        let normals = [Vec3::UP, Vec3::new(1.0, 0.0, 0.0)];
+
+        // Warm up the thread-local probe before measuring.
+        let _ = measure_allocations(|| apply_skinning(&skin, &base, &normals, &matrices));
+
+        let ((pos, nor), allocations) =
+            measure_allocations(|| apply_skinning(&skin, &base, &normals, &matrices));
+        assert_eq!(
+            allocations, 2,
+            "the wrapper allocates exactly one Vec per output"
+        );
+
+        let mut out_positions = vec![Vec3::ZERO; base.len()];
+        let mut out_normals = vec![Vec3::ZERO; normals.len()];
+        let ((), allocations) = measure_allocations(|| {
+            apply_skinning_positions(&skin, &base, &matrices, &mut out_positions);
+            apply_skinning_normals(&skin, &normals, &matrices, &mut out_normals);
+        });
+        assert_eq!(
+            allocations, 0,
+            "preallocated output buffers must not touch the heap"
+        );
+        assert_eq!((pos, nor), (out_positions, out_normals));
     }
 }
