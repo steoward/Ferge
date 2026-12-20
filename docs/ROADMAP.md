@@ -1159,8 +1159,13 @@ untouched.
     interior max 0.0693 < the unchanged 0.1 gate, coverage 254577/254577,
     geometry mismatch 0/932, no threshold relaxed. The one residual pixel
     (585,363) is a D24-vs-f32 depth tie at a box edge - two faces within a few
-    depth steps - not a defect; the TAA-resolved variant's visible residual
-    (interior max 0.3345, MAE 0.0098 < 0.02) is a separate item in the queue.
+    depth steps - not a defect; the TAA-resolved variant's recorded residual
+    (interior max 0.3345, MAE 0.0098) no longer reproduces at HEAD: it was a
+    point-sampled-reference-era doc number, and (435,219) is the HDR-clamp
+    history-rejection pixel fixed by `dd03b5f`. The re-run (wave 28) measures
+    interior max 0.0202 at (161,274) < 0.15 and MAE 0.0050 against the
+    supersampled reference (0.0013 against the software image) < 0.02, so the
+    item is superseded, not queued.
     CSM-side remainders are listed under item 11.
 24. **Terrain-integration residuals — RESOLVED (wave 17)**:
     `qa-terrain-integration.md` F6–F14 are traced at HEAD and fixed: world-space
