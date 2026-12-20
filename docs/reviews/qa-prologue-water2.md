@@ -382,6 +382,23 @@ is still the open, capless cylinder (`geom.rs:172-202`) with an open annulus
 between disc edge (0.5·radius) and tread. Emit mirrored spokes at ±0.135 and an
 annulus/full tyre disc behind the hub.
 
+> **Closure note (2026-12-20, verified at HEAD `314990c`).** Closed as already
+> fixed by `85babc07` (2026-12-10, "fix(prologue-vehicles): wreck state, siren
+> colour, closed wheel mesh and bounded handling reads"); `git blame` attributes
+> every line of the wheel builder to it. `Car::wheel_mesh`
+> (`prologue/src/vehicles.rs:1254`) now emits "a treaded cylinder closed on both
+> sidewalls, hub caps and crossed spokes on each face" (`:1252-1253`): the
+> treaded cylinder at `:1259-1266`, full-radius tyre discs capping both sidewalls
+> at `:1269-1270`, hub caps on each face at `:1271-1272`, and two crossed spokes
+> per face (`for face in [0.135f32, -0.135]`) at `:1275-1288`. The
+> `wheel_mesh_has_spokes_on_both_faces_and_a_closed_tread` pin
+> (`vehicles.rs:3061-3086`) passes at HEAD (1 passed, 0 failed). The original
+> locators are dead: `vehicles.rs:777-848` now holds the road kerb clamp and
+> damage code, `:825-826` a doc comment and `:828-839`
+> `damage_wheel`/`wheel_visual`; `geom.rs:172-202` is still the generic uncapped
+> `MeshBuf::cylinder` primitive, which the wheel call site now caps with
+> `disc`. No other verdict is affected.
+
 ## F12 — LOW → Open (long-time wave phase; paced redraw accelerates it)
 
 - **Where:** `render.rs:521` (`elapsed: f32`), `:693-694` (`+= FIXED_DT` per
