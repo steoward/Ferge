@@ -287,3 +287,122 @@ The five sub-questions in §6 stand; only the count in sub-question 4 has moved
   `41298f9`.
 - It does not re-derive the older results; they are quoted from their records.
 - It changes no test, threshold or `#[ignore]`.
+
+## 9. Addendum 2026-12-20: 22 attributes at HEAD, with the wave-27 GPU record (W28-03)
+
+§1-§8 above stay as written. This addendum re-runs the enumeration at the
+current HEAD and was written after `docs/reviews/wave-27-gpu-gate.md` landed
+with a real run of every ignored test. It supersedes §8's "last recorded
+result" column for every row and adds the two attributes that appeared after
+`41298f9`. No code changed and no test was run for this package.
+
+- **HEAD:** `ba8d99c` (`git rev-parse --short HEAD` at verification). HEAD
+  moves as the Lead commits other packages concurrently, the same condition
+  `wave-27-gpu-gate.md:11-16` documents; the enumeration was identical at
+  `314990c`, `3dfefb5` and `ba8d99c` (no `.rs` file changed between them).
+- **Date:** 2026-12-20.
+- **Command:** `git grep -n '#\[ignore' HEAD -- '*.rs'`.
+- **Result:** **24 hits = 22 `#[ignore]` attributes + 2 doc-comment prose
+  hits.** By file (attributes): `crates/render/src/gpu_deferred.rs` 12,
+  `prologue/src/render.rs` 4, `crates/physics/src/cloth.rs` 2,
+  `prologue/tests/smoke_render.rs` 2, `crates/render/src/rasterizer.rs` 1,
+  `src/bin/benchmark.rs` 1. The two prose hits are unchanged:
+  `crates/shader/tests/pipeline.rs:7` and `prologue/tests/smoke_render.rs:4`.
+- **The 20 -> 22 delta:** `cloth::tests::collider_index_before_after`
+  (`cloth.rs:1810`, fn `:1811`, from `f1b187a` - it appeared while the
+  wave-27 run was in progress, `wave-27-gpu-gate.md:34-36`) and
+  `render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass`
+  (`prologue/src/render.rs:7262`, fn `:7263`, from `de4f136`). Both commits are
+  ancestors of HEAD and both attribute lines were confirmed by
+  `git blame` at HEAD.
+- **Record coverage:** `wave-27-gpu-gate.md` has 21 rows at its final HEAD
+  `bdfda42` (23 matching lines = 21 attributes + 2 prose, `:32-36`; every row
+  passed, `:623-628`) plus the sky-dome oracle addendum (`:630-652`). That is
+  22 recorded tests, one for each attribute here.
+- **No test was run for this package.** Every "last recorded result" below is
+  the committed row named in it, at the HEAD that row states - not a result at
+  the HEAD of this addendum.
+
+### 9.1 The 22 attributes at `ba8d99c`
+
+Row numbers 1-20 keep their §8 identity; 21-22 are the two added since.
+Class and command IDs are the §2 definitions (`R6` is in §8.4). "Runnable
+here" repeats §5's desktop statement; it is not a result. Each `wave-27`
+row states its own HEAD (`ee3102c`..`bdfda42`).
+
+| # | file:line | test | class / cmd | runnable here | last recorded result | in any gate |
+|---|---|---|---|---|---|---|
+| 1 | `crates/render/src/gpu_deferred.rs:9736` | `gpu_deferred::tests::hlsl_ground_shadow_arm_matches_the_rust_constant` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 3 | no |
+| 2 | `crates/render/src/gpu_deferred.rs:10015` | `gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 4 | no |
+| 3 | `crates/render/src/gpu_deferred.rs:10236` | `gpu_deferred::tests::taa_resolves_jittered_frames` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 5 | no |
+| 4 | `crates/render/src/gpu_deferred.rs:10952` | `gpu_deferred::tests::overlays_join_the_taa_history_instead_of_crawling` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 6 | no |
+| 5 | `crates/render/src/gpu_deferred.rs:11532` | `gpu_deferred::tests::lighting_samples_the_point_shadow_cube` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 7 | no |
+| 6 | `crates/render/src/gpu_deferred.rs:11635` | `gpu_deferred::tests::gpu_shadow_map_poses_skinned_casters_like_the_software_rasteriser` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 8 | no |
+| 7 | `crates/render/src/gpu_deferred.rs:12032` | `gpu_deferred::tests::cascade_layers_shadow_only_their_own_depth_range` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 9 | no |
+| 8 | `crates/render/src/gpu_deferred.rs:12695` | `gpu_deferred::tests::wrinkle_gbuffer_matches_the_cpu_twin` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 10 | no |
+| 9 | `crates/render/src/gpu_deferred.rs:12886` | `gpu_deferred::tests::instanced_gbuffer_matches_the_per_object_output` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 11 | no |
+| 10 | `crates/render/src/gpu_deferred.rs:12963` | `gpu_deferred::tests::a_thousand_instances_submit_as_one_gbuffer_draw` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 12 | no |
+| 11 | `crates/render/src/gpu_deferred.rs:12988` | `gpu_deferred::tests::an_object_without_an_instance_buffer_draws_once_with_identity` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 13 | no |
+| 12 | `crates/render/src/rasterizer.rs:3494` | `rasterizer::tests::bench_rasterizer_640x480` | C / R5 | yes (release build; no GPU needed) | pass - `wave-27-gpu-gate.md` row 15 | no |
+| 13 | `prologue/src/render.rs:7009` | `render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` | G / R2 | yes | pass - `wave-27-gpu-gate.md` row 16 | no |
+| 14 | `prologue/src/render.rs:7429` | `render::tests::deferred_district_submits_one_instanced_draw_per_batch` | G / R2 | yes | pass - `wave-27-gpu-gate.md` row 17 | no |
+| 15 | `prologue/tests/smoke_render.rs:48` | `the_game_renders_a_frame_with_geometry_in_it` | G / R3 | yes | pass, 56.78 s - `wave-27-gpu-gate.md` row 19 | no |
+| 16 | `prologue/tests/smoke_render.rs:118` | `the_full_mission_passes_in_the_real_binary` | G / R3 | yes | pass, 702.40 s - `wave-27-gpu-gate.md` row 20 | no |
+| 17 | `src/bin/benchmark.rs:4075` | `gpu_deferred_parity` | B / R4 | yes | pass, 168.16 s - `wave-27-gpu-gate.md` row 21 | no |
+| 18 | `crates/render/src/gpu_deferred.rs:14403` (fn `:14404`) | `gpu_deferred::tests::supersampled_target_resolves_to_the_output_with_a_box_filter` | G / R1 | yes | pass - `wave-27-gpu-gate.md` row 14 | no |
+| 19 | `prologue/src/render.rs:7494` (fn `:7495`) | `render::tests::presenter_failure_covers_the_window_and_forward_path_refuses_supersampling` | G / R2 | yes | pass - `wave-27-gpu-gate.md` row 18 | no |
+| 20 | `crates/physics/src/cloth.rs:1790` (fn `:1791`) | `cloth::tests::collider_scan_before_after` | C / R6 | yes (release build; no GPU needed) | pass - `wave-27-gpu-gate.md` row 1 | no |
+| 21 | `crates/physics/src/cloth.rs:1810` (fn `:1811`) | `cloth::tests::collider_index_before_after` | C / R6 | yes (release build; no GPU needed) | pass - `wave-27-gpu-gate.md` row 2 | no |
+| 22 | `prologue/src/render.rs:7262` (fn `:7263`) | `render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass` | G / R2 | yes | pass - sky-dome addendum `:630-652` (MAE 0.000000, 0/65536 differing px per mode) | no |
+
+### 9.2 Locator drift, §8 (`41298f9`) -> §9 (`ba8d99c`)
+
+Re-grepping at `41298f9` reproduces §8 exactly (22 hits = 20 attributes + 2
+prose). At HEAD, 16 of the 20 moved and 4 did not:
+
+- `gpu_deferred.rs` (12): 9707/9986/10207/10915/11390/11493/11890/12553/12744/12821/12846/14130
+  -> 9736/10015/10236/10952/11532/11635/12032/12695/12886/12963/12988/14403.
+- `prologue/src/render.rs` (3): 6893/7051/7116 -> 7009/7429/7494; the sky dome
+  is new at 7262.
+- `crates/physics/src/cloth.rs` (1): 1338 -> 1790; the cloth index is new at 1810.
+- Unchanged: `crates/render/src/rasterizer.rs:3494`,
+  `prologue/tests/smoke_render.rs:48`, `prologue/tests/smoke_render.rs:118`,
+  `src/bin/benchmark.rs:4075`.
+
+### 9.3 Exact commands
+
+Rows 1-19 keep §2.1's `R1`-`R5` (rows 18-19 reuse R1 and R2, as §8.4 says);
+the cloth rows 20-21 use §8.4's `R6` with `<test>` replaced
+(`collider_scan_before_after` / `collider_index_before_after`), and row 22
+uses `R2` with its full path. The wave-27 record's exact command
+lines are its rows 1-2 (`:42`, `:59`) and the sky-dome addendum (`:634`); it
+used the same `--ignored --exact <name> --nocapture` form.
+
+### 9.4 Gate status re-checked at `ba8d99c`
+
+There is still no CI configuration in the tree (`git ls-tree -r --name-only
+HEAD` has no match), and every `--ignored` occurrence in tracked files is
+documentation, a doc comment, or an `#[ignore]` reason string
+(`prologue/README.md:200,344`, `prologue/tests/smoke_render.rs:8`,
+`src/bin/benchmark.rs:4073`, `crates/physics/src/cloth.rs:1785,1807`, plus the
+reviews). So all 22 rows are still **in any gate: no**; a plain `cargo test`
+runs none of them.
+
+### 9.5 Policy question, restated unchanged
+
+> Are the ignored GPU tests part of "done" on the owner's desktop, and must
+> their numbers be committed?
+
+No answer is chosen here. The five sub-questions in §6 stand; sub-question 4's
+grep candidate is now 22 (it was 17 in §6 and 20 in §8.6), and the last
+committed record now covers 22 as well (21 rows + the sky-dome addendum). The
+ROADMAP anchor remains cross-scope (`docs/ROADMAP.md`, W28-01 owns it).
+
+### 9.6 What this addendum does not prove
+
+- No test was run for this package, so it does not prove that any of the 22
+  passes or fails at `ba8d99c`.
+- The wave-27 results are quoted from that record at the HEADs it states
+  (`ee3102c`..`bdfda42`, and `de4f136` for the sky dome); they are not
+  re-derived here.
+- It changes no test, threshold or `#[ignore]`.
