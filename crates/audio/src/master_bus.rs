@@ -1637,24 +1637,52 @@ mod tests {
         }
     }
 
+    /// One hostile write per public section setting. Both the production bus
+    /// and the reference model are driven from the same draw, so the model
+    /// sees exactly the raw values the sweep wrote.
+    #[derive(Clone, Copy, Debug)]
+    struct HostileSettings {
+        eq: [(f32, f32, f32, bool); 3],
+        compressor: CompressorSettings,
+        limiter_enabled: bool,
+        limiter_threshold: f32,
+    }
+
+    fn hostile_settings(rng: &mut Rng) -> HostileSettings {
+        let mut eq = [(0.0f32, 0.0f32, 0.0f32, false); 3];
+        for slot in &mut eq {
+            *slot = (rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.coin());
+        }
+        HostileSettings {
+            eq,
+            compressor: CompressorSettings {
+                enabled: rng.coin(),
+                threshold_db: rng.pick(&HOSTILE),
+                ratio: rng.pick(&HOSTILE),
+                attack_seconds: rng.pick(&HOSTILE),
+                release_seconds: rng.pick(&HOSTILE),
+                knee_db: rng.pick(&HOSTILE),
+                makeup_db: rng.pick(&HOSTILE),
+            },
+            limiter_enabled: rng.coin(),
+            limiter_threshold: rng.pick(&HOSTILE),
+        }
+    }
+
     /// Writes hostile values into every public section setting.
     fn hostile_config(rng: &mut Rng, bus: &mut MasterBus) {
-        for band in EqBand::ALL {
-            let filter = bus.eq_mut(band);
-            filter.configure(rng.pick(&HOSTILE), rng.pick(&HOSTILE), rng.pick(&HOSTILE));
-            filter.set_enabled(rng.coin());
+        apply_hostile_settings(hostile_settings(rng), bus);
+    }
+
+    fn apply_hostile_settings(settings: HostileSettings, bus: &mut MasterBus) {
+        for (index, band) in EqBand::ALL.iter().enumerate() {
+            let (frequency, gain, q, enabled) = settings.eq[index];
+            bus.eq_mut(*band).configure(frequency, gain, q);
+            bus.eq_mut(*band).set_enabled(enabled);
         }
-        bus.compressor_mut().set_settings(CompressorSettings {
-            enabled: rng.coin(),
-            threshold_db: rng.pick(&HOSTILE),
-            ratio: rng.pick(&HOSTILE),
-            attack_seconds: rng.pick(&HOSTILE),
-            release_seconds: rng.pick(&HOSTILE),
-            knee_db: rng.pick(&HOSTILE),
-            makeup_db: rng.pick(&HOSTILE),
-        });
-        bus.limiter_mut().set_enabled(rng.coin());
-        bus.limiter_mut().set_threshold(rng.pick(&HOSTILE));
+        bus.compressor_mut().set_settings(settings.compressor);
+        bus.limiter_mut().set_enabled(settings.limiter_enabled);
+        bus.limiter_mut().set_threshold(settings.limiter_threshold);
     }
 
     /// The invariants the public getters must keep after any hostile write.
@@ -1949,5 +1977,1109 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -- Independent reference model ---------------------------------------
+    //
+    // A scalar re-derivation of the master-bus contract from the formulas and
+    // the documented ranges: the RBJ biquad design, the transposed
+    // direct-form-II recursion with its dry/wet fade, the stereo-linked
+    // soft-knee compressor and the tanh limiter. It never calls the
+    // production structs. Every contract constant is re-declared below, so a
+    // changed production value shows up as a disagreement instead of
+    // silently agreeing.
+
+    /// A wrong-constant class the mutation harness injects into the model.
+    ///
+    /// The shipped code is never modified: each mutant re-runs the reference
+    /// with exactly one plausible production bug and the production
+    /// comparison must reject it. Because the correct reference agrees with
+    /// production within tolerance, a mutant further than that from
+    /// production proves the check would reject a production copy carrying
+    /// the same bug.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mutation {
+        None,
+        /// A biquad's `b1` coefficient sign flipped.
+        CoefficientSign,
+        /// The makeup gain converted with `10^(dB/10)` instead of
+        /// `10^(dB/20)`.
+        GainStaging,
+        /// The attack and release smoothing coefficients swapped.
+        AttackReleaseSwap,
+        /// The limiter guard at exactly `1.0` instead of `1.0 - 1e-6`.
+        LimiterGuard,
+    }
+
+    // Contract constants re-declared from the documentation, never imported
+    // from the production module.
+    const M_FALLBACK_RATE: f32 = 48_000.0;
+    const M_MIN_RATE: f32 = 22.05;
+    const M_MAX_RATE: f32 = 768_000.0;
+    const M_MIN_FREQUENCY_HZ: f32 = 10.0;
+    const M_MAX_GAIN_DB: f32 = 24.0;
+    const M_MIN_Q: f32 = 0.1;
+    const M_MAX_Q: f32 = 20.0;
+    const M_MAX_SHELF_Q: f32 = 2.0;
+    const M_FADE_SAMPLES: f32 = 64.0;
+    const M_DEFAULT_LIMITER_THRESHOLD: f32 = 0.8;
+    const M_LIMITER_GUARD: f64 = 1.0 - 1.0e-6;
+
+    fn m_rate(sample_rate: f32) -> f32 {
+        if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate.clamp(M_MIN_RATE, M_MAX_RATE)
+        } else {
+            M_FALLBACK_RATE
+        }
+    }
+
+    fn m_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            fallback
+        }
+    }
+
+    fn m_sample(sample: f32) -> f32 {
+        if sample.is_finite() {
+            sample
+        } else {
+            0.0
+        }
+    }
+
+    fn m_saturate(sample: f32) -> f32 {
+        if sample.is_nan() {
+            0.0
+        } else {
+            sample.clamp(-f32::MAX, f32::MAX)
+        }
+    }
+
+    fn m_saturate_wide(sample: f64) -> f32 {
+        if sample.is_nan() {
+            0.0
+        } else {
+            sample.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ModelBand {
+        LowShelf,
+        Peak,
+        HighShelf,
+    }
+
+    impl ModelBand {
+        const ALL: [ModelBand; 3] = [ModelBand::LowShelf, ModelBand::Peak, ModelBand::HighShelf];
+
+        const fn index(self) -> usize {
+            match self {
+                ModelBand::LowShelf => 0,
+                ModelBand::Peak => 1,
+                ModelBand::HighShelf => 2,
+            }
+        }
+
+        fn default_frequency_hz(self) -> f32 {
+            match self {
+                ModelBand::LowShelf => 200.0,
+                ModelBand::Peak => 1_000.0,
+                ModelBand::HighShelf => 4_000.0,
+            }
+        }
+    }
+
+    /// Normalised biquad coefficients, designed independently of production.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct ModelCoefficients {
+        b0: f64,
+        b1: f64,
+        b2: f64,
+        a1: f64,
+        a2: f64,
+    }
+
+    impl ModelCoefficients {
+        const IDENTITY: Self = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+        };
+
+        /// RBJ cookbook design in `f64` for already-clamped parameters.
+        fn design(
+            band: ModelBand,
+            sample_rate: f32,
+            frequency_hz: f32,
+            gain_db: f32,
+            q: f32,
+        ) -> Self {
+            let sample_rate = m_rate(sample_rate) as f64;
+            let amplitude = 10f64.powf(gain_db as f64 / 40.0);
+            let w0 = std::f64::consts::TAU * frequency_hz as f64 / sample_rate;
+            let (sin_w0, cos_w0) = w0.sin_cos();
+            let q = q as f64;
+            let (b0, b1, b2, a0, a1, a2) = match band {
+                ModelBand::Peak => {
+                    let alpha = sin_w0 / (2.0 * q);
+                    (
+                        1.0 + alpha * amplitude,
+                        -2.0 * cos_w0,
+                        1.0 - alpha * amplitude,
+                        1.0 + alpha / amplitude,
+                        -2.0 * cos_w0,
+                        1.0 - alpha / amplitude,
+                    )
+                }
+                ModelBand::LowShelf => {
+                    let alpha = m_shelf_alpha(sin_w0, amplitude, q);
+                    let beta = 2.0 * amplitude.sqrt() * alpha;
+                    (
+                        amplitude * ((amplitude + 1.0) - (amplitude - 1.0) * cos_w0 + beta),
+                        2.0 * amplitude * ((amplitude - 1.0) - (amplitude + 1.0) * cos_w0),
+                        amplitude * ((amplitude + 1.0) - (amplitude - 1.0) * cos_w0 - beta),
+                        (amplitude + 1.0) + (amplitude - 1.0) * cos_w0 + beta,
+                        -2.0 * ((amplitude - 1.0) + (amplitude + 1.0) * cos_w0),
+                        (amplitude + 1.0) + (amplitude - 1.0) * cos_w0 - beta,
+                    )
+                }
+                ModelBand::HighShelf => {
+                    let alpha = m_shelf_alpha(sin_w0, amplitude, q);
+                    let beta = 2.0 * amplitude.sqrt() * alpha;
+                    (
+                        amplitude * ((amplitude + 1.0) + (amplitude - 1.0) * cos_w0 + beta),
+                        -2.0 * amplitude * ((amplitude - 1.0) + (amplitude + 1.0) * cos_w0),
+                        amplitude * ((amplitude + 1.0) + (amplitude - 1.0) * cos_w0 - beta),
+                        (amplitude + 1.0) - (amplitude - 1.0) * cos_w0 + beta,
+                        2.0 * ((amplitude - 1.0) - (amplitude + 1.0) * cos_w0),
+                        (amplitude + 1.0) - (amplitude - 1.0) * cos_w0 - beta,
+                    )
+                }
+            };
+            if !a0.is_finite() || a0.abs() < 1.0e-12 {
+                return Self::IDENTITY;
+            }
+            Self {
+                b0: b0 / a0,
+                b1: b1 / a0,
+                b2: b2 / a0,
+                a1: a1 / a0,
+                a2: a2 / a0,
+            }
+            .stabilized()
+        }
+
+        /// Radius of the furthest pole of `z^2 + a1 z + a2`.
+        fn pole_radius(self) -> f64 {
+            let discriminant = self.a1 * self.a1 - 4.0 * self.a2;
+            if discriminant >= 0.0 {
+                let root = discriminant.sqrt();
+                ((-self.a1 + root) * 0.5)
+                    .abs()
+                    .max(((-self.a1 - root) * 0.5).abs())
+            } else {
+                self.a2.abs().sqrt()
+            }
+        }
+
+        /// Scales poles outside the unit circle back into it (documented
+        /// contract: a ~1e-6 margin, not a discarded band).
+        fn stabilized(self) -> Self {
+            let finite = [self.b0, self.b1, self.b2, self.a1, self.a2]
+                .iter()
+                .all(|coefficient| coefficient.is_finite());
+            if !finite {
+                return Self::IDENTITY;
+            }
+            let radius = self.pole_radius();
+            if radius >= 1.0 {
+                let scale = (1.0 - 1.0e-6) / radius;
+                return Self {
+                    a1: self.a1 * scale,
+                    a2: self.a2 * scale * scale,
+                    ..self
+                };
+            }
+            self
+        }
+    }
+
+    /// RBJ shelf alpha (Q is the shelf slope), radicand floored.
+    fn m_shelf_alpha(sin_w0: f64, amplitude: f64, q: f64) -> f64 {
+        let slope = q.clamp(0.1, M_MAX_SHELF_Q as f64);
+        let radicand = ((amplitude + 1.0 / amplitude) * (1.0 / slope - 1.0) + 2.0).max(1.0e-8);
+        sin_w0 * 0.5 * radicand.sqrt()
+    }
+
+    #[derive(Clone)]
+    struct ModelBiquad {
+        band: ModelBand,
+        sample_rate: f32,
+        coefficients: ModelCoefficients,
+        state: [[f64; 2]; 2],
+        mix: f32,
+        enabled: bool,
+        frequency_hz: f32,
+        gain_db: f32,
+        q: f32,
+        mutation: Mutation,
+    }
+
+    impl ModelBiquad {
+        fn new(band: ModelBand, sample_rate: f32, mutation: Mutation) -> Self {
+            let mut filter = Self {
+                band,
+                sample_rate: m_rate(sample_rate),
+                coefficients: ModelCoefficients::IDENTITY,
+                state: [[0.0; 2]; 2],
+                mix: 0.0,
+                enabled: false,
+                frequency_hz: band.default_frequency_hz(),
+                gain_db: 0.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+                mutation,
+            };
+            let (frequency, gain, q) = (filter.frequency_hz, filter.gain_db, filter.q);
+            filter.configure(frequency, gain, q);
+            filter
+        }
+
+        fn set_enabled(&mut self, enabled: bool) {
+            self.enabled = enabled;
+        }
+
+        fn configure(&mut self, frequency_hz: f32, gain_db: f32, q: f32) {
+            let max_frequency = (self.sample_rate * 0.45).max(M_MIN_FREQUENCY_HZ);
+            let fallback = self
+                .band
+                .default_frequency_hz()
+                .clamp(M_MIN_FREQUENCY_HZ, max_frequency);
+            self.frequency_hz = m_clamp(frequency_hz, M_MIN_FREQUENCY_HZ, max_frequency, fallback);
+            self.gain_db = m_clamp(gain_db, -M_MAX_GAIN_DB, M_MAX_GAIN_DB, 0.0);
+            let max_q = match self.band {
+                ModelBand::Peak => M_MAX_Q,
+                ModelBand::LowShelf | ModelBand::HighShelf => M_MAX_SHELF_Q,
+            };
+            self.q = m_clamp(q, M_MIN_Q, max_q, std::f32::consts::FRAC_1_SQRT_2);
+            self.coefficients = ModelCoefficients::design(
+                self.band,
+                self.sample_rate,
+                self.frequency_hz,
+                self.gain_db,
+                self.q,
+            );
+            if self.mutation == Mutation::CoefficientSign {
+                self.coefficients.b1 = -self.coefficients.b1;
+            }
+        }
+
+        fn reset(&mut self) {
+            self.state = [[0.0; 2]; 2];
+            self.mix = 0.0;
+        }
+
+        fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+            let filtered_left = self.process_channel(0, left);
+            let filtered_right = self.process_channel(1, right);
+            let mix = self.advance_mix();
+            if mix <= 0.0 {
+                return (left, right);
+            }
+            let dry_left = m_sample(left);
+            let dry_right = m_sample(right);
+            if mix >= 1.0 {
+                return (filtered_left, filtered_right);
+            }
+            (
+                m_saturate(dry_left + (filtered_left - dry_left) * mix),
+                m_saturate(dry_right + (filtered_right - dry_right) * mix),
+            )
+        }
+
+        fn process_channel(&mut self, channel: usize, sample: f32) -> f32 {
+            let input = m_sample(sample) as f64;
+            let coefficients = self.coefficients;
+            let state = &mut self.state[channel];
+            let output = coefficients.b0 * input + state[0];
+            state[0] = coefficients.b1 * input - coefficients.a1 * output + state[1];
+            state[1] = coefficients.b2 * input - coefficients.a2 * output;
+            if !state[0].is_finite() || !state[1].is_finite() {
+                *state = [0.0; 2];
+            }
+            m_saturate_wide(output)
+        }
+
+        fn advance_mix(&mut self) -> f32 {
+            let step = 1.0 / M_FADE_SAMPLES;
+            let target = if self.enabled { 1.0 } else { 0.0 };
+            if self.mix < target {
+                self.mix = (self.mix + step).min(target);
+            } else if self.mix > target {
+                self.mix = (self.mix - step).max(target);
+            }
+            self.mix
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ModelCompressorSettings {
+        enabled: bool,
+        threshold_db: f32,
+        ratio: f32,
+        attack_seconds: f32,
+        release_seconds: f32,
+        knee_db: f32,
+        makeup_db: f32,
+    }
+
+    impl ModelCompressorSettings {
+        fn sanitized(self) -> Self {
+            Self {
+                enabled: self.enabled,
+                threshold_db: m_clamp(self.threshold_db, -96.0, 24.0, -18.0),
+                ratio: m_clamp(self.ratio, 1.0, 20.0, 4.0),
+                attack_seconds: m_clamp(self.attack_seconds, 1.0e-4, 2.0, 0.005),
+                release_seconds: m_clamp(self.release_seconds, 1.0e-3, 10.0, 0.1),
+                knee_db: m_clamp(self.knee_db, 0.0, 24.0, 6.0),
+                makeup_db: m_clamp(self.makeup_db, -24.0, 24.0, 0.0),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct ModelCompressor {
+        settings: ModelCompressorSettings,
+        sample_rate: f32,
+        envelope: f32,
+        gain_reduction_db: f32,
+        attack_coefficient: f32,
+        release_coefficient: f32,
+        mutation: Mutation,
+    }
+
+    impl ModelCompressor {
+        fn new(sample_rate: f32, mutation: Mutation) -> Self {
+            let mut compressor = Self {
+                settings: ModelCompressorSettings {
+                    enabled: false,
+                    threshold_db: -18.0,
+                    ratio: 4.0,
+                    attack_seconds: 0.005,
+                    release_seconds: 0.1,
+                    knee_db: 6.0,
+                    makeup_db: 0.0,
+                },
+                sample_rate: m_rate(sample_rate),
+                envelope: 1.0,
+                gain_reduction_db: 0.0,
+                attack_coefficient: 0.0,
+                release_coefficient: 0.0,
+                mutation,
+            };
+            compressor.recompute_coefficients();
+            compressor
+        }
+
+        fn set_settings(&mut self, settings: ModelCompressorSettings) {
+            self.settings = settings.sanitized();
+            self.recompute_coefficients();
+        }
+
+        fn reset(&mut self) {
+            self.envelope = 1.0;
+            self.gain_reduction_db = 0.0;
+        }
+
+        fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+            let safe_left = m_sample(left);
+            let safe_right = m_sample(right);
+            let detector = safe_left.abs().max(safe_right.abs()).max(1.0e-9);
+            let level_db = 20.0 * detector.log10();
+            let target = 10f32
+                .powf(self.target_gain_db(level_db) / 20.0)
+                .clamp(0.0, 1.0);
+            let attacking = target < self.envelope;
+            let coefficient = if self.mutation == Mutation::AttackReleaseSwap {
+                if attacking {
+                    self.release_coefficient
+                } else {
+                    self.attack_coefficient
+                }
+            } else if attacking {
+                self.attack_coefficient
+            } else {
+                self.release_coefficient
+            };
+            self.envelope = coefficient * self.envelope + (1.0 - coefficient) * target;
+            if !self.envelope.is_finite() {
+                self.envelope = 1.0;
+            }
+            self.envelope = self.envelope.clamp(1.0e-6, 1.0);
+
+            if !self.settings.enabled {
+                self.gain_reduction_db = 0.0;
+                return (left, right);
+            }
+
+            let reduction_db = -20.0 * self.envelope.log10();
+            self.gain_reduction_db = if reduction_db > 0.0 {
+                reduction_db
+            } else {
+                0.0
+            };
+            let makeup = if self.mutation == Mutation::GainStaging {
+                10f32.powf(self.settings.makeup_db / 10.0)
+            } else {
+                10f32.powf(self.settings.makeup_db / 20.0)
+            };
+            let gain = self.envelope * makeup;
+            (m_saturate(safe_left * gain), m_saturate(safe_right * gain))
+        }
+
+        fn target_gain_db(&self, level_db: f32) -> f32 {
+            let over_db = level_db - self.settings.threshold_db;
+            let slope = 1.0 / self.settings.ratio - 1.0;
+            let knee = self.settings.knee_db;
+            if knee > 0.0 && over_db > -knee * 0.5 && over_db < knee * 0.5 {
+                slope * (over_db + knee * 0.5).powi(2) / (2.0 * knee)
+            } else if over_db >= knee * 0.5 {
+                slope * over_db
+            } else {
+                0.0
+            }
+        }
+
+        fn recompute_coefficients(&mut self) {
+            self.attack_coefficient =
+                m_smoothing_coefficient(self.settings.attack_seconds, self.sample_rate);
+            self.release_coefficient =
+                m_smoothing_coefficient(self.settings.release_seconds, self.sample_rate);
+        }
+    }
+
+    /// One-pole smoothing coefficient for a time constant in seconds.
+    fn m_smoothing_coefficient(seconds: f32, sample_rate: f32) -> f32 {
+        let samples = (seconds * sample_rate).max(1.0);
+        (-1.0 / samples).exp().clamp(0.0, 0.999_999)
+    }
+
+    #[derive(Clone, Copy)]
+    struct ModelLimiter {
+        enabled: bool,
+        threshold: f32,
+        mutation: Mutation,
+    }
+
+    impl ModelLimiter {
+        fn new(mutation: Mutation) -> Self {
+            Self {
+                enabled: false,
+                threshold: M_DEFAULT_LIMITER_THRESHOLD,
+                mutation,
+            }
+        }
+
+        fn set_enabled(&mut self, enabled: bool) {
+            self.enabled = enabled;
+        }
+
+        fn set_threshold(&mut self, threshold: f32) {
+            self.threshold = m_clamp(threshold, 0.05, 0.99, M_DEFAULT_LIMITER_THRESHOLD);
+        }
+
+        fn process(&mut self, sample: f32) -> f32 {
+            if !self.enabled {
+                return sample;
+            }
+            let sample = if sample.is_nan() { 0.0 } else { sample };
+            let magnitude = sample.abs();
+            if magnitude <= self.threshold {
+                return sample;
+            }
+            let headroom = (1.0 - self.threshold).max(1.0e-6) as f64;
+            let excess = ((magnitude - self.threshold) as f64 / headroom).tanh();
+            let guard = if self.mutation == Mutation::LimiterGuard {
+                1.0
+            } else {
+                M_LIMITER_GUARD
+            };
+            let shaped = (self.threshold as f64 + headroom * excess).min(guard) as f32;
+            shaped.copysign(sample)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ModelBus {
+        eq: [ModelBiquad; 3],
+        compressor: ModelCompressor,
+        limiter: ModelLimiter,
+    }
+
+    impl ModelBus {
+        fn new(sample_rate: f32, mutation: Mutation) -> Self {
+            let sample_rate = m_rate(sample_rate);
+            Self {
+                eq: [
+                    ModelBiquad::new(ModelBand::LowShelf, sample_rate, mutation),
+                    ModelBiquad::new(ModelBand::Peak, sample_rate, mutation),
+                    ModelBiquad::new(ModelBand::HighShelf, sample_rate, mutation),
+                ],
+                compressor: ModelCompressor::new(sample_rate, mutation),
+                limiter: ModelLimiter::new(mutation),
+            }
+        }
+
+        fn eq_mut(&mut self, band: ModelBand) -> &mut ModelBiquad {
+            &mut self.eq[band.index()]
+        }
+
+        fn reset(&mut self) {
+            for band in &mut self.eq {
+                band.reset();
+            }
+            self.compressor.reset();
+        }
+
+        fn process_frame(&mut self, left: f32, right: f32) -> (f32, f32) {
+            let mut left = left;
+            let mut right = right;
+            for band in &mut self.eq {
+                (left, right) = band.process_stereo(left, right);
+            }
+            (left, right) = self.compressor.process_stereo(left, right);
+            (self.limiter.process(left), self.limiter.process(right))
+        }
+    }
+
+    // -- Reference-model comparison ----------------------------------------
+
+    /// One compared stage of the signal path.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Stage {
+        EqCoefficients,
+        EqSamples,
+        Compressor,
+        Limiter,
+        Chain,
+    }
+
+    impl Stage {
+        const ALL: [Stage; 5] = [
+            Stage::EqCoefficients,
+            Stage::EqSamples,
+            Stage::Compressor,
+            Stage::Limiter,
+            Stage::Chain,
+        ];
+
+        fn index(self) -> usize {
+            match self {
+                Stage::EqCoefficients => 0,
+                Stage::EqSamples => 1,
+                Stage::Compressor => 2,
+                Stage::Limiter => 3,
+                Stage::Chain => 4,
+            }
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Stage::EqCoefficients => "eq coefficients",
+                Stage::EqSamples => "eq samples",
+                Stage::Compressor => "compressor",
+                Stage::Limiter => "limiter",
+                Stage::Chain => "chain",
+            }
+        }
+
+        /// Stated tolerance: normalised by `max(1, |expected|)`, so it is
+        /// absolute below unity and relative above it. The limiter is tight
+        /// because its only irreducible disagreement class is the 1e-6
+        /// guard.
+        fn tolerance(self) -> f32 {
+            match self {
+                Stage::EqCoefficients => 1.0e-9,
+                Stage::EqSamples => 1.0e-4,
+                Stage::Compressor => 1.0e-4,
+                Stage::Limiter => 1.0e-7,
+                Stage::Chain => 2.0e-4,
+            }
+        }
+    }
+
+    /// Worst normalised deviation per stage, plus where it happened.
+    struct DeviationReport {
+        worst: [f32; 5],
+        comparisons: [usize; 5],
+        context: [String; 5],
+    }
+
+    impl DeviationReport {
+        fn new() -> Self {
+            Self {
+                worst: [0.0; 5],
+                comparisons: [0; 5],
+                context: std::array::from_fn(|_| String::new()),
+            }
+        }
+
+        fn observe(&mut self, stage: Stage, actual: f32, expected: f32, context: &str) {
+            self.record(stage, actual as f64, expected as f64, context);
+        }
+
+        fn observe_wide(&mut self, stage: Stage, actual: f64, expected: f64, context: &str) {
+            self.record(stage, actual, expected, context);
+        }
+
+        fn record(&mut self, stage: Stage, actual: f64, expected: f64, context: &str) {
+            let index = stage.index();
+            self.comparisons[index] += 1;
+            if actual.to_bits() == expected.to_bits() {
+                return;
+            }
+            let deviation = if actual.is_nan() && expected.is_nan() {
+                0.0
+            } else if actual.is_finite() && expected.is_finite() {
+                ((actual - expected).abs() / expected.abs().max(1.0)) as f32
+            } else {
+                f32::INFINITY
+            };
+            if deviation > self.worst[index] {
+                self.worst[index] = deviation;
+                self.context[index] = context.to_string();
+            }
+        }
+
+        fn worst(&self, stage: Stage) -> f32 {
+            self.worst[stage.index()]
+        }
+
+        fn context(&self, stage: Stage) -> &str {
+            let context = &self.context[stage.index()];
+            if context.is_empty() {
+                "-"
+            } else {
+                context
+            }
+        }
+
+        fn summary(&self) -> String {
+            let mut parts = Vec::new();
+            for stage in Stage::ALL {
+                parts.push(format!(
+                    "{}: worst {:.3e} over {} comparisons (tolerance {:.1e}; at {})",
+                    stage.label(),
+                    self.worst(stage),
+                    self.comparisons[stage.index()],
+                    stage.tolerance(),
+                    self.context(stage),
+                ));
+            }
+            parts.join("; ")
+        }
+    }
+
+    /// Maps a production band onto the reference band with the same role.
+    fn model_band(band: EqBand) -> ModelBand {
+        match band {
+            EqBand::LowShelf => ModelBand::LowShelf,
+            EqBand::Peak => ModelBand::Peak,
+            EqBand::HighShelf => ModelBand::HighShelf,
+        }
+    }
+
+    /// Copies the raw compressor settings into the reference's own type. The
+    /// reference sanitises them itself.
+    fn model_compressor_settings(settings: CompressorSettings) -> ModelCompressorSettings {
+        ModelCompressorSettings {
+            enabled: settings.enabled,
+            threshold_db: settings.threshold_db,
+            ratio: settings.ratio,
+            attack_seconds: settings.attack_seconds,
+            release_seconds: settings.release_seconds,
+            knee_db: settings.knee_db,
+            makeup_db: settings.makeup_db,
+        }
+    }
+
+    fn apply_hostile_to_model(settings: HostileSettings, model: &mut ModelBus) {
+        for (index, band) in ModelBand::ALL.iter().enumerate() {
+            let (frequency, gain, q, enabled) = settings.eq[index];
+            model.eq_mut(*band).configure(frequency, gain, q);
+            model.eq_mut(*band).set_enabled(enabled);
+        }
+        model
+            .compressor
+            .set_settings(model_compressor_settings(settings.compressor));
+        model.limiter.set_enabled(settings.limiter_enabled);
+        model.limiter.set_threshold(settings.limiter_threshold);
+    }
+
+    fn compare_coefficients(
+        bus: &MasterBus,
+        model: &ModelBus,
+        context: &str,
+        report: &mut DeviationReport,
+    ) {
+        for band in EqBand::ALL {
+            let production = bus.eq(band);
+            let reference = &model.eq[model_band(band).index()];
+            report.observe(
+                Stage::EqCoefficients,
+                production.frequency_hz(),
+                reference.frequency_hz,
+                context,
+            );
+            report.observe(
+                Stage::EqCoefficients,
+                production.gain_db(),
+                reference.gain_db,
+                context,
+            );
+            report.observe(Stage::EqCoefficients, production.q(), reference.q, context);
+            let actual = production.coefficients();
+            let expected = reference.coefficients;
+            for (actual, expected) in [
+                (actual.b0, expected.b0),
+                (actual.b1, expected.b1),
+                (actual.b2, expected.b2),
+                (actual.a1, expected.a1),
+                (actual.a2, expected.a2),
+            ] {
+                report.observe_wide(Stage::EqCoefficients, actual, expected, context);
+            }
+        }
+    }
+
+    /// Runs one frame through both implementations stage by stage, keeping
+    /// each chain's own intermediate signal.
+    fn compare_stages(
+        bus: &mut MasterBus,
+        model: &mut ModelBus,
+        left: f32,
+        right: f32,
+        context: &str,
+        report: &mut DeviationReport,
+    ) {
+        let mut production = (left, right);
+        let mut reference = (left, right);
+        for band in EqBand::ALL {
+            let production_out = bus.eq_mut(band).process_stereo(production.0, production.1);
+            let reference_out = model
+                .eq_mut(model_band(band))
+                .process_stereo(reference.0, reference.1);
+            report.observe(Stage::EqSamples, production_out.0, reference_out.0, context);
+            report.observe(Stage::EqSamples, production_out.1, reference_out.1, context);
+            production = production_out;
+            reference = reference_out;
+        }
+
+        let production_out = bus
+            .compressor_mut()
+            .process_stereo(production.0, production.1);
+        let reference_out = model.compressor.process_stereo(reference.0, reference.1);
+        report.observe(
+            Stage::Compressor,
+            production_out.0,
+            reference_out.0,
+            context,
+        );
+        report.observe(
+            Stage::Compressor,
+            production_out.1,
+            reference_out.1,
+            context,
+        );
+        let compressor = bus.compressor();
+        report.observe(
+            Stage::Compressor,
+            compressor.gain_reduction_db(),
+            model.compressor.gain_reduction_db,
+            context,
+        );
+        report.observe(
+            Stage::Compressor,
+            compressor.current_gain(),
+            model.compressor.envelope,
+            context,
+        );
+
+        let limiter = bus.limiter_mut();
+        let production_out = (
+            limiter.process(production_out.0),
+            limiter.process(production_out.1),
+        );
+        let reference_out = (
+            model.limiter.process(reference_out.0),
+            model.limiter.process(reference_out.1),
+        );
+        report.observe(Stage::Limiter, production_out.0, reference_out.0, context);
+        report.observe(Stage::Limiter, production_out.1, reference_out.1, context);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Drive {
+        Stagewise,
+        Chain,
+    }
+
+    fn drive_frame(
+        drive: Drive,
+        bus: &mut MasterBus,
+        model: &mut ModelBus,
+        left: f32,
+        right: f32,
+        context: &str,
+        report: &mut DeviationReport,
+    ) {
+        match drive {
+            Drive::Stagewise => compare_stages(bus, model, left, right, context, report),
+            Drive::Chain => {
+                let production = bus.process_frame(left, right);
+                let reference = model.process_frame(left, right);
+                report.observe(Stage::Chain, production.0, reference.0, context);
+                report.observe(Stage::Chain, production.1, reference.1, context);
+            }
+        }
+    }
+
+    /// The hostile sweep of `55461bb`, replayed against the reference: the
+    /// same rates, hostile values, buffer shapes, section writes, mid-stream
+    /// toggles and zero-buffer warmup, driven from one RNG stream.
+    fn run_hostile_sweep(
+        drive: Drive,
+        mutation: Mutation,
+        seed: u32,
+        report: &mut DeviationReport,
+    ) {
+        const CASES_PER_RATE: usize = 6;
+        const FRAMES_PER_CASE: usize = 256;
+        const RECONFIGURE_EVERY: usize = 32;
+
+        let mut rng = Rng::new(seed);
+        for rate in RATES {
+            let mut bus = MasterBus::new(rate);
+            let mut model = ModelBus::new(rate, mutation);
+            for case in 0..CASES_PER_RATE {
+                let context = format!("rate {rate} case {case}");
+                let settings = hostile_settings(&mut rng);
+                apply_hostile_settings(settings, &mut bus);
+                apply_hostile_to_model(settings, &mut model);
+                compare_coefficients(&bus, &model, &context, report);
+                bus.reset();
+                model.reset();
+                for frame in 0..M_FADE_SAMPLES as usize {
+                    drive_frame(
+                        drive,
+                        &mut bus,
+                        &mut model,
+                        0.0,
+                        0.0,
+                        &format!("{context} zero {frame}"),
+                        report,
+                    );
+                }
+                let buffer = rng.pick(&BUFFERS);
+                for frame in 0..FRAMES_PER_CASE {
+                    if frame > 0 && frame.is_multiple_of(RECONFIGURE_EVERY) {
+                        if rng.coin() {
+                            let settings = hostile_settings(&mut rng);
+                            apply_hostile_settings(settings, &mut bus);
+                            apply_hostile_to_model(settings, &mut model);
+                            compare_coefficients(&bus, &model, &context, report);
+                        } else {
+                            let band = rng.pick(&EqBand::ALL);
+                            let enabled = !bus.eq(band).enabled();
+                            bus.eq_mut(band).set_enabled(enabled);
+                            model.eq_mut(model_band(band)).set_enabled(enabled);
+                        }
+                    }
+                    let (left, right) = buffer_frame(&mut rng, buffer, frame);
+                    drive_frame(
+                        drive,
+                        &mut bus,
+                        &mut model,
+                        left,
+                        right,
+                        &format!("{context} {buffer:?} {frame}"),
+                        report,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deterministic probes that pin each mutation class to a specific
+    /// number: makeup staging, a step through attack and release, and the
+    /// limiter guard at the largest magnitude.
+    fn run_contract_probes(mutation: Mutation, report: &mut DeviationReport) {
+        const RATE: f32 = 48_000.0;
+
+        // EQ: every band at the documented extremes of frequency, gain and Q.
+        for band in EqBand::ALL {
+            for (frequency, gain, q) in [
+                (10.0f32, 24.0f32, 0.1f32),
+                (10.0, -24.0, 20.0),
+                (1_000.0, 12.0, std::f32::consts::FRAC_1_SQRT_2),
+                (RATE * 0.45, 24.0, 20.0),
+            ] {
+                let mut bus = MasterBus::new(RATE);
+                bus.eq_mut(band).configure(frequency, gain, q);
+                bus.eq_mut(band).set_enabled(true);
+                let mut model = ModelBus::new(RATE, mutation);
+                model.eq_mut(model_band(band)).configure(frequency, gain, q);
+                model.eq_mut(model_band(band)).set_enabled(true);
+                compare_coefficients(&bus, &model, "eq probe", report);
+                for frame in 0..256 {
+                    let input = (frame as f32 * 0.11).sin() * 0.5;
+                    let production = bus.process_frame(input, -input);
+                    let reference = model.process_frame(input, -input);
+                    report.observe(Stage::EqSamples, production.0, reference.0, "eq probe");
+                    report.observe(Stage::EqSamples, production.1, reference.1, "eq probe");
+                }
+            }
+        }
+
+        // Compressor: makeup gain staging (ratio 1 keeps the gain at 1).
+        let makeup = CompressorSettings {
+            enabled: true,
+            threshold_db: 0.0,
+            ratio: 1.0,
+            attack_seconds: 0.001,
+            release_seconds: 0.05,
+            knee_db: 0.0,
+            makeup_db: 6.0,
+        };
+        let mut bus = MasterBus::new(RATE);
+        bus.compressor_mut().set_settings(makeup);
+        let mut model = ModelBus::new(RATE, mutation);
+        model
+            .compressor
+            .set_settings(model_compressor_settings(makeup));
+        for frame in 0..512 {
+            let input = if frame % 2 == 0 { 0.1 } else { -0.1 };
+            let production = bus.process_frame(input, input);
+            let reference = model.process_frame(input, input);
+            report.observe(Stage::Compressor, production.0, reference.0, "makeup probe");
+        }
+
+        // Compressor: a loud step then silence crosses attack and release.
+        let step = CompressorSettings {
+            enabled: true,
+            threshold_db: -20.0,
+            ratio: 4.0,
+            attack_seconds: 0.002,
+            release_seconds: 0.05,
+            knee_db: 0.0,
+            makeup_db: 0.0,
+        };
+        let mut bus = MasterBus::new(RATE);
+        bus.compressor_mut().set_settings(step);
+        let mut model = ModelBus::new(RATE, mutation);
+        model
+            .compressor
+            .set_settings(model_compressor_settings(step));
+        for frame in 0..4_800 {
+            let input = if frame < 2_400 { 0.9 } else { 0.0 };
+            let production = bus.process_frame(input, input);
+            let reference = model.process_frame(input, input);
+            report.observe(
+                Stage::Compressor,
+                production.0,
+                reference.0,
+                "attack/release probe",
+            );
+        }
+
+        // Limiter: the guard, probed at the largest magnitudes.
+        let mut bus = MasterBus::new(RATE);
+        bus.limiter_mut().set_enabled(true);
+        bus.limiter_mut().set_threshold(0.8);
+        let mut model = ModelBus::new(RATE, mutation);
+        model.limiter.set_enabled(true);
+        model.limiter.set_threshold(0.8);
+        for input in [
+            0.0f32,
+            0.5,
+            0.85,
+            1.0,
+            2.0,
+            1.0e6,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            let production = bus.process_frame(input, input);
+            let reference = model.process_frame(input, input);
+            report.observe(Stage::Limiter, production.0, reference.0, "limiter probe");
+            report.observe(Stage::Limiter, production.1, reference.1, "limiter probe");
+        }
+    }
+
+    fn run_corpus(mutation: Mutation, seeds: &[u32]) -> DeviationReport {
+        let mut report = DeviationReport::new();
+        for &seed in seeds {
+            for drive in [Drive::Stagewise, Drive::Chain] {
+                run_hostile_sweep(drive, mutation, seed, &mut report);
+            }
+        }
+        run_contract_probes(mutation, &mut report);
+        report
+    }
+
+    #[test]
+    fn the_reference_model_matches_production_over_the_hostile_corpus() {
+        let report = run_corpus(Mutation::None, &[0x0BAD_5EED, 0xA5A5_5EED]);
+        println!("reference model: {}", report.summary());
+        for stage in Stage::ALL {
+            assert!(
+                report.worst(stage) <= stage.tolerance(),
+                "{} deviated by {:.3e} (tolerance {:.1e}) at {}",
+                stage.label(),
+                report.worst(stage),
+                stage.tolerance(),
+                report.context(stage),
+            );
+        }
+    }
+
+    /// Requires the comparison to reject one mutant of the reference.
+    fn assert_mutation_is_caught(mutation: Mutation, stage: Stage) {
+        let report = run_corpus(mutation, &[0x0BAD_5EED]);
+        println!("mutation {mutation:?}: {}", report.summary());
+        assert!(
+            report.worst(stage) > stage.tolerance(),
+            "mutation {mutation:?} survived the {} check: {:.3e} <= {:.1e}",
+            stage.label(),
+            report.worst(stage),
+            stage.tolerance(),
+        );
+    }
+
+    #[test]
+    fn the_model_check_catches_a_coefficient_sign_mutation() {
+        assert_mutation_is_caught(Mutation::CoefficientSign, Stage::EqCoefficients);
+    }
+
+    #[test]
+    fn the_model_check_catches_a_gain_staging_mutation() {
+        assert_mutation_is_caught(Mutation::GainStaging, Stage::Compressor);
+    }
+
+    #[test]
+    fn the_model_check_catches_an_attack_release_swap() {
+        assert_mutation_is_caught(Mutation::AttackReleaseSwap, Stage::Compressor);
+    }
+
+    #[test]
+    fn the_model_check_catches_a_limiter_guard_at_one() {
+        assert_mutation_is_caught(Mutation::LimiterGuard, Stage::Limiter);
     }
 }
