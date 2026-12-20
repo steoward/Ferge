@@ -4737,26 +4737,34 @@ impl GpuDeferred {
         instancing: bool,
         layout: &VertexLayoutCache,
     ) {
-        if instancing {
-            bind_vertex_layout(layout, vertices, Some(self.identity_instance));
-            if let Some(draw) = draw_elements_instanced_fn() {
-                draw(
-                    gl::GL_TRIANGLES,
-                    indices.len() as i32,
-                    gl::GL_UNSIGNED_INT,
-                    indices.as_ptr() as *const _,
-                    1,
-                );
-            }
-        } else {
-            bind_vertex_layout(layout, vertices, None);
-            gl::glDrawElements(
-                gl::GL_TRIANGLES,
-                indices.len() as i32,
-                gl::GL_UNSIGNED_INT,
-                indices.as_ptr() as *const _,
-            );
-        }
+        draw_object_arrays(
+            &GlVertexArrayApi,
+            self.identity_instance,
+            vertices,
+            indices,
+            instancing,
+            layout,
+            |instancing, indices| {
+                if instancing {
+                    if let Some(draw) = draw_elements_instanced_fn() {
+                        draw(
+                            gl::GL_TRIANGLES,
+                            indices.len() as i32,
+                            gl::GL_UNSIGNED_INT,
+                            indices.as_ptr() as *const _,
+                            1,
+                        );
+                    }
+                } else {
+                    gl::glDrawElements(
+                        gl::GL_TRIANGLES,
+                        indices.len() as i32,
+                        gl::GL_UNSIGNED_INT,
+                        indices.as_ptr() as *const _,
+                    );
+                }
+            },
+        );
     }
 
     /// Draws one ready instanced batch, optionally reprojecting its instances
@@ -14028,6 +14036,42 @@ mod tests {
         );
     }
 
+    /// The cache belongs to the draw loop, not to one draw: five consecutive
+    /// objects sharing a vertex slice write the attribute pointers once (eight
+    /// calls), not once per object (forty). Resetting the cache inside
+    /// [`draw_object_arrays`] breaks this pin, which the isolated cache test
+    /// above cannot see.
+    #[test]
+    fn draw_object_arrays_reuses_the_layout_across_objects_sharing_a_vertex_slice() {
+        let mock = MockVertexArray::default();
+        mock.bind_vertex_array(1);
+        let layout = VertexLayoutCache::default();
+        let vertices = [Vertex::new(Vec3::ZERO); 3];
+        let indices = [0u32, 1, 2];
+        let mut draws = 0;
+        for _ in 0..5 {
+            draw_object_arrays(
+                &mock,
+                0,
+                &vertices,
+                &indices,
+                false,
+                &layout,
+                |instancing, drawn| {
+                    assert!(!instancing);
+                    assert_eq!(drawn, &indices[..]);
+                    draws += 1;
+                },
+            );
+        }
+        assert_eq!(draws, 5, "every object still draws");
+        assert_eq!(
+            mock.pointer_calls.get(),
+            8,
+            "five draws over one vertex slice write the layout once, not 5 x 8"
+        );
+    }
+
     /// The pure decision behind the cache: only an exact key match is
     /// reusable, and every key field participates.
     #[test]
@@ -15577,6 +15621,32 @@ impl VertexLayoutCache {
     }
 }
 
+/// Binds one object's vertex layout through `api`, then runs `draw` with the
+/// same `(instancing, indices)` arguments the GL calls take.
+///
+/// This is the whole of [`GpuDeferred::draw_object_arrays`] except the live GL
+/// draw: the production method passes [`GlVertexArrayApi`] and issues the real
+/// draw call, while the pin below drives it with [`MockVertexArray`] and a
+/// counting sink. `layout` is the pass's cache, owned by the caller's object
+/// loop, so consecutive objects that share a vertex slice (and instance
+/// source) write the attribute pointers once instead of once per object.
+fn draw_object_arrays(
+    api: &impl VertexArrayApi,
+    identity_instance: u32,
+    vertices: &[Vertex],
+    indices: &[u32],
+    instancing: bool,
+    layout: &VertexLayoutCache,
+    mut draw: impl FnMut(bool, &[u32]),
+) {
+    if instancing {
+        layout.bind(api, vertices, Some(identity_instance));
+    } else {
+        layout.bind(api, vertices, None);
+    }
+    draw(instancing, indices);
+}
+
 /// Binds the client-array layout for `vertices` and, when `instance_buffer`
 /// is `Some`, the instance matrix columns, into the bound VAO, skipping the
 /// writes when `cache` already holds exactly this layout.
@@ -15584,6 +15654,10 @@ impl VertexLayoutCache {
 /// # Safety
 /// Requires a current OpenGL context and, for the instance columns, a buffer
 /// holding at least one matrix.
+///
+/// The production object loops bind through [`draw_object_arrays`]; this
+/// GL-only wrapper remains for the parity test that binds one overlay draw.
+#[cfg(test)]
 unsafe fn bind_vertex_layout(
     cache: &VertexLayoutCache,
     vertices: &[Vertex],

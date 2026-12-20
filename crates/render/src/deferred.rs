@@ -680,6 +680,30 @@ fn band_threads_spawned() -> usize {
     BAND_THREADS_SPAWNED.load(Ordering::Relaxed)
 }
 
+/// One band execution: the band index and the worker thread that ran it.
+#[cfg(test)]
+type BandRun = (usize, std::thread::ThreadId);
+
+/// One job submitted to the band pool: its band count and the executions of
+/// its bands, in the order the workers finished them.
+#[cfg(test)]
+type PoolJobRuns = (usize, Vec<BandRun>);
+
+#[cfg(test)]
+thread_local! {
+    /// Jobs this thread submitted to the band pool, in submission order.
+    /// Thread-local on the submitter, so tests running in parallel cannot
+    /// pollute each other's record.
+    static POOL_BAND_RUNS: std::cell::RefCell<Vec<PoolJobRuns>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the band executions recorded for jobs this thread submitted.
+#[cfg(test)]
+fn take_pool_band_runs() -> Vec<PoolJobRuns> {
+    POOL_BAND_RUNS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
 /// The process-wide band pool, created by the first banded pass.
 fn band_pool() -> &'static BandPool {
     static POOL: OnceLock<BandPool> = OnceLock::new();
@@ -728,6 +752,11 @@ struct BandState {
     panic: Option<Box<dyn std::any::Any + Send>>,
     /// True while a caller owns the pool.
     active: bool,
+    /// Bands the workers finished for the installed job, as
+    /// `(band, worker thread)`. Test-only: the pool pins prove the bands
+    /// really ran on workers instead of inline on the caller.
+    #[cfg(test)]
+    runs: Vec<BandRun>,
 }
 
 /// A type-erased band job borrowed from the caller that installed it.
@@ -802,6 +831,8 @@ fn band_worker(shared: Arc<BandPoolShared>) {
             unsafe { (job.run)(job.ctx, band, job.chunk, job.total) }
         }));
         let mut state = shared.state.lock();
+        #[cfg(test)]
+        state.runs.push((band, std::thread::current().id()));
         if let Err(payload) = result {
             if state.panic.is_none() {
                 state.panic = Some(payload);
@@ -825,6 +856,8 @@ impl BandPool {
                 remaining: 0,
                 panic: None,
                 active: false,
+                #[cfg(test)]
+                runs: Vec::new(),
             }),
             work: Condvar::new(),
             done: Condvar::new(),
@@ -900,8 +933,12 @@ impl BandPool {
         state.job = None;
         state.active = false;
         let panic = state.panic.take();
+        #[cfg(test)]
+        let runs = std::mem::take(&mut state.runs);
         drop(state);
         shared.idle.notify_one();
+        #[cfg(test)]
+        POOL_BAND_RUNS.with(|log| log.borrow_mut().push((bands, runs)));
         if let Some(payload) = panic {
             resume_unwind(payload);
         }
@@ -1492,6 +1529,10 @@ pub struct DeferredFrame {
     /// Queued transparent particle instances, composited by
     /// [`DeferredFrame::render_particles`] after the lighting pass.
     particles: RwLock<Vec<ParticleInstance>>,
+    /// Frame-scoped scratch for the projected shadow triangles of the
+    /// directional map: each shadow pass clears and refills it, keeping the
+    /// allocation so a steady-state frame does not rebuild the list.
+    shadow_triangles: Mutex<Vec<ShadowTriangle>>,
     /// Distance fog applied by [`DeferredFrame::render_lighting`].
     pub fog: RwLock<FogSettings>,
     /// Fitting knobs for the software cascaded shadow path.
@@ -1537,6 +1578,7 @@ impl DeferredFrame {
             lighting: RwLock::new(RenderTarget::new(width, height, Vec4::ZERO)),
             post: RwLock::new(PostTargets::new(width, height)),
             particles: RwLock::new(Vec::new()),
+            shadow_triangles: Mutex::new(Vec::new()),
             fog: RwLock::new(FogSettings::NONE),
             cascade_config: RwLock::new(CascadeConfig {
                 cascade_count: 1,
@@ -1835,9 +1877,11 @@ impl DeferredFrame {
         let size = shadow.size as usize;
         // Enumerate the casters once and project them once, then let every
         // band rasterise the shared list: a band no longer re-traverses the
-        // scene or re-projects every triangle.
+        // scene or re-projects every triangle. The list is the frame's
+        // scratch, cleared here and kept allocated across passes.
         let skinned = self.skinned.read();
-        let mut triangles = Vec::new();
+        let mut triangles = self.shadow_triangles.lock();
+        triangles.clear();
         for_each_shadow_object(renderer, |mesh, _, transform| {
             project_shadow_mesh(
                 &mut triangles,
@@ -1860,9 +1904,12 @@ impl DeferredFrame {
                 size,
             );
         }
+        // The guard itself is not `Sync`; the bands only read the projected
+        // slice, which is.
+        let projected: &[ShadowTriangle] = &triangles;
         let chunk = size.div_ceil(worker_bands().min(size)) * size;
         parallel_chunks(&mut shadow.depth, chunk, |_, offset, part| {
-            rasterize_projected_shadow(part, size, offset / size, &triangles);
+            rasterize_projected_shadow(part, size, offset / size, projected);
         });
         shadow.clear_cascades();
         } else {
@@ -9780,12 +9827,42 @@ mod tests {
 
     // -- Band pool ---------------------------------------------------------
 
+    /// Asserts the stage that just ran submitted at least one job to the
+    /// persistent pool, that every band of every job ran exactly once, and
+    /// that no band ran on this caller. A stage reverted to
+    /// `std::thread::scope` (or to inline execution) records no pool job, so
+    /// this fails instead of passing on a warm pool.
+    fn assert_banded_on_the_pool(stage: &str) {
+        let jobs = take_pool_band_runs();
+        assert!(!jobs.is_empty(), "{stage}: no band ran on the band pool");
+        let caller = std::thread::current().id();
+        for (bands, runs) in jobs {
+            let mut executed: Vec<usize> = runs.iter().map(|(band, _)| *band).collect();
+            executed.sort_unstable();
+            assert_eq!(
+                executed,
+                (0..bands).collect::<Vec<_>>(),
+                "{stage}: every band must run exactly once"
+            );
+            for (band, thread) in runs {
+                assert_ne!(thread, caller, "{stage}: band {band} ran on the caller");
+            }
+        }
+    }
+
     /// A warm pool spawns no thread for a whole frame: every banded stage
     /// (shadow bands, geometry bands, lighting, each post stage and the
-    /// presentation copy) reuses the workers the first call created.
+    /// presentation copy) reuses the workers the first call created, and each
+    /// stage really runs its bands on those workers.
     ///
-    /// The counter is process-wide, but a warm pool never spawns again, so a
-    /// concurrent test can only contribute while the pool is cold.
+    /// The spawn counter is process-wide, but a warm pool never spawns again,
+    /// so a concurrent test can only contribute while the pool is cold. The
+    /// per-band record is thread-local to this caller, so it cannot be
+    /// polluted by other tests.
+    ///
+    /// A single-band machine runs every stage inline by design (the
+    /// documented exception in [`BandPool::run`]); there the thread-id half
+    /// is skipped and only the no-spawn pin remains meaningful.
     #[test]
     fn one_frame_reuses_the_band_pool_instead_of_spawning_threads() {
         let renderer = long_range_shadow_scene();
@@ -9813,10 +9890,24 @@ mod tests {
         ];
         band_pool();
         let before = band_threads_spawned();
+        take_pool_band_runs();
+        let multi_band = worker_bands() > 1;
         frame.render_shadows(&renderer, 256);
+        if multi_band {
+            assert_banded_on_the_pool("shadow");
+        }
         frame.render_geometry(&renderer);
+        if multi_band {
+            assert_banded_on_the_pool("geometry");
+        }
         frame.render_lighting(&renderer, false);
+        if multi_band {
+            assert_banded_on_the_pool("lighting");
+        }
         frame.render_post(&effects);
+        if multi_band {
+            assert_banded_on_the_pool("post");
+        }
         assert_eq!(
             band_threads_spawned() - before,
             0,
@@ -9832,16 +9923,26 @@ mod tests {
             .any(|pixel| *pixel != Vec4::ZERO));
     }
 
-    /// The band split is the documented one (band `i` starts at `i * chunk`)
-    /// and a warm pool adds no thread for it.
+    /// The band split is the documented one (band `i` starts at `i * chunk`),
+    /// a warm pool adds no thread for it, and every band runs on a pool
+    /// worker, none on the caller.
     #[test]
     fn parallel_bands_reuses_pool_workers_and_keeps_the_split() {
         band_pool();
         let mut data = vec![0u32; 10_000];
         let before = band_threads_spawned();
+        let caller = std::thread::current().id();
+        let executed = Mutex::new(Vec::new());
         parallel_bands(&mut data, 4, |band, offset, part| {
             assert_eq!(offset, band * 2500);
             assert_eq!(part.len(), 2500);
+            assert!(
+                IS_BAND_WORKER.with(|worker| worker.get()),
+                "band {band} must run on a pool worker"
+            );
+            executed
+                .lock()
+                .push((band, std::thread::current().id()));
             for (index, value) in part.iter_mut().enumerate() {
                 *value = (offset + index) as u32;
             }
@@ -9852,6 +9953,13 @@ mod tests {
             "a warm pool spawned threads"
         );
         assert_eq!(data, (0..10_000).collect::<Vec<u32>>());
+        let executed = executed.into_inner();
+        let mut bands: Vec<usize> = executed.iter().map(|(band, _)| *band).collect();
+        bands.sort_unstable();
+        assert_eq!(bands, vec![0, 1, 2, 3], "every band ran exactly once");
+        for (band, thread) in executed {
+            assert_ne!(thread, caller, "band {band} ran on the caller");
+        }
     }
 
     /// A banded shadow map projects every caster triangle once, on the calling
@@ -9866,6 +9974,120 @@ mod tests {
         assert_eq!(
             projected, 2,
             "the quad's two triangles must be projected once per map, not once per band"
+        );
+    }
+
+    // -- Allocation probe ---------------------------------------------------
+    //
+    // The steady-state shadow pin must prove the projection scratch is reused,
+    // not merely that a fresh Vec happened to get the same heap block back.
+    // Counting is per thread and off until a pin enables it, so the other
+    // tests running in parallel in this process are unaffected.
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
+        static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
+        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn note_allocation(size: usize) {
+        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
+                let _ = LARGEST_ALLOCATION.try_with(|largest| largest.set(largest.get().max(size)));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_allocation(new_size);
+            System.realloc(pointer, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Runs `work` and returns its value with `(allocations, largest allocation
+    /// in bytes)` made on this thread.
+    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, (usize, usize)) {
+        ALLOCATION_COUNT.with(|count| count.set(0));
+        LARGEST_ALLOCATION.with(|largest| largest.set(0));
+        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
+        let value = work();
+        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
+        (
+            value,
+            (
+                ALLOCATION_COUNT.with(Cell::get),
+                LARGEST_ALLOCATION.with(Cell::get),
+            ),
+        )
+    }
+
+    /// The hoisted projection list is frame scratch: after the first pass the
+    /// same allocation is reused, so a steady-state shadow pass allocates
+    /// nothing large enough to be the triangle list, and the map stays
+    /// bit-identical.
+    ///
+    /// Without the scratch, every pass built a fresh `Vec`, whose growth
+    /// allocates 192/384/768 bytes for the ten-triangle scene; the pin rejects
+    /// any second-pass allocation as large as the projection list.
+    #[test]
+    fn shadow_projection_scratch_reuses_its_allocation_across_passes() {
+        let renderer = long_range_shadow_scene();
+        let frame = renderer.deferred_frame();
+        band_pool();
+        let (_, first) = measure_allocations(|| frame.render_shadows(&renderer, 256));
+        let (len, capacity, pointer) = {
+            let scratch = frame.shadow_triangles.lock();
+            (scratch.len(), scratch.capacity(), scratch.as_ptr())
+        };
+        assert!(len > 0, "the scene must project at least one triangle");
+        assert!(
+            first.1 >= len * std::mem::size_of::<ShadowTriangle>(),
+            "the first pass must allocate the projection list, saw {} bytes",
+            first.1
+        );
+        let first_depth = frame.shadow.read().depth.clone();
+
+        let (_, second) = measure_allocations(|| frame.render_shadows(&renderer, 256));
+        let (second_capacity, second_pointer) = {
+            let scratch = frame.shadow_triangles.lock();
+            (scratch.capacity(), scratch.as_ptr())
+        };
+        assert!(
+            second.1 < len * std::mem::size_of::<ShadowTriangle>(),
+            "a steady-state pass must not allocate the triangle list, saw {} bytes in {} allocations",
+            second.1,
+            second.0
+        );
+        assert_eq!(second_capacity, capacity, "the scratch keeps its capacity");
+        assert_eq!(second_pointer, pointer, "the scratch keeps its allocation");
+        assert_eq!(
+            frame.shadow.read().depth,
+            first_depth,
+            "reusing the scratch must not change a shadow texel"
         );
     }
 }
