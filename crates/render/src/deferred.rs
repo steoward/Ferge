@@ -9981,69 +9981,11 @@ mod tests {
     //
     // The steady-state shadow pin must prove the projection scratch is reused,
     // not merely that a fresh Vec happened to get the same heap block back.
-    // Counting is per thread and off until a pin enables it, so the other
-    // tests running in parallel in this process are unaffected.
+    // The counting allocator is the crate-wide probe in `crate::test_alloc`
+    // (shared with `particles.rs`); counting is per thread and off until a pin
+    // enables it, so the other tests running in parallel are unaffected.
 
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    struct CountingAllocator;
-
-    thread_local! {
-        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
-        static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
-        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn note_allocation(size: usize) {
-        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
-            if counting.get() {
-                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
-                let _ = LARGEST_ALLOCATION.try_with(|largest| largest.set(largest.get().max(size)));
-            }
-        });
-    }
-
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            note_allocation(layout.size());
-            System.alloc(layout)
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            note_allocation(layout.size());
-            System.alloc_zeroed(layout)
-        }
-
-        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            note_allocation(new_size);
-            System.realloc(pointer, layout, new_size)
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            System.dealloc(pointer, layout);
-        }
-    }
-
-    #[global_allocator]
-    static COUNTING_ALLOCATOR: CountingAllocator = CountingAllocator;
-
-    /// Runs `work` and returns its value with `(allocations, largest allocation
-    /// in bytes)` made on this thread.
-    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, (usize, usize)) {
-        ALLOCATION_COUNT.with(|count| count.set(0));
-        LARGEST_ALLOCATION.with(|largest| largest.set(0));
-        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
-        let value = work();
-        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
-        (
-            value,
-            (
-                ALLOCATION_COUNT.with(Cell::get),
-                LARGEST_ALLOCATION.with(Cell::get),
-            ),
-        )
-    }
+    use crate::test_alloc::measure_allocations;
 
     /// The hoisted projection list is frame scratch: after the first pass the
     /// same allocation is reused, so a steady-state shadow pass allocates
@@ -10065,9 +10007,9 @@ mod tests {
         };
         assert!(len > 0, "the scene must project at least one triangle");
         assert!(
-            first.1 >= len * std::mem::size_of::<ShadowTriangle>(),
+            first.largest >= len * std::mem::size_of::<ShadowTriangle>(),
             "the first pass must allocate the projection list, saw {} bytes",
-            first.1
+            first.largest
         );
         let first_depth = frame.shadow.read().depth.clone();
 
@@ -10077,10 +10019,10 @@ mod tests {
             (scratch.capacity(), scratch.as_ptr())
         };
         assert!(
-            second.1 < len * std::mem::size_of::<ShadowTriangle>(),
+            second.largest < len * std::mem::size_of::<ShadowTriangle>(),
             "a steady-state pass must not allocate the triangle list, saw {} bytes in {} allocations",
-            second.1,
-            second.0
+            second.largest,
+            second.count
         );
         assert_eq!(second_capacity, capacity, "the scratch keeps its capacity");
         assert_eq!(second_pointer, pointer, "the scratch keeps its allocation");

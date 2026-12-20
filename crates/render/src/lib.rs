@@ -81,6 +81,85 @@ pub use rasterizer::{
     RasterizerStats, rgba_to_u32, u32_to_rgba, vec4_to_u32, u32_to_vec4,
 };
 
+/// Test-only allocation probe shared by every render test module.
+///
+/// Rust allows exactly one `#[global_allocator]` per binary, so it lives here
+/// instead of inside one module's tests (`deferred.rs` used to own it, which
+/// kept `particles.rs` from counting real allocations). Counting is per thread
+/// and off until a test enables it, so other tests running in parallel are
+/// unaffected.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
+        static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
+        static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn note_allocation(size: usize) {
+        let _ = COUNT_ALLOCATIONS.try_with(|counting| {
+            if counting.get() {
+                let _ = ALLOCATION_COUNT.try_with(|count| count.set(count.get() + 1));
+                let _ = LARGEST_ALLOCATION.try_with(|largest| largest.set(largest.get().max(size)));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            note_allocation(new_size);
+            System.realloc(pointer, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// Heap allocations a measured closure made on this thread, and the size
+    /// in bytes of the largest one.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct AllocationStats {
+        pub count: usize,
+        pub largest: usize,
+    }
+
+    /// Runs `work` and returns its value with the allocations it made on this
+    /// thread.
+    pub(crate) fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, AllocationStats) {
+        ALLOCATION_COUNT.with(|count| count.set(0));
+        LARGEST_ALLOCATION.with(|largest| largest.set(0));
+        COUNT_ALLOCATIONS.with(|counting| counting.set(true));
+        let value = work();
+        COUNT_ALLOCATIONS.with(|counting| counting.set(false));
+        (
+            value,
+            AllocationStats {
+                count: ALLOCATION_COUNT.with(Cell::get),
+                largest: LARGEST_ALLOCATION.with(Cell::get),
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod public_surface_tests {
     use super::*;

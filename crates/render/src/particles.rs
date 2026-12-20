@@ -649,6 +649,7 @@ pub fn batch_instances<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_alloc::measure_allocations;
 
     fn config() -> ParticleEmitterConfig {
         ParticleEmitterConfig {
@@ -1254,24 +1255,53 @@ mod tests {
         assert_eq!(buffer.capacity(), capacity);
     }
 
-    /// The allocating wrapper's contract, pinned structurally.
+    /// The allocating wrapper's contract, pinned by real heap counts.
     ///
-    /// A counting-allocator probe is not available in this crate's test
-    /// binary: `deferred.rs` already declares the process's single
-    /// `#[global_allocator]`, and two are not allowed. The observable contract
-    /// is still checkable: `build_vertices` allocates a fresh, exact-size
-    /// buffer on every call (two live results never share storage), while
-    /// `build_vertices_into` reuses the caller's allocation without touching
-    /// the heap once its capacity fits.
+    /// The counting allocator lives in the crate-wide
+    /// [`crate::test_alloc`] probe (shared with `deferred.rs`), so this pin
+    /// counts actual allocations instead of inferring them from pointers:
+    /// `build_vertices` allocates exactly the one exact-size buffer it
+    /// returns, while `build_vertices_into` allocates nothing once the
+    /// caller's buffer is warm. Pointer/capacity stability alone would prove
+    /// nothing - a fresh `Vec` of the same size class can be served the same
+    /// address - so the counts are the contract and the pointer checks are
+    /// kept only as a corroborating observation.
     #[test]
     fn build_vertices_allocates_per_call_and_the_into_form_reuses() {
         let mut system = ParticleSystem::new(config());
         system.emit(Vec3::ZERO, 8);
         assert_eq!(system.alive_count(), 8);
 
+        // Non-vacuity: a cold `_into` buffer must really grow, so a probe that
+        // silently missed the allocation path would fail here instead of
+        // reporting a meaningless zero below.
+        let mut cold = Vec::new();
+        let ((), cold_allocations) = measure_allocations(|| system.build_vertices_into(&mut cold));
+        assert!(
+            cold_allocations.count > 0,
+            "the probe failed to observe a growing buffer allocate"
+        );
+
+        // The wrapper's count is exactly one, on every run: the buffer it
+        // sizes for the live set and the extend into it never reallocates.
+        for run in 0..3 {
+            let (vertices, allocations) = measure_allocations(|| system.build_vertices());
+            assert_eq!(vertices.len(), system.alive_count());
+            assert_eq!(
+                allocations.count, 1,
+                "build_vertices must allocate exactly its one output buffer (run {run})"
+            );
+            assert!(
+                allocations.largest >= vertices.len() * std::mem::size_of::<ParticleVertex>(),
+                "the single allocation must be the {} -vertex buffer, saw {} bytes",
+                vertices.len(),
+                allocations.largest
+            );
+            assert_eq!(vertices, cold, "both forms agree on the vertices");
+        }
+
         let first = system.build_vertices();
         let second = system.build_vertices();
-        assert_eq!(first.len(), system.alive_count());
         assert_eq!(
             first.capacity(),
             system.alive_count(),
@@ -1283,10 +1313,20 @@ mod tests {
             "each call returns a fresh allocation"
         );
 
+        // Warm the caller's buffer to the live set, then the steady state is
+        // allocation-free and keeps the same allocation.
         let mut buffer = Vec::with_capacity(system.alive_count());
         system.build_vertices_into(&mut buffer);
         let (pointer, capacity) = (buffer.as_ptr(), buffer.capacity());
-        system.build_vertices_into(&mut buffer);
+        let ((), steady) = measure_allocations(|| {
+            for _ in 0..16 {
+                system.build_vertices_into(&mut buffer);
+            }
+        });
+        assert_eq!(
+            steady.count, 0,
+            "the _into form must not touch the heap in steady state"
+        );
         assert_eq!(
             (buffer.as_ptr(), buffer.capacity()),
             (pointer, capacity),
