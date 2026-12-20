@@ -450,6 +450,13 @@ impl Drop for ThreadPool {
         // job can be waiting for the dropping job to return. Detach every
         // worker in that case; the closed queue still makes them drain and
         // exit, but `drop` no longer promises that peers have finished.
+        //
+        // Caveat: the detach above recognises the worker thread itself. If the
+        // last reference is dropped from some *other* thread that a worker is
+        // joined by (a Wait-like join cycle across threads), `join` can still
+        // deadlock. The drain-before-return guarantee therefore holds only
+        // when no such join cycle exists; do not rely on it from an arbitrary
+        // thread that a worker might be waiting for.
         let on_worker = IS_POOL_WORKER.with(|flag| flag.get())
             || self.workers.iter().any(|(id, _)| *id == current);
         for (_, worker) in self.workers.drain(..) {
