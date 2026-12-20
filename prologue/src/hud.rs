@@ -103,6 +103,8 @@ pub const CHAR_H: f32 = 7.0;
 // ---------------------------------------------------------------------------
 
 pub unsafe fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+    #[cfg(test)]
+    note_primitive();
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_QUADS);
     gl::glVertex2f(x, y);
@@ -113,6 +115,8 @@ pub unsafe fn rect(x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
 }
 
 pub unsafe fn rect_outline(x: f32, y: f32, w: f32, h: f32, line_w: f32, color: [f32; 4]) {
+    #[cfg(test)]
+    note_primitive();
     gl::glLineWidth(line_w);
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_LINE_LOOP);
@@ -124,6 +128,8 @@ pub unsafe fn rect_outline(x: f32, y: f32, w: f32, h: f32, line_w: f32, color: [
 }
 
 pub unsafe fn line(x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: [f32; 4]) {
+    #[cfg(test)]
+    note_primitive();
     gl::glLineWidth(w);
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_LINES);
@@ -133,6 +139,8 @@ pub unsafe fn line(x0: f32, y0: f32, x1: f32, y1: f32, w: f32, color: [f32; 4]) 
 }
 
 pub unsafe fn circle(cx: f32, cy: f32, r: f32, segments: usize, color: [f32; 4]) {
+    #[cfg(test)]
+    note_primitive();
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_TRIANGLE_FAN);
     gl::glVertex2f(cx, cy);
@@ -154,6 +162,8 @@ pub unsafe fn ring(
     segments: usize,
     color: [f32; 4],
 ) {
+    #[cfg(test)]
+    note_primitive();
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_QUAD_STRIP);
     for i in 0..=segments {
@@ -168,6 +178,8 @@ pub unsafe fn ring(
 
 /// Draws a filled wedge (used for the minimap facing cone).
 pub unsafe fn wedge(cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32, segments: usize, color: [f32; 4]) {
+    #[cfg(test)]
+    note_primitive();
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_TRIANGLE_FAN);
     gl::glVertex2f(cx, cy);
@@ -230,7 +242,10 @@ unsafe fn submit_quads(quads: &[Quad], color: [f32; 4]) {
         return;
     }
     #[cfg(test)]
-    QUAD_DRAWS.with(|draws| draws.set(draws.get() + 1));
+    {
+        QUAD_DRAWS.with(|draws| draws.set(draws.get() + 1));
+        note_primitive();
+    }
     gl::glColor4f(color[0], color[1], color[2], color[3]);
     gl::glBegin(gl::GL_QUADS);
     for quad in quads {
@@ -266,10 +281,31 @@ thread_local! {
     /// Batch submissions made by [`submit_quads`] on this thread: the batching
     /// pin's draw-call counter.
     static QUAD_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Vertex-emitting primitives submitted on this thread. The degenerate
+    /// viewport pins assert a skipped 2D site emits none.
+    static PRIMITIVES_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Text runs captured from the real [`text`] path while armed by
     /// [`with_text_capture`].
     static TEXT_CAPTURE: std::cell::RefCell<Option<Vec<TextRun>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Counts one submitted primitive in test builds.
+#[cfg(test)]
+fn note_primitive() {
+    PRIMITIVES_DRAWN.with(|draws| draws.set(draws.get() + 1));
+}
+
+/// Primitive draws submitted on this thread since the last reset, for tests.
+#[cfg(test)]
+pub(crate) fn primitives_drawn() -> usize {
+    PRIMITIVES_DRAWN.with(|draws| draws.get())
+}
+
+/// Resets the primitive counter before a measured draw.
+#[cfg(test)]
+pub(crate) fn reset_primitives_drawn() {
+    PRIMITIVES_DRAWN.with(|draws| draws.set(0));
 }
 
 /// One text run as [`text`] received it, for the bit-identical pins.
@@ -3064,9 +3100,12 @@ unsafe fn draw_map_pin(layout: &MapLayout, world: Vec2, kind: u8) {
 /// Skipped entirely for a viewport that is not drawable, the same policy as
 /// every other 2D site in this module.
 pub unsafe fn draw_map_screen(win_w: f32, win_h: f32, screen: &MapScreen) {
-    // TEMPORARY VERIFICATION ONLY: the viewport guard is removed here to
-    // prove `a_degenerate_viewport_draws_no_map` fails without it. Reverted
-    // immediately after the run.
+    // A zero or non-finite viewport would divide by zero in the ortho setup:
+    // the same policy as every other 2D site in this module, and it returns
+    // before `begin_2d` so no GL state is touched either.
+    if !viewport_is_drawable(win_w, win_h) {
+        return;
+    }
     let layout = screen.layout(Vec2::new(win_w, win_h));
     let area = layout.rect;
 

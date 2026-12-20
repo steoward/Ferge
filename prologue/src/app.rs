@@ -10140,10 +10140,11 @@ mod tests {
     }
 
     /// The map body is drawn by `hud::draw_map_screen`, whose one 2D policy
-    /// skips a non-drawable viewport before any GL call. Calling it here with
-    /// the shapes the app assembles pins that policy at this call site: if the
-    /// guard ever moved below the first GL call, this test would crash instead
-    /// of passing.
+    /// skips a non-drawable viewport. The pin measures the primitives the call
+    /// actually emits: zero for every degenerate viewport. A normal viewport is
+    /// the positive control, so a zero is only accepted because the counter is
+    /// known to observe this draw path - removing the guard makes the
+    /// degenerate cases emit the backdrop rect and fails.
     #[test]
     fn a_degenerate_viewport_draws_no_map() {
         let screen = hud::MapScreen {
@@ -10170,9 +10171,24 @@ mod tests {
                 rect.w <= 0.0 || rect.h <= 0.0,
                 "{w}x{h} must have no drawable map area: {rect:?}"
             );
+            hud::reset_primitives_drawn();
             // Safe: a degenerate viewport returns before any GL call.
             unsafe { hud::draw_map_screen(w, h, &screen) };
+            assert_eq!(
+                hud::primitives_drawn(),
+                0,
+                "{w}x{h} must emit no GL primitive"
+            );
         }
+
+        // Positive control: the same screen at a real viewport does emit, so
+        // the zero above is the guard's doing and not a dead counter.
+        hud::reset_primitives_drawn();
+        unsafe { hud::draw_map_screen(1280.0, 720.0, &screen) };
+        assert!(
+            hud::primitives_drawn() > 0,
+            "a drawable viewport must emit map primitives"
+        );
     }
 
     /// The INVENTORY projection reads the live mission values the HUD draws:
