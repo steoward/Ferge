@@ -388,6 +388,23 @@ harness. That limitation itself is TAA-04.
 > with call sites `:1526` (current), `:1533` (neighbours), `:1615` (history)
 > and `:1643` (resolved output).
 
+> **2026-12-20 (wave 28, W28-08):** re-anchored by symbol at `7899178`
+> (HEAD `314990c`, whose only delta is the wave-28 triage document, so every
+> code line below is identical at both). The 2026-12-20 note above was written
+> at `41298f9`; its `crates/render/src/gpu_deferred.rs` locators are dead at
+> this HEAD: `:12905-12921` no longer holds the decision comment (it is inside
+> `instanced_gbuffer_matches_the_per_object_output`, `:12887`), and
+> `:14532-14548`, `:14544-14546` and `:14549` are inside
+> `supersampled_target_resolves_to_the_output_with_a_box_filter` (`:14404`) -
+> `:14544-14546` is the box-filter loop and `:14549` is not
+> `create_taa_target`. The decision comment is the `create_taa_target` doc
+> comment at `:14805-14821` (function `:14822`); the
+> second-texture/sampler, manual-bilinear and 16-bytes-per-pixel argument is at
+> `:14817-14819`. `taa_half_history_stall_is_bounded` is at `:8646` (the note's
+> `:8617` is dead). `sanitize3` still resolves at `:1510`, and its call sites
+> still resolve: `:1526` (current), `:1533` (neighbours), `:1615` (history),
+> `:1643` (resolved output).
+
 ### TAA-09 — LOW — Two full-resolution history targets allocated even when TAA is off
 
 - **Where:** `crates/render/src/gpu_deferred.rs:1266-1284`; settings default
