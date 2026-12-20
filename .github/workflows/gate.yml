@@ -1,0 +1,63 @@
+# CPU gate for the Ferge workspace (W28-19).
+#
+# This is the CPU-only gate: it runs every test that is NOT #[ignore]d and the
+# full clippy set. It never passes --ignored, so the GPU/desktop tests (22
+# #[ignore] attributes at HEAD; see docs/reviews/gpu-gate-policy.md:124-131)
+# stay manual. No GTA V install is needed: the asset-dependent tests skip
+# explicitly when the local tree is absent (README.md, "Headless / CI
+# Compatibility"), so a clean runner needs no game assets.
+#
+# The two commands are the workspace gate documented in
+# docs/ROADMAP.md:563-565:
+#   cargo test --workspace --no-fail-fast -j 2
+#   cargo clippy --workspace --all-targets -j 2 -- -D warnings
+#
+# Local dry run at HEAD 7e80ec3 (2026-12-20, Windows, rustc/cargo 1.100.1):
+#   cargo test --workspace --no-fail-fast -j 2 -> exit 0: 60 suites, 4,432
+#     passed, 0 failed, 23 ignored (22 #[ignore] attributes + 1 ignored
+#     doctest). The local tree also carries the gitignored tests/gta_extract.rs
+#     and a GTA V install, so a clean runner may run/skip slightly differently;
+#     neither adds a failure.
+#   cargo clippy --workspace --all-targets -j 2 -- -D warnings -> exit 0 (clean)
+#
+# This workflow has NOT run on GitHub Actions yet: the repository has no CI
+# connected at authoring time, so it is committed as unverified. Hosting and
+# cost are the Lead's call.
+name: CPU gate
+
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    # CPU only: no GPU is requested or pretended. windows-latest matches the
+    # platform the suite is developed and verified on.
+    name: cargo test + clippy (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The documented toolchain is rustc/cargo 1.100.1 (e.g.
+      # docs/reviews/wave-27-verification.md:12). Pinning it keeps the gate
+      # deterministic; clippy ships with it.
+      - name: Install Rust 1.100.1 with clippy
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+
+      # Caches the cargo registry/git checkouts, installed toolchains and target/.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test --workspace --no-fail-fast -j 2
+        run: cargo test --workspace --no-fail-fast -j 2
+
+      - name: cargo clippy --workspace --all-targets -j 2 -- -D warnings
+        run: cargo clippy --workspace --all-targets -j 2 -- -D warnings
