@@ -55,13 +55,14 @@ pub use light::{Light, LightType, LightParams, DirectionalLight, PointLight, Spo
 pub use renderer::{
     Renderer, RenderConfig, RenderStats, RenderObject, SkinnedRenderObject,
     MeshLod, LodMetric, MeshLodGroup, ObjectInstance, ObjectBatchKey, ObjectDrawBatch,
-    ObjectBatch, ObjectFrame, Frustum, CullStats, FRUSTUM_PLANES,
+    ObjectBatch, ObjectHistory, ObjectFrame, Frustum, CullStats, FRUSTUM_PLANES,
 };
 pub use deferred::{
-    DeferredFrame, GBuffer, ShadowMap, CubeShadowMap, RenderTarget, DepthTarget, PostTargets,
-    FogSettings, ShadowCascades, MaterialScalar, BLOOM_MIPS,
+    DeferredFrame, SkinnedObject, GBuffer, ShadowMap, CubeShadowMap, RenderTarget, DepthTarget,
+    PostTargets, FogSettings, ShadowCascades, MaterialScalar, BLOOM_MIPS,
     cube_face_uv, select_cascade_position, shadow_normal_offset, cube_face_texel_world,
     perspective_texel_world, cascade_shadow_parameters, material_scalar_property, wrinkle_strength,
+    skin_vertex,
 };
 pub use pass::{
     RenderPass, RenderPassType, ShadowPass, GeometryPass, LightingPass, PostProcessPass,
@@ -126,11 +127,12 @@ mod public_surface_tests {
         use crate::{
             cascade_shadow_parameters, cube_face_texel_world, cube_face_uv,
             material_scalar_property, perspective_texel_world, select_cascade_position,
-            shadow_normal_offset, wrinkle_strength, Cascade, CascadeConfig, CascadeParams,
-            CubeShadowMap, CullStats, FogSettings, Frustum, GlError, InstancedMeshBatch,
-            LightParams, LodMetric, MaterialScalar, MeshBatch, MeshLod, MeshLodGroup,
-            ObjectBatchKey, ObjectDrawBatch, ObjectInstance, PostProcessEffect,
-            ShadowCascades, Uniform, UniformType, FRUSTUM_PLANES,
+            shadow_normal_offset, skin_vertex, wrinkle_strength, Cascade, CascadeConfig,
+            CascadeParams, CubeShadowMap, CullStats, FogSettings, Frustum, GlError,
+            InstancedMeshBatch, LightParams, LodMetric, MaterialScalar, MeshBatch, MeshLod,
+            MeshLodGroup, ObjectBatchKey, ObjectDrawBatch, ObjectHistory, ObjectInstance,
+            PostProcessEffect, ShadowCascades, SkinnedObject, Uniform, UniformType,
+            FRUSTUM_PLANES,
         };
 
         let _: Option<Frustum> = None;
@@ -150,6 +152,7 @@ mod public_surface_tests {
         let _: Option<ObjectInstance> = None;
         let _: Option<ObjectBatchKey> = None;
         let _: Option<ObjectDrawBatch> = None;
+        let _: Option<ObjectHistory> = None;
         let _: Option<PostProcessEffect> = None;
         let _: Option<Cascade> = None;
         let _: Option<CascadeConfig> = None;
@@ -157,6 +160,7 @@ mod public_surface_tests {
         let _: Option<CubeShadowMap> = None;
         let _: Option<FogSettings> = None;
         let _: Option<ShadowCascades> = None;
+        let _: Option<SkinnedObject> = None;
         let _: Option<MaterialScalar> = None;
         let _: Option<Uniform> = None;
         let _: Option<UniformType> = None;
@@ -169,5 +173,21 @@ mod public_surface_tests {
         let _: fn(&Cascade, u32, f32) -> (f32, f32) = cascade_shadow_parameters;
         let _: fn(&Material, &str) -> MaterialScalar = material_scalar_property;
         let _: fn(&Material) -> f32 = wrinkle_strength;
+        let _: fn(&ObjectBatch) -> &ObjectHistory = ObjectBatch::history;
+        let _: fn(Mesh, ow_math::Mat4) -> SkinnedObject = SkinnedObject::new;
+        let _: fn(&Vertex, &[ow_math::Mat4]) -> Vertex = skin_vertex;
+
+        let mut history = ObjectHistory::new();
+        assert!(history.is_empty());
+        assert!(history.track(7, ow_math::Mat4::identity()).is_none());
+        history.end_frame();
+        assert!(history.get(7).is_some());
+
+        let skinned = SkinnedObject::new(Mesh::new("pin"), ow_math::Mat4::identity());
+        assert!(skinned.world_bounds().is_none());
+
+        let vertex = Vertex::new(Vec3::ZERO);
+        let identity = [ow_math::Mat4::identity()];
+        assert_eq!(skin_vertex(&vertex, &identity).position, Vec3::ZERO);
     }
 }
