@@ -934,7 +934,9 @@ fn resolve_system(image: &RageImage, pointer: u64, field: &'static str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rage::{RageHeader, RAGE_GRAPHICS_BASE, RAGE_SYSTEM_BASE, RSC7_MAGIC};
+    use crate::rage::{
+        RageHeader, RAGE_GRAPHICS_BASE, RAGE_SYSTEM_BASE, RSC7_ALT_MAGIC, RSC7_MAGIC,
+    };
     use crate::rpf::{create_synthetic_resource_rpf, RpfEntry, SyntheticResourceEntry};
     use std::io::{Read, Seek, SeekFrom};
     use std::time::{Duration, Instant};
@@ -2139,5 +2141,750 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic hostile-input sweep (ycd-fuzz)
+    // -----------------------------------------------------------------------
+    //
+    // `YcdDictionary` parses untrusted RAGE memory images: record pointers,
+    // counts, chunk extents and name strings are attacker-controlled, and
+    // records may alias, overlap or point at each other. This is a normal
+    // `#[test]`, not a `cargo-fuzz` target, following the RPF sweep in
+    // `rpf.rs`: the corpus is generated from valid in-tree seeds with a fixed
+    // xorshift seed, so every failure is reproducible byte for byte and the
+    // sweep needs no new dependency.
+    //
+    // Per case the sweep asserts:
+    // - no panic (caught and reported with the exact input),
+    // - bounded work: the entry scan and every record parse are linear in the
+    //   image, and a whole-sweep watchdog turns a loop into a failure rather
+    //   than a stuck suite,
+    // - bounded allocation: every allocation sized from an untrusted count is
+    //   visible in the returned dictionary (`clips`, per-clip `chunks` and
+    //   `name` capacities), is capped by its constant, and the total stays a
+    //   constant multiple of the input length; every other buffer grows only
+    //   with data actually observed in the image, so it is linear too,
+    // - typed rejects: a parse either succeeds with every record identity
+    //   holding or fails with a `YcdError` variant, never a panic or a
+    //   silently truncated success.
+
+    use std::sync::mpsc;
+
+    /// xorshift32 with a fixed seed: the corpus is identical on every run.
+    struct SweepRng(u32);
+
+    impl SweepRng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u32() as usize) % bound.max(1)
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next_u32() >> 24) as u8
+        }
+    }
+
+    /// 4-byte words on the parser's branch boundaries: zero and maximal
+    /// counts, sizes that overflow `sizeA + 32`, and the record tags.
+    const SWEEP_WORDS: [u32; 16] = [
+        0,
+        1,
+        2,
+        0x20,
+        0xFF,
+        0x100,
+        0xFFFF,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xFFFF_FFE0,
+        0xFFFF_FFFF,
+        ANIM_DICTIONARY_VFTABLE,
+        ANIM_CLIP_VFTABLE,
+        ANIM_HIERARCHY_VFTABLE,
+        0xDEAD_BEEF,
+        0x1234_5678,
+    ];
+
+    /// Record fields the parser reads, as `(record offset, field offset)`.
+    const SWEEP_FIELD_WORDS: &[(usize, usize)] = &[
+        (0, 0),                        // dictionary root tag
+        (0, 4),                        // dictionary root high half
+        (0, 0x20),                     // dictionary count/capacity
+        (CLIP_AT, 0),                  // clip tag
+        (CLIP_AT, 4),                  // clip high half
+        (CLIP_AT, 0x5C),               // clip duration
+        (HIERARCHY_AT, 0),              // hierarchy tag
+        (HIERARCHY_AT, 4),             // hierarchy high half
+        (HIERARCHY_AT, 0x14),          // hierarchy frame count
+        (HIERARCHY_AT, 0x18),          // hierarchy duration
+        (HIERARCHY_AT, 0x48),          // chunk count
+        (HIERARCHY_AT, 0x4A),          // chunk capacity
+        (CHUNK_BASE, 0x04),            // chunk sizeA
+        (CHUNK_BASE, 0x0C),            // chunk sizeC
+        (CHUNK_BASE, 0x10),            // chunk sizeB
+        (CHUNK_BASE, 0x16),            // chunk frame count
+    ];
+
+    /// 8-byte pointer slots the parser dereferences.
+    const SWEEP_POINTER_FIELDS: &[(usize, usize)] = &[
+        (CLIP_AT, 0x18),      // clip name pointer
+        (CLIP_AT, 0x50),      // clip hierarchy pointer
+        (HIERARCHY_AT, 0x40), // chunk array pointer
+        (ARRAY_BASE, 0),      // first chunk pointer
+        (ENTRY_BASE, 8),      // first hash-entry pointer
+    ];
+
+    /// 8-byte pointers on the resolution boundaries of a `len`-byte image:
+    /// null, both arenas, the last byte, one past the end, and garbage high
+    /// halves.
+    fn sweep_pointers(len: usize) -> Vec<u64> {
+        let last = len.saturating_sub(1) as u64;
+        vec![
+            0,
+            1,
+            RAGE_SYSTEM_BASE,
+            RAGE_SYSTEM_BASE + last / 2,
+            RAGE_SYSTEM_BASE + last,
+            RAGE_SYSTEM_BASE + len as u64,
+            RAGE_SYSTEM_BASE + len as u64 + 1,
+            RAGE_GRAPHICS_BASE,
+            RAGE_GRAPHICS_BASE + last / 2,
+            0x1_0000_0000,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF_0000_0000 | (RAGE_SYSTEM_BASE + 0x100),
+            u64::MAX,
+        ]
+    }
+
+    /// One-clip dictionary whose chunk array claims `chunk_count` chunks that
+    /// all point at a single valid one-frame chunk header (a 1-frame pose).
+    ///
+    /// With the per-clip cap this is a typed `BadChunkArray`; without it the
+    /// parser preallocates one header per claimed chunk from an ~850-byte
+    /// image, so the sweep's capacity assertion catches the missing bound.
+    fn dense_chunk_array(chunk_count: u16) -> Vec<u8> {
+        // The hierarchy record ends at 0xC0 + 0x4C, so the array starts clear
+        // of it (an overlapping array would overwrite the hierarchy's own
+        // chunk-array pointer).
+        let array = 0x110usize;
+        let chunk = array + usize::from(chunk_count) * 8;
+        let entries = chunk + YCD_CHUNK_HEADER_SIZE + 4;
+        let mut image = vec![0u8; entries + 2 * YCD_HASH_ENTRY_SIZE];
+
+        write_u32(&mut image, 0, ANIM_DICTIONARY_VFTABLE);
+        write_u32(&mut image, 4, 1);
+        image[0x20..0x24].copy_from_slice(&[1, 1, 0, 0]);
+
+        let name = 0x40usize;
+        image[name..name + "pack:/pose.clip".len()].copy_from_slice(b"pack:/pose.clip");
+
+        let clip = 0x60usize;
+        write_u32(&mut image, clip, ANIM_CLIP_VFTABLE);
+        write_u32(&mut image, clip + 4, 1);
+        write_u64(&mut image, clip + 0x18, system_pointer(name));
+        write_u64(&mut image, clip + 0x50, system_pointer(0xC0));
+        write_f32(&mut image, clip + 0x5C, 0.0);
+
+        let hierarchy = 0xC0usize;
+        write_u32(&mut image, hierarchy, ANIM_HIERARCHY_VFTABLE);
+        write_u32(&mut image, hierarchy + 4, 1);
+        write_u16(&mut image, hierarchy + 0x14, 1);
+        write_f32(&mut image, hierarchy + 0x18, 0.0);
+        write_u64(&mut image, hierarchy + 0x40, system_pointer(array));
+        write_u16(&mut image, hierarchy + 0x48, chunk_count);
+        write_u16(&mut image, hierarchy + 0x4A, chunk_count);
+
+        for index in 0..usize::from(chunk_count) {
+            write_u64(&mut image, array + index * 8, system_pointer(chunk));
+        }
+
+        write_u32(&mut image, chunk, 0xDEAD_BEEF);
+        write_u32(&mut image, chunk + 0x04, 1);
+        write_u32(&mut image, chunk + 0x0C, 0);
+        write_u32(&mut image, chunk + 0x10, 33);
+        write_u16(&mut image, chunk + 0x16, 1);
+
+        let hash = jenkins_one_at_a_time(b"pose");
+        write_entry(&mut image, entries, hash, clip);
+        write_entry(&mut image, entries + YCD_HASH_ENTRY_SIZE, hash, hierarchy);
+        image
+    }
+
+    /// Valid dictionaries as seeds, plus hostile shapes the parser must
+    /// reject. Every seed is also tried as every short prefix and a sample of
+    /// longer ones, unmutated and mutated.
+    fn sweep_seeds() -> Vec<Vec<u8>> {
+        // A dictionary whose only clip has a cap-length basename.
+        let mut max_name = roof_image();
+        let name = vec![b'a'; MAX_CLIP_NAME_LEN];
+        max_name[NAME_AT..NAME_AT + name.len()].copy_from_slice(&name);
+        max_name[NAME_AT + name.len()] = 0;
+        write_entry(
+            &mut max_name,
+            ENTRY_BASE,
+            jenkins_one_at_a_time(&name),
+            CLIP_AT,
+        );
+
+        vec![
+            roof_image(),
+            build_single("pack:/roof.clip", "roof", 6.7, &[112, 91]),
+            build_image(
+                &[
+                    SyntheticClip {
+                        name: "pack:/roof.clip",
+                        hash_name: "roof",
+                        duration: 1.7,
+                        chunk_frames: &[52],
+                    },
+                    SyntheticClip {
+                        name: "pack:/drophatch.clip",
+                        hash_name: "drophatch",
+                        duration: 2.0,
+                        chunk_frames: &[61],
+                    },
+                ],
+                [2, 0, 2, 0],
+            ),
+            build_single("pack:/pose.clip", "pose", 0.0, &[1]),
+            max_name,
+            dense_chunk_array(MAX_CLIP_CHUNKS as u16 + 1),
+        ]
+    }
+
+    /// One mutation of `seed`, biased towards the fields the parser reads:
+    /// bit flips, truncation, extension, splicing, targeted record words and
+    /// pointers, lying root counts and non-UTF-8 names.
+    fn mutate_ycd(rng: &mut SweepRng, seed: &[u8], corpus: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = seed.to_vec();
+        match rng.below(12) {
+            0 if !bytes.is_empty() => {
+                let at = rng.below(bytes.len());
+                bytes[at] ^= 1 << rng.below(8);
+            }
+            1 if !bytes.is_empty() => {
+                let at = rng.below(bytes.len());
+                bytes[at] = rng.byte();
+            }
+            2 => bytes.truncate(rng.below(bytes.len() + 1)),
+            3 => {
+                for _ in 0..1 + rng.below(8) {
+                    bytes.push(rng.byte());
+                }
+            }
+            4 if !bytes.is_empty() => {
+                let at = rng.below(bytes.len());
+                let end = (at + 1 + rng.below(8)).min(bytes.len());
+                bytes.drain(at..end);
+            }
+            5 => {
+                let other = &corpus[rng.below(corpus.len())];
+                if !other.is_empty() {
+                    let from = rng.below(other.len());
+                    let to = from + rng.below(other.len() - from + 1);
+                    let at = rng.below(bytes.len() + 1);
+                    bytes.splice(at..at, other[from..to].iter().copied());
+                }
+            }
+            6 if bytes.len() >= 4 => {
+                // Any 4-byte word: record tags, counts, sizes, frame counts.
+                let at = 4 * rng.below(bytes.len() / 4);
+                let word = SWEEP_WORDS[rng.below(SWEEP_WORDS.len())];
+                bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            7 if bytes.len() >= 8 => {
+                // Any 8-byte pointer slot.
+                let at = 8 * rng.below(bytes.len() / 8);
+                let pointers = sweep_pointers(bytes.len());
+                let pointer = pointers[rng.below(pointers.len())];
+                bytes[at..at + 8].copy_from_slice(&pointer.to_le_bytes());
+            }
+            8 if bytes.len() >= 0x24 => {
+                // Lying root count/capacity quadruple.
+                const QUADRUPLES: [[u8; 4]; 6] = [
+                    [0, 0, 0, 0],
+                    [0xFF, 0xFF, 0xFF, 0xFF],
+                    [2, 1, 0, 0],
+                    [1, 0, 1, 0],
+                    [0, 1, 0, 1],
+                    [0xFF, 0, 0xFF, 0],
+                ];
+                bytes[0x20..0x24].copy_from_slice(&QUADRUPLES[rng.below(QUADRUPLES.len())]);
+            }
+            9 if !bytes.is_empty() => {
+                // Non-UTF-8 or unterminated name bytes.
+                let at = rng.below(bytes.len());
+                let end = (at + 1 + rng.below(16)).min(bytes.len());
+                for byte in &mut bytes[at..end] {
+                    *byte = if rng.below(2) == 0 { 0xFF } else { 0x80 };
+                }
+            }
+            10 if bytes.len() >= 8 => {
+                // Force the dictionary root so the parser is reached.
+                bytes[0..4].copy_from_slice(&ANIM_DICTIONARY_VFTABLE.to_le_bytes());
+                bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+            }
+            _ => {}
+        }
+        bytes
+    }
+
+    /// Deterministic field-extreme cases: every branch the random mutations
+    /// reach by chance, exercised exactly.
+    fn extreme_cases() -> Vec<(Vec<u8>, u32)> {
+        let base = roof_image();
+        let mut cases: Vec<(Vec<u8>, u32)> = Vec::new();
+
+        // Both magics and a non-RSC7 header.
+        cases.push((base.clone(), RSC7_MAGIC));
+        cases.push((base.clone(), RSC7_ALT_MAGIC));
+        cases.push((base.clone(), 0));
+
+        // Root count/capacity quadruples, including the u16 layout and lying
+        // count > capacity pairs.
+        for quadruple in [
+            [0, 0, 0, 0],
+            [0xFF, 0xFF, 0xFF, 0xFF],
+            [2, 0, 2, 0],
+            [1, 0, 1, 0],
+            [0, 1, 0, 1],
+            [0xFF, 0, 0xFF, 0],
+        ] {
+            let mut image = base.clone();
+            image[0x20..0x24].copy_from_slice(&quadruple);
+            cases.push((image, RSC7_MAGIC));
+        }
+
+        // Every interesting word at every record field the parser reads.
+        for &(record, field) in SWEEP_FIELD_WORDS {
+            for word in SWEEP_WORDS {
+                let mut image = base.clone();
+                write_u32(&mut image, record + field, word);
+                cases.push((image, RSC7_MAGIC));
+            }
+        }
+
+        // Every boundary pointer at every pointer slot.
+        for &(record, field) in SWEEP_POINTER_FIELDS {
+            for pointer in sweep_pointers(base.len()) {
+                let mut image = base.clone();
+                write_u64(&mut image, record + field, pointer);
+                cases.push((image, RSC7_MAGIC));
+            }
+        }
+
+        // Chunk payload extents: an overflowing sizeB, a huge sizeA whose
+        // header is in bounds, a zero payload and a tiny valid one.
+        for (size_a, size_b) in [
+            (u32::MAX, u32::MAX),
+            (0xFFFF_FFF0, 0x10),
+            (0, 32),
+            (1, 33),
+        ] {
+            let mut image = base.clone();
+            write_u32(&mut image, CHUNK_BASE + 0x04, size_a);
+            write_u32(&mut image, CHUNK_BASE + 0x10, size_b);
+            cases.push((image, RSC7_MAGIC));
+        }
+
+        // Records aliasing each other: a hierarchy that is a clip, a chunk
+        // array that is a hierarchy, a chunk that is a clip, and so on. Cycles
+        // degrade to typed errors because every pointer is bounds-checked.
+        for (field, target) in [
+            (CLIP_AT + 0x50, HIERARCHY_AT),
+            (CLIP_AT + 0x50, CLIP_AT),
+            (HIERARCHY_AT + 0x40, HIERARCHY_AT),
+            (HIERARCHY_AT + 0x40, CLIP_AT),
+            (ARRAY_BASE, HIERARCHY_AT),
+            (ARRAY_BASE, CLIP_AT),
+            (CLIP_AT + 0x18, CLIP_AT),
+        ] {
+            let mut image = base.clone();
+            write_u64(&mut image, field, system_pointer(target));
+            cases.push((image, RSC7_MAGIC));
+        }
+
+        // Hash entries whose pointer lands on each kind of record.
+        for target in [0, CLIP_AT, HIERARCHY_AT, CHUNK_BASE] {
+            let mut image = base.clone();
+            write_entry(
+                &mut image,
+                ENTRY_BASE,
+                jenkins_one_at_a_time(b"roof"),
+                target,
+            );
+            cases.push((image, RSC7_MAGIC));
+        }
+
+        // Names: no NUL inside the cap, invalid UTF-8, exact cap (accepted),
+        // and one byte past it.
+        let mut image = base.clone();
+        image[NAME_AT..NAME_AT + MAX_CLIP_NAME_LEN + 1].fill(b'a');
+        cases.push((image, RSC7_MAGIC));
+
+        let mut image = base.clone();
+        image[NAME_AT] = 0xFF;
+        image[NAME_AT + 1] = 0;
+        cases.push((image, RSC7_MAGIC));
+
+        let mut image = base.clone();
+        let name = vec![b'a'; MAX_CLIP_NAME_LEN];
+        image[NAME_AT..NAME_AT + name.len()].copy_from_slice(&name);
+        image[NAME_AT + name.len()] = 0;
+        write_entry(
+            &mut image,
+            ENTRY_BASE,
+            jenkins_one_at_a_time(&name),
+            CLIP_AT,
+        );
+        cases.push((image, RSC7_MAGIC));
+
+        let mut image = base.clone();
+        let name = vec![b'a'; MAX_CLIP_NAME_LEN + 1];
+        image[NAME_AT..NAME_AT + name.len()].copy_from_slice(&name);
+        image[NAME_AT + name.len()] = 0;
+        cases.push((image, RSC7_MAGIC));
+
+        cases
+    }
+
+    /// Prefix lengths swept for a seed: every prefix up to the cap, then a
+    /// deterministic sample up to the full length.
+    fn prefix_lengths(len: usize) -> Vec<usize> {
+        let mut lengths: Vec<usize> = (0..=len.min(SWEEP_PREFIX_CAP)).collect();
+        if len > SWEEP_PREFIX_CAP {
+            let step = (len / SWEEP_PREFIX_SAMPLES).max(1);
+            let mut at = SWEEP_PREFIX_CAP;
+            while at < len {
+                at = (at + step).min(len);
+                lengths.push(at);
+            }
+        }
+        lengths
+    }
+
+    /// One bucket per `YcdError` variant, for the printed histogram.
+    const ERROR_KINDS: usize = 14;
+
+    fn error_kind(error: &YcdError) -> usize {
+        match error {
+            YcdError::Rage(_) => 0,
+            YcdError::Rpf(_) => 1,
+            YcdError::Truncated { .. } => 2,
+            YcdError::BadPointer { .. } => 3,
+            YcdError::ClipCountMismatch { .. } => 4,
+            YcdError::DuplicateClipHash(_) => 5,
+            YcdError::BadClipName(_) => 6,
+            YcdError::BadClipNameEncoding(_) => 7,
+            YcdError::BadChunkArray { .. } => 8,
+            YcdError::ChunkOutOfBounds { .. } => 9,
+            YcdError::FrameCountMismatch { .. } => 10,
+            YcdError::ChunkSizeMismatch { .. } => 11,
+            YcdError::ChunkFrameSumMismatch { .. } => 12,
+            YcdError::Malformed(_) => 13,
+        }
+    }
+
+    fn error_name(kind: usize) -> &'static str {
+        const NAMES: [&str; ERROR_KINDS] = [
+            "rage",
+            "rpf",
+            "truncated",
+            "bad-pointer",
+            "clip-count",
+            "duplicate-hash",
+            "bad-name",
+            "bad-name-encoding",
+            "bad-chunk-array",
+            "chunk-oob",
+            "frame-count",
+            "chunk-size",
+            "chunk-frame-sum",
+            "malformed",
+        ];
+        NAMES[kind]
+    }
+
+    /// Aggregate sweep counters, printed with `--nocapture`.
+    #[derive(Default)]
+    struct SweepStats {
+        cases: usize,
+        parsed: usize,
+        rejected: usize,
+        max_clips: usize,
+        max_chunks: usize,
+        max_name: usize,
+        max_capacity: usize,
+        errors: [usize; ERROR_KINDS],
+    }
+
+    const SWEEP_MUTATIONS_PER_SEED: usize = 48;
+    const SWEEP_RANDOM_CASES: usize = 300;
+    const SWEEP_PREFIX_CAP: usize = 512;
+    const SWEEP_PREFIX_SAMPLES: usize = 64;
+    const SWEEP_WATCHDOG: Duration = Duration::from_secs(120);
+
+    /// Retained heap bytes allowed for a successful parse of a `len`-byte
+    /// image.
+    ///
+    /// A recovered clip retains at most a `MAX_CLIP_NAME_LEN` name and
+    /// `MAX_CLIP_CHUNKS` chunk headers, and every clip needs a distinct
+    /// 16-byte hash entry, so the worst case is about
+    /// `len / 16 * (1024 + 256 * size_of::<YcdChunkHeader>())`, i.e. ~400x the
+    /// input; 1024x leaves headroom. The per-record caps (not this total) are
+    /// what catch a count-driven preallocation from a lying field.
+    fn sweep_allocation_budget(len: usize) -> usize {
+        4096 + 1024 * len
+    }
+
+    fn sweep_hex(bytes: &[u8]) -> String {
+        let shown = &bytes[..bytes.len().min(64)];
+        let mut text = String::with_capacity(shown.len() * 2 + 8);
+        for byte in shown {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        if bytes.len() > shown.len() {
+            text.push_str("..");
+        }
+        text
+    }
+
+    fn sweep_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string())
+    }
+
+    /// Runs `work`, turning a panic into a failure that names the input.
+    fn no_panic<T>(label: &str, input: &[u8], work: impl FnOnce() -> T) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(value) => value,
+            Err(payload) => panic!(
+                "{label} panicked on a {}-byte input ({}): {}",
+                input.len(),
+                sweep_hex(input),
+                sweep_panic_message(payload)
+            ),
+        }
+    }
+
+    /// One sweep case: parse `bytes` with a header carrying `magic`, asserting
+    /// no panic and recording the outcome.
+    fn drive_case(bytes: &[u8], magic: u32, stats: &mut SweepStats) {
+        let image = RageImage {
+            header: RageHeader {
+                magic,
+                version: 0,
+                system_flags: 0,
+                graphics_flags: 0,
+            },
+            image: bytes.to_vec(),
+        };
+        let result = no_panic("YCD dictionary", bytes, || YcdDictionary::parse(&image));
+
+        stats.cases += 1;
+        match result {
+            Ok(dictionary) => {
+                stats.parsed += 1;
+                probe_dictionary(bytes, &dictionary, stats);
+            }
+            Err(error) => {
+                stats.rejected += 1;
+                stats.errors[error_kind(&error)] += 1;
+                assert!(
+                    magic != RSC7_MAGIC || !matches!(error, YcdError::Rage(RageError::BadMagic(_))),
+                    "RSC7 magic present but rejected as bad magic: {error}"
+                );
+            }
+        }
+    }
+
+    /// Invariants every accepted dictionary must satisfy, plus the allocation
+    /// bound on everything it retains.
+    fn probe_dictionary(input: &[u8], dictionary: &YcdDictionary, stats: &mut SweepStats) {
+        // The root count is the final gate: an accepted dictionary never
+        // recovered more clips than the largest self-consistent declaration.
+        if input.len() >= 0x24 {
+            let count_bytes = [input[0x20], input[0x21], input[0x22], input[0x23]];
+            assert!(
+                dictionary.len() <= max_plausible_clip_count(count_bytes),
+                "recovered {} clips past the declared maximum ({count_bytes:?})",
+                dictionary.len()
+            );
+        }
+
+        let mut capacity = dictionary.clips.capacity() * std::mem::size_of::<YcdClip>();
+        for clip in &dictionary.clips {
+            // Every record identity parse_clip validated still holds.
+            assert!(
+                clip.has_expected_frame_count(),
+                "accepted clip {:?} lost its frame-count identity",
+                clip.name
+            );
+            assert!(
+                clip.has_consistent_chunk_frames(),
+                "accepted clip {:?} lost its chunk-frame identity",
+                clip.name
+            );
+            assert!(
+                !clip.chunks.is_empty(),
+                "accepted clip {:?} has no chunks",
+                clip.name
+            );
+            for chunk in &clip.chunks {
+                assert!(
+                    chunk.is_size_consistent(),
+                    "accepted chunk {chunk:?} lost its size identity"
+                );
+            }
+            // Every allocation sized from an untrusted count is capped.
+            assert!(
+                clip.name.len() <= MAX_CLIP_NAME_LEN,
+                "accepted a {}-byte clip name (cap {MAX_CLIP_NAME_LEN})",
+                clip.name.len()
+            );
+            assert!(
+                clip.name.capacity() <= MAX_CLIP_NAME_LEN,
+                "retained a {}-byte clip name buffer (cap {MAX_CLIP_NAME_LEN})",
+                clip.name.capacity()
+            );
+            assert!(
+                clip.chunks.len() <= MAX_CLIP_CHUNKS,
+                "accepted {} chunks in one clip (cap {MAX_CLIP_CHUNKS})",
+                clip.chunks.len()
+            );
+            assert!(
+                clip.chunks.capacity() <= MAX_CLIP_CHUNKS,
+                "preallocated {} chunk headers (cap {MAX_CLIP_CHUNKS})",
+                clip.chunks.capacity()
+            );
+            // The recovered lookup index resolves every clip.
+            assert!(
+                dictionary.clip_by_name(clip.basename()).is_some(),
+                "clip {:?} is not reachable through the hash index",
+                clip.name
+            );
+
+            stats.max_clips = stats.max_clips.max(dictionary.len());
+            stats.max_chunks = stats.max_chunks.max(clip.chunks.len());
+            stats.max_name = stats.max_name.max(clip.name.len());
+            capacity += clip.chunks.capacity() * std::mem::size_of::<YcdChunkHeader>()
+                + clip.name.capacity();
+        }
+
+        stats.max_capacity = stats.max_capacity.max(capacity);
+        let budget = sweep_allocation_budget(input.len());
+        assert!(
+            capacity <= budget,
+            "YCD retained {capacity} bytes for a {}-byte input (budget {budget}): {}",
+            input.len(),
+            sweep_hex(input)
+        );
+    }
+
+    fn run_sweep() -> SweepStats {
+        let seeds = sweep_seeds();
+        let mut rng = SweepRng::new(0xF0_0D_BA_11);
+        let mut stats = SweepStats::default();
+
+        // Every seed as-is and every prefix (all short ones, sampled long
+        // ones): truncation is the classic parser bug.
+        for seed in &seeds {
+            for len in prefix_lengths(seed.len()) {
+                drive_case(&seed[..len], RSC7_MAGIC, &mut stats);
+            }
+        }
+
+        // Seeded mutations, biased towards record fields.
+        for _ in 0..seeds.len() * SWEEP_MUTATIONS_PER_SEED {
+            let seed = &seeds[rng.below(seeds.len())];
+            let mutated = mutate_ycd(&mut rng, seed, &seeds);
+            drive_case(&mutated, RSC7_MAGIC, &mut stats);
+        }
+
+        // Deterministic field extremes.
+        for (image, magic) in extreme_cases() {
+            drive_case(&image, magic, &mut stats);
+        }
+
+        // Random images, half of them with a coherent dictionary root so the
+        // hash-entry scan and record parse are reached.
+        for index in 0..SWEEP_RANDOM_CASES {
+            let len = rng.below(1024);
+            let mut bytes: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            if index % 2 == 0 && bytes.len() >= 8 {
+                bytes[0..4].copy_from_slice(&ANIM_DICTIONARY_VFTABLE.to_le_bytes());
+                bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+            }
+            drive_case(&bytes, RSC7_MAGIC, &mut stats);
+        }
+
+        stats
+    }
+
+    #[test]
+    fn ycd_survives_hostile_inputs_without_panics_hangs_or_unbounded_allocation() {
+        // A hang would never return; run the sweep on a worker and turn a
+        // missed deadline into a failure instead of a stuck suite. The
+        // deadline is two orders of magnitude above the ~1 s a debug build
+        // needs.
+        let (sender, receiver) = mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(run_sweep).map_err(sweep_panic_message);
+            let _ = sender.send(outcome);
+        });
+        let stats = match receiver.recv_timeout(SWEEP_WATCHDOG) {
+            Ok(Ok(stats)) => stats,
+            Ok(Err(message)) => panic!("{message}"),
+            Err(_) => panic!(
+                "the YCD sweep did not finish within {} s (possible hang)",
+                SWEEP_WATCHDOG.as_secs()
+            ),
+        };
+
+        let histogram: Vec<String> = (0..ERROR_KINDS)
+            .filter(|&kind| stats.errors[kind] > 0)
+            .map(|kind| format!("{}={}", error_name(kind), stats.errors[kind]))
+            .collect();
+        println!(
+            "ycd sweep: {} inputs; parsed {}; rejected {}; max clips {}; max chunks {}; \
+             max name {} B; max retained capacity {} B; rejects [{}]",
+            stats.cases,
+            stats.parsed,
+            stats.rejected,
+            stats.max_clips,
+            stats.max_chunks,
+            stats.max_name,
+            stats.max_capacity,
+            histogram.join(", ")
+        );
+        assert!(
+            stats.cases >= 2000,
+            "the corpus must stay substantial: {}",
+            stats.cases
+        );
+        assert!(
+            stats.parsed > 0,
+            "no hostile input parsed: the record path was never reached"
+        );
+        assert!(
+            stats.rejected > 0,
+            "no hostile input was rejected: the corpus is not hostile"
+        );
     }
 }
