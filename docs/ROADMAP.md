@@ -515,30 +515,39 @@ implemented, tested and merged.
   (`925a61a`); docs — Next re-audit at `c06b705` (`fbe6ccf`), NG-edge
   resolved marker (`433dfff`), wave-16 QA review archived (`b9fca31`).
 
-## In flight at the 2026-12-20 sync
+## In flight at the 2026-12-20 (later) sync
 
 The tree is deliberately dirty while a swarm wave runs: finished packages are
 committed and pushed in batches, so any "in flight" list is a snapshot, not a
 claim. At this sync:
 
-- **Waves 24-26 are complete**, each with its merge record: wave 24's thirty
-  packages (`docs/reviews/wave-24-merges.md`), wave 25's nineteen
+- **Waves 24-27 are complete**: wave 24's thirty packages
+  (`docs/reviews/wave-24-merges.md`), wave 25's nineteen
   (`docs/reviews/wave-25-merges.md`) and wave 26's twenty
-  (`docs/reviews/wave-26-merges.md`). Wave 23 had already closed the archived
-  audit: every item 1-28 has an outcome (fixed with a pin, already fixed with
-  evidence, by design with a contract, or routed), recorded in
-  `docs/reviews/wave-23-merges.md`.
-- **Wave 27** is the next backlog: `docs/reviews/wave-27-triage.md` (2026-12-20,
-  evidence read at `99f44f0`) ranks the remaining gaps and proposes 21 packages
-  in five batches; they are dispatched as their dependencies free.
+  (`docs/reviews/wave-26-merges.md`) each have a merge record. Wave 23 had
+  already closed the archived audit: every item 1-28 has an outcome (fixed with
+  a pin, already fixed with evidence, by design with a contract, or routed),
+  recorded in `docs/reviews/wave-23-merges.md`.
+- **Wave 27**'s records are `docs/reviews/wave-27-triage.md`,
+  `docs/reviews/wave-27-gpu-gate.md` and
+  `docs/reviews/wave-27-verification.md`; its merge record is still to be
+  written (W28-06).
+- **Wave 28** is the next backlog: `docs/reviews/wave-28-triage.md` (2026-12-20,
+  evidence read at `7899178`) ranks the remaining gaps and proposes 23 packages
+  in four batches; they are dispatched as their dependencies free.
 - The HLSL path covers 25 ported shader stages
-  (`shaders/generated/*.glsl`, 25 checked-in goldens) and both arms are
-  **live**: ground shadow
-  (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23) and the bloom downsample
-  (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), after their GPU oracles
+  (`shaders/generated/*.glsl`, 25 checked-in goldens) and three arms are
+  **live** (`crates/render/src/shader.rs:787,1041,1111`): ground shadow
+  (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23), the bloom downsample
+  (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25) and the sky dome
+  (`HLSL_SKY_DOME_ARM_ENABLED = true`, wave 27), after their GPU oracles
   measured MAE 0 (ground shadow with identical coverage; downsample 0/1024
-  differing pixels); see `docs/design/hlsl-shader-path.md`.
-- Nothing here is a final gate result for the current wave. The Lead re-runs
+  differing pixels; sky dome 0/65536 differing pixels in each of three
+  environment modes, `docs/reviews/wave-27-gpu-gate.md:630-652`); see
+  `docs/design/hlsl-shader-path.md`.
+- Nothing here is a final gate result for the current wave. The committed GPU
+  gate run is `docs/reviews/wave-27-gpu-gate.md` (every `#[ignore]` attribute
+  present at its HEAD has a row and passed on the desktop). The Lead re-runs
   `cargo test --workspace --no-fail-fast` and the workspace clippy after the
   last child reports; the count below is the latest mechanical anchor, not that
   run.
@@ -552,23 +561,29 @@ claim. At this sync:
   and `cargo clippy --workspace --all-targets -j 2 -- -D warnings` -> clean.
   This baseline is superseded by the green workspace gate at `99f44f0`
   (workspace tests exit 0 and workspace clippy exit 0, as stated by the wave-27
-  brief; it was not re-run for this sync). An earlier run in this period failed
+  brief; it was not re-run for this sync), and that in turn by the green
+  workspace gate at `7899178` (workspace tests exit 0 and workspace clippy
+  exit 0, as stated in the wave-28 brief; it was not re-run here either). An
+  earlier run in this period failed
   only `async_streamer::tests::bounded_capacity_rejects_until_space_is_available`,
   a load-sensitive timeout that passes 5/5 alone and did not reproduce; it is
   recorded here rather than hidden.
-- Mechanical anchors at `41298f9` (unchanged from `99f44f0`; the only commit
-  between them adds the wave-27 triage record): **4,393 `#[test]` matches**
-  (`git grep -o '#\[test\]' HEAD -- '*.rs'`; `crates/` 2,807, `prologue/` 1,406,
-  root `src/`+`tests/` 180 with the same command per pathspec; four matches are
-  prose, e.g. `crates/net/tests/session_fuzz.rs:6`, so 4,389 attributes) and
-  **20 `#[ignore]` attributes** (`git grep -n '#\[ignore' HEAD -- '*.rs'`: 22 raw
+- Mechanical anchors at `7899178` (the wave-28 triage's evidence commit):
+  **4,438 `#[test]` matches** (`git grep -o '#\[test\]' HEAD -- '*.rs'`;
+  `crates/` 2,833, `prologue/` 1,425, root `src/`+`tests/` 180 with the same
+  command per pathspec; five matches are prose (`crates/asset/src/rpf.rs:2391`,
+  `crates/gameplay/tests/script_vm_fuzz.rs:5`,
+  `crates/net/tests/fuzz_decoders.rs:4`, `crates/net/tests/session_fuzz.rs:6`,
+  `crates/render/src/gpu_deferred.rs:11517`), so 4,433 attributes) and
+  **22 `#[ignore]` attributes** (`git grep -n '#\[ignore' HEAD -- '*.rs'`: 24 raw
   matches, two prose at `crates/shader/tests/pipeline.rs:7` and
   `prologue/tests/smoke_render.rs:4`; attributes by file: `gpu_deferred.rs` 12,
-  `prologue/src/render.rs` 3, `smoke_render.rs` 2, `rasterizer.rs` 1,
-  `benchmark.rs` 1, `cloth.rs` 1). Attribute counts are not passing counts. The
-  4,291 matches / 17 ignore attributes recorded at `114df66`, the 4,271 figure
-  this paragraph used to carry, the 4,081/4,070 figures of the previous sync,
-  the 3,342 count of wave 23 and the 2,885 count at `547f6d4` are superseded.
+  `prologue/src/render.rs` 4, `smoke_render.rs` 2, `cloth.rs` 2,
+  `rasterizer.rs` 1, `benchmark.rs` 1). Attribute counts are not passing counts.
+  The 4,393 matches / 20 ignore attributes recorded at `41298f9`, the 4,291
+  matches / 17 ignore attributes recorded at `114df66`, the 4,271 figure this
+  paragraph used to carry, the 4,081/4,070 figures of the previous sync, the
+  3,342 count of wave 23 and the 2,885 count at `547f6d4` are superseded.
 - Model variants (2026-12-09 session note, environment state only): the
   session then used `opencode/muse-ember-1.1-free` /
   `opencode/subq-savant-1.4-free`. The routing plugin is tracked
