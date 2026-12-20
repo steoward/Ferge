@@ -2,11 +2,13 @@
 
 Status: **wave 19, landed; wave 23, the ground-shadow arm enabled; wave 25,
 the bloom-downsample arm enabled (2026-12-18); wave 27, the sky-dome arm
-enabled (2026-12-20).** At HEAD there are 25
+enabled (2026-12-20); the instanced-district PBR arm enabled (2026-12-20,
+`ab592d1`).** At HEAD there are 25
 checked-in goldens under `shaders/generated/` and 25 registered `ShippedGolden`
-rows in `crates/shader/src/shipped.rs`, with three live arms:
-`HLSL_GROUND_SHADOW_ARM_ENABLED`, `HLSL_DOWNSAMPLE_ARM_ENABLED` and
-`HLSL_SKY_DOME_ARM_ENABLED` (`crates/render/src/shader.rs`). Written
+rows in `crates/shader/src/shipped.rs`, with four live arms in
+`crates/render/src/shader.rs`: `HLSL_GROUND_SHADOW_ARM_ENABLED` (`:787`),
+`HLSL_DOWNSAMPLE_ARM_ENABLED` (`:1041`), `HLSL_SKY_DOME_ARM_ENABLED` (`:1111`)
+and `HLSL_PBR_INSTANCED_ARM_ENABLED` (`:1381`). Written
 before the code and kept afterwards as the contract; where this document and
 the tree disagree, the tree is what runs and the difference is a defect in this
 document. The two clauses that did not describe the shipped state in wave 19
@@ -26,10 +28,11 @@ industry authors effects in, and there is no cross-compilation story if this
 engine ever grows a second graphics backend.
 
 HLSL is added **alongside**, never instead. Every Rust constant stays compiled
-in: on a driver at or above the version floor three passes select their derived
+in: on a driver at or above the version floor four passes select their derived
 pair - ground shadow (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23), the bloom
-downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25) and the sky dome
-(`HLSL_SKY_DOME_ARM_ENABLED`, wave 27) - below it the Rust
+downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25), the sky dome
+(`HLSL_SKY_DOME_ARM_ENABLED`, wave 27) and the instanced district PBR
+(`HLSL_PBR_INSTANCED_ARM_ENABLED`, 2026-12-20) - below it the Rust
 constant is what runs, and the remaining passes still run their Rust constants.
 Nothing may break on a machine with no shader toolchain installed — unless
 `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which exists so CI can turn a silent skip
@@ -196,6 +199,34 @@ recorded a zero-difference result with moving controls in
 `docs/reviews/wave-27-gpu-gate.md` (`:630-652`, added 2026-12-20 at `de4f136`).
 The arm is `HLSL_SKY_DOME_ARM_ENABLED`; the record is the source for the
 numbers and this document does not restate them.
+
+The fourth switch, the instanced district PBR, landed 2026-12-20 at `ab592d1`
+with no wave-numbered record: `HLSL_PBR_INSTANCED_ARM_ENABLED`
+(`crates/render/src/shader.rs:1381`) is `true`, and the pass-level oracle
+`render::tests::hlsl_pbr_instanced_arm_matches_the_rust_constant_through_the_pass`
+(`prologue/src/render.rs:7849`) measured, on the same GL 4.6 Radeon RX 580, a
+256x256 probe of four material batches and 16 instances: **MAE 0.274121, worst
+channel delta 2 (8-bit), coverage 16376/16376 px, 0 missing, 0 extra**. This arm
+is interface-equivalent but **not pixel-exact** - the residual is the two
+compilers' FMA and `pow` rounding, not a layout difference - so it must never be
+rounded up to "zero difference". Its negative control, the same derived program
+with its blocks unbound, drew **0 px at MAE 104.983777** over the Rust-covered
+pixels: the upload path is what made parity. At HEAD the run is recorded in the
+constant's own doc comment (`crates/render/src/shader.rs:1365-1381`) and in the
+oracle; no entry under `docs/reviews/` carries it yet.
+
+### The four live arms at HEAD
+
+| Arm | Constant (`crates/render/src/shader.rs`) | Oracle | Measured | Negative control |
+| --- | --- | --- | --- | --- |
+| ground shadow | `HLSL_GROUND_SHADOW_ARM_ENABLED:787` | `gpu_deferred::tests::hlsl_ground_shadow_arm_matches_the_rust_constant`; `render::tests::hlsl_ground_shadow_arm_matches_the_rust_constant_through_the_pass` | MAE 0.00000, identical coverage (vehicle 1946/1946 px, character 495/495 px); pass-level MAE 0.000000, 10919/10919 px | blocks unbound: 0 px, MAE 0.50793 |
+| bloom downsample | `HLSL_DOWNSAMPLE_ARM_ENABLED:1041` | `gpu_deferred::tests::hlsl_downsample_arm_matches_the_rust_constant` | MAE 0.000000, 0/1024 differing pixels | block unbound: MAE 43.830078, 1024/1024 differing |
+| sky dome | `HLSL_SKY_DOME_ARM_ENABLED:1111` | `render::tests::hlsl_sky_dome_arm_matches_the_rust_constant_through_the_pass` | MAE 0.000000, 0/65536 differing pixels in each of the three environment modes, full coverage both arms | wrong environment: MAE 102.357691 / 18.252843; narrow projection: MAE 19.509374 / 15.291122 |
+| instanced district PBR | `HLSL_PBR_INSTANCED_ARM_ENABLED:1381` | `render::tests::hlsl_pbr_instanced_arm_matches_the_rust_constant_through_the_pass` | **MAE 0.274121, worst channel delta 2**, coverage 16376/16376 px, 0 missing, 0 extra | blocks unbound: 0 px, MAE 104.983777 |
+
+Three of the four are exact (MAE 0.000000); the fourth is not: it is
+interface-equivalent and within 2/255 per 8-bit channel (MAE 0.274121), and it
+stays described that way until a run measures zero.
 
 ## Anti-drift
 

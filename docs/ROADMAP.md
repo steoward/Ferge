@@ -137,7 +137,8 @@ implemented, tested and merged.
   stayed disabled. **Wave 23 finished the first arm**: the std140 uniform-block
   upload path landed in `gpu_deferred.rs` (block metadata pinned against the
   goldens), the pass binds and uploads through it in `prologue/src/render.rs`,
-  and `HLSL_GROUND_SHADOW_ARM_ENABLED` is now `true` for ground shadow only.
+  and `HLSL_GROUND_SHADOW_ARM_ENABLED` became the first live arm (ground
+  shadow).
   Both GPU oracles measure MAE 0.00000 with identical coverage (vehicle
   1946/1946 px, character 495/495 px; pass-level 10919/10919 px, MAE 0.000000 on
   a GL 4.6 Radeon RX 580), the negative control with the blocks unbound drew
@@ -540,15 +541,21 @@ claim. At this sync:
   evidence read at `7899178`) ranks the remaining gaps and proposes 23 packages
   in four batches; they are dispatched as their dependencies free.
 - The HLSL path covers 25 ported shader stages
-  (`shaders/generated/*.glsl`, 25 checked-in goldens) and three arms are
-  **live** (`crates/render/src/shader.rs:787,1041,1111`): ground shadow
+  (`shaders/generated/*.glsl`, 25 checked-in goldens) and four arms are
+  **live** (`crates/render/src/shader.rs:787,1041,1111,1381`): ground shadow
   (`HLSL_GROUND_SHADOW_ARM_ENABLED = true`, wave 23), the bloom downsample
-  (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25) and the sky dome
-  (`HLSL_SKY_DOME_ARM_ENABLED = true`, wave 27), after their GPU oracles
-  measured MAE 0 (ground shadow with identical coverage; downsample 0/1024
-  differing pixels; sky dome 0/65536 differing pixels in each of three
-  environment modes, `docs/reviews/wave-27-gpu-gate.md:630-652`); see
-  `docs/design/hlsl-shader-path.md`.
+  (`HLSL_DOWNSAMPLE_ARM_ENABLED = true`, wave 25), the sky dome
+  (`HLSL_SKY_DOME_ARM_ENABLED = true`, wave 27) and the instanced district PBR
+  (`HLSL_PBR_INSTANCED_ARM_ENABLED = true`, 2026-12-20, `ab592d1`), after their
+  GPU oracles measured MAE 0 for the first three (ground shadow with identical
+  coverage; downsample 0/1024 differing pixels; sky dome 0/65536 differing
+  pixels in each of three environment modes,
+  `docs/reviews/wave-27-gpu-gate.md:630-652`) and **MAE 0.274121 with worst
+  channel delta 2** for the instanced PBR - interface-equivalent, not
+  pixel-exact - over identical coverage (16376/16376 px, 0 missing, 0 extra;
+  blocks-unbound control 0 px at MAE 104.983777, oracle
+  `render::tests::hlsl_pbr_instanced_arm_matches_the_rust_constant_through_the_pass`
+  at `prologue/src/render.rs:7849`); see `docs/design/hlsl-shader-path.md`.
 - Nothing here is a final gate result for the current wave. The committed GPU
   gate run is `docs/reviews/wave-27-gpu-gate.md` (every `#[ignore]` attribute
   present at its HEAD has a row and passed on the desktop). The Lead re-runs
