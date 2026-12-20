@@ -5380,7 +5380,9 @@ fn parity_scene_second_casting_light(gpu: &GpuDeferred) -> Vec<ParityMetrics> {
         "first casting spot light should own the spot shadow map"
     );
     println!(
-        "  [second casting light] shadow owners: point 1, spot 1 (index 0 has cast_shadows=false)"
+        "  [second casting light] shadow owners in the submitted arrays: point 1, spot 1 \
+         (index 0 has cast_shadows=false; the shader slots follow the nearest-first order, \
+         so they are not these indices)"
     );
     let lighting = GpuLighting {
         point_lights: &point_lights,
