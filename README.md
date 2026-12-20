@@ -167,16 +167,30 @@ quick-save slot.
 
 ## Tests
 
-**HEAD attribute anchors, 2026-12-20** (counts, not a run) — at HEAD the tree
-carries 4,393 `#[test]` matches = 4,389 attributes (`git grep -o '#\[test\]'
-HEAD -- '*.rs'`; `crates/` 2,807, `prologue/` 1,406, root `src/`+`tests/` 180;
-four matches are prose, e.g. `crates/net/tests/session_fuzz.rs:6`, so 4,389
-attributes) and 20 `#[ignore]` attributes (22 raw `#[ignore` matches:
-`gpu_deferred.rs` 12, `prologue/src/render.rs` 3, `smoke_render.rs` 2,
-`rasterizer.rs` 1, `benchmark.rs` 1, `cloth.rs` 1; the other two matches are
-prose at `crates/shader/tests/pipeline.rs:7` and
+**HEAD attribute anchors, 2026-12-20 (later sync)** (counts, not a run) — at
+HEAD the tree carries 4,438 `#[test]` matches = 4,433 attributes
+(`git grep -o '#\[test\]' HEAD -- '*.rs'`; `crates/` 2,833 matches / 2,828
+attributes, `prologue/` 1,425, root `src/`+`tests/` 180; five matches are prose:
+`crates/asset/src/rpf.rs:2391`, `crates/gameplay/tests/script_vm_fuzz.rs:5`,
+`crates/net/tests/fuzz_decoders.rs:4`, `crates/net/tests/session_fuzz.rs:6`,
+`crates/render/src/gpu_deferred.rs:11517`) and 22 `#[ignore]` attributes
+(24 raw `#[ignore` matches: `gpu_deferred.rs` 12, `prologue/src/render.rs` 4,
+`smoke_render.rs` 2, `cloth.rs` 2, `rasterizer.rs` 1, `benchmark.rs` 1; the other
+two matches are prose at `crates/shader/tests/pipeline.rs:7` and
 `prologue/tests/smoke_render.rs:4`). These are mechanical attribute counts, not
 passing counts: no run is claimed here.
+
+**Earlier HEAD attribute anchors, 2026-12-20** (counts, not a run; superseded by
+the later sync above) — at HEAD the tree carries 4,393 `#[test]` matches = 4,389
+attributes (`git grep -o '#\[test\]' HEAD -- '*.rs'`; `crates/` 2,807,
+`prologue/` 1,406, root `src/`+`tests/` 180; four matches are prose, e.g.
+`crates/net/tests/session_fuzz.rs:6`, so 4,389 attributes) and 20 `#[ignore]`
+attributes (22 raw `#[ignore` matches: `gpu_deferred.rs` 12,
+`prologue/src/render.rs` 3, `smoke_render.rs` 2, `rasterizer.rs` 1,
+`benchmark.rs` 1, `cloth.rs` 1; the other two matches are prose at
+`crates/shader/tests/pipeline.rs:7` and `prologue/tests/smoke_render.rs:4`).
+These are mechanical attribute counts, not passing counts: no run is claimed
+here.
 
 **Local Windows run, 2026-12-14** — 2,840 tests passed, 8 ignored by default
 (7 `#[ignore]` attributes in the tree plus one ignored doctest, which is why
