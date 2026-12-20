@@ -8,6 +8,7 @@
 // documented once here.
 #![allow(clippy::missing_safety_doc)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
@@ -29,7 +30,10 @@ use ow_render::renderer::{
     ObjectInstance,
 };
 use ow_render::{
-    shader::{self, sky_frame_bytes, sky_params_bytes},
+    shader::{
+        self, pbr_fragment_bytes, pbr_instanced_vertex_bytes, pbr_sampler_name, sky_frame_bytes,
+        sky_params_bytes, PbrFragmentParams, PbrInstancedVertexParams, PbrSampler,
+    },
     PBR_FRAGMENT_SHADER, PBR_VERTEX_SHADER,
 };
 use ow_world::streaming::{ChunkLod, SectorId, StreamRequest};
@@ -1950,7 +1954,7 @@ pub struct Renderer {
     /// Forward-PBR variant that consumes [`InstancedMeshBatch`]'s per-instance
     /// model columns; `None` when the driver or the shader cannot support it
     /// and the expanded path is used instead.
-    pbr_instanced: Option<GlProgram>,
+    pbr_instanced: Option<DistrictPbr>,
     /// Counters of the last planned district frame.
     last_district_stats: DistrictStats,
 
@@ -2654,7 +2658,7 @@ impl ForwardMapFlags {
 /// # Safety
 /// Requires the GL context documented at the top of the module and the linked
 /// forward PBR program.
-unsafe fn apply_forward_map_flags(program: &GlProgram, flags: ForwardMapFlags) {
+unsafe fn apply_forward_map_flags(program: &impl PbrUniformSink, flags: ForwardMapFlags) {
     for (name, value) in flags.uploads() {
         program.set_uniform_1i(name, value);
     }
@@ -2665,7 +2669,7 @@ unsafe fn apply_forward_map_flags(program: &GlProgram, flags: ForwardMapFlags) {
 /// Shared by the forward PBR program and its instanced district variant so
 /// the two can never drift; the uniform names are the forward shader's own.
 fn upload_scene_uniforms(
-    program: &GlProgram,
+    program: &impl PbrUniformSink,
     proj: &Mat4,
     view: &Mat4,
     env: Env,
@@ -3016,6 +3020,9 @@ impl Renderer {
                     continue;
                 };
                 let slot = &self.district_batches[slot_index];
+                // The derived arm reads its uniforms from the std140 blocks:
+                // upload the state this batch just wrote before the draw.
+                program.flush();
                 slot.batch.draw();
                 self.draw_calls += 1;
                 self.triangles +=
@@ -4301,26 +4308,307 @@ impl Drop for Renderer {
 /// columns.
 const INSTANCE_ATTRIBUTE_BASE: u32 = ow_render::gpu_mesh::INSTANCE_ATTRIBUTE_BASE;
 
-/// Compiles the instanced district variant of the forward PBR program.
+/// Uniform sink shared by the forward PBR programs.
+///
+/// Both arms accept the same named uploads; the HLSL-derived arm redirects them
+/// into its std140 block state instead of `glUniform*` (a block member has no
+/// location at all). Generic pass helpers take this trait so one code path
+/// serves both arms.
+trait PbrUniformSink {
+    fn set_uniform_1f(&self, name: &str, value: f32);
+    fn set_uniform_1i(&self, name: &str, value: i32);
+    fn set_uniform_2f(&self, name: &str, x: f32, y: f32);
+    fn set_uniform_3f(&self, name: &str, x: f32, y: f32, z: f32);
+    fn set_uniform_vec3(&self, name: &str, value: Vec3) {
+        self.set_uniform_3f(name, value.x, value.y, value.z);
+    }
+    fn set_uniform_4f(&self, name: &str, x: f32, y: f32, z: f32, w: f32);
+    fn set_uniform_mat4(&self, name: &str, value: &Mat4);
+    /// Samplers stay loose uniforms on both arms, under different names.
+    fn set_sampler(&self, sampler: PbrSampler, unit: i32);
+    /// Uploads pending block state; a no-op on the named-uniform arm.
+    fn flush(&self) {}
+}
+
+impl PbrUniformSink for GlProgram {
+    fn set_uniform_1f(&self, name: &str, value: f32) {
+        GlProgram::set_uniform_1f(self, name, value);
+    }
+    fn set_uniform_1i(&self, name: &str, value: i32) {
+        GlProgram::set_uniform_1i(self, name, value);
+    }
+    fn set_uniform_2f(&self, name: &str, x: f32, y: f32) {
+        GlProgram::set_uniform_2f(self, name, x, y);
+    }
+    fn set_uniform_3f(&self, name: &str, x: f32, y: f32, z: f32) {
+        GlProgram::set_uniform_3f(self, name, x, y, z);
+    }
+    fn set_uniform_vec3(&self, name: &str, value: Vec3) {
+        GlProgram::set_uniform_vec3(self, name, value);
+    }
+    fn set_uniform_4f(&self, name: &str, x: f32, y: f32, z: f32, w: f32) {
+        GlProgram::set_uniform_4f(self, name, x, y, z, w);
+    }
+    fn set_uniform_mat4(&self, name: &str, value: &Mat4) {
+        GlProgram::set_uniform_mat4(self, name, value);
+    }
+    fn set_sampler(&self, sampler: PbrSampler, unit: i32) {
+        self.set_uniform_1i(
+            pbr_sampler_name(shader::ShaderSourceKind::RustConstant, sampler),
+            unit,
+        );
+    }
+}
+
+/// Both uniform blocks of the HLSL-derived instanced district PBR program.
+struct DistrictPbrBlocks {
+    fragment: UniformBlock,
+    vertex: UniformBlock,
+}
+
+impl DistrictPbrBlocks {
+    /// Binds both blocks of the linked program.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context with `program` linked.
+    unsafe fn new(program: &GlProgram) -> Result<Self, String> {
+        let fragment = UniformBlock::new(program, &shader::PBR_FRAGMENT_BLOCK)?;
+        let vertex = UniformBlock::new(program, &shader::PBR_INSTANCED_VERTEX_BLOCK)?;
+        Ok(Self { fragment, vertex })
+    }
+
+    /// Uploads one draw's fragment and vertex state.
+    ///
+    /// # Safety
+    /// Requires a current OpenGL context.
+    unsafe fn upload(
+        &self,
+        fragment: &PbrFragmentParams,
+        vertex: &PbrInstancedVertexParams,
+    ) -> Result<(), String> {
+        self.fragment.upload(&pbr_fragment_bytes(fragment))?;
+        self.vertex.upload(&pbr_instanced_vertex_bytes(vertex))
+    }
+}
+
+/// CPU mirror of the derived arm's uniform state.
+#[derive(Default)]
+struct DistrictPbrState {
+    fragment: PbrFragmentParams,
+    vertex: PbrInstancedVertexParams,
+    dirty: bool,
+}
+
+/// The instanced district forward-PBR program with its upload state.
+///
+/// On the Rust arm this is a thin wrapper over [`GlProgram`] and every setter
+/// forwards to `glUniform*`. On the derived arm the setters write this struct's
+/// std140 mirror instead, and [`PbrUniformSink::flush`] uploads it before each
+/// draw - the program reads its uniforms from the blocks, so a named upload
+/// would silently write nothing.
+struct DistrictPbr {
+    program: GlProgram,
+    source: shader::ShaderSourceKind,
+    blocks: Option<DistrictPbrBlocks>,
+    state: RefCell<DistrictPbrState>,
+}
+
+impl DistrictPbr {
+    fn new(
+        program: GlProgram,
+        source: shader::ShaderSourceKind,
+        blocks: Option<DistrictPbrBlocks>,
+    ) -> Self {
+        Self {
+            program,
+            source,
+            blocks,
+            state: RefCell::new(DistrictPbrState::default()),
+        }
+    }
+
+    fn bind(&self) {
+        self.program.bind();
+    }
+
+    /// The block mirror, only when the derived arm owns the upload.
+    fn derived(&self) -> Option<std::cell::RefMut<'_, DistrictPbrState>> {
+        self.blocks.as_ref()?;
+        Some(self.state.borrow_mut())
+    }
+}
+
+/// A name the derived arm's block table does not hold: a wiring bug.
+///
+/// Debug builds fail hard (the GPU oracle exercises every name the pass emits);
+/// release builds keep rendering and say so once per upload instead of
+/// panicking in the game.
+fn unexpected_pbr_member(name: &str) {
+    debug_assert!(false, "`{name}` is not a member of the PBR HLSL blocks");
+    eprintln!("[RENDER] the HLSL PBR arm has no block member for `{name}`; upload dropped");
+}
+
+impl PbrUniformSink for DistrictPbr {
+    fn set_uniform_1f(&self, name: &str, value: f32) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_1f(&self.program, name, value);
+        };
+        state.dirty = true;
+        match name {
+            "u_metallic" => state.fragment.metallic = value,
+            "u_roughness" => state.fragment.roughness = value,
+            "u_alpha" => state.fragment.alpha = value,
+            "u_wrinkle_strength" => state.fragment.wrinkle_strength = value,
+            "u_sun_intensity" => state.fragment.sun_intensity = value,
+            "u_fog_density" => state.fragment.fog_density = value,
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_1i(&self, name: &str, value: i32) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_1i(&self.program, name, value);
+        };
+        state.dirty = true;
+        match name {
+            "u_has_texture" => state.fragment.has_texture = value,
+            "u_has_normal_map" => state.fragment.has_normal_map = value,
+            "u_has_specular_map" => state.fragment.has_specular_map = value,
+            "u_has_detail" => state.fragment.has_detail = value,
+            "u_has_wrinkle" => state.fragment.has_wrinkle = value,
+            "u_env_mode" => state.fragment.env_mode = value,
+            "u_num_point_lights" => state.fragment.num_point_lights = value,
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_2f(&self, name: &str, x: f32, y: f32) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_2f(&self.program, name, x, y);
+        };
+        state.dirty = true;
+        match name {
+            "u_detail_scale" => state.fragment.detail_scale = [x, y],
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_3f(&self, name: &str, x: f32, y: f32, z: f32) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_3f(&self.program, name, x, y, z);
+        };
+        state.dirty = true;
+        match name {
+            "u_sun_dir" => state.fragment.sun_dir = [x, y, z],
+            "u_sun_color" => state.fragment.sun_color = [x, y, z],
+            "u_ambient_sky" => state.fragment.ambient_sky = [x, y, z],
+            "u_ambient_ground" => state.fragment.ambient_ground = [x, y, z],
+            "u_emissive" => state.fragment.emissive = [x, y, z],
+            "u_fog_color" => state.fragment.fog_color = [x, y, z],
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_vec3(&self, name: &str, value: Vec3) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_vec3(&self.program, name, value);
+        };
+        state.dirty = true;
+        match name {
+            "u_sun_dir" => state.fragment.sun_dir = [value.x, value.y, value.z],
+            "u_sun_color" => state.fragment.sun_color = [value.x, value.y, value.z],
+            "u_cam_pos" => state.vertex.cam_pos = [value.x, value.y, value.z],
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_4f(&self, name: &str, x: f32, y: f32, z: f32, w: f32) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_4f(&self.program, name, x, y, z, w);
+        };
+        state.dirty = true;
+        match name {
+            "u_base_color" => state.fragment.base_color = [x, y, z, w],
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_uniform_mat4(&self, name: &str, value: &Mat4) {
+        let Some(mut state) = self.derived() else {
+            return GlProgram::set_uniform_mat4(&self.program, name, value);
+        };
+        state.dirty = true;
+        match name {
+            "u_model" => state.vertex.model = *value,
+            "u_view" => state.vertex.view = *value,
+            "u_proj" => state.vertex.proj = *value,
+            other => unexpected_pbr_member(other),
+        }
+    }
+
+    fn set_sampler(&self, sampler: PbrSampler, unit: i32) {
+        self.program
+            .set_uniform_1i(pbr_sampler_name(self.source, sampler), unit);
+    }
+
+    fn flush(&self) {
+        let Some(blocks) = self.blocks.as_ref() else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        if !state.dirty {
+            return;
+        }
+        // SAFETY: the renderer holds the GL context documented at the top of
+        // the module, and the blocks belong to it.
+        if let Err(error) = unsafe { blocks.upload(&state.fragment, &state.vertex) } {
+            eprintln!("[RENDER] district PBR block upload failed: {error}");
+        }
+        state.dirty = false;
+    }
+}
+
+/// Compiles the instanced district PBR program for the driver.
 ///
 /// The instanced draw needs a vertex shader that consumes the per-instance
 /// model columns [`InstancedMeshBatch`] uploads at attribute locations
-/// `INSTANCE_ATTRIBUTE_BASE..+3`; the shipped forward shader does not. The
-/// variant is derived from [`PBR_VERTEX_SHADER`] by anchor, never copied, so a
-/// shader edit cannot leave a stale duplicate behind. Any failure - no
-/// derivable source, a driver below the instancing floor (3.3, where
+/// `INSTANCE_ATTRIBUTE_BASE..+3`; the shipped forward shader does not. On the
+/// Rust arm the variant is derived from [`PBR_VERTEX_SHADER`] by anchor, never
+/// copied, so a shader edit cannot leave a stale duplicate behind. Any failure -
+/// no derivable source, a driver below the instancing floor (3.3, where
 /// `glVertexAttribDivisor` is core), or a compile error - returns `None` and
 /// the district falls back to expanded draws, which render the same image with
 /// one draw per batch instead of one per instance.
-fn instanced_pbr_program(driver_version: &str) -> Option<GlProgram> {
+fn instanced_pbr_program(driver_version: &str) -> Option<DistrictPbr> {
     let (major, minor) = shader::parse_gl_version(driver_version)?;
     if (major, minor) < (3, 3) {
         return None;
     }
-    let source = instanced_pbr_vertex_source(PBR_VERTEX_SHADER)?;
-    match GlProgram::from_source_with_attribs(
-        &source,
-        PBR_FRAGMENT_SHADER,
+    let kind = shader::select_pbr_instanced_program(driver_version);
+    match district_pbr_program(kind) {
+        Ok(program) => Some(program),
+        Err(error) => {
+            eprintln!("[RENDER] instanced district shader unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// Builds one instanced district PBR arm.
+///
+/// The Rust arm compiles the anchor-assembled vertex variant against the Rust
+/// fragment constant; the derived arm compiles the checked-in golden pair and
+/// binds its two std140 blocks.
+fn district_pbr_program(kind: shader::ShaderSourceKind) -> Result<DistrictPbr, String> {
+    let (vertex_source, fragment_source) = shader::pbr_instanced_sources_for(kind);
+    let vertex = match kind {
+        shader::ShaderSourceKind::RustConstant => instanced_pbr_vertex_source(vertex_source)
+            .ok_or_else(|| "the instanced vertex anchors are missing".to_string())?,
+        shader::ShaderSourceKind::HlslDerived => vertex_source.to_string(),
+    };
+    let program = GlProgram::from_source_with_attribs(
+        &vertex,
+        fragment_source,
         &[
             (0, "in_position"),
             (1, "in_normal"),
@@ -4329,13 +4617,16 @@ fn instanced_pbr_program(driver_version: &str) -> Option<GlProgram> {
             (4, "in_tangent"),
             (5, "in_bitangent"),
         ],
-    ) {
-        Ok(program) => Some(program),
-        Err(error) => {
-            eprintln!("[RENDER] instanced district shader unavailable: {error}");
-            None
+    )?;
+    let blocks = match kind {
+        shader::ShaderSourceKind::HlslDerived => {
+            // SAFETY: the GL context is current (the program above just
+            // compiled on it) and `program` is linked.
+            Some(unsafe { DistrictPbrBlocks::new(&program)? })
         }
-    }
+        shader::ShaderSourceKind::RustConstant => None,
+    };
+    Ok(DistrictPbr::new(program, kind, blocks))
 }
 
 /// Derives the instanced forward-PBR vertex shader from `base`.
@@ -4384,13 +4675,13 @@ fn instanced_pbr_vertex_source(base: &str) -> Option<String> {
 /// Requires the GL context documented at the top of the module and the linked
 /// forward PBR program.
 unsafe fn set_district_material(
-    program: &GlProgram,
+    program: &impl PbrUniformSink,
     texture: u32,
     metallic: f32,
     roughness: f32,
 ) {
     apply_forward_map_flags(program, ForwardMapFlags::new(true, false, false));
-    program.set_uniform_1i("u_albedo_map", 0);
+    program.set_sampler(PbrSampler::Albedo, 0);
     program.set_uniform_4f("u_base_color", 1.0, 1.0, 1.0, 1.0);
     program.set_uniform_1f("u_alpha", 1.0);
     program.set_uniform_3f("u_emissive", 0.0, 0.0, 0.0);
@@ -7412,6 +7703,347 @@ mod tests {
                     );
                 }
             }
+
+            let error = gl::glGetError();
+            assert_eq!(error, 0, "GL error {error:#x}");
+
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, 0);
+            gl::glDeleteFramebuffers(1, &framebuffer);
+            gl::glDeleteTextures(1, &color);
+        }
+    }
+
+    // -- instanced district PBR HLSL arm on the GPU -------------------------
+
+    /// Edge of the instanced-PBR parity probe's framebuffer, in pixels.
+    const PBR_PROBE_SIZE: i32 = 256;
+
+    /// Clear colour the probe treats as "not covered".
+    ///
+    /// Magenta is not reachable as the opaque shading of any district material
+    /// family, so a pixel equal to it is the untouched clear.
+    const PBR_PROBE_CLEAR: [u8; 3] = [255, 0, 255];
+
+    /// Whether the district fragment touched a probe pixel.
+    fn pbr_probe_covered(pixel: &[u8; 4]) -> bool {
+        pixel[..3] != PBR_PROBE_CLEAR
+    }
+
+    /// What one instanced-PBR parity comparison measured.
+    #[derive(Clone, Copy, Debug)]
+    struct DistrictParity {
+        /// Mean absolute difference over the colour channels of the covered
+        /// union of both arms.
+        mae: f64,
+        /// Largest single-channel difference, 0-255.
+        worst_channel: i32,
+        reference_covered: usize,
+        candidate_covered: usize,
+        missing: usize,
+        extra: usize,
+    }
+
+    /// Compares two top-down RGBA8 images of the district probe.
+    ///
+    /// A pixel is compared when either arm covered it, so a pixel one arm
+    /// dropped counts in both MAE directions instead of vanishing from the
+    /// average. Alpha is not compared: both arms write 1.0.
+    fn district_parity(reference: &[[u8; 4]], candidate: &[[u8; 4]]) -> DistrictParity {
+        assert_eq!(reference.len(), candidate.len(), "image sizes differ");
+        let reference_covered: Vec<bool> = reference.iter().map(pbr_probe_covered).collect();
+        let candidate_covered: Vec<bool> = candidate.iter().map(pbr_probe_covered).collect();
+        let reference_count = reference_covered.iter().filter(|c| **c).count();
+        let candidate_count = candidate_covered.iter().filter(|c| **c).count();
+        let missing = reference_covered
+            .iter()
+            .zip(&candidate_covered)
+            .filter(|(reference, candidate)| **reference && !**candidate)
+            .count();
+        let extra = reference_covered
+            .iter()
+            .zip(&candidate_covered)
+            .filter(|(reference, candidate)| !**reference && **candidate)
+            .count();
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        let mut worst = 0i32;
+        for (index, (reference, candidate)) in reference.iter().zip(candidate).enumerate() {
+            if !reference_covered[index] && !candidate_covered[index] {
+                continue;
+            }
+            for channel in 0..3 {
+                let delta = (reference[channel] as i32 - candidate[channel] as i32).abs();
+                sum += delta as f64;
+                worst = worst.max(delta);
+                count += 1;
+            }
+        }
+        DistrictParity {
+            mae: sum / count.max(1) as f64,
+            worst_channel: worst,
+            reference_covered: reference_count,
+            candidate_covered: candidate_count,
+            missing,
+            extra,
+        }
+    }
+
+    /// Runs the pass's real instanced district draw into `framebuffer` and
+    /// returns top-down RGBA8 rows.
+    ///
+    /// `Renderer::draw_district` is the code under test, not a copy of it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn probe_district_pass(
+        renderer: &mut Renderer,
+        framebuffer: u32,
+        plan: &DistrictPlan,
+        proj: &Mat4,
+        view: &Mat4,
+        env: Env,
+        camera_pos: Vec3,
+        textures: DistrictTextures,
+    ) -> Vec<[u8; 4]> {
+        gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+        gl::glViewport(0, 0, PBR_PROBE_SIZE, PBR_PROBE_SIZE);
+        gl::glDisable(gl::GL_DEPTH_TEST);
+        gl::glDisable(gl::GL_BLEND);
+        gl::glDisable(gl::GL_CULL_FACE);
+        gl::glClearColor(1.0, 0.0, 1.0, 1.0);
+        gl::glClear(gl::GL_COLOR_BUFFER_BIT);
+        renderer.draw_district(plan, proj, view, env, camera_pos, textures);
+        gl::glFinish();
+
+        let width = PBR_PROBE_SIZE as usize;
+        let mut raw = vec![0u8; width * width * 4];
+        gl::glReadPixels(
+            0,
+            0,
+            PBR_PROBE_SIZE,
+            PBR_PROBE_SIZE,
+            gl::GL_RGBA,
+            gl::GL_UNSIGNED_BYTE,
+            raw.as_mut_ptr() as *mut _,
+        );
+        let mut out = vec![[0u8; 4]; width * width];
+        for y in 0..width {
+            for x in 0..width {
+                let source = ((width - 1 - y) * width + x) * 4;
+                out[y * width + x] =
+                    [raw[source], raw[source + 1], raw[source + 2], raw[source + 3]];
+            }
+        }
+        out
+    }
+
+    /// Desktop-GL parity oracle for the HLSL-derived instanced district PBR
+    /// arm through the pass's real draw site.
+    ///
+    /// Draws the same planned district frame with `Renderer::draw_district`
+    /// for both programs: the Rust `#version 130` pair addressed by
+    /// `glUniform*`, and the `#version 450` goldens addressed through their
+    /// std140 blocks. The derived image must match the Rust image over the same
+    /// coverage. The negative control drops the blocks from the derived
+    /// program: its members then read zero, so the image must move.
+    #[test]
+    #[ignore = "requires a GPU and a desktop session"]
+    fn hlsl_pbr_instanced_arm_matches_the_rust_constant_through_the_pass() {
+        use shader::ShaderSourceKind;
+
+        let window = ow_platform::NativeWindow::from_config(&ow_platform::WindowConfig {
+            title: "ferge-prologue instanced-PBR parity probe".to_string(),
+            width: PBR_PROBE_SIZE as u32,
+            height: PBR_PROBE_SIZE as u32,
+            visible: false,
+            ..ow_platform::WindowConfig::default()
+        })
+        .expect("hidden window");
+        window.init_gl_context().expect("GL context");
+        println!("  GL version: {}", gl::get_driver_string(gl::GL_VERSION));
+
+        let level = bare_level();
+        let mut renderer = Renderer::new(PBR_PROBE_SIZE as u32, PBR_PROBE_SIZE as u32, &level)
+            .expect("renderer");
+        assert!(
+            renderer.pbr_instanced.is_some(),
+            "this GPU/driver must expose the instancing entry points"
+        );
+
+        // One prototype under all four material families, several instances
+        // each, close enough to be on LOD0: several batches, so the per-batch
+        // material upload runs repeatedly.
+        let mut scene = DistrictScene::new();
+        let prototype = scene
+            .register_prototype(district_group(LodMetric::Distance, [f32::INFINITY; 3]))
+            .expect("prototype");
+        for (material_index, material) in DistrictMaterial::ALL.into_iter().enumerate() {
+            for instance in 0..4u32 {
+                scene.add_object(DistrictObject::new(
+                    prototype,
+                    material,
+                    Mat4::translation(Vec3::new(
+                        instance as f32 * 1.5 - 2.25,
+                        0.0,
+                        5.0 + material_index as f32 * 1.5,
+                    )),
+                    0,
+                ));
+            }
+        }
+        renderer.set_district(scene);
+
+        let camera = CameraView {
+            pos: Vec3::new(0.0, 2.5, 0.0),
+            look: Vec3::new(0.0, 1.0, 5.0),
+            fov_deg: 60.0,
+        };
+        let proj = Mat4::perspective(camera.fov_deg.to_radians(), 1.0, CAMERA_NEAR, CAMERA_FAR);
+        let view = Mat4::look_at(camera.pos, camera.look, Vec3::UP);
+        let district_camera =
+            DistrictCamera::from_view(&camera, PBR_PROBE_SIZE as u32, PBR_PROBE_SIZE as u32);
+        let plan = renderer.district().plan(&district_camera);
+        assert!(!plan.batches.is_empty(), "the probe scene must submit batches");
+        println!(
+            "  probe plan: {} batches, {} instances, {} triangles",
+            plan.stats.batches, plan.stats.visible, plan.stats.triangles
+        );
+
+        let textures = DistrictTextures {
+            street: renderer.water_normal_tex,
+            bank: renderer.water_normal_tex,
+            realbank: renderer.water_normal_tex,
+        };
+        let env = Env::BlizzardDusk;
+
+        unsafe {
+            let mut framebuffer = 0u32;
+            gl::glGenFramebuffers(1, &mut framebuffer);
+            gl::glBindFramebuffer(gl::GL_FRAMEBUFFER, framebuffer);
+            let mut color = 0u32;
+            gl::glGenTextures(1, &mut color);
+            gl::glBindTexture(gl::GL_TEXTURE_2D, color);
+            gl::glTexImage2D(
+                gl::GL_TEXTURE_2D,
+                0,
+                gl::GL_RGBA as i32,
+                PBR_PROBE_SIZE,
+                PBR_PROBE_SIZE,
+                0,
+                gl::GL_RGBA,
+                gl::GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MIN_FILTER, gl::GL_NEAREST as i32);
+            gl::glTexParameteri(gl::GL_TEXTURE_2D, gl::GL_TEXTURE_MAG_FILTER, gl::GL_NEAREST as i32);
+            gl::glFramebufferTexture2D(
+                gl::GL_FRAMEBUFFER,
+                gl::GL_COLOR_ATTACHMENT0,
+                gl::GL_TEXTURE_2D,
+                color,
+                0,
+            );
+            assert_eq!(
+                gl::glCheckFramebufferStatus(gl::GL_FRAMEBUFFER),
+                gl::GL_FRAMEBUFFER_COMPLETE,
+                "the probe target must be complete"
+            );
+
+            // Reference: the Rust constant pair, uploaded by name.
+            renderer.pbr_instanced =
+                Some(district_pbr_program(ShaderSourceKind::RustConstant)
+                    .expect("the Rust instanced PBR pair compiles"));
+            let reference = probe_district_pass(
+                &mut renderer,
+                framebuffer,
+                &plan,
+                &proj,
+                &view,
+                env,
+                camera.pos,
+                textures,
+            );
+
+            // Candidate: the derived pair, uploaded through its std140 blocks.
+            renderer.pbr_instanced = Some(
+                district_pbr_program(ShaderSourceKind::HlslDerived)
+                    .expect("the HLSL-derived instanced PBR pair compiles"),
+            );
+            let candidate = probe_district_pass(
+                &mut renderer,
+                framebuffer,
+                &plan,
+                &proj,
+                &view,
+                env,
+                camera.pos,
+                textures,
+            );
+
+            let parity = district_parity(&reference, &candidate);
+            println!(
+                "  instanced district PBR pass parity (derived UBO vs Rust glUniform): MAE {:.6} | \
+                 worst channel delta {} | coverage rust {} px, hlsl {} px, missing {}, extra {}",
+                parity.mae,
+                parity.worst_channel,
+                parity.reference_covered,
+                parity.candidate_covered,
+                parity.missing,
+                parity.extra
+            );
+            assert!(
+                parity.reference_covered > 500,
+                "the probe must cover a real area: {} px",
+                parity.reference_covered
+            );
+            assert_eq!(
+                parity.candidate_covered, parity.reference_covered,
+                "the arms must cover the same area"
+            );
+            assert_eq!(parity.missing, 0, "pixels the Rust arm drew and the derived arm did not");
+            assert_eq!(parity.extra, 0, "pixels the derived arm drew and the Rust arm did not");
+            // The PBR port is interface-equivalent, not pixel-equivalent
+            // (shaders/hlsl/PbrFragment.hlsl says so): both programs implement
+            // the same math, but the two compilers contract FMA and lower
+            // `pow` differently, so a handful of 8-bit LSBs is expected. The
+            // bound is deliberately tight - two 8-bit steps and a sub-LSB mean -
+            // because a wrong block offset or a transposed matrix would move
+            // the image by far more.
+            assert!(
+                parity.mae < 0.5 && parity.worst_channel <= 2,
+                "the derived program must reproduce the Rust image within rounding \
+                 (MAE {}, worst {})",
+                parity.mae,
+                parity.worst_channel
+            );
+
+            // Negative control: the same derived program with its blocks
+            // dropped. Every block member then reads zero, so if the upload is
+            // what made parity above, this image must move.
+            let mut control = district_pbr_program(ShaderSourceKind::HlslDerived)
+                .expect("the HLSL-derived instanced PBR pair compiles");
+            control.blocks = None;
+            renderer.pbr_instanced = Some(control);
+            let unbound = probe_district_pass(
+                &mut renderer,
+                framebuffer,
+                &plan,
+                &proj,
+                &view,
+                env,
+                camera.pos,
+                textures,
+            );
+            let moved = district_parity(&reference, &unbound);
+            println!(
+                "  [blocks unbound control] district PBR vs Rust: MAE {:.6} | coverage {} px",
+                moved.mae, moved.candidate_covered
+            );
+            assert!(
+                moved.candidate_covered == 0 || moved.mae > 1.0,
+                "the control drew the same image (MAE {:.6}, {} px): the block upload is not \
+                 what the shader reads",
+                moved.mae,
+                moved.candidate_covered
+            );
 
             let error = gl::glGetError();
             assert_eq!(error, 0, "GL error {error:#x}");

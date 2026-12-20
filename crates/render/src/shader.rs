@@ -1352,6 +1352,354 @@ pub fn sky_dome_uniforms() -> &'static SkyDomeUniforms {
 }
 
 // =============================================================================
+// Forward-PBR port: the fourth shipped pass on the HLSL arm
+//
+// The instanced district draw is the remaining Prologue pass whose whole HLSL
+// pair is checked in: `PbrInstancedVertex.hlsl` is the port of the assembled
+// instanced vertex variant and `PbrFragment.hlsl` the port of the forward PBR
+// fragment stage. Its `cbuffer`s are `PbrFragmentParams` (binding 0) and
+// `PbrInstancedVertexParams` (binding 1), so the same std140 upload path the
+// ground-shadow and sky-dome arms use applies unchanged.
+// =============================================================================
+
+/// Whether the HLSL-derived instanced district PBR arm may be selected at
+/// runtime.
+///
+/// `true` since 2026-12-20, when the GPU oracle
+/// `render::tests::hlsl_pbr_instanced_arm_matches_the_rust_constant_through_the_pass`
+/// measured the derived pair against the Rust constant through
+/// `Renderer::draw_district` on a Radeon RX 580 (GL 4.6.0 Compatibility
+/// Profile Context 26.1.1.251211, driver 31.0.21924.61): a 256x256 probe with
+/// four material batches and 16 instances measured MAE 0.274121 with worst
+/// channel delta 2 (8-bit) and identical coverage - 16376/16376 px, 0 missing,
+/// 0 extra. The port is interface-equivalent, not pixel-equivalent, so the few
+/// LSBs are the two compilers' FMA/`pow` rounding, not a layout difference; the
+/// blocks-unbound control drew 0 px at MAE 104.983777 over the Rust-covered
+/// pixels.
+/// The pin `shipped_pbr_instanced_selection_follows_the_gate_once_the_arm_is_enabled`
+/// holds the shipped selector to this constant.
+pub const HLSL_PBR_INSTANCED_ARM_ENABLED: bool = true;
+
+/// The gate: which instanced-PBR source the driver version would justify.
+///
+/// Same predicate and floor as [`ground_shadow_gate`]: the derived pair is
+/// `#version 450` with std140 blocks, so it needs [`HLSL_DERIVED_MIN_GL`].
+/// Garbage version strings fall back, never panic.
+pub fn pbr_instanced_gate(driver_version: &str) -> ShaderSourceKind {
+    match parse_gl_version(driver_version) {
+        Some(version) if version >= HLSL_DERIVED_MIN_GL => ShaderSourceKind::HlslDerived,
+        _ => ShaderSourceKind::RustConstant,
+    }
+}
+
+/// The instanced-PBR source the shipped binary selects for this driver version.
+///
+/// Applies [`HLSL_PBR_INSTANCED_ARM_ENABLED`] to [`pbr_instanced_gate`], so a
+/// driver below the floor keeps the Rust constant whatever the enable constant
+/// says.
+pub fn select_pbr_instanced_program(driver_version: &str) -> ShaderSourceKind {
+    if !HLSL_PBR_INSTANCED_ARM_ENABLED {
+        return ShaderSourceKind::RustConstant;
+    }
+    pbr_instanced_gate(driver_version)
+}
+
+/// The GLSL stage sources for one instanced-PBR arm.
+///
+/// The Rust row is the base forward pair; the caller assembles the instanced
+/// vertex variant from the vertex text by anchor (the assembled program has no
+/// Rust constant holding it whole). The derived row is the checked-in golden
+/// pair, which already contains the instance columns.
+pub fn pbr_instanced_sources_for(kind: ShaderSourceKind) -> (&'static str, &'static str) {
+    match kind {
+        ShaderSourceKind::RustConstant => (PBR_VERTEX_SHADER, PBR_FRAGMENT_SHADER),
+        ShaderSourceKind::HlslDerived => (
+            ow_shader::shipped::PBR_INSTANCED_VERTEX_GLSL,
+            ow_shader::shipped::PBR_FRAGMENT_GLSL,
+        ),
+    }
+}
+
+/// One texture sampler the forward PBR fragment stage declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PbrSampler {
+    Albedo,
+    Normal,
+    Specular,
+    Detail,
+    Wrinkle,
+}
+
+/// The GLSL name of `sampler` for one source kind.
+///
+/// The Rust constant declares the plain names. spirv-cross splits each HLSL
+/// `Texture2D`/`SamplerState` pair and recombines it as
+/// `SPIRV_Cross_Combined<texture><sampler>`, so the derived program has to be
+/// addressed by the renamed combined sampler (shaders/README.md trap 5).
+pub fn pbr_sampler_name(kind: ShaderSourceKind, sampler: PbrSampler) -> &'static str {
+    match (kind, sampler) {
+        (ShaderSourceKind::RustConstant, PbrSampler::Albedo) => "u_albedo_map",
+        (ShaderSourceKind::RustConstant, PbrSampler::Normal) => "u_normal_map",
+        (ShaderSourceKind::RustConstant, PbrSampler::Specular) => "u_specular_map",
+        (ShaderSourceKind::RustConstant, PbrSampler::Detail) => "u_detail_map",
+        (ShaderSourceKind::RustConstant, PbrSampler::Wrinkle) => "u_wrinkle_map",
+        (ShaderSourceKind::HlslDerived, PbrSampler::Albedo) => {
+            "SPIRV_Cross_Combinedu_albedo_mapu_albedo_map_sampler"
+        }
+        (ShaderSourceKind::HlslDerived, PbrSampler::Normal) => {
+            "SPIRV_Cross_Combinedu_normal_mapu_normal_map_sampler"
+        }
+        (ShaderSourceKind::HlslDerived, PbrSampler::Specular) => {
+            "SPIRV_Cross_Combinedu_specular_mapu_specular_map_sampler"
+        }
+        (ShaderSourceKind::HlslDerived, PbrSampler::Detail) => {
+            "SPIRV_Cross_Combinedu_detail_mapu_detail_map_sampler"
+        }
+        (ShaderSourceKind::HlslDerived, PbrSampler::Wrinkle) => {
+            "SPIRV_Cross_Combinedu_wrinkle_mapu_wrinkle_map_sampler"
+        }
+    }
+}
+
+/// Every value of `PbrFragmentParams` in declaration order, as std140 bytes.
+///
+/// The field order is the golden's member order, so a state mirror can be
+/// packed member by member; the block is uploaded whole because a uniform
+/// buffer has no per-member upload.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PbrFragmentParams {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub alpha: f32,
+    pub has_texture: i32,
+    pub has_normal_map: i32,
+    pub has_specular_map: i32,
+    pub has_detail: i32,
+    pub has_wrinkle: i32,
+    pub detail_scale: [f32; 2],
+    pub wrinkle_strength: f32,
+    pub sun_dir: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub sun_intensity: f32,
+    pub ambient_sky: [f32; 3],
+    pub ambient_ground: [f32; 3],
+    pub env_mode: i32,
+    pub num_point_lights: i32,
+    pub point_light_pos: [[f32; 3]; 4],
+    pub point_light_color: [[f32; 3]; 4],
+    pub point_light_intensity: [f32; 4],
+    pub point_light_radius: [f32; 4],
+    pub fog_density: f32,
+    pub fog_color: [f32; 3],
+    pub cam_pos: [f32; 3],
+}
+
+/// Every value of `PbrInstancedVertexParams` in declaration order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrInstancedVertexParams {
+    pub model: ow_math::Mat4,
+    pub view: ow_math::Mat4,
+    pub proj: ow_math::Mat4,
+    pub cam_pos: [f32; 3],
+}
+
+impl Default for PbrInstancedVertexParams {
+    /// The GL default for a uniform that was never set: zero, not identity.
+    fn default() -> Self {
+        let zero = ow_math::Mat4 { m: [0.0; 16] };
+        Self {
+            model: zero,
+            view: zero,
+            proj: zero,
+            cam_pos: [0.0; 3],
+        }
+    }
+}
+
+/// std140 size of [`PBR_FRAGMENT_BLOCK`]: the last member ends at 476. The
+/// driver reports 476, so the table packs exactly the used bytes; a driver that
+/// pads the block to 480 accepts the shorter upload (it only checks that its
+/// allocation holds the packed prefix).
+pub const PBR_FRAGMENT_SIZE: usize = 476;
+/// std140 size of [`PBR_INSTANCED_VERTEX_BLOCK`]: three `mat4` and a `vec3`,
+/// ending at 204.
+pub const PBR_INSTANCED_VERTEX_SIZE: usize = 204;
+
+/// std140 byte offsets of `PbrFragmentParams`' members.
+pub const PBR_BASE_COLOR_OFFSET: usize = 0;
+pub const PBR_METALLIC_OFFSET: usize = 16;
+pub const PBR_ROUGHNESS_OFFSET: usize = 20;
+pub const PBR_EMISSIVE_OFFSET: usize = 32;
+pub const PBR_ALPHA_OFFSET: usize = 44;
+pub const PBR_HAS_TEXTURE_OFFSET: usize = 48;
+pub const PBR_HAS_NORMAL_MAP_OFFSET: usize = 52;
+pub const PBR_HAS_SPECULAR_MAP_OFFSET: usize = 56;
+pub const PBR_HAS_DETAIL_OFFSET: usize = 60;
+pub const PBR_HAS_WRINKLE_OFFSET: usize = 64;
+pub const PBR_DETAIL_SCALE_OFFSET: usize = 72;
+pub const PBR_WRINKLE_STRENGTH_OFFSET: usize = 80;
+pub const PBR_SUN_DIR_OFFSET: usize = 96;
+pub const PBR_SUN_COLOR_OFFSET: usize = 112;
+pub const PBR_SUN_INTENSITY_OFFSET: usize = 124;
+pub const PBR_AMBIENT_SKY_OFFSET: usize = 128;
+pub const PBR_AMBIENT_GROUND_OFFSET: usize = 144;
+pub const PBR_ENV_MODE_OFFSET: usize = 156;
+pub const PBR_NUM_POINT_LIGHTS_OFFSET: usize = 160;
+pub const PBR_POINT_LIGHT_POS_OFFSET: usize = 176;
+pub const PBR_POINT_LIGHT_COLOR_OFFSET: usize = 240;
+pub const PBR_POINT_LIGHT_INTENSITY_OFFSET: usize = 304;
+pub const PBR_POINT_LIGHT_RADIUS_OFFSET: usize = 368;
+pub const PBR_FOG_DENSITY_OFFSET: usize = 432;
+pub const PBR_FOG_COLOR_OFFSET: usize = 448;
+pub const PBR_CAM_POS_OFFSET: usize = 464;
+
+/// std140 byte offsets of `PbrInstancedVertexParams`' members.
+pub const PBR_VERTEX_MODEL_OFFSET: usize = 0;
+pub const PBR_VERTEX_VIEW_OFFSET: usize = 64;
+pub const PBR_VERTEX_PROJ_OFFSET: usize = 128;
+pub const PBR_VERTEX_CAM_POS_OFFSET: usize = 192;
+
+/// `cbuffer PbrFragmentParams : register(b0)` in `PbrFragment.hlsl`.
+///
+/// The fragment block. `u_point_light_*` are arrays: std140 gives every
+/// element a 16-byte stride even for a scalar array, so the four `float`
+/// arrays are 64 bytes each.
+pub const PBR_FRAGMENT_BLOCK: UniformBlockLayout = UniformBlockLayout {
+    block_name: "type_PbrFragmentParams",
+    instance: "PbrFragmentParams",
+    binding: 0,
+    size: PBR_FRAGMENT_SIZE,
+    members: &[
+        "u_base_color",
+        "u_metallic",
+        "u_roughness",
+        "u_emissive",
+        "u_alpha",
+        "u_has_texture",
+        "u_has_normal_map",
+        "u_has_specular_map",
+        "u_has_detail",
+        "u_has_wrinkle",
+        "u_detail_scale",
+        "u_wrinkle_strength",
+        "u_sun_dir",
+        "u_sun_color",
+        "u_sun_intensity",
+        "u_ambient_sky",
+        "u_ambient_ground",
+        "u_env_mode",
+        "u_num_point_lights",
+        "u_point_light_pos",
+        "u_point_light_color",
+        "u_point_light_intensity",
+        "u_point_light_radius",
+        "u_fog_density",
+        "u_fog_color",
+        "u_cam_pos",
+    ],
+};
+
+/// `cbuffer PbrInstancedVertexParams : register(b1)` in
+/// `PbrInstancedVertex.hlsl`.
+///
+/// The vertex block. `register(b1)` keeps it off the fragment block's binding
+/// 0: a GL uniform block's binding point is program-global, so the two stages
+/// linked into one program must not alias.
+pub const PBR_INSTANCED_VERTEX_BLOCK: UniformBlockLayout = UniformBlockLayout {
+    block_name: "type_PbrInstancedVertexParams",
+    instance: "PbrInstancedVertexParams",
+    binding: 1,
+    size: PBR_INSTANCED_VERTEX_SIZE,
+    members: &["u_model", "u_view", "u_proj", "u_cam_pos"],
+};
+
+/// Writes one `i32` at `offset` in native byte order (what GL reads).
+fn write_i32(bytes: &mut [u8], offset: usize, value: i32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+/// Writes a `vec3` at `offset`, component by component.
+fn write_vec3(bytes: &mut [u8], offset: usize, value: [f32; 3]) {
+    for (index, component) in value.into_iter().enumerate() {
+        write_f32(bytes, offset + index * 4, component);
+    }
+}
+
+/// Writes a `vec4` at `offset`, component by component.
+fn write_vec4(bytes: &mut [u8], offset: usize, value: [f32; 4]) {
+    for (index, component) in value.into_iter().enumerate() {
+        write_f32(bytes, offset + index * 4, component);
+    }
+}
+
+/// Writes a `mat4` at `offset` column-major, the bytes
+/// `glUniformMatrix4fv(..., GL_FALSE, ...)` reads on the Rust arm.
+fn write_mat4(bytes: &mut [u8], offset: usize, matrix: &ow_math::Mat4) {
+    for (index, value) in matrix.m.iter().enumerate() {
+        write_f32(bytes, offset + index * 4, *value);
+    }
+}
+
+/// Packs the `PbrFragmentParams` std140 block.
+pub fn pbr_fragment_bytes(params: &PbrFragmentParams) -> [u8; PBR_FRAGMENT_SIZE] {
+    let mut bytes = [0u8; PBR_FRAGMENT_SIZE];
+    write_vec4(&mut bytes, PBR_BASE_COLOR_OFFSET, params.base_color);
+    write_f32(&mut bytes, PBR_METALLIC_OFFSET, params.metallic);
+    write_f32(&mut bytes, PBR_ROUGHNESS_OFFSET, params.roughness);
+    write_vec3(&mut bytes, PBR_EMISSIVE_OFFSET, params.emissive);
+    write_f32(&mut bytes, PBR_ALPHA_OFFSET, params.alpha);
+    write_i32(&mut bytes, PBR_HAS_TEXTURE_OFFSET, params.has_texture);
+    write_i32(&mut bytes, PBR_HAS_NORMAL_MAP_OFFSET, params.has_normal_map);
+    write_i32(&mut bytes, PBR_HAS_SPECULAR_MAP_OFFSET, params.has_specular_map);
+    write_i32(&mut bytes, PBR_HAS_DETAIL_OFFSET, params.has_detail);
+    write_i32(&mut bytes, PBR_HAS_WRINKLE_OFFSET, params.has_wrinkle);
+    write_f32(&mut bytes, PBR_DETAIL_SCALE_OFFSET, params.detail_scale[0]);
+    write_f32(&mut bytes, PBR_DETAIL_SCALE_OFFSET + 4, params.detail_scale[1]);
+    write_f32(&mut bytes, PBR_WRINKLE_STRENGTH_OFFSET, params.wrinkle_strength);
+    write_vec3(&mut bytes, PBR_SUN_DIR_OFFSET, params.sun_dir);
+    write_vec3(&mut bytes, PBR_SUN_COLOR_OFFSET, params.sun_color);
+    write_f32(&mut bytes, PBR_SUN_INTENSITY_OFFSET, params.sun_intensity);
+    write_vec3(&mut bytes, PBR_AMBIENT_SKY_OFFSET, params.ambient_sky);
+    write_vec3(&mut bytes, PBR_AMBIENT_GROUND_OFFSET, params.ambient_ground);
+    write_i32(&mut bytes, PBR_ENV_MODE_OFFSET, params.env_mode);
+    write_i32(&mut bytes, PBR_NUM_POINT_LIGHTS_OFFSET, params.num_point_lights);
+    for (index, position) in params.point_light_pos.into_iter().enumerate() {
+        write_vec3(&mut bytes, PBR_POINT_LIGHT_POS_OFFSET + index * 16, position);
+    }
+    for (index, color) in params.point_light_color.into_iter().enumerate() {
+        write_vec3(&mut bytes, PBR_POINT_LIGHT_COLOR_OFFSET + index * 16, color);
+    }
+    for (index, intensity) in params.point_light_intensity.into_iter().enumerate() {
+        write_f32(
+            &mut bytes,
+            PBR_POINT_LIGHT_INTENSITY_OFFSET + index * 16,
+            intensity,
+        );
+    }
+    for (index, radius) in params.point_light_radius.into_iter().enumerate() {
+        write_f32(&mut bytes, PBR_POINT_LIGHT_RADIUS_OFFSET + index * 16, radius);
+    }
+    write_f32(&mut bytes, PBR_FOG_DENSITY_OFFSET, params.fog_density);
+    write_vec3(&mut bytes, PBR_FOG_COLOR_OFFSET, params.fog_color);
+    write_vec3(&mut bytes, PBR_CAM_POS_OFFSET, params.cam_pos);
+    bytes
+}
+
+/// Packs the `PbrInstancedVertexParams` std140 block.
+pub fn pbr_instanced_vertex_bytes(
+    params: &PbrInstancedVertexParams,
+) -> [u8; PBR_INSTANCED_VERTEX_SIZE] {
+    let mut bytes = [0u8; PBR_INSTANCED_VERTEX_SIZE];
+    write_mat4(&mut bytes, PBR_VERTEX_MODEL_OFFSET, &params.model);
+    write_mat4(&mut bytes, PBR_VERTEX_VIEW_OFFSET, &params.view);
+    write_mat4(&mut bytes, PBR_VERTEX_PROJ_OFFSET, &params.proj);
+    write_vec3(&mut bytes, PBR_VERTEX_CAM_POS_OFFSET, params.cam_pos);
+    bytes
+}
+
+// =============================================================================
 // GLSL interface validation
 //
 // The shaders in this crate are compiled by drivers at runtime, where a typo in
@@ -5438,6 +5786,265 @@ void main() {
             ow_shader::shipped::SKY_DOME_VERTEX_GLSL
         );
         set_sky_dome_source(ShaderSourceKind::RustConstant);
+    }
+
+    // -- forward-PBR instanced arm -----------------------------------------
+
+    #[test]
+    fn pbr_instanced_gate_follows_the_driver_version() {
+        for version in ["4.6.0 NVIDIA 566.36", "4.5.13447 Compatibility Profile Context"] {
+            assert_eq!(
+                pbr_instanced_gate(version),
+                ShaderSourceKind::HlslDerived,
+                "{version:?} can compile the derived pair"
+            );
+        }
+        for version in [
+            "4.4.0 ATI",
+            "3.3.0 - Build 10.18.10.5161",
+            "",
+            "not a version",
+            "OpenGL ES 3.2 NVIDIA 566.36",
+        ] {
+            assert_eq!(
+                pbr_instanced_gate(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} cannot compile the derived pair"
+            );
+        }
+    }
+
+    #[test]
+    fn shipped_pbr_instanced_selection_follows_the_gate_once_the_arm_is_enabled() {
+        // `black_box` because the flag is a compile-time constant: without it
+        // the assertion folds to `assert!(true)` and clippy rightly complains.
+        let arm_enabled = std::hint::black_box(HLSL_PBR_INSTANCED_ARM_ENABLED);
+        assert!(
+            arm_enabled,
+            "the HLSL instanced-PBR arm is disabled: the Rust constant is then the shipped \
+             source, and this pin must be rewritten back to the disabled behaviour"
+        );
+        for version in ["4.6.0 NVIDIA 566.36", "4.5.13447 Compatibility Profile Context"] {
+            assert_eq!(
+                select_pbr_instanced_program(version),
+                ShaderSourceKind::HlslDerived,
+                "{version:?} can compile the derived pair, so the shipped selector must use it"
+            );
+        }
+        for version in ["4.4.0 ATI", "3.3.0 - Build 10.18.10.5161", "", "not a version"] {
+            assert_eq!(
+                select_pbr_instanced_program(version),
+                ShaderSourceKind::RustConstant,
+                "{version:?} cannot compile the derived pair and must keep the Rust constant"
+            );
+        }
+    }
+
+    #[test]
+    fn pbr_source_pair_matches_the_goldens_and_the_rust_base() {
+        let (rust_vertex, rust_fragment) =
+            pbr_instanced_sources_for(ShaderSourceKind::RustConstant);
+        assert_eq!(rust_vertex, PBR_VERTEX_SHADER);
+        assert_eq!(rust_fragment, PBR_FRAGMENT_SHADER);
+        let (derived_vertex, derived_fragment) =
+            pbr_instanced_sources_for(ShaderSourceKind::HlslDerived);
+        assert_eq!(derived_vertex, ow_shader::shipped::PBR_INSTANCED_VERTEX_GLSL);
+        assert_eq!(derived_fragment, ow_shader::shipped::PBR_FRAGMENT_GLSL);
+        assert!(derived_vertex.starts_with("#version 450"));
+        assert!(derived_fragment.starts_with("#version 450"));
+    }
+
+    /// The Rust-side block table is pinned to the shipped goldens: block type,
+    /// instance, binding point and member order. The upload binds by block
+    /// name and packs by member order, so a renamed `cbuffer` or a moved
+    /// binding must fail here instead of writing into the wrong block.
+    #[test]
+    fn pbr_instanced_block_table_matches_the_goldens() {
+        for (block, source, stage) in [
+            (
+                PBR_FRAGMENT_BLOCK,
+                ow_shader::shipped::PBR_FRAGMENT_GLSL,
+                ShaderStage::Fragment,
+            ),
+            (
+                PBR_INSTANCED_VERTEX_BLOCK,
+                ow_shader::shipped::PBR_INSTANCED_VERTEX_GLSL,
+                ShaderStage::Vertex,
+            ),
+        ] {
+            let interface = validate_glsl(source, stage).expect("the golden validates");
+            let declared = interface
+                .uniform_blocks
+                .iter()
+                .find(|declared| declared.instance == block.instance)
+                .unwrap_or_else(|| panic!("{} is not declared in the golden", block.instance));
+            assert_eq!(declared.block_name, block.block_name);
+            assert_eq!(
+                declared.binding,
+                Some(block.binding),
+                "{} must keep layout(binding = {}): the upload binds its buffer there",
+                block.instance,
+                block.binding
+            );
+            assert_eq!(
+                declared
+                    .members
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                block.members,
+                "{}'s member order is the upload's std140 byte layout",
+                block.instance
+            );
+        }
+        // The two stages link into one program: their binding points must differ.
+        assert_ne!(
+            PBR_FRAGMENT_BLOCK.binding, PBR_INSTANCED_VERTEX_BLOCK.binding,
+            "the two stages would alias one binding point"
+        );
+    }
+
+    /// The packer is the upload's byte contract: every member lands at its
+    /// declared offset, arrays use the std140 16-byte stride, and the default
+    /// state is all zero (the GL default for a never-set uniform).
+    #[test]
+    fn pbr_instanced_packing_matches_the_std140_layout() {
+        let default = pbr_fragment_bytes(&PbrFragmentParams::default());
+        assert!(default.iter().all(|byte| *byte == 0), "defaults must be zero");
+
+        let params = PbrFragmentParams {
+            base_color: [0.1, 0.2, 0.3, 0.4],
+            metallic: 0.5,
+            roughness: 0.6,
+            emissive: [0.7, 0.8, 0.9],
+            alpha: 0.11,
+            has_texture: 1,
+            has_normal_map: 2,
+            has_specular_map: 3,
+            has_detail: 4,
+            has_wrinkle: 5,
+            detail_scale: [1.5, 2.5],
+            wrinkle_strength: 0.12,
+            sun_dir: [0.13, 0.14, 0.15],
+            sun_color: [0.16, 0.17, 0.18],
+            sun_intensity: 0.19,
+            ambient_sky: [0.20, 0.21, 0.22],
+            ambient_ground: [0.23, 0.24, 0.25],
+            env_mode: 1,
+            num_point_lights: 4,
+            point_light_pos: [
+                [1.0, 2.0, 3.0],
+                [4.0, 5.0, 6.0],
+                [7.0, 8.0, 9.0],
+                [10.0, 11.0, 12.0],
+            ],
+            point_light_color: [[0.1, 0.2, 0.3]; 4],
+            point_light_intensity: [1.1, 1.2, 1.3, 1.4],
+            point_light_radius: [2.1, 2.2, 2.3, 2.4],
+            fog_density: 0.26,
+            fog_color: [0.27, 0.28, 0.29],
+            cam_pos: [0.30, 0.31, 0.32],
+        };
+
+        let bytes = pbr_fragment_bytes(&params);
+        assert_eq!(bytes.len(), PBR_FRAGMENT_SIZE);
+        let read_f32 = |offset: usize| f32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let read_i32 = |offset: usize| i32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        for (offset, expected) in [
+            (PBR_METALLIC_OFFSET, 0.5),
+            (PBR_ROUGHNESS_OFFSET, 0.6),
+            (PBR_ALPHA_OFFSET, 0.11),
+            (PBR_DETAIL_SCALE_OFFSET, 1.5),
+            (PBR_DETAIL_SCALE_OFFSET + 4, 2.5),
+            (PBR_WRINKLE_STRENGTH_OFFSET, 0.12),
+            (PBR_SUN_INTENSITY_OFFSET, 0.19),
+            (PBR_FOG_DENSITY_OFFSET, 0.26),
+        ] {
+            assert_eq!(read_f32(offset), expected, "float at offset {offset}");
+        }
+        for (offset, expected) in [
+            (PBR_HAS_TEXTURE_OFFSET, 1),
+            (PBR_HAS_NORMAL_MAP_OFFSET, 2),
+            (PBR_HAS_SPECULAR_MAP_OFFSET, 3),
+            (PBR_HAS_DETAIL_OFFSET, 4),
+            (PBR_HAS_WRINKLE_OFFSET, 5),
+            (PBR_ENV_MODE_OFFSET, 1),
+            (PBR_NUM_POINT_LIGHTS_OFFSET, 4),
+        ] {
+            assert_eq!(read_i32(offset), expected, "int at offset {offset}");
+        }
+        // Arrays: element stride is 16 in std140, even for the float arrays.
+        for (index, expected) in params.point_light_pos.into_iter().enumerate() {
+            for (component, value) in expected.into_iter().enumerate() {
+                assert_eq!(read_f32(PBR_POINT_LIGHT_POS_OFFSET + index * 16 + component * 4), value);
+            }
+        }
+        for (index, expected) in params.point_light_intensity.into_iter().enumerate() {
+            assert_eq!(read_f32(PBR_POINT_LIGHT_INTENSITY_OFFSET + index * 16), expected);
+        }
+        for (index, expected) in params.point_light_radius.into_iter().enumerate() {
+            assert_eq!(read_f32(PBR_POINT_LIGHT_RADIUS_OFFSET + index * 16), expected);
+        }
+        // The last member closes the block: the driver reported 476 bytes,
+        // i.e. exactly the end of `u_cam_pos`, with no tail padding.
+        assert_eq!(PBR_CAM_POS_OFFSET + 12, PBR_FRAGMENT_SIZE);
+
+        let vertex = PbrInstancedVertexParams {
+            model: ow_math::Mat4::translation(ow_math::Vec3::new(1.0, 2.0, 3.0)),
+            view: ow_math::Mat4::look_at(
+                ow_math::Vec3::new(0.0, 1.0, 4.0),
+                ow_math::Vec3::ZERO,
+                ow_math::Vec3::UP,
+            ),
+            proj: ow_math::Mat4::perspective(60f32.to_radians(), 1.0, 0.1, 900.0),
+            cam_pos: [4.0, 5.0, 6.0],
+        };
+        let bytes = pbr_instanced_vertex_bytes(&vertex);
+        assert_eq!(bytes.len(), PBR_INSTANCED_VERTEX_SIZE);
+        for (offset, matrix) in [
+            (PBR_VERTEX_MODEL_OFFSET, &vertex.model),
+            (PBR_VERTEX_VIEW_OFFSET, &vertex.view),
+            (PBR_VERTEX_PROJ_OFFSET, &vertex.proj),
+        ] {
+            for (index, expected) in matrix.m.iter().enumerate() {
+                let at = offset + index * 4;
+                let actual = f32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+                assert_eq!(actual, *expected, "element {index} at offset {at}");
+            }
+        }
+        for (component, expected) in vertex.cam_pos.into_iter().enumerate() {
+            let at = PBR_VERTEX_CAM_POS_OFFSET + component * 4;
+            assert_eq!(f32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap()), expected);
+        }
+        assert_eq!(PBR_VERTEX_CAM_POS_OFFSET + 12, 204);
+        assert_eq!(PBR_INSTANCED_VERTEX_SIZE, 204);
+    }
+
+    /// Every sampler name is the one its stage actually declares: the Rust
+    /// names come back from the GLSL interface, the derived names are the
+    /// spirv-cross combined renames present in the golden text.
+    #[test]
+    fn pbr_sampler_names_match_the_sources() {
+        let rust = validate_glsl(PBR_FRAGMENT_SHADER, ShaderStage::Fragment)
+            .expect("the Rust fragment validates");
+        for sampler in [
+            PbrSampler::Albedo,
+            PbrSampler::Normal,
+            PbrSampler::Specular,
+            PbrSampler::Detail,
+            PbrSampler::Wrinkle,
+        ] {
+            let name = pbr_sampler_name(ShaderSourceKind::RustConstant, sampler);
+            assert!(
+                rust.uniforms.iter().any(|uniform| uniform == name),
+                "the Rust fragment does not declare {name}"
+            );
+            let derived = pbr_sampler_name(ShaderSourceKind::HlslDerived, sampler);
+            assert!(
+                ow_shader::shipped::PBR_FRAGMENT_GLSL.contains(derived),
+                "the golden does not declare {derived}"
+            );
+        }
     }
 
     // -- wave 25: resolved uniform-location audit ---------------------------
