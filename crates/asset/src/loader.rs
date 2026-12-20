@@ -1813,4 +1813,878 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Deterministic hostile-input sweep (glb-loader-sweep)
+    // -----------------------------------------------------------------------
+    //
+    // `load_glb` and `load_gltf_from_bytes` parse untrusted content: GLB chunk
+    // lengths, JSON member values, accessor counts and strides are all
+    // attacker-controlled. This is a normal `#[test]`, not a `cargo-fuzz`
+    // target, following the RPF sweep in `rpf.rs`: the corpus is generated from
+    // valid in-tree seeds with a fixed xorshift seed, so every failure is
+    // reproducible byte for byte and no new dependency is needed.
+    //
+    // Per case the sweep asserts:
+    // - no panic (caught and reported with the exact input),
+    // - a stated budget: a 120 s whole-sweep watchdog (a hang fails instead of
+    //   sticking the suite), the BIN copy is bounded by the input, and every
+    //   accessor decoder pre-allocates at most the bytes it can actually read,
+    // - typed errors: a rejection is always a `LoadError` variant with bounded
+    //   text, never a panic or a silently truncated success.
+    //
+    // Peak-heap metering is not duplicated here: a crate has one
+    // `#[global_allocator]` and the RPF sweep already owns it in this test
+    // binary, so the allocation bound is asserted at the allocation sites
+    // instead.
+
+    use std::any::Any;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::glb::{CHUNK_TYPE_BIN, CHUNK_TYPE_JSON, GLB_MAGIC};
+
+    /// A document that reaches every parse branch: all top-level collections,
+    /// interleaved and tight accessors, materials with extras, morph names,
+    /// animation samplers/channels, and a view into an external buffer.
+    const FULL_GLTF_JSON: &str = concat!(
+        r#"{"asset":{"version":"2.0","generator":"sweep"},"#,
+        r#""scene":0,"scenes":[{"nodes":[0,1]}],"#,
+        r#""nodes":["#,
+        r#"{"name":"root","children":[1],"translation":[0,1,2],"rotation":[0,0,0,1],"scale":[1,1,1]},"#,
+        r#"{"name":"leaf","mesh":0,"skin":0,"camera":0,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}],"#,
+        r#""cameras":[{"type":"perspective"}],"#,
+        r#""buffers":[{"byteLength":64},{"byteLength":4,"uri":"second.bin"}],"#,
+        r#""bufferViews":["#,
+        r#"{"buffer":0,"byteOffset":0,"byteLength":48},"#,
+        r#"{"buffer":0,"byteOffset":48,"byteLength":80,"byteStride":16},"#,
+        r#"{"buffer":0,"byteOffset":0,"byteLength":128},"#,
+        r#"{"buffer":1,"byteOffset":0,"byteLength":4}],"#,
+        r#""accessors":["#,
+        r#"{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3","min":[0,0,0],"max":[1,1,1]},"#,
+        r#"{"bufferView":1,"componentType":5123,"count":4,"type":"VEC4"},"#,
+        r#"{"bufferView":0,"componentType":5121,"count":12,"type":"SCALAR"},"#,
+        r#"{"bufferView":2,"componentType":5126,"count":2,"type":"MAT4"},"#,
+        r#"{"bufferView":0,"componentType":5125,"count":4,"type":"SCALAR"},"#,
+        r#"{"bufferView":3,"componentType":5126,"count":1,"type":"SCALAR"}],"#,
+        r#""materials":[{"name":"m","doubleSided":true,"baseColorFactor":[1,0,0,1],"#,
+        r#""pbrMetallicRoughness":{"metallicFactor":0.5,"roughnessFactor":0.25,"baseColorTexture":{"index":0}},"#,
+        r#""extras":{"detail_scale":[4,2],"wrinkle_strength":0.25}}],"#,
+        r#""textures":[{"source":0,"name":"t"}],"#,
+        r#""meshes":[{"name":"mesh","primitives":[{"attributes":{"POSITION":0,"NORMAL":0,"JOINTS_0":1,"WEIGHTS_0":0},"indices":4,"material":0,"mode":4,"extras":{"targetNames":["a","b"]}}],"extras":{"targetNames":["a","b"]}}],"#,
+        r#""skins":[{"name":"skin","inverseBindMatrices":3,"joints":[1],"skeleton":1}],"#,
+        r#""animations":[{"name":"anim","samplers":[{"input":2,"output":0,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]"#,
+        "}"
+    );
+
+    /// 128 deterministic bytes: enough for every accessor of the full seed.
+    fn full_binary() -> Vec<u8> {
+        (0..128u32).map(|i| (i.wrapping_mul(37) % 251) as u8).collect()
+    }
+
+    /// Statistics of one sweep run, printed by the test.
+    #[derive(Default)]
+    struct SweepStats {
+        cases: usize,
+        parsed: usize,
+        rejected: usize,
+        max_accessor_capacity: usize,
+    }
+
+    /// xorshift32 with a fixed seed: the corpus is identical on every run.
+    struct SweepRng(u32);
+
+    impl SweepRng {
+        fn new(seed: u32) -> Self {
+            Self(if seed == 0 { 0x9E37_79B9 } else { seed })
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u32() as usize) % bound.max(1)
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next_u32() >> 24) as u8
+        }
+    }
+
+    fn push_glb_chunk(body: &mut Vec<u8>, chunk_type: u32, payload: &[u8], pad: u8) {
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&chunk_type.to_le_bytes());
+        body.extend_from_slice(payload);
+        body.extend(std::iter::repeat_n(
+            pad,
+            crate::glb::pad4(payload.len()) - payload.len(),
+        ));
+    }
+
+    fn wrap_glb(body: Vec<u8>) -> Vec<u8> {
+        let total = 12 + body.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// A spec-shaped GLB: JSON padded with spaces, BIN with zeros, and the
+    /// exact total length in the header.
+    fn build_glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, json, b' ');
+        if !bin.is_empty() {
+            push_glb_chunk(&mut body, CHUNK_TYPE_BIN, bin, 0);
+        }
+        wrap_glb(body)
+    }
+
+    /// Bounded hex rendering of an input for failure messages.
+    fn preview_hex(input: &[u8]) -> String {
+        const MAX: usize = 64;
+        let mut text = String::new();
+        for byte in input.iter().take(MAX) {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        if input.len() > MAX {
+            text.push('…');
+        }
+        format!("{} bytes [{text}]", input.len())
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<&str>() {
+            (*message).to_string()
+        } else if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else {
+            "non-string panic payload".to_string()
+        }
+    }
+
+    /// Runs `work`, turning a panic into an `Err` that names the exact input.
+    fn no_panic<T>(what: &str, input: &[u8], work: impl FnOnce() -> T) -> Result<T, String> {
+        match catch_unwind(AssertUnwindSafe(work)) {
+            Ok(value) => Ok(value),
+            Err(payload) => Err(format!(
+                "{what} panicked on {}: {}",
+                preview_hex(input),
+                panic_message(payload)
+            )),
+        }
+    }
+
+    /// A rejection must be a `LoadError` (the type guarantees the variant) with
+    /// bounded text: a hostile name is never echoed whole.
+    fn check_error(error: &LoadError) {
+        let text = error.to_string();
+        assert!(
+            text.len() <= 512,
+            "error text leaked {} bytes: {}",
+            text.len(),
+            text.chars().take(64).collect::<String>()
+        );
+    }
+
+    /// Asserts a decoded accessor never reserves more than the payload it can
+    /// read, and returns the observed capacity for the sweep report.
+    fn check_capacity<T>(what: &str, decoded: Option<Vec<T>>, bound: usize) -> usize {
+        match decoded {
+            Some(vec) => {
+                assert!(
+                    vec.capacity() <= bound,
+                    "{what} pre-allocated {} elements for a {bound}-byte payload",
+                    vec.capacity()
+                );
+                assert!(vec.len() <= vec.capacity());
+                vec.capacity()
+            }
+            None => 0,
+        }
+    }
+
+    /// Probes every public decode path of an accepted model: no accessor may
+    /// decode to more than the binary payload can supply.
+    fn probe_model(model: &LoadedModel, stats: &mut SweepStats) {
+        let bound = model.binary.len();
+        for index in 0..model.document.accessors.len() {
+            let _ = model.accessor_bytes(index);
+            let capacity = check_capacity("accessor_f32", model.accessor_f32(index), bound)
+                .max(check_capacity("accessor_u32", model.accessor_u32(index), bound))
+                .max(check_capacity("accessor_joints", model.accessor_joints(index), bound));
+            stats.max_accessor_capacity = stats.max_accessor_capacity.max(capacity);
+        }
+        for mesh in 0..model.document.meshes.len() {
+            let _ = model.morph_target_names(mesh);
+            for target in 0..model.document.meshes[mesh].target_names.len() {
+                let _ = model.morph_target_name(mesh, target);
+            }
+        }
+        let roots = model.scene_roots();
+        let declared_nodes: usize = model.document.scenes.iter().map(|s| s.nodes.len()).sum();
+        assert!(
+            roots.len() <= declared_nodes + model.document.nodes.len(),
+            "scene roots are bounded by the document"
+        );
+        let _ = model.triangle_count();
+    }
+
+    fn drive_glb(input: &[u8], stats: &mut SweepStats) {
+        match no_panic("load_glb", input, || load_glb(input)) {
+            Ok(Ok(model)) => {
+                stats.parsed += 1;
+                assert!(
+                    model.binary.len() <= input.len(),
+                    "the BIN copy is bounded by the input"
+                );
+                probe_model(&model, stats);
+            }
+            Ok(Err(error)) => {
+                stats.rejected += 1;
+                check_error(&error);
+            }
+            Err(message) => panic!("{message}"),
+        }
+        stats.cases += 1;
+    }
+
+    fn drive_gltf(json: &str, stats: &mut SweepStats) {
+        let binary = full_binary();
+        let binary_len = binary.len();
+        match no_panic("load_gltf_from_bytes", json.as_bytes(), move || {
+            load_gltf_from_bytes(json, binary)
+        }) {
+            Ok(Ok(model)) => {
+                stats.parsed += 1;
+                assert_eq!(model.binary.len(), binary_len);
+                probe_model(&model, stats);
+            }
+            Ok(Err(error)) => {
+                stats.rejected += 1;
+                check_error(&error);
+            }
+            Err(message) => panic!("{message}"),
+        }
+        stats.cases += 1;
+    }
+
+    /// Members the tree mutations target: every key the document parser reads.
+    const HOSTILE_KEYS: [&str; 38] = [
+        "asset", "version", "buffers", "bufferViews", "accessors", "meshes", "nodes", "skins",
+        "animations", "materials", "textures", "scenes", "scene", "count", "byteOffset",
+        "byteLength", "byteStride", "bufferView", "buffer", "componentType", "type", "sparse",
+        "indices", "values", "extras", "extensions", "targetNames", "detail_scale",
+        "wrinkle_strength", "uri", "POSITION", "mode", "primitives", "attributes", "joints",
+        "target", "path", "interpolation",
+    ];
+
+    fn hostile_json_value(rng: &mut SweepRng, depth: usize) -> JsonValue {
+        const NUMBERS: [f64; 8] = [
+            0.0,
+            1.0,
+            -1.0,
+            0.5,
+            9_007_199_254_740_992.0,
+            u32::MAX as f64,
+            1e300,
+            -1e300,
+        ];
+        const STRINGS: [&str; 6] = ["", "2.0", "SCALAR", "MAT4", "sparse", "😀"];
+        if depth >= 5 {
+            return JsonValue::Number(1.0);
+        }
+        match rng.below(8) {
+            0 => JsonValue::Null,
+            1 => JsonValue::Bool(rng.next_u32() & 1 == 0),
+            2 | 3 => JsonValue::Number(NUMBERS[rng.below(NUMBERS.len())]),
+            4 => JsonValue::String(STRINGS[rng.below(STRINGS.len())].to_string()),
+            5 => JsonValue::Array(
+                (0..rng.below(8))
+                    .map(|_| hostile_json_value(rng, depth + 1))
+                    .collect(),
+            ),
+            _ => JsonValue::Object(vec![
+                (
+                    HOSTILE_KEYS[rng.below(HOSTILE_KEYS.len())].to_string(),
+                    hostile_json_value(rng, depth + 1),
+                ),
+                (
+                    "count".to_string(),
+                    JsonValue::Number(NUMBERS[rng.below(NUMBERS.len())]),
+                ),
+            ]),
+        }
+    }
+
+    fn mutate_json(rng: &mut SweepRng, value: &mut JsonValue, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        if rng.below(12) == 0 {
+            *value = hostile_json_value(rng, 0);
+            return;
+        }
+        match value {
+            JsonValue::Object(pairs) => {
+                match rng.below(6) {
+                    0 if !pairs.is_empty() => {
+                        let i = rng.below(pairs.len());
+                        pairs.remove(i);
+                    }
+                    1 => pairs.push((
+                        HOSTILE_KEYS[rng.below(HOSTILE_KEYS.len())].to_string(),
+                        hostile_json_value(rng, 0),
+                    )),
+                    2 => {
+                        if !pairs.is_empty() {
+                            let i = rng.below(pairs.len());
+                            let pair = pairs[i].clone();
+                            pairs.push(pair);
+                        }
+                    }
+                    3 if !pairs.is_empty() => {
+                        let i = rng.below(pairs.len());
+                        pairs[i].1 = hostile_json_value(rng, 0);
+                    }
+                    _ => {}
+                }
+                if !pairs.is_empty() {
+                    let i = rng.below(pairs.len());
+                    mutate_json(rng, &mut pairs[i].1, depth + 1);
+                }
+            }
+            JsonValue::Array(items) => {
+                match rng.below(4) {
+                    0 if !items.is_empty() => {
+                        let i = rng.below(items.len());
+                        items.remove(i);
+                    }
+                    1 => items.push(hostile_json_value(rng, 0)),
+                    2 if !items.is_empty() => {
+                        let i = rng.below(items.len());
+                        let item = items[i].clone();
+                        items.push(item);
+                    }
+                    _ => {}
+                }
+                if !items.is_empty() {
+                    let i = rng.below(items.len());
+                    mutate_json(rng, &mut items[i], depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_json_string(text: &str, out: &mut String) {
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    fn write_json(value: &JsonValue, out: &mut String) {
+        match value {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Number(number) => out.push_str(&format!("{number}")),
+            JsonValue::String(text) => write_json_string(text, out),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json(item, out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(pairs) => {
+                out.push('{');
+                for (i, (key, item)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_string(key, out);
+                    out.push(':');
+                    write_json(item, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+
+    /// Documents with hostile member values: count/offset/stride extremes,
+    /// sparse and extension abuse, lying primitive and animation members.
+    fn hostile_gltf_documents() -> Vec<String> {
+        let mut documents = Vec::new();
+
+        // Count extremes across component and accessor types.
+        let counts = [
+            "0", "1", "2", "4294967295", "9007199254740992", "1e15", "1e300", "-1", "1.5",
+            "\"3\"", "null",
+        ];
+        let components = ["5120", "5121", "5122", "5123", "5125", "5126", "9999"];
+        let accessor_types = ["SCALAR", "VEC3", "MAT4", "\"BOGUS\""];
+        for (i, count) in counts.iter().enumerate() {
+            let component = components[i % components.len()];
+            let accessor_type = accessor_types[i % accessor_types.len()];
+            documents.push(document_with(
+                &format!(
+                    r#"{{"bufferView":0,"componentType":{component},"count":{count},"type":{accessor_type}}}"#
+                ),
+                r#"{"buffer":0,"byteOffset":0,"byteLength":128}"#,
+                r#"{"byteLength":128}"#,
+            ));
+            // The same extreme without a bufferView: accepted documents must
+            // still decode to `None`, never to an unbounded allocation.
+            documents.push(format!(
+                r#"{{"asset":{{"version":"2.0"}},"accessors":[{{"componentType":{component},"count":{count},"type":{accessor_type}}}]}}"#
+            ));
+        }
+
+        // Buffer and bufferView length/offset extremes.
+        let extremes = [
+            "0", "1", "4", "48", "128", "129", "4294967295", "9007199254740992", "1e15", "1e300",
+            "-1", "1.5", "\"x\"",
+        ];
+        for extreme in extremes {
+            documents.push(document_with(
+                r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+                &format!(r#"{{"buffer":0,"byteOffset":{extreme},"byteLength":128}}"#),
+                r#"{"byteLength":128}"#,
+            ));
+            documents.push(document_with(
+                r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+                &format!(r#"{{"buffer":0,"byteOffset":0,"byteLength":{extreme}}}"#),
+                r#"{"byteLength":128}"#,
+            ));
+            documents.push(document_with(
+                r#"{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR"}"#,
+                r#"{"buffer":0,"byteOffset":0,"byteLength":1}"#,
+                &format!(r#"{{"byteLength":{extreme}}}"#),
+            ));
+            documents.push(document_with(
+                &format!(
+                    r#"{{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR","byteOffset":{extreme}}}"#
+                ),
+                r#"{"buffer":0,"byteOffset":0,"byteLength":128}"#,
+                r#"{"byteLength":128}"#,
+            ));
+        }
+
+        // Strided accessor lies: too small, misaligned, huge, or a stride that
+        // overflows `stride * (count - 1)`.
+        let strides = [
+            "0", "1", "2", "3", "4", "7", "12", "13", "16", "17", "252", "253", "4294967295",
+            "9007199254740992", "1e9", "1e300", "-4", "2.5",
+        ];
+        for stride in strides {
+            documents.push(document_with(
+                r#"{"bufferView":0,"componentType":5126,"count":2,"type":"VEC3"}"#,
+                &format!(r#"{{"buffer":0,"byteLength":128,"byteStride":{stride}}}"#),
+                r#"{"byteLength":128}"#,
+            ));
+            documents.push(document_with(
+                r#"{"bufferView":0,"componentType":5121,"count":9007199254740992,"type":"SCALAR"}"#,
+                &format!(r#"{{"buffer":0,"byteLength":128,"byteStride":{stride}}}"#),
+                r#"{"byteLength":128}"#,
+            ));
+        }
+
+        // Sparse abuse: any declared sparse accessor is unsupported, and the
+        // degenerate shapes must not panic on the way to that verdict.
+        for sparse in [
+            r#""sparse":{}"#,
+            r#""sparse":{"count":1e300,"indices":{"bufferView":0,"componentType":5123},"values":{"bufferView":0}}"#,
+            r#""sparse":null"#,
+            r#""sparse":[]"#,
+            r#""sparse":{"indices":null,"values":null}"#,
+        ] {
+            documents.push(document_with(
+                &format!(
+                    r#"{{"bufferView":0,"componentType":5126,"count":1,"type":"VEC3",{sparse}}}"#
+                ),
+                r#"{"buffer":0,"byteLength":12}"#,
+                r#"{"byteLength":12}"#,
+            ));
+        }
+
+        // Extension abuse: unknown extensions are ignored, hostile shapes in
+        // them must not reach a parser.
+        for extensions in [
+            r#""extensions":{}"#,
+            r#""extensions":{"KHR_draco_mesh_compression":{"bufferView":0,"attributes":{"POSITION":0}}}"#,
+            r#""extensions":{"KHR_materials_unlit":{}}"#,
+            r#""extensionsUsage":[]"#,
+        ] {
+            documents.push(format!(
+                r#"{{"asset":{{"version":"2.0"}}{extensions},"materials":[{{"name":"m"{extensions}}}]}}"#
+            ));
+        }
+
+        // Root and member shapes: not an object, wrong types, absent asset.
+        for root in [
+            "[]",
+            "1",
+            "\"x\"",
+            "null",
+            "true",
+            "{}",
+            r#"{"asset":null}"#,
+            r#"{"asset":{"version":1.0}}"#,
+            r#"{"asset":{"version":"1.0"}}"#,
+            r#"{"asset":{"version":"2.0","generator":5}}"#,
+            r#"{"asset":{"version":"2.0"},"buffers":{},"bufferViews":7,"accessors":"x","meshes":null,"nodes":1,"scenes":true,"materials":[],"textures":[{}],"skins":[{"joints":null}],"animations":[{"samplers":[{"input":"x"}],"channels":[{"target":{}}]}]}"#,
+        ] {
+            documents.push(root.to_string());
+        }
+
+        // A version string long enough to need truncation in the error text.
+        documents.push(format!(
+            r#"{{"asset":{{"version":"2.{}"}}}}"#,
+            "9".repeat(10_000)
+        ));
+
+        // Primitive mode abuse and missing POSITION.
+        for mode in ["0", "1", "2", "3", "4", "5", "6", "7", "4294967295"] {
+            documents.push(format!(
+                r#"{{"asset":{{"version":"2.0"}},"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"mode":{mode}}}]}}]}}"#
+            ));
+        }
+        documents.push(
+            r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{}]}]}"#.to_string(),
+        );
+
+        // Animation abuse: unknown interpolation/path and missing members.
+        documents.push(
+            r#"{"asset":{"version":"2.0"},"animations":[{"samplers":[{"input":0,"output":0,"interpolation":"BOGUS"}],"channels":[{"sampler":0,"target":{"path":"bogus"}}]}]}"#
+                .to_string(),
+        );
+        documents.push(
+            r#"{"asset":{"version":"2.0"},"animations":[{"samplers":[{"input":0}],"channels":[{"target":{"path":"translation"}}]}]}"#
+                .to_string(),
+        );
+
+        // Huge member arrays: `min`/`max` are cloned whole, so they must stay
+        // proportional to the input.
+        let huge = vec!["1"; 10_000].join(",");
+        documents.push(document_with(
+            &format!(
+                r#"{{"bufferView":0,"componentType":5121,"count":1,"type":"SCALAR","min":[{huge}],"max":[{huge}]}}"#
+            ),
+            r#"{"buffer":0,"byteLength":1}"#,
+            r#"{"byteLength":1}"#,
+        ));
+
+        // Index members that point past their arrays.
+        documents.push(
+            r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}],"bufferViews":[{"buffer":0,"byteLength":4}],"accessors":[{"bufferView":999,"componentType":5126,"count":1,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":999}}]}],"scenes":[{"nodes":[999]}],"scene":999,"nodes":[{"children":[999],"mesh":999,"skin":999}]}"#
+                .to_string(),
+        );
+
+        documents
+    }
+
+    /// Runs one sweep case for a hand-built model: the fields are public, so a
+    /// document no JSON text can express (huge count, huge offset, a stride
+    /// smaller than the element) must still decode safely.
+    fn hostile_layout_cases() -> Vec<(GltfAccessor, Vec<u8>)> {
+        let mut cases = Vec::new();
+        for count in [0usize, 1, 2, 1 << 20, 3 << 19, usize::MAX / 4, usize::MAX / 3, usize::MAX] {
+            for (component_type, accessor_type) in [
+                (ComponentType::Float, AccessorType::Vec3),
+                (ComponentType::UnsignedByte, AccessorType::Scalar),
+                (ComponentType::UnsignedShort, AccessorType::Vec4),
+                (ComponentType::UnsignedInt, AccessorType::Mat4),
+            ] {
+                cases.push((
+                    accessor(component_type, accessor_type, count, 0),
+                    vec![7u8; 16],
+                ));
+            }
+        }
+        for byte_offset in [usize::MAX, usize::MAX - 3, 1 << 40] {
+            cases.push((
+                accessor(ComponentType::Float, AccessorType::Vec3, 2, byte_offset),
+                vec![7u8; 32],
+            ));
+        }
+        cases
+    }
+
+    /// Mutation pin for the count pre-allocation guard (`Vec::with_capacity`
+    /// in `accessor_f32`): without the `min(bytes.len())` clamp these decoders
+    /// reserve the whole hostile component count.
+    #[test]
+    fn accessor_decoders_preallocate_at_most_the_backing_bytes() {
+        for (accessor, binary) in hostile_layout_cases() {
+            let model = single_accessor_model(accessor, binary.clone());
+            let mut observed = 0;
+            observed = observed.max(check_capacity(
+                "accessor_f32",
+                model.accessor_f32(0),
+                binary.len(),
+            ));
+            observed = observed.max(check_capacity(
+                "accessor_u32",
+                model.accessor_u32(0),
+                binary.len(),
+            ));
+            observed = observed.max(check_capacity(
+                "accessor_joints",
+                model.accessor_joints(0),
+                binary.len(),
+            ));
+            assert!(
+                observed <= binary.len(),
+                "a decoder reserved {observed} elements for {} backing bytes",
+                binary.len()
+            );
+        }
+    }
+
+    fn run_loader_sweep() -> SweepStats {
+        let mut stats = SweepStats::default();
+        let mut rng = SweepRng::new(0x51B1_EAF0);
+
+        let minimal = build_glb(br#"{"asset":{"version":"2.0"}}"#, &[]);
+        let full = build_glb(FULL_GLTF_JSON.as_bytes(), &full_binary());
+        assert!(load_glb(&minimal).is_ok(), "the minimal GLB seed must load");
+        assert!(load_glb(&full).is_ok(), "the full GLB seed must load");
+        assert!(
+            load_gltf_from_bytes(FULL_GLTF_JSON, full_binary()).is_ok(),
+            "the full JSON seed must load"
+        );
+
+        // Every truncation offset of every seed: the classic parser bug.
+        for seed in [&minimal, &full] {
+            for len in 0..=seed.len() {
+                drive_glb(&seed[..len], &mut stats);
+            }
+        }
+        for len in 0..=FULL_GLTF_JSON.len() {
+            if FULL_GLTF_JSON.is_char_boundary(len) {
+                drive_gltf(&FULL_GLTF_JSON[..len], &mut stats);
+            }
+        }
+
+        // Header and chunk-field lies.
+        let mut chunk_fields = Vec::new();
+        let mut cursor = 12usize;
+        while cursor + 8 <= full.len() {
+            let payload =
+                u32::from_le_bytes(full[cursor..cursor + 4].try_into().expect("four bytes"))
+                    as usize;
+            chunk_fields.push((cursor, cursor + 4));
+            cursor += 8 + crate::glb::pad4(payload);
+        }
+        assert!(!chunk_fields.is_empty(), "the full seed has chunks");
+        for (length_at, type_at) in chunk_fields {
+            for value in [0u32, 1, 3, 4, 7, 8, 12, u32::MAX] {
+                let mut bytes = full.clone();
+                bytes[length_at..length_at + 4].copy_from_slice(&value.to_le_bytes());
+                drive_glb(&bytes, &mut stats);
+            }
+            for chunk_type in [CHUNK_TYPE_JSON, CHUNK_TYPE_BIN, 0, 0x1234_5678, u32::MAX] {
+                let mut bytes = full.clone();
+                bytes[type_at..type_at + 4].copy_from_slice(&chunk_type.to_le_bytes());
+                drive_glb(&bytes, &mut stats);
+            }
+        }
+        for (field, values) in [
+            (0usize, vec![0u32, 1, GLB_MAGIC, GLB_MAGIC ^ 1]),
+            (4, vec![0, 1, 2, 3, u32::MAX]),
+            (
+                8,
+                vec![
+                    0,
+                    12,
+                    (full.len() - 1) as u32,
+                    (full.len() + 1) as u32,
+                    u32::MAX,
+                ],
+            ),
+        ] {
+            for value in values {
+                let mut bytes = full.clone();
+                bytes[field..field + 4].copy_from_slice(&value.to_le_bytes());
+                drive_glb(&bytes, &mut stats);
+            }
+        }
+
+        // Extra, missing, duplicated and reordered chunks.
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_BIN, &full_binary(), 0);
+        bodies.push(body);
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, FULL_GLTF_JSON.as_bytes(), b' ');
+        bodies.push(body);
+        let mut body = Vec::new();
+        push_glb_chunk(
+            &mut body,
+            CHUNK_TYPE_JSON,
+            FULL_GLTF_JSON.as_bytes(),
+            b' ',
+        );
+        push_glb_chunk(
+            &mut body,
+            CHUNK_TYPE_JSON,
+            br#"{"asset":{"version":"2.0"}}"#,
+            b' ',
+        );
+        push_glb_chunk(&mut body, CHUNK_TYPE_BIN, &full_binary(), 0);
+        bodies.push(body);
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_BIN, &full_binary(), 0);
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, FULL_GLTF_JSON.as_bytes(), b' ');
+        bodies.push(body);
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, FULL_GLTF_JSON.as_bytes(), b' ');
+        push_glb_chunk(&mut body, CHUNK_TYPE_BIN, &full_binary(), 0);
+        push_glb_chunk(&mut body, CHUNK_TYPE_BIN, &[0u8; 8], 0);
+        push_glb_chunk(&mut body, 0x1234_5678, &[0u8; 4], 0);
+        bodies.push(body);
+        let mut body = Vec::new();
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, b"", b' ');
+        push_glb_chunk(&mut body, CHUNK_TYPE_JSON, b"", b' ');
+        bodies.push(body);
+        for body in bodies {
+            drive_glb(&wrap_glb(body), &mut stats);
+        }
+
+        // Non-UTF-8 and otherwise unparsable JSON payloads.
+        for payload in [
+            &[0xFFu8, 0xFE][..],
+            &[0x7B, 0xFF, 0x7D][..],
+            &[0xEF, 0xBB, 0xBF, b'{', b'}'][..],
+            &[0x00][..],
+            &[b'{', b'"', b'a', b'"', b':', 0xC3][..],
+        ] {
+            drive_glb(&build_glb(payload, &full_binary()), &mut stats);
+        }
+
+        // Seeded byte mutations of a valid GLB, then pure random containers.
+        for _ in 0..500 {
+            let mut bytes = full.clone();
+            for _ in 0..(1 + rng.below(4)) {
+                let index = rng.below(bytes.len());
+                bytes[index] ^= rng.byte() | 1;
+            }
+            // Half the mutants get a self-consistent header length so the
+            // chunk loop and JSON parse are reached instead of bailing out at
+            // the header.
+            if bytes.len() >= 12 && rng.next_u32() & 1 == 0 {
+                let len = bytes.len() as u32;
+                bytes[8..12].copy_from_slice(&len.to_le_bytes());
+            }
+            drive_glb(&bytes, &mut stats);
+        }
+        for _ in 0..200 {
+            let len = rng.below(256);
+            let mut bytes: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+            if bytes.len() >= 12 {
+                bytes[0..4].copy_from_slice(&GLB_MAGIC.to_le_bytes());
+                bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+                let total = bytes.len() as u32;
+                bytes[8..12].copy_from_slice(&total.to_le_bytes());
+            }
+            drive_glb(&bytes, &mut stats);
+        }
+
+        // Mutated JSON trees: text-level mutants rarely pass the parser, a
+        // mutated tree always does and reaches the document parser with
+        // hostile member shapes.
+        let tree = parse_json(FULL_GLTF_JSON).expect("the seed JSON parses");
+        for _ in 0..400 {
+            let mut tree = tree.clone();
+            for _ in 0..(1 + rng.below(4)) {
+                mutate_json(&mut rng, &mut tree, 0);
+            }
+            let mut text = String::new();
+            write_json(&tree, &mut text);
+            drive_gltf(&text, &mut stats);
+            if rng.next_u32() & 1 == 0 {
+                drive_glb(&build_glb(text.as_bytes(), &full_binary()), &mut stats);
+            }
+        }
+
+        // Hostile documents, both as raw JSON and through the GLB container.
+        for document in hostile_gltf_documents() {
+            if document.len() < 4096 {
+                drive_glb(&build_glb(document.as_bytes(), &full_binary()), &mut stats);
+            }
+            drive_gltf(&document, &mut stats);
+        }
+
+        // Hand-built layouts no JSON text can express.
+        for (accessor, binary) in hostile_layout_cases() {
+            let model = single_accessor_model(accessor, binary);
+            let bound = model.binary.len();
+            let _ = model.accessor_bytes(0);
+            let capacity = check_capacity("accessor_f32", model.accessor_f32(0), bound)
+                .max(check_capacity("accessor_u32", model.accessor_u32(0), bound))
+                .max(check_capacity("accessor_joints", model.accessor_joints(0), bound));
+            stats.max_accessor_capacity = stats.max_accessor_capacity.max(capacity);
+            stats.cases += 1;
+        }
+
+        stats
+    }
+
+    #[test]
+    fn glb_loader_survives_hostile_inputs_without_panics_hangs_or_unbounded_allocation() {
+        // A hang would never return; run the sweep on a worker and turn a
+        // missed deadline into a failure instead of a stuck suite. The
+        // deadline is two orders of magnitude above what a debug build needs.
+        let (sender, receiver) = mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let outcome = catch_unwind(AssertUnwindSafe(run_loader_sweep)).map_err(panic_message);
+            let _ = sender.send(outcome);
+        });
+        let stats = match receiver.recv_timeout(Duration::from_secs(120)) {
+            Ok(Ok(stats)) => stats,
+            Ok(Err(message)) => panic!("{message}"),
+            Err(_) => {
+                panic!("the glTF/GLB hostile sweep did not finish within 120 s (possible hang)")
+            }
+        };
+
+        println!(
+            "glb loader sweep: {} inputs; parsed {}; rejected {}; \
+             max accessor pre-allocation {} elements",
+            stats.cases, stats.parsed, stats.rejected, stats.max_accessor_capacity
+        );
+        assert!(
+            stats.cases >= 2000,
+            "the corpus must stay substantial: {}",
+            stats.cases
+        );
+        assert!(
+            stats.parsed > 0,
+            "no input parsed: the document parser was never reached"
+        );
+        assert!(stats.rejected > 0, "no hostile input was rejected");
+    }
 }
