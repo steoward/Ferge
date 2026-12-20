@@ -2288,3 +2288,1948 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod model_check {
+    //! Independent-reference model check for the layered state machine.
+    //!
+    //! The reference is written from the contract in this file's module
+    //! documentation -- declaration-order priority, wildcard self-transition
+    //! skipping, event timing, mask/weight compositing -- and never calls the
+    //! production transition selector, event collector, fade blender or layer
+    //! compositor. It keeps its own clip description, so even pose sampling is
+    //! independent; production builders are used only to build the shared
+    //! fixtures.
+    //!
+    //! The corpus is scripted, plus one fixed-seed pseudo-random scenario and
+    //! one hostile-parameter scenario. After every frame the reference and
+    //! production are compared on the active state, clock, authored bones,
+    //! pose and events. The corpus keeps `dt * speed` far below the production
+    //! advance cap: that cap is a robustness bound, not part of the documented
+    //! contract this model is written from.
+    //!
+    //! The mutation harness at the bottom flips one rule in the reference at a
+    //! time and requires the corpus to disagree with production. Since the
+    //! unmutated reference agrees with production over the same corpus, "the
+    //! mutated reference disagrees with production" is exactly "the corpus
+    //! observes that rule change" -- the same discrimination a mutation of the
+    //! production code would have to fail.
+
+    use super::*;
+    use crate::track::{Interpolation, Keyframe, MorphTrack, TransformTrack};
+    use ow_math::{Transform, Vec3};
+
+    const POSE_EPSILON: f32 = 1e-4;
+    const TIME_EPSILON: f32 = 1e-6;
+
+    /// One deliberate rule change in the reference model. `None` is the
+    /// faithful model; every other variant must be caught by the corpus.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RefMutation {
+        None,
+        /// A transition's conditions are ignored (its guard is removed).
+        IgnoreGuards,
+        /// Equal priorities prefer the later declaration, not the earlier.
+        LaterWinsTies,
+        /// Layer masks are composited last-to-first instead of bottom-up.
+        ReverseMaskOrder,
+        /// Event times lose their upper clamp to 1.0.
+        RawEventTime,
+    }
+
+    // ------------------------------------------------------------------
+    // Reference clip description
+    // ------------------------------------------------------------------
+
+    /// The model's own view of one clip: a duration, a wrap mode, a speed and
+    /// per-bone linear ramps. The production fixture is built from this, but
+    /// the reference samples it directly and never calls `AnimationClip`.
+    #[derive(Clone)]
+    struct RefClip {
+        duration: f32,
+        wrap: WrapMode,
+        speed: f32,
+        /// `(bone, position at 0, position at duration)`.
+        bones: Vec<(usize, Vec3, Vec3)>,
+        morphs: Vec<(&'static str, f32)>,
+    }
+
+    impl RefClip {
+        fn new(duration: f32) -> Self {
+            Self {
+                duration,
+                wrap: WrapMode::Loop,
+                speed: 1.0,
+                bones: Vec::new(),
+                morphs: Vec::new(),
+            }
+        }
+
+        fn with_wrap(mut self, wrap: WrapMode) -> Self {
+            self.wrap = wrap;
+            self
+        }
+
+        fn with_speed(mut self, speed: f32) -> Self {
+            self.speed = speed;
+            self
+        }
+
+        fn with_bone(mut self, bone: usize, start: Vec3, end: Vec3) -> Self {
+            self.bones.push((bone, start, end));
+            self
+        }
+
+        fn with_morph(mut self, name: &'static str, value: f32) -> Self {
+            self.morphs.push((name, value));
+            self
+        }
+
+        /// Builds the production fixture for this clip.
+        fn build(&self, name: &str) -> AnimationClip {
+            let mut clip = AnimationClip::new(name)
+                .with_wrap_mode(self.wrap)
+                .with_speed(self.speed);
+            for (bone, start, end) in &self.bones {
+                let keys = if self.duration > 0.0 {
+                    vec![
+                        Keyframe::new(0.0, *start),
+                        Keyframe::new(self.duration, *end),
+                    ]
+                } else {
+                    vec![Keyframe::new(0.0, *start)]
+                };
+                clip.add_channel(
+                    *bone,
+                    TransformTrack::new(Interpolation::Linear).with_translation_keys(keys),
+                );
+            }
+            for (target, value) in &self.morphs {
+                clip.add_morph_channel(MorphTrack::constant(*target, *value));
+            }
+            // Morph-only clips have no bone track to carry the duration.
+            clip.duration = self.duration;
+            clip
+        }
+    }
+
+    /// Maps a playback time by the documented wrap contract.
+    fn ref_map_time(duration: f64, wrap: WrapMode, time: f64) -> f64 {
+        if !duration.is_finite() || duration <= 0.0 {
+            return 0.0;
+        }
+        if time.is_nan() {
+            return 0.0;
+        }
+        match wrap {
+            WrapMode::Once => time.clamp(0.0, duration),
+            WrapMode::Loop => {
+                if !time.is_finite() {
+                    return 0.0;
+                }
+                time.rem_euclid(duration)
+            }
+            WrapMode::PingPong => {
+                if !time.is_finite() {
+                    return 0.0;
+                }
+                let mirrored = time.rem_euclid(2.0 * duration);
+                if mirrored <= duration {
+                    mirrored
+                } else {
+                    2.0 * duration - mirrored
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Reference poses
+    // ------------------------------------------------------------------
+
+    #[derive(Clone, Debug)]
+    struct RefPose {
+        locals: Vec<Transform>,
+        morphs: Vec<(&'static str, f32)>,
+    }
+
+    impl RefPose {
+        fn identity(bone_count: usize) -> Self {
+            Self {
+                locals: vec![Transform::identity(); bone_count],
+                morphs: Vec::new(),
+            }
+        }
+
+        fn morph(&self, name: &str) -> f32 {
+            self.morphs
+                .iter()
+                .find(|(target, _)| *target == name)
+                .map_or(0.0, |(_, value)| *value)
+        }
+
+        fn set_morph(&mut self, name: &'static str, value: f32) {
+            if let Some(entry) = self.morphs.iter_mut().find(|(target, _)| *target == name) {
+                entry.1 = value;
+            } else {
+                self.morphs.push((name, value));
+            }
+        }
+
+        /// Linear blend of two poses: bones zip (truncating), morphs are the
+        /// union with a missing side read as zero.
+        fn blend(&self, other: &Self, t: f32) -> Self {
+            let locals = self
+                .locals
+                .iter()
+                .zip(other.locals.iter())
+                .map(|(a, b)| ref_lerp_transform(a, b, t))
+                .collect();
+            let mut names: Vec<&'static str> = self.morphs.iter().map(|(name, _)| *name).collect();
+            for (name, _) in &other.morphs {
+                if !names.contains(name) {
+                    names.push(name);
+                }
+            }
+            let morphs = names
+                .into_iter()
+                .map(|name| {
+                    let a = self.morph(name);
+                    let b = other.morph(name);
+                    (name, if a == b { a } else { a + (b - a) * t })
+                })
+                .collect();
+            Self { locals, morphs }
+        }
+    }
+
+    /// Independent convex lerp in f64; the corpus stays far from the f32
+    /// extremes that the production lerp is hardened for.
+    fn ref_lerp_vec(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+        let t = t as f64;
+        let blend = |x: f32, y: f32| (x as f64 * (1.0 - t) + y as f64 * t) as f32;
+        Vec3::new(blend(a.x, b.x), blend(a.y, b.y), blend(a.z, b.z))
+    }
+
+    fn ref_lerp_transform(a: &Transform, b: &Transform, t: f32) -> Transform {
+        Transform::new(
+            ref_lerp_vec(a.position, b.position, t),
+            a.rotation.slerp(&b.rotation, t),
+            ref_lerp_vec(a.scale, b.scale, t),
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Reference machine
+    // ------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct RefState {
+        name: &'static str,
+        clip: usize,
+        wrap: Option<WrapMode>,
+        speed: f32,
+        events: Vec<(&'static str, f32)>,
+        /// Events pushed straight into the public `AnimState::events` field,
+        /// bypassing `StateEventDef::new`'s clamp: the hostile route the
+        /// production re-clamp in `collect_events` exists for.
+        raw_events: Vec<(&'static str, f32)>,
+    }
+
+    impl RefState {
+        fn new(name: &'static str, clip: usize) -> Self {
+            Self {
+                name,
+                clip,
+                wrap: None,
+                speed: 1.0,
+                events: Vec::new(),
+                raw_events: Vec::new(),
+            }
+        }
+
+        fn with_wrap(mut self, wrap: WrapMode) -> Self {
+            self.wrap = Some(wrap);
+            self
+        }
+
+        fn with_speed(mut self, speed: f32) -> Self {
+            self.speed = speed;
+            self
+        }
+
+        fn with_event(mut self, name: &'static str, normalized_time: f32) -> Self {
+            self.events.push((name, normalized_time));
+            self
+        }
+
+        fn with_raw_event(mut self, name: &'static str, normalized_time: f32) -> Self {
+            self.raw_events.push((name, normalized_time));
+            self
+        }
+    }
+
+    #[derive(Clone)]
+    enum RefCondition {
+        Greater(&'static str, f32),
+        Less(&'static str, f32),
+        Flag(&'static str),
+        NotFlag(&'static str),
+    }
+
+    impl RefCondition {
+        fn build(&self) -> Condition {
+            match self {
+                Self::Greater(parameter, threshold) => {
+                    Condition::greater(*parameter, *threshold)
+                }
+                Self::Less(parameter, threshold) => Condition::less(*parameter, *threshold),
+                Self::Flag(parameter) => Condition::flag(*parameter),
+                Self::NotFlag(parameter) => Condition::not_flag(*parameter),
+            }
+        }
+
+        fn evaluate(&self, params: &[(&'static str, f32)]) -> bool {
+            match self {
+                Self::Greater(parameter, threshold) => {
+                    ref_parameter(params, parameter) > ref_sanitize_parameter(*threshold)
+                }
+                Self::Less(parameter, threshold) => {
+                    ref_parameter(params, parameter) < ref_sanitize_parameter(*threshold)
+                }
+                Self::Flag(parameter) => ref_parameter(params, parameter) != 0.0,
+                Self::NotFlag(parameter) => ref_parameter(params, parameter) == 0.0,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct RefTransition {
+        from: Option<usize>,
+        to: usize,
+        duration: f32,
+        priority: i32,
+        conditions: Vec<RefCondition>,
+    }
+
+    impl RefTransition {
+        fn new(from: Option<usize>, to: usize) -> Self {
+            Self {
+                from,
+                to,
+                duration: 0.0,
+                priority: 0,
+                conditions: Vec::new(),
+            }
+        }
+
+        fn any(to: usize) -> Self {
+            Self::new(None, to)
+        }
+
+        fn with_duration(mut self, duration: f32) -> Self {
+            self.duration = duration;
+            self
+        }
+
+        fn with_priority(mut self, priority: i32) -> Self {
+            self.priority = priority;
+            self
+        }
+
+        fn with_condition(mut self, condition: RefCondition) -> Self {
+            self.conditions.push(condition);
+            self
+        }
+    }
+
+    #[derive(Clone)]
+    struct RefMachineConfig {
+        bone_count: usize,
+        states: Vec<RefState>,
+        transitions: Vec<RefTransition>,
+        initial: usize,
+    }
+
+    impl RefMachineConfig {
+        fn new(bone_count: usize) -> Self {
+            Self {
+                bone_count,
+                states: Vec::new(),
+                transitions: Vec::new(),
+                initial: 0,
+            }
+        }
+
+        fn with_state(mut self, state: RefState) -> Self {
+            self.states.push(state);
+            self
+        }
+
+        fn with_transition(mut self, transition: RefTransition) -> Self {
+            self.transitions.push(transition);
+            self
+        }
+
+        fn with_initial(mut self, initial: usize) -> Self {
+            self.initial = initial;
+            self
+        }
+    }
+
+    #[derive(Clone)]
+    struct RefFade {
+        from: RefPose,
+        from_authored: Vec<bool>,
+        elapsed: f32,
+        duration: f32,
+    }
+
+    impl RefFade {
+        fn progress(&self) -> f32 {
+            if self.duration > 0.0 {
+                (self.elapsed / self.duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+    }
+
+    struct RefUpdate {
+        pose: RefPose,
+        authored: Vec<bool>,
+        events: Vec<RefEvent>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct RefEvent {
+        state: &'static str,
+        event: &'static str,
+        normalized_time: f32,
+    }
+
+    struct RefMachine {
+        states: Vec<RefState>,
+        transitions: Vec<RefTransition>,
+        initial: usize,
+        bone_count: usize,
+        current: Option<usize>,
+        time: f64,
+        previous_progress: f64,
+        fired: Vec<bool>,
+        fade: Option<RefFade>,
+    }
+
+    impl RefMachine {
+        fn new(config: &RefMachineConfig) -> Self {
+            Self {
+                states: config.states.clone(),
+                transitions: config.transitions.clone(),
+                initial: config.initial,
+                bone_count: config.bone_count,
+                current: None,
+                time: 0.0,
+                previous_progress: 0.0,
+                fired: Vec::new(),
+                fade: None,
+            }
+        }
+
+        fn enter(&mut self, state: usize) {
+            if state >= self.states.len() {
+                return;
+            }
+            self.current = Some(state);
+            self.time = 0.0;
+            self.previous_progress = 0.0;
+            self.fired = vec![false; self.event_slots(state)];
+            self.fade = None;
+        }
+
+        fn event_slots(&self, state: usize) -> usize {
+            self.states[state].events.len() + self.states[state].raw_events.len()
+        }
+
+        fn step(
+            &mut self,
+            clips: &[RefClip],
+            dt: f32,
+            params: &[(&'static str, f32)],
+            mutation: RefMutation,
+        ) -> RefUpdate {
+            let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+            if self.states.is_empty() {
+                return RefUpdate {
+                    pose: RefPose::identity(self.bone_count),
+                    authored: vec![false; self.bone_count],
+                    events: Vec::new(),
+                };
+            }
+            if self.current.is_none() {
+                let initial = if self.initial < self.states.len() {
+                    self.initial
+                } else {
+                    0
+                };
+                self.enter(initial);
+            }
+            let Some(current) = self.current else {
+                return RefUpdate {
+                    pose: RefPose::identity(self.bone_count),
+                    authored: vec![false; self.bone_count],
+                    events: Vec::new(),
+                };
+            };
+
+            // Advance the clock: dt * state speed * clip speed, in f64.
+            let state_speed = ref_sanitize_speed(self.states[current].speed) as f64;
+            let clip_speed = clips
+                .get(self.states[current].clip)
+                .map_or(1.0, |clip| ref_sanitize_speed(clip.speed) as f64);
+            let mut delta = dt as f64 * state_speed * clip_speed;
+            if delta.is_nan() {
+                delta = 0.0;
+            }
+            self.time += delta;
+
+            let events = self.collect_events(clips, current, mutation);
+            let (active, active_authored) = self.sample(clips, current, self.time);
+            let (blended, blended_authored) = self.blend_fade(&active, &active_authored, dt);
+
+            if let Some(index) = self.select(params, mutation) {
+                let target = self.transitions[index].to;
+                let duration = ref_sanitize_duration(self.transitions[index].duration);
+                self.current = Some(target);
+                self.time = 0.0;
+                self.previous_progress = 0.0;
+                self.fired = vec![false; self.event_slots(target)];
+                if duration > 0.0 {
+                    self.fade = Some(RefFade {
+                        from: blended.clone(),
+                        from_authored: blended_authored.clone(),
+                        elapsed: 0.0,
+                        duration,
+                    });
+                    return RefUpdate {
+                        pose: blended,
+                        authored: blended_authored,
+                        events,
+                    };
+                }
+                self.fade = None;
+                let (pose, authored) = self.sample(clips, target, 0.0);
+                return RefUpdate {
+                    pose,
+                    authored,
+                    events,
+                };
+            }
+
+            RefUpdate {
+                pose: blended,
+                authored: blended_authored,
+                events,
+            }
+        }
+
+        /// Highest priority among matching transitions; ties keep the
+        /// earliest declaration. Written as a sort of the candidate list,
+        /// which is a different formulation from the production scan.
+        fn select(
+            &self,
+            params: &[(&'static str, f32)],
+            mutation: RefMutation,
+        ) -> Option<usize> {
+            let current = self.current?;
+            let mut candidates: Vec<usize> = self
+                .transitions
+                .iter()
+                .enumerate()
+                .filter(|(_, transition)| {
+                    if transition.to >= self.states.len() {
+                        return false;
+                    }
+                    // A wildcard interrupt targeting the active state is a
+                    // no-op; only an explicit self transition re-enters.
+                    if transition.from.is_none() && transition.to == current {
+                        return false;
+                    }
+                    if transition.from.is_some_and(|from| from != current) {
+                        return false;
+                    }
+                    mutation == RefMutation::IgnoreGuards
+                        || transition
+                            .conditions
+                            .iter()
+                            .all(|condition| condition.evaluate(params))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            candidates.sort_by(|a, b| {
+                let declaration = if mutation == RefMutation::LaterWinsTies {
+                    b.cmp(a)
+                } else {
+                    a.cmp(b)
+                };
+                self.transitions[*b]
+                    .priority
+                    .cmp(&self.transitions[*a].priority)
+                    .then(declaration)
+            });
+            candidates.first().copied()
+        }
+
+        fn sample(&self, clips: &[RefClip], state_index: usize, time: f64) -> (RefPose, Vec<bool>) {
+            let mut authored = vec![false; self.bone_count];
+            let Some(state) = self.states.get(state_index) else {
+                return (RefPose::identity(self.bone_count), authored);
+            };
+            let Some(clip) = clips.get(state.clip) else {
+                return (RefPose::identity(self.bone_count), authored);
+            };
+            let wrap = state.wrap.unwrap_or(clip.wrap);
+            let mapped = ref_map_time(clip.duration as f64, wrap, time);
+            let progress = if clip.duration > 0.0 {
+                ((mapped / clip.duration as f64) as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut pose = RefPose::identity(self.bone_count);
+            for (bone, start, end) in &clip.bones {
+                if *bone < self.bone_count {
+                    pose.locals[*bone].position = ref_lerp_vec(*start, *end, progress);
+                    authored[*bone] = true;
+                }
+            }
+            for (target, value) in &clip.morphs {
+                pose.set_morph(target, *value);
+            }
+            (pose, authored)
+        }
+
+        fn blend_fade(
+            &mut self,
+            active: &RefPose,
+            active_authored: &[bool],
+            dt: f32,
+        ) -> (RefPose, Vec<bool>) {
+            let Some(fade) = self.fade.as_mut() else {
+                return (active.clone(), active_authored.to_vec());
+            };
+            fade.elapsed += dt;
+            let progress = fade.progress();
+            if progress >= 1.0 {
+                self.fade = None;
+                return (active.clone(), active_authored.to_vec());
+            }
+            let smooth = progress * progress * (3.0 - 2.0 * progress);
+            let pose = fade.from.blend(active, smooth);
+            let mut authored = fade.from_authored.clone();
+            if authored.len() < active_authored.len() {
+                authored.resize(active_authored.len(), false);
+            }
+            for (index, value) in authored.iter_mut().enumerate() {
+                *value = *value || active_authored.get(index).copied().unwrap_or(false);
+            }
+            (pose, authored)
+        }
+
+        fn collect_events(
+            &mut self,
+            clips: &[RefClip],
+            state_index: usize,
+            mutation: RefMutation,
+        ) -> Vec<RefEvent> {
+            let clip = clips.get(self.states[state_index].clip);
+            let duration = clip.map_or(0.0, |clip| clip.duration as f64);
+            let wrap = clip.map_or(WrapMode::Once, |clip| {
+                self.states[state_index].wrap.unwrap_or(clip.wrap)
+            });
+            let has_timeline = duration.is_finite() && duration > 0.0;
+            let now = if has_timeline {
+                self.time / duration
+            } else {
+                0.0
+            };
+            let previous = self.previous_progress;
+            self.previous_progress = now;
+
+            let mut definitions: Vec<(&'static str, f32)> =
+                self.states[state_index].events.clone();
+            definitions.extend(self.states[state_index].raw_events.iter().copied());
+            let mut crossed: Vec<(f64, RefEvent)> = Vec::new();
+            for (index, (name, raw_time)) in definitions.iter().enumerate() {
+                if self.fired.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let event_time = ref_event_time(*raw_time, mutation) as f64;
+                // A missing or zero-duration clip has no timeline: only
+                // entry events fire, once per entry.
+                let crossing = if has_timeline {
+                    ref_first_crossing(previous, now, event_time, wrap)
+                } else if event_time <= 0.0 {
+                    Some(previous)
+                } else {
+                    None
+                };
+                if let Some(crossing) = crossing {
+                    crossed.push((
+                        crossing,
+                        RefEvent {
+                            state: self.states[state_index].name,
+                            event: name,
+                            normalized_time: event_time as f32,
+                        },
+                    ));
+                    if let Some(fired) = self.fired.get_mut(index) {
+                        *fired = true;
+                    }
+                }
+            }
+            // Traversal order: closest to where the update started first;
+            // stable sort keeps declaration order for ties.
+            crossed.sort_by(|a, b| (a.0 - previous).abs().total_cmp(&(b.0 - previous).abs()));
+            crossed.into_iter().map(|(_, event)| event).collect()
+        }
+    }
+
+    /// First wrapped-timeline visit to `event` inside the raw interval,
+    /// measured from `previous`, by enumerating residues around `previous`.
+    fn ref_first_crossing(previous: f64, now: f64, event: f64, wrap: WrapMode) -> Option<f64> {
+        if !previous.is_finite() || !now.is_finite() {
+            return Some(previous);
+        }
+        let lo = previous.min(now);
+        let hi = previous.max(now);
+        match wrap {
+            WrapMode::Once => (event >= lo && event <= hi).then(|| event.clamp(lo, hi)),
+            WrapMode::Loop | WrapMode::PingPong => {
+                let period = if wrap == WrapMode::Loop { 1.0 } else { 2.0 };
+                // The nearest visit to `previous` lies within one period of it,
+                // so a fixed window around its period index is exhaustive and
+                // bounded no matter how large the interval is.
+                let base = (previous / period).floor() as i64;
+                let mut best: Option<f64> = None;
+                for k in (base - 3)..=(base + 3) {
+                    let k = k as f64;
+                    let forward = event + k * period;
+                    let mirrored = 2.0 - event + k * period;
+                    let candidates: [Option<f64>; 2] = if wrap == WrapMode::PingPong {
+                        [Some(forward), Some(mirrored)]
+                    } else {
+                        [Some(forward), None]
+                    };
+                    for candidate in candidates.into_iter().flatten() {
+                        if candidate < lo || candidate > hi {
+                            continue;
+                        }
+                        if best.is_none_or(|current| {
+                            (candidate - previous).abs() < (current - previous).abs()
+                        }) {
+                            best = Some(candidate);
+                        }
+                    }
+                }
+                best
+            }
+        }
+    }
+
+    fn ref_parameter(params: &[(&'static str, f32)], name: &str) -> f32 {
+        params
+            .iter()
+            .rev()
+            .find(|(parameter, _)| *parameter == name)
+            .map_or(0.0, |(_, value)| ref_sanitize_parameter(*value))
+    }
+
+    fn ref_sanitize_parameter(value: f32) -> f32 {
+        if value.is_nan() {
+            0.0
+        } else {
+            value
+        }
+    }
+
+    fn ref_sanitize_speed(speed: f32) -> f32 {
+        if speed.is_finite() {
+            speed
+        } else {
+            0.0
+        }
+    }
+
+    fn ref_sanitize_duration(duration: f32) -> f32 {
+        if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        }
+    }
+
+    /// Event time in `0..=1`; NaN is entry. `RawEventTime` drops the upper
+    /// clamp, the mutation the harness must catch.
+    fn ref_event_time(time: f32, mutation: RefMutation) -> f32 {
+        if time.is_nan() {
+            return 0.0;
+        }
+        if mutation == RefMutation::RawEventTime {
+            time
+        } else {
+            time.clamp(0.0, 1.0)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Reference layered machine
+    // ------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct RefMask {
+        weights: Vec<f32>,
+        default_bone: f32,
+        morph_weights: Vec<(&'static str, f32)>,
+        default_morph: f32,
+    }
+
+    impl RefMask {
+        fn filled(bone_count: usize, value: f32) -> Self {
+            let value = ref_mask_weight(value);
+            Self {
+                weights: vec![value; bone_count],
+                default_bone: value,
+                morph_weights: Vec::new(),
+                default_morph: value,
+            }
+        }
+
+        fn with_weight(mut self, bone: usize, value: f32) -> Self {
+            self.set_weight(bone, value);
+            self
+        }
+
+        fn with_morph(mut self, name: &'static str, value: f32) -> Self {
+            self.morph_weights.push((name, ref_mask_weight(value)));
+            self
+        }
+
+        fn set_weight(&mut self, bone: usize, value: f32) {
+            if bone < self.weights.len() {
+                self.weights[bone] = ref_mask_weight(value);
+            }
+        }
+
+        fn weight(&self, bone: usize) -> f32 {
+            self.weights
+                .get(bone)
+                .copied()
+                .unwrap_or(self.default_bone)
+        }
+
+        fn morph_weight(&self, name: &str) -> f32 {
+            self.morph_weights
+                .iter()
+                .find(|(target, _)| *target == name)
+                .map_or(self.default_morph, |(_, value)| *value)
+        }
+
+        fn build(&self) -> BlendMask {
+            let mut mask = BlendMask::filled(self.weights.len(), self.default_bone);
+            for (bone, weight) in self.weights.iter().enumerate() {
+                mask.set_weight(bone, *weight);
+            }
+            for (target, weight) in &self.morph_weights {
+                mask.set_morph_weight(*target, *weight);
+            }
+            mask
+        }
+    }
+
+    fn ref_mask_weight(value: f32) -> f32 {
+        if value.is_nan() {
+            1.0
+        } else {
+            value.clamp(0.0, 1.0)
+        }
+    }
+
+    struct RefLayer {
+        machine: RefMachine,
+        mask: RefMask,
+    }
+
+    struct RefLayered {
+        layers: Vec<RefLayer>,
+    }
+
+    impl RefLayered {
+        fn new(scenario: &LayeredScenario) -> Self {
+            Self {
+                layers: scenario
+                    .layers
+                    .iter()
+                    .map(|(config, mask)| RefLayer {
+                        machine: RefMachine::new(config),
+                        mask: mask.clone(),
+                    })
+                    .collect(),
+            }
+        }
+
+        fn step(
+            &mut self,
+            clips: &[RefClip],
+            dt: f32,
+            params: &[(&'static str, f32)],
+            mutation: RefMutation,
+        ) -> (RefPose, Vec<(usize, RefEvent)>) {
+            let bone_count = self
+                .layers
+                .first()
+                .map_or(0, |layer| layer.machine.bone_count);
+            let mut pose = RefPose::identity(bone_count);
+            let mut events = Vec::new();
+            let mut updates = Vec::new();
+            for (index, layer) in self.layers.iter_mut().enumerate() {
+                let update = layer.machine.step(clips, dt, params, mutation);
+                for event in &update.events {
+                    events.push((index, event.clone()));
+                }
+                updates.push(update);
+            }
+            let order: Vec<usize> = if mutation == RefMutation::ReverseMaskOrder {
+                (0..self.layers.len()).rev().collect()
+            } else {
+                (0..self.layers.len()).collect()
+            };
+            for index in order {
+                let update = &updates[index];
+                let mask = &self.layers[index].mask;
+                let count = pose.locals.len().min(update.pose.locals.len());
+                for bone in 0..count {
+                    if !update.authored[bone] {
+                        continue;
+                    }
+                    let weight = mask.weight(bone);
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    pose.locals[bone] = if weight >= 1.0 {
+                        update.pose.locals[bone]
+                    } else {
+                        ref_lerp_transform(&pose.locals[bone], &update.pose.locals[bone], weight)
+                    };
+                }
+                for (name, value) in &update.pose.morphs {
+                    let weight = mask.morph_weight(name);
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let current = pose.morph(name);
+                    let blended = if weight >= 1.0 {
+                        *value
+                    } else {
+                        current + (*value - current) * weight
+                    };
+                    pose.set_morph(name, blended);
+                }
+            }
+            (pose, events)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scripted corpus
+    // ------------------------------------------------------------------
+
+    struct Frame {
+        dt: f32,
+        params: Vec<(&'static str, f32)>,
+    }
+
+    struct MachineScenario {
+        name: &'static str,
+        clips: Vec<RefClip>,
+        config: RefMachineConfig,
+        frames: Vec<Frame>,
+    }
+
+    struct LayeredScenario {
+        name: &'static str,
+        clips: Vec<RefClip>,
+        layers: Vec<(RefMachineConfig, RefMask)>,
+        frames: Vec<Frame>,
+    }
+
+    #[derive(Default)]
+    struct Coverage {
+        frames: usize,
+        transitions: usize,
+        fades_started: usize,
+        fades_completed: usize,
+        fade_interruptions: usize,
+        events: usize,
+    }
+
+    fn xorshift32(state: &mut u32) -> u32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *state = x;
+        x
+    }
+
+    fn random_f32(rng: &mut u32, low: f32, high: f32) -> f32 {
+        let unit = xorshift32(rng) as f64 / u32::MAX as f64;
+        (low as f64 + unit * (high - low) as f64) as f32
+    }
+
+    fn frame_parameters(frame: &Frame) -> ParameterSet {
+        ParameterSet::from_pairs(frame.params.iter().copied())
+    }
+
+    fn build_machine<'a>(
+        config: &RefMachineConfig,
+        clips: &'a [AnimationClip],
+    ) -> StateMachine<'a> {
+        let mut machine =
+            StateMachine::new(clips, config.bone_count).with_initial_state(config.initial);
+        for state in &config.states {
+            let mut anim = AnimState::new(state.name, state.clip).with_speed(state.speed);
+            if let Some(wrap) = state.wrap {
+                anim = anim.with_wrap_mode(wrap);
+            }
+            for (name, time) in &state.events {
+                anim = anim.with_event(*name, *time);
+            }
+            for (name, time) in &state.raw_events {
+                // The documented hostile route: push into the public field.
+                anim.events.push(StateEventDef {
+                    name: (*name).to_string(),
+                    normalized_time: *time,
+                });
+            }
+            machine.add_state(anim);
+        }
+        for transition in &config.transitions {
+            let mut built = match transition.from {
+                Some(from) => Transition::new(from, transition.to),
+                None => Transition::any(transition.to),
+            };
+            built = built
+                .with_duration(transition.duration)
+                .with_priority(transition.priority);
+            for condition in &transition.conditions {
+                built = built.with_condition(condition.build());
+            }
+            machine.add_transition(built);
+        }
+        machine
+    }
+
+    fn check_machine_scenario(
+        scenario: &MachineScenario,
+        mutation: RefMutation,
+        coverage: &mut Coverage,
+    ) -> Option<String> {
+        let clips: Vec<AnimationClip> = scenario
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| clip.build(&format!("{}_clip{index}", scenario.name)))
+            .collect();
+        let mut production = build_machine(&scenario.config, &clips);
+        let mut reference = RefMachine::new(&scenario.config);
+        for (frame_index, frame) in scenario.frames.iter().enumerate() {
+            let params = frame_parameters(frame);
+            let before_state = production.current_state();
+            let was_fading = production.is_fading();
+            let output = production.update(frame.dt, &params);
+            let reference_output =
+                reference.step(&scenario.clips, frame.dt, &frame.params, mutation);
+            if let Some(disagreement) = machine_disagreement(
+                scenario.name,
+                frame_index,
+                &production,
+                &output,
+                &reference,
+                &reference_output,
+            ) {
+                return Some(disagreement);
+            }
+            coverage.frames += 1;
+            if production.current_state() != before_state {
+                coverage.transitions += 1;
+                if was_fading {
+                    coverage.fade_interruptions += 1;
+                }
+            }
+            if production.is_fading() && !was_fading {
+                coverage.fades_started += 1;
+            }
+            if was_fading && !production.is_fading() {
+                coverage.fades_completed += 1;
+            }
+            coverage.events += output.events.len();
+        }
+        None
+    }
+
+    fn machine_disagreement(
+        label: &str,
+        frame: usize,
+        production: &StateMachine<'_>,
+        output: &StateMachineUpdate,
+        reference: &RefMachine,
+        reference_output: &RefUpdate,
+    ) -> Option<String> {
+        let context = format!("{label} frame {frame}");
+        if production.current_state() != reference.current {
+            return Some(format!(
+                "{context}: state {:?} != reference {:?}",
+                production.current_state(),
+                reference.current
+            ));
+        }
+        let production_time = production.state_time();
+        let reference_time = reference.time as f32;
+        if (production_time - reference_time).abs()
+            > TIME_EPSILON * (1.0 + production_time.abs())
+        {
+            return Some(format!(
+                "{context}: state_time {production_time} != reference {reference_time}"
+            ));
+        }
+        if output.authored_bones != reference_output.authored {
+            return Some(format!(
+                "{context}: authored {:?} != reference {:?}",
+                output.authored_bones, reference_output.authored
+            ));
+        }
+        if let Some(disagreement) =
+            pose_disagreement(&context, "machine", &output.pose, &reference_output.pose)
+        {
+            return Some(disagreement);
+        }
+        events_disagreement(&context, &output.events, &reference_output.events)
+    }
+
+    fn pose_disagreement(
+        context: &str,
+        label: &str,
+        production: &Pose,
+        reference: &RefPose,
+    ) -> Option<String> {
+        if production.locals.len() != reference.locals.len() {
+            return Some(format!(
+                "{context}: {label} bone count {} != reference {}",
+                production.locals.len(),
+                reference.locals.len()
+            ));
+        }
+        for (index, (actual, expected)) in production
+            .locals
+            .iter()
+            .zip(reference.locals.iter())
+            .enumerate()
+        {
+            let (a, b) = (actual.position, expected.position);
+            if (a.x - b.x).abs() > POSE_EPSILON
+                || (a.y - b.y).abs() > POSE_EPSILON
+                || (a.z - b.z).abs() > POSE_EPSILON
+            {
+                return Some(format!(
+                    "{context}: {label} bone {index} position {a:?} != reference {b:?}"
+                ));
+            }
+        }
+        let mut names: Vec<&str> = production.morphs.iter().map(|(name, _)| name).collect();
+        for (name, _) in &reference.morphs {
+            if !names.contains(name) {
+                names.push(name);
+            }
+        }
+        for name in names {
+            let actual = production.morphs.get(name);
+            let expected = reference.morph(name);
+            if (actual - expected).abs() > POSE_EPSILON {
+                return Some(format!(
+                    "{context}: {label} morph {name} {actual} != reference {expected}"
+                ));
+            }
+        }
+        None
+    }
+
+    fn events_disagreement(
+        context: &str,
+        production: &[StateEvent],
+        reference: &[RefEvent],
+    ) -> Option<String> {
+        if production.len() != reference.len() {
+            return Some(format!(
+                "{context}: {} events != reference {}: {:?} vs {:?}",
+                production.len(),
+                reference.len(),
+                production
+                    .iter()
+                    .map(|event| event.event.as_str())
+                    .collect::<Vec<_>>(),
+                reference
+                    .iter()
+                    .map(|event| event.event)
+                    .collect::<Vec<_>>()
+            ));
+        }
+        for (actual, expected) in production.iter().zip(reference.iter()) {
+            if actual.state != expected.state
+                || actual.event != expected.event
+                || (actual.normalized_time - expected.normalized_time).abs() > TIME_EPSILON
+            {
+                return Some(format!(
+                    "{context}: event {:?}@{} != reference {:?}@{}",
+                    actual.event,
+                    actual.normalized_time,
+                    expected.event,
+                    expected.normalized_time
+                ));
+            }
+        }
+        None
+    }
+
+    fn build_layered<'a>(
+        scenario: &LayeredScenario,
+        clips: &'a [AnimationClip],
+    ) -> LayeredStateMachine<'a> {
+        let layers = scenario
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(index, (config, mask))| {
+                StateLayer::new(format!("layer{index}"), build_machine(config, clips))
+                    .with_mask(mask.build())
+            })
+            .collect();
+        LayeredStateMachine::new(layers)
+    }
+
+    fn check_layered_scenario(
+        scenario: &LayeredScenario,
+        mutation: RefMutation,
+    ) -> Option<String> {
+        let clips: Vec<AnimationClip> = scenario
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| clip.build(&format!("{}_clip{index}", scenario.name)))
+            .collect();
+        let mut production = build_layered(scenario, &clips);
+        let mut reference = RefLayered::new(scenario);
+        for (frame_index, frame) in scenario.frames.iter().enumerate() {
+            let params = frame_parameters(frame);
+            let output = production.update(frame.dt, &params);
+            let (reference_pose, reference_events) =
+                reference.step(&scenario.clips, frame.dt, &frame.params, mutation);
+            let context = format!("{} frame {frame_index}", scenario.name);
+            if let Some(disagreement) =
+                pose_disagreement(&context, "layer", &output.pose, &reference_pose)
+            {
+                return Some(disagreement);
+            }
+            if output.events.len() != reference_events.len() {
+                return Some(format!(
+                    "{context}: {} layer events != reference {}",
+                    output.events.len(),
+                    reference_events.len()
+                ));
+            }
+            for (actual, (layer, expected)) in output.events.iter().zip(reference_events.iter()) {
+                if actual.layer != *layer
+                    || actual.event.state != expected.state
+                    || actual.event.event != expected.event
+                    || (actual.event.normalized_time - expected.normalized_time).abs()
+                        > TIME_EPSILON
+                {
+                    return Some(format!(
+                        "{context}: layer event {}:{:?} != reference {layer}:{:?}",
+                        actual.layer, actual.event.event, expected.event
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------------
+    // Scenario definitions
+    // ------------------------------------------------------------------
+
+    fn selection_scenario() -> MachineScenario {
+        let clips = vec![
+            RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::ZERO),
+            RefClip::new(1.0).with_bone(0, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            RefClip::new(1.0).with_bone(0, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+            RefClip::new(1.0).with_bone(1, Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        ];
+        let config = RefMachineConfig::new(2)
+            .with_state(RefState::new("idle", 0))
+            .with_state(RefState::new("walk", 1))
+            .with_state(RefState::new("run", 2))
+            .with_state(RefState::new("aim", 3))
+            // Equal priorities: the earlier declaration wins the tie even
+            // when both guards pass.
+            .with_transition(
+                RefTransition::new(Some(0), 1)
+                    .with_priority(2)
+                    .with_duration(0.25)
+                    .with_condition(RefCondition::Greater("speed", 0.5)),
+            )
+            .with_transition(
+                RefTransition::new(Some(0), 2)
+                    .with_priority(2)
+                    .with_condition(RefCondition::Greater("speed", 2.5)),
+            )
+            .with_transition(
+                RefTransition::new(Some(1), 2)
+                    .with_priority(1)
+                    .with_duration(0.5)
+                    .with_condition(RefCondition::Greater("speed", 2.5)),
+            )
+            .with_transition(
+                RefTransition::new(Some(2), 1)
+                    .with_priority(1)
+                    .with_condition(RefCondition::Less("speed", 2.0)),
+            )
+            .with_transition(
+                RefTransition::new(Some(1), 0)
+                    .with_priority(0)
+                    .with_condition(RefCondition::Less("speed", 0.1)),
+            )
+            // A wildcard interrupt outranks the state transitions.
+            .with_transition(
+                RefTransition::any(3)
+                    .with_priority(4)
+                    .with_duration(0.5)
+                    .with_condition(RefCondition::Flag("aim")),
+            )
+            // Wildcard self target: skipped while `idle` is active.
+            .with_transition(
+                RefTransition::any(0)
+                    .with_priority(6)
+                    .with_condition(RefCondition::Flag("hold")),
+            )
+            // Explicit self re-entry: resets the clock.
+            .with_transition(
+                RefTransition::new(Some(2), 2)
+                    .with_priority(3)
+                    .with_condition(RefCondition::Flag("restart")),
+            )
+            // Invalid target with the highest priority: must be skipped
+            // without blocking the valid wildcard.
+            .with_transition(
+                RefTransition::new(Some(0), 99)
+                    .with_priority(9)
+                    .with_condition(RefCondition::Flag("aim")),
+            );
+        let frames = vec![
+            Frame { dt: 0.1, params: vec![("speed", 0.0)] },
+            Frame { dt: 0.1, params: vec![("speed", 3.0)] },
+            Frame { dt: 0.1, params: vec![("speed", 3.0)] },
+            Frame { dt: 0.25, params: vec![("speed", 3.0), ("aim", 1.0)] },
+            Frame { dt: 0.1, params: vec![("speed", 3.0), ("aim", 1.0)] },
+            Frame { dt: 0.5, params: vec![("speed", 1.0)] },
+            Frame { dt: 0.1, params: vec![("speed", 1.0), ("hold", 1.0)] },
+            Frame { dt: 0.1, params: vec![("speed", 0.05)] },
+            Frame { dt: 0.1, params: vec![("speed", 3.0)] },
+            Frame { dt: 0.2, params: vec![("speed", 3.0)] },
+            Frame { dt: 0.0, params: vec![("speed", 3.0), ("restart", 1.0)] },
+            Frame { dt: 0.2, params: vec![("speed", 0.5)] },
+            Frame { dt: 0.2, params: vec![("speed", 0.05)] },
+            Frame { dt: 0.1, params: vec![("speed", f32::NAN)] },
+            Frame { dt: 0.1, params: vec![("speed", f32::INFINITY)] },
+            Frame { dt: 0.1, params: vec![("speed", f32::NEG_INFINITY)] },
+        ];
+        MachineScenario {
+            name: "selection",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_loop_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(1.0).with_bone(
+            0,
+            Vec3::ZERO,
+            Vec3::new(10.0, 0.0, 0.0),
+        )];
+        let config = RefMachineConfig::new(1)
+            .with_state(
+                RefState::new("loop", 0)
+                    .with_event("entry", 0.0)
+                    .with_event("quarter", 0.25)
+                    .with_event("half", 0.5)
+                    .with_event("late", 0.9),
+            )
+            .with_transition(
+                RefTransition::new(Some(0), 0).with_condition(RefCondition::Flag("restart")),
+            );
+        let mut frames: Vec<Frame> = (0..12)
+            .map(|_| Frame {
+                dt: 0.3,
+                params: Vec::new(),
+            })
+            .collect();
+        frames.insert(
+            6,
+            Frame {
+                dt: 0.0,
+                params: vec![("restart", 1.0)],
+            },
+        );
+        MachineScenario {
+            name: "events-loop",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_ping_pong_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(1.0)
+            .with_wrap(WrapMode::PingPong)
+            .with_bone(0, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0))];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("pong", 0)
+                .with_speed(-1.0)
+                .with_event("quarter", 0.25),
+        );
+        let frames = (0..6)
+            .map(|_| Frame {
+                dt: 0.25,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-ping-pong",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_once_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(2.0)
+            .with_wrap(WrapMode::Once)
+            .with_bone(0, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0))];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("once", 0)
+                .with_event("half", 0.5)
+                .with_event("end", 1.0),
+        );
+        let frames = (0..6)
+            .map(|_| Frame {
+                dt: 0.5,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-once",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_zero_duration_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(0.0).with_bone(0, Vec3::ZERO, Vec3::ZERO)];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("zero", 0)
+                .with_event("at0", 0.0)
+                .with_event("at50", 0.5)
+                .with_event("at100", 1.0),
+        );
+        let frames = (0..4)
+            .map(|_| Frame {
+                dt: 0.25,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-zero-duration",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_backwards_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0))];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("back", 0)
+                .with_speed(-1.0)
+                .with_event("zero", 0.0)
+                .with_event("half", 0.5)
+                .with_event("one", 1.0),
+        );
+        let frames = (0..4)
+            .map(|_| Frame {
+                dt: 0.25,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-backwards",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_clamped_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0))];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("clamped", 0)
+                .with_event("below", -0.5)
+                .with_event("above", 1.5)
+                .with_event("nan", f32::NAN)
+                .with_event("inf", f32::INFINITY)
+                .with_event("neg_inf", f32::NEG_INFINITY),
+        );
+        let frames = (0..5)
+            .map(|_| Frame {
+                dt: 0.5,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-clamped",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn events_raw_bypass_scenario() -> MachineScenario {
+        let clips = vec![RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0))];
+        let config = RefMachineConfig::new(1).with_state(
+            RefState::new("raw", 0)
+                .with_raw_event("above", 1.5)
+                .with_raw_event("below", -0.5)
+                .with_raw_event("nan", f32::NAN),
+        );
+        let frames = (0..4)
+            .map(|_| Frame {
+                dt: 0.5,
+                params: Vec::new(),
+            })
+            .collect();
+        MachineScenario {
+            name: "events-raw-bypass",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn transition_frame_scenario() -> MachineScenario {
+        let clips = vec![
+            RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)),
+            RefClip::new(1.0).with_bone(0, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0)),
+            RefClip::new(0.0).with_bone(0, Vec3::new(3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)),
+        ];
+        let config = RefMachineConfig::new(1)
+            .with_state(RefState::new("a", 0))
+            .with_state(RefState::new("b", 1).with_event("b0", 0.0))
+            .with_state(RefState::new("c", 2))
+            .with_transition(
+                RefTransition::new(Some(0), 1)
+                    .with_duration(0.5)
+                    .with_condition(RefCondition::Flag("go")),
+            )
+            .with_transition(
+                RefTransition::new(Some(1), 2).with_condition(RefCondition::Flag("go")),
+            );
+        let frames = vec![
+            Frame { dt: 0.0, params: vec![("go", 1.0)] },
+            Frame { dt: 0.5, params: vec![("go", 1.0)] },
+            Frame { dt: 0.5, params: vec![] },
+        ];
+        MachineScenario {
+            name: "transition-frame",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn interruption_scenario() -> MachineScenario {
+        let clips = vec![
+            RefClip::new(0.0).with_bone(0, Vec3::ZERO, Vec3::ZERO),
+            RefClip::new(0.0).with_bone(0, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)),
+            RefClip::new(0.0).with_bone(0, Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)),
+        ];
+        let config = RefMachineConfig::new(1)
+            .with_state(RefState::new("a", 0))
+            .with_state(RefState::new("b", 1))
+            .with_state(RefState::new("c", 2))
+            .with_transition(
+                RefTransition::new(Some(0), 1)
+                    .with_duration(1.0)
+                    .with_condition(RefCondition::Flag("to_b")),
+            )
+            .with_transition(
+                RefTransition::new(Some(1), 2)
+                    .with_duration(1.0)
+                    .with_condition(RefCondition::Flag("to_c")),
+            );
+        let frames = vec![
+            Frame { dt: 0.0, params: vec![("to_b", 1.0)] },
+            Frame { dt: 0.5, params: vec![] },
+            Frame { dt: 0.0, params: vec![("to_c", 1.0)] },
+            Frame { dt: 0.5, params: vec![("to_c", 1.0)] },
+            Frame { dt: 0.5, params: vec![("to_c", 1.0)] },
+        ];
+        MachineScenario {
+            name: "interruption",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn hostile_scenario() -> MachineScenario {
+        let clips = vec![
+            RefClip::new(1.0)
+                .with_speed(f32::NAN)
+                .with_bone(0, Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)),
+            RefClip::new(2.0)
+                .with_wrap(WrapMode::PingPong)
+                .with_bone(5, Vec3::ONE, Vec3::ONE),
+            RefClip::new(f32::NAN).with_bone(1, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let config = RefMachineConfig::new(3)
+            .with_initial(99)
+            .with_state(
+                RefState::new("nan_speed", 0)
+                    .with_speed(f32::NAN)
+                    .with_event("nan_event", f32::NAN)
+                    .with_event("inf_event", f32::INFINITY)
+                    .with_event("neg_event", f32::NEG_INFINITY),
+            )
+            .with_state(RefState::new("ghost", 99))
+            .with_state(RefState::new("pp", 1).with_wrap(WrapMode::Loop))
+            .with_state(RefState::new("nan_duration", 2))
+            .with_transition(
+                RefTransition::new(Some(0), 1)
+                    .with_duration(f32::NAN)
+                    .with_condition(RefCondition::Greater("speed", f32::NAN)),
+            )
+            .with_transition(
+                RefTransition::new(Some(0), 2)
+                    .with_duration(f32::INFINITY)
+                    .with_condition(RefCondition::Flag("go")),
+            )
+            .with_transition(
+                RefTransition::new(None, 3)
+                    .with_duration(-1.0)
+                    .with_condition(RefCondition::NotFlag("go")),
+            )
+            .with_transition(RefTransition::new(Some(9), 0).with_priority(5))
+            .with_transition(RefTransition::new(Some(0), 99).with_priority(9));
+        let frames = vec![
+            Frame { dt: f32::NAN, params: vec![] },
+            Frame { dt: f32::INFINITY, params: vec![("speed", f32::INFINITY)] },
+            Frame {
+                dt: -1.0,
+                params: vec![("speed", f32::NEG_INFINITY), ("go", 1.0)],
+            },
+            Frame { dt: 0.0, params: vec![("speed", f32::NAN)] },
+            Frame { dt: 0.25, params: vec![("go", f32::NAN)] },
+            Frame { dt: 0.25, params: vec![] },
+            Frame { dt: 0.5, params: vec![("go", 2.0)] },
+        ];
+        MachineScenario {
+            name: "hostile",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn fixed_seed_scenario() -> MachineScenario {
+        let mut rng = 0x5EED_2814u32;
+        let clips = vec![
+            RefClip::new(1.0)
+                .with_bone(0, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0))
+                .with_morph("M_A", 0.7),
+            RefClip::new(2.0)
+                .with_wrap(WrapMode::PingPong)
+                .with_bone(1, Vec3::new(3.0, 0.0, 0.0), Vec3::new(-3.0, 0.0, 0.0)),
+            RefClip::new(0.5)
+                .with_wrap(WrapMode::Once)
+                .with_speed(1.5)
+                .with_bone(0, Vec3::new(1.0, 2.0, 0.0), Vec3::new(1.0, -2.0, 0.0)),
+        ];
+        let state_names = ["s0", "s1", "s2", "s3"];
+        let event_names = ["e0", "e1"];
+        let wraps = [WrapMode::Loop, WrapMode::Once, WrapMode::PingPong];
+        let parameter_names = ["speed", "a", "b"];
+        let mut config =
+            RefMachineConfig::new(3).with_initial((xorshift32(&mut rng) % 5) as usize);
+        for (index, name) in state_names.iter().enumerate() {
+            let clip = if index == 3 {
+                99
+            } else {
+                (xorshift32(&mut rng) % clips.len() as u32) as usize
+            };
+            let mut state = RefState::new(name, clip)
+                .with_speed(random_f32(&mut rng, -1.5, 2.5))
+                .with_event(
+                    event_names[(xorshift32(&mut rng) % 2) as usize],
+                    random_f32(&mut rng, -0.5, 1.5),
+                )
+                .with_event(
+                    event_names[(xorshift32(&mut rng) % 2) as usize],
+                    random_f32(&mut rng, 0.0, 1.0),
+                );
+            if xorshift32(&mut rng).is_multiple_of(2) {
+                state = state.with_wrap(wraps[(xorshift32(&mut rng) % 3) as usize]);
+            }
+            config = config.with_state(state);
+        }
+        for _ in 0..7 {
+            let from = if xorshift32(&mut rng).is_multiple_of(3) {
+                None
+            } else {
+                Some((xorshift32(&mut rng) % 5) as usize)
+            };
+            let to = (xorshift32(&mut rng) % 6) as usize;
+            let mut transition = RefTransition::new(from, to)
+                .with_priority((xorshift32(&mut rng) % 6) as i32 - 2)
+                .with_duration(match xorshift32(&mut rng) % 4 {
+                    0 => 0.0,
+                    1 => 0.25,
+                    2 => 0.5,
+                    _ => f32::NAN,
+                });
+            for _ in 0..(xorshift32(&mut rng) % 3) {
+                let parameter = parameter_names[(xorshift32(&mut rng) % 3) as usize];
+                let threshold = random_f32(&mut rng, -1.0, 2.0);
+                transition = transition.with_condition(match xorshift32(&mut rng) % 4 {
+                    0 => RefCondition::Greater(parameter, threshold),
+                    1 => RefCondition::Less(parameter, threshold),
+                    2 => RefCondition::Flag(parameter),
+                    _ => RefCondition::NotFlag(parameter),
+                });
+            }
+            config = config.with_transition(transition);
+        }
+        let mut frames = Vec::new();
+        for _ in 0..300 {
+            let mut params = vec![("speed", random_f32(&mut rng, -2.0, 5.0))];
+            for name in ["a", "b"] {
+                if xorshift32(&mut rng).is_multiple_of(2) {
+                    params.push((name, random_f32(&mut rng, -1.0, 2.0)));
+                }
+            }
+            if xorshift32(&mut rng).is_multiple_of(17) {
+                params.push(("speed", f32::NAN));
+            }
+            if xorshift32(&mut rng).is_multiple_of(19) {
+                params.push(("a", f32::INFINITY));
+            }
+            let dt = match xorshift32(&mut rng) % 12 {
+                0 => 0.0,
+                1 => f32::NAN,
+                2 => -0.1,
+                _ => random_f32(&mut rng, 0.0, 0.4),
+            };
+            frames.push(Frame { dt, params });
+        }
+        MachineScenario {
+            name: "fixed-seed",
+            clips,
+            config,
+            frames,
+        }
+    }
+
+    fn layered_scenario() -> LayeredScenario {
+        let clips = vec![
+            RefClip::new(1.0)
+                .with_bone(0, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0))
+                .with_bone(1, Vec3::new(6.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0))
+                .with_bone(2, Vec3::new(7.0, 0.0, 0.0), Vec3::new(7.0, 0.0, 0.0))
+                .with_morph("BASEONLY", 0.8),
+            RefClip::new(1.0)
+                .with_bone(0, Vec3::new(9.0, 0.0, 0.0), Vec3::new(9.0, 0.0, 0.0))
+                .with_bone(1, Vec3::new(8.0, 0.0, 0.0), Vec3::new(8.0, 0.0, 0.0))
+                .with_bone(2, Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0))
+                .with_morph("UPONLY", 1.0),
+            RefClip::new(1.0)
+                .with_bone(0, Vec3::new(3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0)),
+            RefClip::new(1.0)
+                .with_bone(1, Vec3::new(2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0))
+                .with_morph("UPONLY", 0.25),
+        ];
+        let base = RefMachineConfig::new(3)
+            .with_state(RefState::new("base", 0).with_event("base_entry", 0.0));
+        let upper = RefMachineConfig::new(3)
+            .with_state(RefState::new("upper", 1).with_event("upper_entry", 0.0))
+            .with_state(RefState::new("alt", 3))
+            .with_transition(
+                RefTransition::new(Some(0), 1)
+                    .with_duration(0.5)
+                    .with_condition(RefCondition::Flag("switch")),
+            )
+            .with_transition(
+                RefTransition::new(Some(1), 0)
+                    .with_condition(RefCondition::NotFlag("switch")),
+            );
+        let short = RefMachineConfig::new(1)
+            .with_state(RefState::new("short", 2).with_event("short_entry", 0.0));
+        let layers = vec![
+            (base, RefMask::filled(3, 0.75)),
+            (
+                upper,
+                RefMask::filled(3, 0.0)
+                    .with_weight(1, 0.5)
+                    .with_weight(2, 1.0)
+                    .with_morph("UPONLY", 0.5),
+            ),
+            (short, RefMask::filled(1, 0.25)),
+        ];
+        let frames = vec![
+            Frame { dt: 0.25, params: vec![] },
+            Frame { dt: 0.25, params: vec![] },
+            Frame { dt: 0.25, params: vec![] },
+            Frame { dt: 0.25, params: vec![("switch", 1.0)] },
+            Frame { dt: 0.25, params: vec![("switch", 1.0)] },
+            Frame { dt: 0.25, params: vec![("switch", 1.0)] },
+            Frame { dt: 0.25, params: vec![] },
+            Frame { dt: 0.25, params: vec![] },
+        ];
+        LayeredScenario {
+            name: "layered",
+            clips,
+            layers,
+            frames,
+        }
+    }
+
+    fn machine_scenarios() -> Vec<MachineScenario> {
+        vec![
+            selection_scenario(),
+            events_loop_scenario(),
+            events_ping_pong_scenario(),
+            events_once_scenario(),
+            events_zero_duration_scenario(),
+            events_backwards_scenario(),
+            events_clamped_scenario(),
+            events_raw_bypass_scenario(),
+            transition_frame_scenario(),
+            interruption_scenario(),
+            hostile_scenario(),
+            fixed_seed_scenario(),
+        ]
+    }
+
+    // ------------------------------------------------------------------
+    // Tests
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_reference_model_matches_production_on_the_scripted_corpus() {
+        let mut coverage = Coverage::default();
+        for scenario in machine_scenarios() {
+            if let Some(disagreement) =
+                check_machine_scenario(&scenario, RefMutation::None, &mut coverage)
+            {
+                panic!("{disagreement}");
+            }
+        }
+        if let Some(disagreement) = check_layered_scenario(&layered_scenario(), RefMutation::None) {
+            panic!("{disagreement}");
+        }
+        // The corpus must actually reach the interesting paths, otherwise the
+        // agreement above is vacuous.
+        assert!(
+            coverage.frames >= 360,
+            "the corpus stepped only {} frames",
+            coverage.frames
+        );
+        assert!(
+            coverage.transitions >= 20,
+            "the corpus took only {} transitions",
+            coverage.transitions
+        );
+        assert!(
+            coverage.events >= 25,
+            "the corpus fired only {} events",
+            coverage.events
+        );
+        assert!(
+            coverage.fades_started >= 5,
+            "the corpus started only {} cross-fades",
+            coverage.fades_started
+        );
+        assert!(
+            coverage.fades_completed >= 2,
+            "the corpus completed only {} cross-fades",
+            coverage.fades_completed
+        );
+        assert!(
+            coverage.fade_interruptions >= 1,
+            "the corpus never interrupted a running cross-fade"
+        );
+    }
+
+    fn mutation_evidence(mutation: RefMutation) -> Option<String> {
+        let mut coverage = Coverage::default();
+        for scenario in machine_scenarios() {
+            if let Some(disagreement) =
+                check_machine_scenario(&scenario, mutation, &mut coverage)
+            {
+                return Some(format!("{}: {disagreement}", scenario.name));
+            }
+        }
+        check_layered_scenario(&layered_scenario(), mutation)
+            .map(|disagreement| format!("layered: {disagreement}"))
+    }
+
+    #[test]
+    fn the_reference_model_rejects_every_mutated_rule() {
+        let mutants = [
+            (
+                RefMutation::IgnoreGuards,
+                "transition guard: conditions ignored",
+            ),
+            (
+                RefMutation::LaterWinsTies,
+                "priority tie: later declaration wins",
+            ),
+            (
+                RefMutation::ReverseMaskOrder,
+                "mask order: layers composited last-to-first",
+            ),
+            (
+                RefMutation::RawEventTime,
+                "event clamp: upper clamp removed",
+            ),
+        ];
+        let mut survivors = Vec::new();
+        for (mutation, label) in mutants {
+            match mutation_evidence(mutation) {
+                Some(evidence) => println!("mutation caught: {label} ({evidence})"),
+                None => survivors.push(label),
+            }
+        }
+        assert!(
+            survivors.is_empty(),
+            "the reference accepted mutated rules: {survivors:?}"
+        );
+    }
+}
+
