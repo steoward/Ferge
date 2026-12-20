@@ -1,11 +1,12 @@
 # HLSL alongside Rust — the shader authoring path
 
 Status: **wave 19, landed; wave 23, the ground-shadow arm enabled; wave 25,
-the bloom-downsample arm enabled (2026-12-18).** At HEAD there are 25
+the bloom-downsample arm enabled (2026-12-18); wave 27, the sky-dome arm
+enabled (2026-12-20).** At HEAD there are 25
 checked-in goldens under `shaders/generated/` and 25 registered `ShippedGolden`
-rows in `crates/shader/src/shipped.rs`, with two live arms:
-`HLSL_GROUND_SHADOW_ARM_ENABLED` and `HLSL_DOWNSAMPLE_ARM_ENABLED`
-(`crates/render/src/shader.rs`). Written
+rows in `crates/shader/src/shipped.rs`, with three live arms:
+`HLSL_GROUND_SHADOW_ARM_ENABLED`, `HLSL_DOWNSAMPLE_ARM_ENABLED` and
+`HLSL_SKY_DOME_ARM_ENABLED` (`crates/render/src/shader.rs`). Written
 before the code and kept afterwards as the contract; where this document and
 the tree disagree, the tree is what runs and the difference is a defect in this
 document. The two clauses that did not describe the shipped state in wave 19
@@ -25,9 +26,10 @@ industry authors effects in, and there is no cross-compilation story if this
 engine ever grows a second graphics backend.
 
 HLSL is added **alongside**, never instead. Every Rust constant stays compiled
-in: on a driver at or above the version floor two passes select their derived
-pair - ground shadow (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23) and the bloom
-downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25) - below it the Rust
+in: on a driver at or above the version floor three passes select their derived
+pair - ground shadow (`HLSL_GROUND_SHADOW_ARM_ENABLED`, wave 23), the bloom
+downsample (`HLSL_DOWNSAMPLE_ARM_ENABLED`, wave 25) and the sky dome
+(`HLSL_SKY_DOME_ARM_ENABLED`, wave 27) - below it the Rust
 constant is what runs, and the remaining passes still run their Rust constants.
 Nothing may break on a machine with no shader toolchain installed — unless
 `FERGE_REQUIRE_SHADER_TOOLCHAIN=1`, which exists so CI can turn a silent skip
@@ -188,6 +190,12 @@ measured MAE 0.000000 with 0 differing pixels of 1024, and the negative control
 with the block unbound measured MAE 43.830078 with 1024/1024 differing - so the
 uniform-block upload, not luck, is what made parity. It remains one pass per
 wave, each with its own oracle.
+
+Wave 27 took the third switch, for the sky dome, after its pass-level oracle
+recorded a zero-difference result with moving controls in
+`docs/reviews/wave-27-gpu-gate.md` (`:630-652`, added 2026-12-20 at `de4f136`).
+The arm is `HLSL_SKY_DOME_ARM_ENABLED`; the record is the source for the
+numbers and this document does not restate them.
 
 ## Anti-drift
 
