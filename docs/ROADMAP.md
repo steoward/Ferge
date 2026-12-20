@@ -63,9 +63,13 @@ implemented, tested and merged.
   ChaCha20-Poly1305/X25519 stack, asserting the session id changes, a
   pre-rotation frame does not open, and payload flows again. Eight tests left
   with the behaviour they tested and five replaced them. Post-compromise
-  recovery is still absent and is still open (#8): if in-band rotation ever
-  returns it must mix a fresh DH shared secret, and the acceptance criteria for
-  that are written down.
+  recovery is a re-handshake: a fresh handshake generates new ephemerals and
+  derives the key from a fresh DH shared secret
+  (`crates/net/src/session.rs:526-541`, `crates/net/src/secure.rs:326`), so #8
+  is narrowed to a trigger, not open: it applies only if in-band rotation ever
+  returns, and then the ratchet must mix a fresh DH shared secret (acceptance
+  criteria in `wave-20-net.md` §#8; design: `docs/design/net-authentication.md`
+  §6 and D13).
 
 - **Wave 20 — four items carried over from wave 19, closed with measurements**
   (records: `docs/reviews/wave-20-mission-panels.md`,

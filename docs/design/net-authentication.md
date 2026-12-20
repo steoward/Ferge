@@ -240,10 +240,23 @@ cap-before-insert behaviour (`session.rs:1719-1738`) intact.
   the removed frame was in-channel and never negotiated — and the reasoning is
   recorded in `docs/reviews/wave-20-net.md` §#7. Authentication adds nothing
   per-epoch, and there is no per-epoch anything any more. Post-compromise
-  recovery is still absent and is still the open decision (#8: mix a fresh DH
-  shared secret into the ratchet if in-band rotation ever returns; the
-  `next_key` construction is retained in `wave-20-net.md` §#8 as the thing to
-  fix, not as code).
+  recovery is a re-handshake, and that is the shipped answer: the caller closes
+  the session and runs a fresh handshake, which generates new ephemerals and
+  derives the new key from a fresh DH shared secret
+  (`crates/net/src/session.rs:526-541`, `:867,893-894`, `:1021,1027`; pinned at
+  `session.rs:2995-3036` and, over the lossy loopback with the real
+  ChaCha20-Poly1305/X25519 stack, at `crates/net/src/secure.rs:326,393-458`).
+  In-band rotation does not exist: tag 7 is reserved and refused
+  (`session.rs:113-123,1148-1160`), and `SessionTransport::rehandshake` is the
+  caller-driven path (`crates/net/src/session_transport.rs:303-314`, pinned at
+  `:740-822`). #8 is therefore narrowed, not open: it applies only **if in-band
+  rotation ever returns**, and then the ratchet must mix a fresh DH shared
+  secret; the acceptance criteria are in `wave-20-net.md` §#8, where the
+  `next_key` construction is kept as the thing to fix, not as code. *(Wave 28
+  note: this paragraph previously said post-compromise recovery "is still
+  absent and is still the open decision", which contradicted D13 below and the
+  shipped rotation path; that sentence is superseded. #8 survives only as the
+  trigger above.)*
 - **Ephemeral rotation (exists, per handshake):** both X25519 ephemerals are
   fresh per session. For the forward-secrecy claim to be real, each side must
   **drop its ephemeral secret immediately after `derive_key`** — today
@@ -408,14 +421,18 @@ Rollback is a revert (v2 is wire-incompatible by design, §5/D10).
 - **D12 — If B or C:** Noise pattern IK vs XX (+ fingerprint UX), or PAKE
   choice, password/room-code provisioning, and server-side online-guessing
   rate limits.
-- **D13 — Rekey assurance: resolved by removal (wave 21).** The question was
-  whether to accept the HKDF ratchet with no post-compromise recovery, or to
-  require a fresh-DH rekey. Neither: the in-band rekey itself was deleted
-  (`security-net` #7), so there is no epoch ratchet to assure and rotation is a
-  re-handshake with fresh ephemerals, which has the forward secrecy a fresh-DH
-  rekey was wanted for. If in-band rotation ever returns, #8's decision applies
-  — mix a fresh DH shared secret into the ratchet — and the acceptance criteria
-  for that are written in `docs/reviews/wave-20-net.md` §#8.
+- **D13 — Rekey assurance: resolved by removal (wave 21); #8 narrowed (wave
+  28).** The question was whether to accept the HKDF ratchet with no
+  post-compromise recovery, or to require a fresh-DH rekey. Neither: the
+  in-band rekey itself was deleted (`security-net` #7, `e705470`), so there is
+  no epoch ratchet to assure, and rotation is a re-handshake with fresh
+  ephemerals (`crates/net/src/session.rs:526-541`, `:1216-1226`) that derives
+  the new key from a fresh DH shared secret (`session.rs:867,893-894`,
+  `:1021,1027`; pinned at `:2995-3036` and at
+  `crates/net/src/secure.rs:326,393-458`). #8 is therefore narrowed, not open:
+  it applies only **if in-band rotation ever returns**, and then the ratchet
+  must mix a fresh DH shared secret; the acceptance criteria are written in
+  `docs/reviews/wave-20-net.md` §#8.
 
 ## 10. Threat model the shipped code actually assumes (wave 18)
 
