@@ -89,3 +89,90 @@ pub use ycd::{
 };
 pub use async_streamer::{AsyncStreamer, CompletedRead, ReadPriority, ReadRequest};
 
+/// Test-only allocation probe shared by every asset test module.
+///
+/// Rust allows exactly one `#[global_allocator]` per binary, so it lives here
+/// instead of inside one module's tests (the RPF sweep used to own it, which
+/// kept the GLB sweep from metering peak heap). Counting is per thread, so
+/// tests running in parallel are unaffected.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Allocator that tracks live heap bytes, their peak, and the number of
+    /// allocations, all per thread.
+    struct PeakAllocator;
+
+    thread_local! {
+        static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
+        static PEAK_BYTES: Cell<usize> = const { Cell::new(0) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn note_alloc(size: usize) {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        let _ = LIVE_BYTES.try_with(|live| {
+            let now = live.get() + size;
+            live.set(now);
+            let _ = PEAK_BYTES.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    fn note_dealloc(size: usize) {
+        let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(size)));
+    }
+
+    unsafe impl GlobalAlloc for PeakAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let pointer = System.alloc(layout);
+            if !pointer.is_null() {
+                note_alloc(layout.size());
+            }
+            pointer
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let pointer = System.alloc_zeroed(layout);
+            if !pointer.is_null() {
+                note_alloc(layout.size());
+            }
+            pointer
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_pointer = System.realloc(pointer, layout, new_size);
+            if !new_pointer.is_null() {
+                note_dealloc(layout.size());
+                note_alloc(new_size);
+            }
+            new_pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            note_dealloc(layout.size());
+            System.dealloc(pointer, layout);
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: PeakAllocator = PeakAllocator;
+
+    /// Runs `work` and returns its value with the peak heap bytes it allocated
+    /// on this thread above what was already live.
+    pub(crate) fn measure_peak<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let baseline = LIVE_BYTES.with(Cell::get);
+        PEAK_BYTES.with(|peak| peak.set(baseline));
+        let value = work();
+        let peak = PEAK_BYTES.with(Cell::get);
+        (value, peak.saturating_sub(baseline))
+    }
+
+    /// Runs `work` and returns its value with the number of heap allocations
+    /// it made on this thread.
+    pub(crate) fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        ALLOCATIONS.with(|count| count.set(0));
+        let value = work();
+        (value, ALLOCATIONS.with(Cell::get))
+    }
+}

@@ -1827,16 +1827,14 @@ mod tests {
     //
     // Per case the sweep asserts:
     // - no panic (caught and reported with the exact input),
+    // - bounded allocation: peak heap use is a constant multiple of the input
+    //   length, measured with the shared thread-local meter in
+    //   `crate::test_alloc` (so parallel tests cannot pollute it),
     // - a stated budget: a 120 s whole-sweep watchdog (a hang fails instead of
     //   sticking the suite), the BIN copy is bounded by the input, and every
     //   accessor decoder pre-allocates at most the bytes it can actually read,
     // - typed errors: a rejection is always a `LoadError` variant with bounded
     //   text, never a panic or a silently truncated success.
-    //
-    // Peak-heap metering is not duplicated here: a crate has one
-    // `#[global_allocator]` and the RPF sweep already owns it in this test
-    // binary, so the allocation bound is asserted at the allocation sites
-    // instead.
 
     use std::any::Any;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1844,6 +1842,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::glb::{CHUNK_TYPE_BIN, CHUNK_TYPE_JSON, GLB_MAGIC};
+    use crate::test_alloc::measure_peak;
 
     /// A document that reaches every parse branch: all top-level collections,
     /// interleaved and tight accessors, materials with extras, morph names,
@@ -1890,6 +1889,31 @@ mod tests {
         parsed: usize,
         rejected: usize,
         max_accessor_capacity: usize,
+        max_peak: usize,
+    }
+
+    /// Peak heap bytes allowed for one load of an input of `len` bytes.
+    ///
+    /// The loader keeps the BIN copy (at most the input), the parsed JSON tree
+    /// and the document built from it, so a valid document costs a small
+    /// multiple of its text. Far below what an unchecked count-based
+    /// preallocation would need: a few-byte count claiming 2^32 elements would
+    /// ask for gigabytes.
+    fn allocation_budget(len: usize) -> usize {
+        4096 + 64 * len
+    }
+
+    /// Asserts one load's peak heap stayed under the budget derived from its
+    /// own input length, and records it for the sweep report.
+    fn check_peak(what: &str, input: &[u8], peak: usize, stats: &mut SweepStats) {
+        stats.max_peak = stats.max_peak.max(peak);
+        let budget = allocation_budget(input.len());
+        assert!(
+            peak <= budget,
+            "{what} allocated {peak} bytes for a {}-byte input (budget {budget}): {}",
+            input.len(),
+            preview_hex(input)
+        );
     }
 
     /// xorshift32 with a fixed seed: the corpus is identical on every run.
@@ -2040,17 +2064,21 @@ mod tests {
     }
 
     fn drive_glb(input: &[u8], stats: &mut SweepStats) {
-        match no_panic("load_glb", input, || load_glb(input)) {
-            Ok(Ok(model)) => {
+        match no_panic("load_glb", input, || {
+            measure_peak(|| load_glb(input))
+        }) {
+            Ok((Ok(model), peak)) => {
                 stats.parsed += 1;
+                check_peak("load_glb", input, peak, stats);
                 assert!(
                     model.binary.len() <= input.len(),
                     "the BIN copy is bounded by the input"
                 );
                 probe_model(&model, stats);
             }
-            Ok(Err(error)) => {
+            Ok((Err(error), peak)) => {
                 stats.rejected += 1;
+                check_peak("load_glb", input, peak, stats);
                 check_error(&error);
             }
             Err(message) => panic!("{message}"),
@@ -2062,15 +2090,17 @@ mod tests {
         let binary = full_binary();
         let binary_len = binary.len();
         match no_panic("load_gltf_from_bytes", json.as_bytes(), move || {
-            load_gltf_from_bytes(json, binary)
+            measure_peak(|| load_gltf_from_bytes(json, binary))
         }) {
-            Ok(Ok(model)) => {
+            Ok((Ok(model), peak)) => {
                 stats.parsed += 1;
+                check_peak("load_gltf_from_bytes", json.as_bytes(), peak, stats);
                 assert_eq!(model.binary.len(), binary_len);
                 probe_model(&model, stats);
             }
-            Ok(Err(error)) => {
+            Ok((Err(error), peak)) => {
                 stats.rejected += 1;
+                check_peak("load_gltf_from_bytes", json.as_bytes(), peak, stats);
                 check_error(&error);
             }
             Err(message) => panic!("{message}"),
@@ -2477,6 +2507,24 @@ mod tests {
             "the full JSON seed must load"
         );
 
+        // Non-vacuity: the meter must see real heap use on a valid container,
+        // not just zeros. A large BIN chunk is copied verbatim into the model,
+        // so the measured peak can never be below its length.
+        let large_bin = vec![0u8; 64 * 1024];
+        let large = build_glb(FULL_GLTF_JSON.as_bytes(), &large_bin);
+        let (loaded, peak) = measure_peak(|| load_glb(&large));
+        assert!(
+            loaded.is_ok(),
+            "the large GLB seed must load: {:?}",
+            loaded.err()
+        );
+        assert!(
+            peak >= large_bin.len(),
+            "the meter missed the {}-byte BIN copy: peak {peak}",
+            large_bin.len()
+        );
+        check_peak("load_glb (large seed)", &large, peak, &mut stats);
+
         // Every truncation offset of every seed: the classic parser bug.
         for seed in [&minimal, &full] {
             for len in 0..=seed.len() {
@@ -2673,8 +2721,8 @@ mod tests {
 
         println!(
             "glb loader sweep: {} inputs; parsed {}; rejected {}; \
-             max accessor pre-allocation {} elements",
-            stats.cases, stats.parsed, stats.rejected, stats.max_accessor_capacity
+             max accessor pre-allocation {} elements; max peak allocation {} B",
+            stats.cases, stats.parsed, stats.rejected, stats.max_accessor_capacity, stats.max_peak
         );
         assert!(
             stats.cases >= 2000,

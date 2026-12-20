@@ -2404,85 +2404,11 @@ mod tests {
     //   its header was read, and a rejected read is always an `RpfError`
     //   variant, never a panic or a silently truncated success.
 
-    use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Allocator that tracks live heap bytes and their peak per thread.
-    struct PeakAllocator;
-
-    thread_local! {
-        static LIVE_BYTES: Cell<usize> = const { Cell::new(0) };
-        static PEAK_BYTES: Cell<usize> = const { Cell::new(0) };
-        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    fn note_alloc(size: usize) {
-        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        let _ = LIVE_BYTES.try_with(|live| {
-            let now = live.get() + size;
-            live.set(now);
-            let _ = PEAK_BYTES.try_with(|peak| peak.set(peak.get().max(now)));
-        });
-    }
-
-    fn note_dealloc(size: usize) {
-        let _ = LIVE_BYTES.try_with(|live| live.set(live.get().saturating_sub(size)));
-    }
-
-    unsafe impl GlobalAlloc for PeakAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let pointer = System.alloc(layout);
-            if !pointer.is_null() {
-                note_alloc(layout.size());
-            }
-            pointer
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let pointer = System.alloc_zeroed(layout);
-            if !pointer.is_null() {
-                note_alloc(layout.size());
-            }
-            pointer
-        }
-
-        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let new_pointer = System.realloc(pointer, layout, new_size);
-            if !new_pointer.is_null() {
-                note_dealloc(layout.size());
-                note_alloc(new_size);
-            }
-            new_pointer
-        }
-
-        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-            note_dealloc(layout.size());
-            System.dealloc(pointer, layout);
-        }
-    }
-
-    #[global_allocator]
-    static PEAK_ALLOCATOR: PeakAllocator = PeakAllocator;
-
-    /// Runs `work` and returns its value with the peak heap bytes it allocated
-    /// on this thread above what was already live.
-    fn measure_peak<T>(work: impl FnOnce() -> T) -> (T, usize) {
-        let baseline = LIVE_BYTES.with(Cell::get);
-        PEAK_BYTES.with(|peak| peak.set(baseline));
-        let value = work();
-        let peak = PEAK_BYTES.with(Cell::get);
-        (value, peak.saturating_sub(baseline))
-    }
-
-    /// Runs `work` and returns its value with the number of heap allocations
-    /// it made on this thread.
-    fn measure_allocations<T>(work: impl FnOnce() -> T) -> (T, usize) {
-        ALLOCATIONS.with(|count| count.set(0));
-        let value = work();
-        (value, ALLOCATIONS.with(Cell::get))
-    }
+    use crate::test_alloc::{measure_allocations, measure_peak};
 
     /// Metered in-memory archive source: counts the bytes read and seeks made
     /// so one case's work can be asserted against its input length.
