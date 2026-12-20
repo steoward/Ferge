@@ -4577,6 +4577,8 @@ fn parity_metrics_excluding(
     let mut extra_on_gpu = 0usize;
     let mut software_alpha_mismatch = 0usize;
     let mut temporally_excluded = 0usize;
+    let mut missing_at: Vec<usize> = Vec::new();
+    let mut extra_at: Vec<usize> = Vec::new();
     let mut diffs: Vec<f32> = Vec::with_capacity(gpu_lighting.len());
     let mut max_diff = 0.0f32;
     let mut max_at = 0usize;
@@ -4615,8 +4617,14 @@ fn parity_metrics_excluding(
                 }
                 diffs.push(diff);
             }
-            (true, false) => missing_on_gpu += 1,
-            (false, true) => extra_on_gpu += 1,
+            (true, false) => {
+                missing_on_gpu += 1;
+                missing_at.push(index);
+            }
+            (false, true) => {
+                extra_on_gpu += 1;
+                extra_at.push(index);
+            }
             (false, false) => {}
         }
     }
@@ -4637,6 +4645,109 @@ fn parity_metrics_excluding(
     println!(
         "  [{scene}] coverage: software {software_occupied} px | gpu {gpu_occupied} px | missing on gpu {missing_on_gpu} | extra on gpu {extra_on_gpu} | alpha mismatches {software_alpha_mismatch}"
     );
+    // Coverage disagreements are only counted by the gates above. Locate the
+    // actual pixel(s) with both paths' depth and surface so a recorded
+    // residual can be classified (a rasterisation/depth tie at a shared edge
+    // vs a real hole) instead of living on as an unexamined count.
+    if !missing_at.is_empty() || !extra_at.is_empty() {
+        let frame = reference.deferred_frame();
+        let reads = frame.gbuffer.read();
+        let gpu_pixel_at = |x: usize, y: usize| {
+            let pixel = gpu.read_gbuffer_pixel(x as i32, height as i32 - 1 - y as i32);
+            let world = pixel[2];
+            let clip = *projection * (*view * Vec4::new(world.x, world.y, world.z, 1.0));
+            let depth = if world.w >= 0.5 && clip.w.abs() > f32::EPSILON {
+                clip.z / clip.w * 0.5 + 0.5
+            } else {
+                f32::NAN
+            };
+            (pixel, depth)
+        };
+        // One disagreement pixel with both paths' own values and the nearest
+        // pixel the other path covers. The same surface one pixel over means
+        // the shared edge simply rasterised to the other side; a surface at a
+        // different depth is where a D24-vs-f32 depth tie can flip the test;
+        // no surface at all nearby would be a real hole.
+        let report = |missing: bool, index: usize| {
+            let x = index % width;
+            let y = index / width;
+            let (pixel, gpu_depth) = gpu_pixel_at(x, y);
+            let software_world = reads.position.get(x as u32, y as u32);
+            let software_normal = reads.normal.get(x as u32, y as u32);
+            let anchor = if missing { software_world } else { pixel[2] };
+            let mut nearest = (f32::INFINITY, usize::MAX);
+            for ny in y.saturating_sub(2)..=(y + 2).min(height - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(width - 1) {
+                    let other = ny * width + nx;
+                    if other == index {
+                        continue;
+                    }
+                    let position = if missing {
+                        if gpu_lighting[other].w < 0.5 {
+                            continue;
+                        }
+                        gpu_pixel_at(nx, ny).0[2]
+                    } else {
+                        if software_depth[other] >= 1.0 {
+                            continue;
+                        }
+                        reads.position.get(nx as u32, ny as u32)
+                    };
+                    let delta = Vec3::new(
+                        anchor.x - position.x,
+                        anchor.y - position.y,
+                        anchor.z - position.z,
+                    )
+                    .length();
+                    if delta < nearest.0 {
+                        nearest = (delta, other);
+                    }
+                }
+            }
+            let here_depth = if missing { software_depth[index] } else { gpu_depth };
+            let here_normal = if missing { software_normal } else { pixel[1] };
+            let nearest_text = if nearest.1 == usize::MAX {
+                "none within 2 px (a hole)".to_string()
+            } else {
+                let (nx, ny) = (nearest.1 % width, nearest.1 / width);
+                let (neighbor_pixel, neighbor_gpu_depth) = gpu_pixel_at(nx, ny);
+                let (neighbor_world, neighbor_normal, neighbor_depth) = if missing {
+                    (neighbor_pixel[2], neighbor_pixel[1], neighbor_gpu_depth)
+                } else {
+                    (
+                        reads.position.get(nx as u32, ny as u32),
+                        reads.normal.get(nx as u32, ny as u32),
+                        software_depth[nearest.1],
+                    )
+                };
+                format!(
+                    "({nx}, {ny}) at {:.5} m world={:?} normal={:?} depth {:.7} | |delta depth| {:.1} D24 steps | normal dot {:.3}",
+                    nearest.0,
+                    neighbor_world,
+                    neighbor_normal,
+                    neighbor_depth,
+                    (here_depth - neighbor_depth).abs() * (1u32 << 24) as f32,
+                    normal_dot(here_normal, neighbor_normal),
+                )
+            };
+            println!(
+                "  [{scene}] {} ({x}, {y}): software depth {:.7} world={:?} normal={:?} | gpu w {:.1} world={:?} normal={:?} depth-from-world {gpu_depth:.7} | nearest opposite-path px {nearest_text}",
+                if missing { "missing on gpu" } else { "extra on gpu" },
+                software_depth[index],
+                software_world,
+                software_normal,
+                pixel[2].w,
+                pixel[2],
+                pixel[1],
+            );
+        };
+        for &index in &missing_at {
+            report(true, index);
+        }
+        for &index in &extra_at {
+            report(false, index);
+        }
+    }
     {
         let s = software[max_at];
         let g = gpu_lighting[max_at];
