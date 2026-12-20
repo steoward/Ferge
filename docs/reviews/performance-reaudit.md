@@ -321,3 +321,34 @@ have drifted):
 
 New counts: **10 rows re-audited - 4 FIXED (5, 8, 10, 25), 6 STILL OPEN
 (in part) (2, 6, 9, 22, 23, 24).**
+
+---
+
+## 2026-12-20 addendum - five more rows closed (W28-04, at `7899178`)
+
+Dated re-check at `7899178` (the wave-27 end), re-grepped at the wave-28 HEAD
+`314990c` when this note was written. Both audit sections above are kept
+verbatim: their "STILL OPEN (in part)" verdicts were correct at `6da5f90` and
+`41298f9`, and this addendum supersedes five of them without rewriting them.
+No benchmark was run for this addendum either, so timing stays **unmeasurable**
+exactly as stated in "Method and limits" - the evidence is code structure
+(a commit plus a `file:line` pin), not frame numbers. Line numbers can drift
+again, so every pin below also names its symbol or test.
+
+| # | Row (performance.md) | Verdict at `7899178` | Fixing commit | Pin (re-grepped at `314990c`) |
+|---|---|---|---|---|
+| 2 | Software deferred spawns ~13 scoped thread batches/frame | FIXED | `bdfda42` | `band_pool()` is a process-wide `OnceLock<BandPool>` (`crates/render/src/deferred.rs:708-710`); `parallel_chunks` dispatches bands through `band_pool().run` (`:990`, tiny jobs inline at `:987`) and no `std::thread::scope`/`thread::spawn` remains in the file; pin `parallel_bands_reuses_pool_workers_and_keeps_the_split` (`deferred.rs:9930`) |
+| 6 | GPU deferred CPU overhead (uniform lookup, `format!`, VAO, bone palette) | FIXED | `5af194f`, `c6172b0` | `VertexLayoutCache` skips repeated vertex-layout rebinds (`crates/render/src/gpu_deferred.rs:15595`); pin `vertex_layout_cache_skips_repeats_and_rewrites_changes` (`:13983`); the frame's bone palette is one scratch `Vec` (`:4424`), packed per object at `:4476` |
+| 9 | `PhysicsWorld` O(n²), unwired `SpatialHash`, linear dedup, EPA allocation | FIXED | `602dc0e` | `Polytope` keeps its expansion scratch (`kept`, `removed`, `edges`, `sorted_edges`, `accepted`) as fields reused by `expand` (`crates/physics/src/gjk.rs:679-690,795`); pin `steady_state_expand_reuses_scratch_without_allocating` (`:2366`) |
+| 22 | `read_many` polls with 1 ms sleeps, streamer per batch | FIXED | `40ee216` | one process-wide read pool behind `OnceLock` (`prologue/src/assets.rs:1957-1964`), used by `read_many` (`:1930-1931`); pin `read_many_reuses_the_process_wide_streamer` (`:3229`) |
+| 24 | Cloth collision is particles x colliders | FIXED | `f1b187a` | `collide_inner` routes through the per-collider grid index (`crates/physics/src/cloth.rs:701,796`, `scan_colliders_indexed` `:978`); pin `collider_index_reduces_candidate_tests_on_a_wide_sparse_set` (`:1883`) |
+
+Still open at `7899178`:
+
+| # | Row | Verdict | Current evidence |
+|---|---|---|---|
+| 23 | Particle build / skinning APIs allocate per call | STILL OPEN (in part) | out-parameter builders exist (`crates/render/src/particles.rs:544,575`), but the allocating wrappers remain (`:557-561`), as does `apply_skinning` (`crates/animation/src/skinning.rs:261-272`); W28-15 (`particle-skinning-alloc-audit`) owns the disposition |
+
+Counts for the six rows this addendum touches: **6 rows - 5 FIXED (2, 6, 9,
+22, 24), 1 STILL OPEN (in part) (23).** Rows 5, 8, 10 and 25 keep the verdicts
+recorded in the `41298f9` addendum; no row from either table above is deleted.

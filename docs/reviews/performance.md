@@ -8,23 +8,25 @@
 > | Finding (original numbering) | Status at `f5608c3` | Fixing commit(s) |
 > |---|---|---|
 > | 1. Animation sampling allocates per track/bone/frame | Fixed | `ffc87cd` (allocation-free sampling, `sample_into`); `5873037` (in-place `partition_point` segment search) |
-> | 2. Software deferred spawns ~13 scoped thread batches/frame | Partial — still open in part | `0c29a45` cached `worker_bands()` only. No persistent pool (scoped threads kept by design); point cube still rasterizes 6 faces serially — still open |
+> | 2. Software deferred spawns ~13 scoped thread batches/frame | Fixed (2026-12-20) | `0c29a45` cached `worker_bands()`; `bdfda42` adds the process-wide band pool (`crates/render/src/deferred.rs:708-710`, pin `:9930`) and bands the cube faces instead of spawning scoped threads |
 > | 3. Software rasterizer per-mesh allocation + per-fragment waste | Fixed | `660616e` (scratch reuse, fused depth test, incremental edges); `48ccce2` (span rasterization, specialized sampler) |
 > | 4. Renderer getters deep-clone meshes/lights under lock | Fixed | `bb7cd78` (borrowed accessors, short stats lock); `1b0b1df` (deferred/raster passes migrated) |
 > | 5. Prologue dynamic geometry (normal matrix, fallback meshes, retarget alloc) | Fixed (2026-12-20) | `fcbbba9` hoisted normal matrix; `cbae37d` skips retarget allocation on a miss; `6b0f304` makes `gun_mesh()` a `OnceLock` template (`prologue/src/actors.rs:638-642`) and caches the fallback humanoid per palette (`actors.rs:683-688`) |
-> | 6. GPU deferred CPU overhead (uniform lookup, `format!`, VAO, bone palette) | Partial — still open in part | `7716d20` (uniform locations resolved once; one reused bone-palette scratch buffer). Vertex layout still bound per object — still open |
+> | 6. GPU deferred CPU overhead (uniform lookup, `format!`, VAO, bone palette) | Fixed (2026-12-20) | `7716d20` (uniform locations resolved once; one reused bone-palette scratch buffer, `gpu_deferred.rs:4424`); `5af194f` skips repeated vertex-layout rebinds and `c6172b0` adds the integration pin (`crates/render/src/gpu_deferred.rs:13983`) |
 > | 7. Prologue collision/LOS full collider scans | Fixed | `71ab6ee` (spatial collider index, LOS memoisation, single-pass capsule) |
 > | 8. HUD/UI rebuilt from scratch every frame | Fixed (2026-12-20) | `8dbbe24` (cached HUD layout); `8cc115c` (HUD allocation reuse); `2bb52bc` (pause cache); `d0ca3d6` batches a text run into one draw from a reused buffer (`prologue/src/hud.rs:253-261`, pin `:3734`) |
-> | 9. `PhysicsWorld` O(n²), unwired `SpatialHash`, linear dedup, EPA allocation | Partial — still open in part | `673b29c` (broadphase wired into `PhysicsWorld`); `f3795cb` (deterministic broadphase). EPA still allocates per expansion — still open |
+> | 9. `PhysicsWorld` O(n²), unwired `SpatialHash`, linear dedup, EPA allocation | Fixed (2026-12-20) | `673b29c` (broadphase wired into `PhysicsWorld`); `f3795cb` (deterministic broadphase); `602dc0e` reuses the EPA expansion scratch (`crates/physics/src/gjk.rs:679-690`, pin `:2366`) |
 > | 10. Streaming managers rebuild + sort every frame | Fixed (2026-12-20) | `bb7cd78` (texture-streamer focus skip, cached VRAM accounting, eviction cursor); `79ca64f` reuses the desired-set/sort scratch and skips the sort when its input is unchanged (`crates/world/src/streaming.rs:321-327,611-628`, pin `:1652`) |
 > | Also-ran: navigation wrappers allocate full-grid `NavScratch` | Fixed | `37fd6fc` (thread-local reusable scratch) |
 > | Also-ran: RPF reader unbuffered, per-lookup copies/clones | Fixed | `90fcf58` (buffered RPF I/O, allocation-free hashed path lookup) |
-> | Also-ran: `read_many` polls with 1 ms sleeps, streamer per batch | Still open | Underlying streamer is condvar-based (`a8668f7`, `640c795`), but Prologue `read_many` still sleep-polls and spawns per batch |
+> | Also-ran: `read_many` polls with 1 ms sleeps, streamer per batch | Fixed (2026-12-20) | Underlying streamer is condvar-based (`a8668f7`, `640c795`; `fe7a995` drains on the completion condvar); `40ee216` shares one process-wide read pool (`prologue/src/assets.rs:1957-1964`, pin `:3229`) instead of spawning a streamer per batch |
 > | Also-ran: particle build / skinning APIs allocate per call | Partial — still open in part | `e061616` (particles `build_vertices_into`). Allocating skinning convenience wrappers remain (hot path uses out-parameter variants) — still open in part |
-> | Also-ran: cloth collision is particles × colliders | Still open | `b625d17` fixed cloth correctness/substep clamping only; nested loop remains |
+> | Also-ran: cloth collision is particles × colliders | Fixed (2026-12-20) | `fe7a995`/`888917f` (union broadphase, reused scratch); `f1b187a` adds the per-collider grid index (`crates/physics/src/cloth.rs:701,978`, pin `:1883`) |
 > | Also-ran: BMP export writes 3 bytes per pixel call | Fixed (2026-12-20) | `888917f` writes one reused BGR row per row (`crates/render/src/rasterizer.rs:233-243`, pin `:2348`); already recorded fixed in `performance-reaudit.md:67,260-266` |
 >
 > **2026-12-20 refresh (W27-05):** rows 5, 8, 10 and the BMP also-ran were re-checked at HEAD `41298f9` and are marked fixed above; their earlier "still open" verdicts were correct at `f5608c3`, and the original review text below this banner is unchanged. No benchmark was run - the evidence is code structure (commits and `file:line` pins), so timing stays unmeasurable. The other rows' statuses are untouched.
+>
+> **2026-12-20 refresh (W28-04):** rows 2, 6, 9, 22 and 24 were re-checked at `7899178` (re-grepped at `314990c`) and are marked fixed above; their earlier "still open" verdicts were correct at `f5608c3`/`41298f9`, and the original review text below this banner is unchanged. Row 23 stays open - W28-15 (`particle-skinning-alloc-audit`) owns its disposition. No benchmark was run - the evidence is code structure (commits and `file:line` pins), so timing stays unmeasurable.
 
 # Performance review: engine hot paths
 
