@@ -195,7 +195,8 @@ impl Default for WorldBuilder {
 mod tests {
     use super::*;
     use crate::test_rng::Lcg;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -758,5 +759,1074 @@ mod tests {
         // A different stage must not run an `Update` system.
         world.run_systems(SystemStage::Render, 0.016);
         assert_eq!(*log.lock().unwrap(), vec!["builder"]);
+    }
+
+    // ------------------------------------------------------------------
+    // Deterministic model check
+    //
+    // An independent reference model of everything `World` exposes -
+    // alive entities with their generations, one component store per
+    // entity, the system queue with its stages/priorities, and the
+    // resources systems register while running - is driven by a
+    // fixed-seed operation sequence. After every operation the real
+    // world is asserted against the model, including its internal
+    // bookkeeping (id counter, free slot stack, in-flight count), so a
+    // divergence points at the exact operation that introduced it.
+    // ------------------------------------------------------------------
+
+    /// Four distinct component types (`TypeId`s), selected by `kind`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct ModelComponent<const K: u8>(i64);
+
+    const COMPONENT_KINDS: u8 = 4;
+
+    fn add_model_component(entity: &Entity, kind: u8, value: i64) {
+        match kind {
+            0 => entity.add_component(ModelComponent::<0>(value)),
+            1 => entity.add_component(ModelComponent::<1>(value)),
+            2 => entity.add_component(ModelComponent::<2>(value)),
+            3 => entity.add_component(ModelComponent::<3>(value)),
+            _ => unreachable!("component kind {kind}"),
+        }
+    }
+
+    fn get_model_component(entity: &Entity, kind: u8) -> Option<i64> {
+        match kind {
+            0 => entity.get_component::<ModelComponent<0>>().map(|c| c.0),
+            1 => entity.get_component::<ModelComponent<1>>().map(|c| c.0),
+            2 => entity.get_component::<ModelComponent<2>>().map(|c| c.0),
+            3 => entity.get_component::<ModelComponent<3>>().map(|c| c.0),
+            _ => unreachable!("component kind {kind}"),
+        }
+    }
+
+    fn remove_model_component(entity: &Entity, kind: u8) -> bool {
+        match kind {
+            0 => entity.remove_component::<ModelComponent<0>>(),
+            1 => entity.remove_component::<ModelComponent<1>>(),
+            2 => entity.remove_component::<ModelComponent<2>>(),
+            3 => entity.remove_component::<ModelComponent<3>>(),
+            _ => unreachable!("component kind {kind}"),
+        }
+    }
+
+    /// A retained `Entity` clone with the store id the model gave it.
+    type Retained = (EntityId, Entity, u64);
+
+    /// Shared observables the real systems write and the model predicts.
+    #[derive(Clone)]
+    struct ModelCtx {
+        log: Arc<Mutex<Vec<String>>>,
+        resources: Arc<Mutex<BTreeMap<String, i64>>>,
+        observed_counts: Arc<Mutex<Vec<usize>>>,
+        /// Entities the churn systems created and kept: each execution
+        /// destroys the previous one and creates a new one.
+        churn: Arc<Mutex<Vec<EntityId>>>,
+    }
+
+    impl ModelCtx {
+        fn new() -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+                resources: Arc::new(Mutex::new(BTreeMap::new())),
+                observed_counts: Arc::new(Mutex::new(Vec::new())),
+                churn: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Default for ModelCtx {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ModelSystemKind {
+        Record,
+        Register,
+        Observe,
+        Spawn,
+        Nested,
+        Panic,
+        /// Creates and destroys entities from inside a running system.
+        Churn,
+    }
+
+    /// The real system handed to the world; each one updates the shared
+    /// observables the reference model predicts.
+    struct ModelSystemImpl {
+        stage: SystemStage,
+        priority: SystemPriority,
+        kind: ModelSystemKind,
+        label: String,
+        value: i64,
+        ctx: ModelCtx,
+        spawned: Arc<AtomicBool>,
+        nested_used: Arc<AtomicBool>,
+        registered: Arc<AtomicBool>,
+        panics_left: Arc<AtomicU32>,
+    }
+
+    impl System for ModelSystemImpl {
+        fn stage(&self) -> SystemStage {
+            self.stage
+        }
+
+        fn priority(&self) -> SystemPriority {
+            self.priority
+        }
+
+        fn run(&self, world: &mut World, _dt: f32) {
+            match self.kind {
+                ModelSystemKind::Record => {
+                    self.ctx.log.lock().unwrap().push(self.label.clone());
+                }
+                ModelSystemKind::Register => {
+                    if !self.registered.swap(true, Ordering::SeqCst) {
+                        let previous = self
+                            .ctx
+                            .resources
+                            .lock()
+                            .unwrap()
+                            .insert(self.label.clone(), self.value);
+                        assert!(
+                            previous.is_none(),
+                            "resource {} registered twice",
+                            self.label
+                        );
+                    }
+                }
+                ModelSystemKind::Observe => {
+                    self.ctx
+                        .observed_counts
+                        .lock()
+                        .unwrap()
+                        .push(world.system_count());
+                }
+                ModelSystemKind::Spawn => {
+                    if !self.spawned.swap(true, Ordering::SeqCst) {
+                        world.add_system(ModelSystemImpl {
+                            stage: SystemStage::Update,
+                            priority: SystemPriority::NORMAL,
+                            kind: ModelSystemKind::Record,
+                            label: format!("spawn{}", self.label),
+                            value: 0,
+                            ctx: self.ctx.clone(),
+                            spawned: Arc::new(AtomicBool::new(false)),
+                            nested_used: Arc::new(AtomicBool::new(false)),
+                            registered: Arc::new(AtomicBool::new(false)),
+                            panics_left: Arc::new(AtomicU32::new(0)),
+                        });
+                    }
+                }
+                ModelSystemKind::Nested => {
+                    if !self.nested_used.swap(true, Ordering::SeqCst) {
+                        world.run_systems(SystemStage::Update, 0.016);
+                    }
+                }
+                ModelSystemKind::Panic => {
+                    let should_panic = self
+                        .panics_left
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
+                    if should_panic {
+                        panic!("model panic system {}", self.label);
+                    }
+                }
+                ModelSystemKind::Churn => {
+                    let mut churn = self.ctx.churn.lock().unwrap();
+                    if let Some(old) = churn.pop() {
+                        world.destroy_entity(old);
+                    }
+                    churn.push(world.create_entity());
+                }
+            }
+        }
+    }
+
+    /// The model's copy of a registered system.
+    struct ModelSystem {
+        stage: SystemStage,
+        priority: SystemPriority,
+        kind: ModelSystemKind,
+        label: String,
+        value: i64,
+        spawned: bool,
+        nested_used: bool,
+        registered: bool,
+        panics_left: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct SlotModel {
+        /// Generation of the live entity, or of the next entity when free.
+        generation: u32,
+        alive: bool,
+        /// A slot destroyed at `u32::MAX` is retired for good: its
+        /// generation never wraps back to 0.
+        retired: bool,
+    }
+
+    struct StoreModel {
+        /// The live entity owning this store, if any.
+        owner: Option<EntityId>,
+        /// Address of the shared `RwLock`; set when first observed.
+        pointer: usize,
+        /// Keeps the allocation alive for the whole run so a recycled heap
+        /// address can never be mistaken for an alias.
+        keep_alive: Option<crate::entity::ComponentStore>,
+        components: BTreeMap<u8, i64>,
+    }
+
+    struct WorldModel {
+        step: usize,
+        next_id: u64,
+        next_store: u64,
+        next_system: usize,
+        slots: Vec<SlotModel>,
+        free: Vec<(u64, u32)>,
+        stores: BTreeMap<u64, StoreModel>,
+        alive: HashMap<EntityId, u64>,
+        dead: HashSet<EntityId>,
+        systems: Vec<ModelSystem>,
+        in_flight: Vec<usize>,
+        log: Vec<String>,
+        resources: BTreeMap<String, i64>,
+        observed: Vec<usize>,
+        churn: Vec<EntityId>,
+        coverage: BTreeMap<&'static str, usize>,
+    }
+
+    impl WorldModel {
+        fn new() -> Self {
+            Self {
+                step: 0,
+                next_id: 0,
+                next_store: 0,
+                next_system: 0,
+                slots: Vec::new(),
+                free: Vec::new(),
+                stores: BTreeMap::new(),
+                alive: HashMap::new(),
+                dead: HashSet::new(),
+                systems: Vec::new(),
+                in_flight: Vec::new(),
+                log: Vec::new(),
+                resources: BTreeMap::new(),
+                observed: Vec::new(),
+                churn: Vec::new(),
+                coverage: BTreeMap::new(),
+            }
+        }
+
+        fn coverage(&mut self, area: &'static str) {
+            *self.coverage.entry(area).or_insert(0) += 1;
+        }
+
+        /// Mirrors `create_entity`: reuse the most recently freed slot with
+        /// its pending generation, otherwise take a fresh id at generation 0.
+        fn create(&mut self) -> EntityId {
+            let id = match self.free.pop() {
+                Some((id, generation)) => {
+                    let slot = &mut self.slots[id as usize];
+                    assert_eq!(
+                        slot.generation, generation,
+                        "reference model free stack desync"
+                    );
+                    assert!(!slot.alive && !slot.retired);
+                    slot.alive = true;
+                    EntityId { id, generation }
+                }
+                None => {
+                    let id = self.next_id;
+                    self.next_id = id.checked_add(1).expect("model id space exhausted");
+                    self.slots.push(SlotModel {
+                        generation: 0,
+                        alive: true,
+                        retired: false,
+                    });
+                    EntityId { id, generation: 0 }
+                }
+            };
+            let store = self.next_store;
+            self.next_store += 1;
+            self.stores.insert(
+                store,
+                StoreModel {
+                    owner: Some(id),
+                    pointer: 0,
+                    keep_alive: None,
+                    components: BTreeMap::new(),
+                },
+            );
+            self.alive.insert(id, store);
+            id
+        }
+
+        /// Mirrors `destroy_entity`: a stale handle is a no-op; a live one
+        /// clears its store and requeues the slot at `generation + 1`, or
+        /// retires it at `u32::MAX`.
+        fn destroy(&mut self, id: EntityId) {
+            let Some(store_id) = self.alive.remove(&id) else {
+                return; // stale handle: a no-op in the world too
+            };
+            self.dead.insert(id);
+            let slot = &mut self.slots[id.id as usize];
+            assert!(slot.alive && slot.generation == id.generation);
+            slot.alive = false;
+            if id.generation == u32::MAX {
+                slot.retired = true;
+            } else {
+                let next_generation = id.generation + 1;
+                slot.generation = next_generation;
+                self.free.push((id.id, next_generation));
+            }
+            let store = self.stores.get_mut(&store_id).unwrap();
+            store.owner = None;
+            store.components.clear();
+        }
+
+        fn random_alive(&self, rng: &mut Lcg) -> Option<EntityId> {
+            if self.alive.is_empty() {
+                return None;
+            }
+            let mut ids: Vec<EntityId> = self.alive.keys().copied().collect();
+            ids.sort_by_key(|id| (id.id, id.generation));
+            Some(ids[rng.below(ids.len() as u32) as usize])
+        }
+
+        fn random_dead(&self, rng: &mut Lcg) -> EntityId {
+            let mut ids: Vec<EntityId> = self.dead.iter().copied().collect();
+            ids.sort_by_key(|id| (id.id, id.generation));
+            ids[rng.below(ids.len() as u32) as usize]
+        }
+
+        /// Replays one `run_systems(stage)` on the model. Returns whether the
+        /// run must unwind (a panic system ran).
+        fn simulate_run(&mut self, stage: SystemStage, depth: usize) -> bool {
+            assert!(depth < 64, "model recursion depth");
+            let mut snapshot = std::mem::take(&mut self.systems);
+            snapshot.sort_by_key(|system| system.priority);
+            self.in_flight.push(snapshot.len());
+
+            let mut panicked = false;
+            for system in snapshot.iter_mut() {
+                if system.stage != stage {
+                    continue;
+                }
+                match system.kind {
+                    ModelSystemKind::Record => self.log.push(system.label.clone()),
+                    ModelSystemKind::Register => {
+                        if !system.registered {
+                            system.registered = true;
+                            let previous =
+                                self.resources.insert(system.label.clone(), system.value);
+                            assert!(previous.is_none(), "model registered a resource twice");
+                            self.coverage("register");
+                        }
+                    }
+                    ModelSystemKind::Observe => {
+                        let count = self.systems.len() + self.in_flight.iter().sum::<usize>();
+                        self.observed.push(count);
+                        self.coverage("observe");
+                    }
+                    ModelSystemKind::Spawn => {
+                        if !system.spawned {
+                            system.spawned = true;
+                            self.systems.push(ModelSystem {
+                                stage: SystemStage::Update,
+                                priority: SystemPriority::NORMAL,
+                                kind: ModelSystemKind::Record,
+                                label: format!("spawn{}", system.label),
+                                value: 0,
+                                spawned: false,
+                                nested_used: false,
+                                registered: false,
+                                panics_left: 0,
+                            });
+                            self.coverage("spawn");
+                        }
+                    }
+                    ModelSystemKind::Nested => {
+                        if !system.nested_used {
+                            system.nested_used = true;
+                            self.coverage("nested-run");
+                            if self.simulate_run(SystemStage::Update, depth + 1) {
+                                panicked = true;
+                                break;
+                            }
+                        }
+                    }
+                    ModelSystemKind::Panic => {
+                        if system.panics_left > 0 {
+                            system.panics_left -= 1;
+                            panicked = true;
+                            break;
+                        }
+                    }
+                    ModelSystemKind::Churn => {
+                        if let Some(old) = self.churn.pop() {
+                            self.destroy(old);
+                        }
+                        let new = self.create();
+                        self.churn.push(new);
+                        self.coverage("churn");
+                    }
+                }
+            }
+
+            self.in_flight.pop();
+            snapshot.append(&mut self.systems);
+            self.systems = snapshot;
+            panicked
+        }
+
+        fn assert_world(
+            &mut self,
+            world: &World,
+            ctx: &ModelCtx,
+            retained: &[Retained],
+        ) {
+            let step = self.step;
+
+            // 1. The alive set and generations, exactly.
+            {
+                let entities = world.entities.read();
+                let world_ids: HashSet<EntityId> = entities.keys().copied().collect();
+                let model_ids: HashSet<EntityId> = self.alive.keys().copied().collect();
+                assert_eq!(world_ids, model_ids, "step {step}: alive set diverged");
+            }
+            assert_eq!(world.entity_count(), self.alive.len(), "step {step}");
+            assert_eq!(
+                *world.next_entity_id.read(),
+                self.next_id,
+                "step {step}: id counter diverged"
+            );
+            assert_eq!(
+                *world.free_entity_slots.read(),
+                self.free,
+                "step {step}: free slot stack diverged"
+            );
+            assert_eq!(*world.in_flight_systems.read(), 0, "step {step}");
+            assert_eq!(
+                world.system_count(),
+                self.systems.len(),
+                "step {step}: system count diverged"
+            );
+
+            // 2. Every id ever issued is alive, free, or retired - never
+            //    lost and never registered twice.
+            assert_eq!(self.slots.len() as u64, self.next_id);
+            for (id, slot) in self.slots.iter().enumerate() {
+                let free_entries = self
+                    .free
+                    .iter()
+                    .filter(|(free_id, _)| *free_id == id as u64)
+                    .count();
+                if slot.alive || slot.retired {
+                    assert_eq!(
+                        free_entries, 0,
+                        "step {step}: slot {id} is both free and {slot:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        free_entries, 1,
+                        "step {step}: slot {id} leaked (not alive, not free, not retired)"
+                    );
+                }
+            }
+
+            // 3. Per-entity component maps and store identity.
+            let mut alive_pointers = HashSet::new();
+            let mut alive_ids: Vec<EntityId> = self.alive.keys().copied().collect();
+            alive_ids.sort_by_key(|id| (id.id, id.generation));
+            for id in alive_ids {
+                let store_id = self.alive[&id];
+                let entity = world
+                    .get_entity(id)
+                    .unwrap_or_else(|| panic!("step {step}: modeled entity {id:?} missing"));
+                assert_eq!(entity.id, id);
+                let store = self.stores.get_mut(&store_id).unwrap();
+                assert_eq!(
+                    entity.component_count(),
+                    store.components.len(),
+                    "step {step}: {id:?} component count"
+                );
+                for kind in 0..COMPONENT_KINDS {
+                    assert_eq!(
+                        get_model_component(&entity, kind),
+                        store.components.get(&kind).copied(),
+                        "step {step}: {id:?} component {kind}"
+                    );
+                }
+                let store_handle = entity.component_store();
+                let pointer = Arc::as_ptr(&store_handle) as usize;
+                if store.pointer == 0 {
+                    store.pointer = pointer;
+                } else {
+                    assert_eq!(
+                        store.pointer, pointer,
+                        "step {step}: {id:?} store identity changed"
+                    );
+                }
+                if store.keep_alive.is_none() {
+                    store.keep_alive = Some(store_handle);
+                }
+                alive_pointers.insert(pointer);
+
+                // A live slot never resolves at a neighbouring generation.
+                if id.generation > 0 {
+                    assert!(
+                        world
+                            .get_entity(EntityId {
+                                id: id.id,
+                                generation: id.generation - 1,
+                            })
+                            .is_none(),
+                        "step {step}: {id:?} aliases its previous generation"
+                    );
+                }
+                if id.generation < u32::MAX {
+                    assert!(
+                        world
+                            .get_entity(EntityId {
+                                id: id.id,
+                                generation: id.generation + 1,
+                            })
+                            .is_none(),
+                        "step {step}: {id:?} aliases its next generation"
+                    );
+                }
+            }
+
+            // 4. Destroyed handles never come back, and no dead store
+            //    aliases a live entity's store.
+            let mut dead: Vec<EntityId> = self.dead.iter().copied().collect();
+            dead.sort_by_key(|id| (id.id, id.generation));
+            for id in dead {
+                assert!(
+                    world.get_entity(id).is_none(),
+                    "step {step}: destroyed handle {id:?} is alive"
+                );
+                assert!(
+                    world.get_component_store(id).is_none(),
+                    "step {step}: destroyed handle {id:?} has a store"
+                );
+            }
+            for (store_id, store) in &self.stores {
+                if store.owner.is_none() && store.pointer != 0 {
+                    assert!(
+                        !alive_pointers.contains(&store.pointer),
+                        "step {step}: dead store {store_id} aliases a live entity"
+                    );
+                }
+            }
+
+            // 5. Retained handles keep sharing their original store.
+            for (id, entity, store_id) in retained {
+                let store = self.stores.get(store_id).unwrap();
+                assert_eq!(entity.id, *id);
+                let pointer = Arc::as_ptr(&entity.component_store()) as usize;
+                assert_eq!(
+                    pointer, store.pointer,
+                    "step {step}: retained {id:?} store changed"
+                );
+                assert_eq!(entity.component_count(), store.components.len());
+                for kind in 0..COMPONENT_KINDS {
+                    assert_eq!(
+                        get_model_component(entity, kind),
+                        store.components.get(&kind).copied(),
+                        "step {step}: retained {id:?} component {kind}"
+                    );
+                }
+                match self.alive.get(id) {
+                    Some(current) => assert_eq!(
+                        *current, *store_id,
+                        "step {step}: retained clone of live {id:?} diverged"
+                    ),
+                    None => assert!(
+                        !alive_pointers.contains(&pointer),
+                        "step {step}: stale clone {id:?} aliases a live entity"
+                    ),
+                }
+            }
+
+            // 6. Systems and resources.
+            assert_eq!(
+                *ctx.log.lock().unwrap(),
+                self.log,
+                "step {step}: system log diverged"
+            );
+            assert_eq!(
+                *ctx.resources.lock().unwrap(),
+                self.resources,
+                "step {step}: resource map diverged"
+            );
+            assert_eq!(
+                *ctx.observed_counts.lock().unwrap(),
+                self.observed,
+                "step {step}: system_count during runs diverged"
+            );
+            assert_eq!(
+                *ctx.churn.lock().unwrap(),
+                self.churn,
+                "step {step}: entities created from systems diverged"
+            );
+        }
+    }
+
+    impl Default for WorldModel {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ModelOp {
+        Create,
+        Destroy,
+        StaleDestroy,
+        ComponentWrite,
+        ComponentRemove,
+        StaleWrite,
+        AddSystem,
+        RunStage,
+        DestroyDuringIteration,
+    }
+
+    #[test]
+    fn model_check_drives_the_world_against_a_reference_model() {
+        const STEPS: usize = 2000;
+        let mut world = World::new();
+        let mut model = WorldModel::new();
+        let ctx = ModelCtx::new();
+        let mut retained: Vec<Retained> = Vec::new();
+        let mut rng = Lcg::new(0x5EED_1CE5);
+
+        for step in 0..STEPS {
+            model.step = step;
+            let op = if model.alive.len() >= 48 {
+                ModelOp::Destroy
+            } else if model.alive.is_empty() && model.dead.is_empty() {
+                ModelOp::Create
+            } else {
+                match rng.below(100) {
+                    0..=27 => ModelOp::Create,
+                    28..=43 => ModelOp::Destroy,
+                    44..=49 => ModelOp::StaleDestroy,
+                    50..=63 => ModelOp::ComponentWrite,
+                    64..=67 => ModelOp::ComponentRemove,
+                    68..=73 => ModelOp::StaleWrite,
+                    74..=83 => ModelOp::AddSystem,
+                    84..=93 => ModelOp::RunStage,
+                    _ => ModelOp::DestroyDuringIteration,
+                }
+            };
+
+            match op {
+                ModelOp::Create => {
+                    let id = world.create_entity();
+                    assert_eq!(id, model.create(), "step {step}: create diverged");
+                    model.coverage("create");
+                }
+                ModelOp::Destroy => {
+                    if let Some(id) = model.random_alive(&mut rng) {
+                        let entity = world.get_entity(id).unwrap();
+                        let store = model.alive[&id];
+                        world.destroy_entity(id);
+                        model.destroy(id);
+                        retained.push((id, entity, store));
+                        model.coverage("destroy");
+                    }
+                }
+                ModelOp::StaleDestroy => {
+                    // Double destroy of a real handle, or a forged
+                    // neighbouring generation: all must be no-ops.
+                    let target = match rng.below(3) {
+                        0 if !model.dead.is_empty() => Some(model.random_dead(&mut rng)),
+                        1 => model.random_alive(&mut rng).map(|id| EntityId {
+                            id: id.id,
+                            generation: id.generation.wrapping_add(1),
+                        }),
+                        _ => model.random_alive(&mut rng).map(|id| EntityId {
+                            id: id.id,
+                            generation: id.generation.wrapping_sub(1),
+                        }),
+                    };
+                    if let Some(target) = target {
+                        assert!(
+                            world.get_entity(target).is_none(),
+                            "step {step}: stale handle {target:?} resolved"
+                        );
+                        let before = world.entity_count();
+                        world.destroy_entity(target);
+                        assert!(world.get_entity(target).is_none());
+                        assert_eq!(
+                            world.entity_count(),
+                            before,
+                            "step {step}: stale destroy changed the world"
+                        );
+                        model.coverage("double-destroy");
+                    }
+                }
+                ModelOp::ComponentWrite => {
+                    if let Some(id) = model.random_alive(&mut rng) {
+                        let entity = world.get_entity(id).unwrap();
+                        let kind = rng.below(COMPONENT_KINDS as u32) as u8;
+                        let value = rng.next_u32() as i64;
+                        add_model_component(&entity, kind, value);
+                        let store = model.alive[&id];
+                        model
+                            .stores
+                            .get_mut(&store)
+                            .unwrap()
+                            .components
+                            .insert(kind, value);
+                        model.coverage("component-write");
+                    }
+                }
+                ModelOp::ComponentRemove => {
+                    if let Some(id) = model.random_alive(&mut rng) {
+                        let entity = world.get_entity(id).unwrap();
+                        let kind = rng.below(COMPONENT_KINDS as u32) as u8;
+                        let removed = remove_model_component(&entity, kind);
+                        let store = model.alive[&id];
+                        let expected = model
+                            .stores
+                            .get_mut(&store)
+                            .unwrap()
+                            .components
+                            .remove(&kind)
+                            .is_some();
+                        assert_eq!(
+                            removed, expected,
+                            "step {step}: component remove diverged"
+                        );
+                        model.coverage("component-remove");
+                    }
+                }
+                ModelOp::StaleWrite => {
+                    let stale: Vec<usize> = retained
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (id, _, _))| !model.alive.contains_key(id))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !stale.is_empty() {
+                        let (id, entity, store) =
+                            &retained[stale[rng.below(stale.len() as u32) as usize]];
+                        let kind = rng.below(COMPONENT_KINDS as u32) as u8;
+                        let value = rng.next_u32() as i64;
+                        add_model_component(entity, kind, value);
+                        model
+                            .stores
+                            .get_mut(store)
+                            .unwrap()
+                            .components
+                            .insert(kind, value);
+                        // Any newer occupant of the slot is a different store.
+                        if let Some(new) = model.alive.get(id) {
+                            assert_ne!(new, store);
+                        }
+                        model.coverage("stale-write");
+                    }
+                }
+                ModelOp::AddSystem => {
+                    if model.systems.len() < 24 {
+                        let kind = match rng.below(100) {
+                            0..=24 => ModelSystemKind::Record,
+                            25..=37 => ModelSystemKind::Register,
+                            38..=49 => ModelSystemKind::Observe,
+                            50..=61 => ModelSystemKind::Spawn,
+                            62..=73 => ModelSystemKind::Nested,
+                            74..=87 => ModelSystemKind::Churn,
+                            _ => ModelSystemKind::Panic,
+                        };
+                        let stage = match rng.below(100) {
+                            0..=59 => SystemStage::Update,
+                            60..=74 => SystemStage::Render,
+                            75..=84 => SystemStage::PreUpdate,
+                            _ => [
+                                SystemStage::PostUpdate,
+                                SystemStage::PreRender,
+                                SystemStage::PostRender,
+                            ][rng.below(3) as usize],
+                        };
+                        let priority = match rng.below(100) {
+                            0..=39 => SystemPriority::NORMAL,
+                            40..=59 => SystemPriority::HIGH,
+                            60..=79 => SystemPriority::LOW,
+                            _ => SystemPriority(rng.next_u32() as i32 % 5 - 2),
+                        };
+                        let seq = model.next_system;
+                        model.next_system += 1;
+                        let label = format!(
+                            "{}{seq}",
+                            match kind {
+                                ModelSystemKind::Record => "r",
+                                ModelSystemKind::Register => "res",
+                                ModelSystemKind::Observe => "o",
+                                ModelSystemKind::Spawn => "s",
+                                ModelSystemKind::Nested => "n",
+                                ModelSystemKind::Panic => "p",
+                                ModelSystemKind::Churn => "c",
+                            }
+                        );
+                        let panics_left = if kind == ModelSystemKind::Panic {
+                            1 + rng.below(2)
+                        } else {
+                            0
+                        };
+                        world.add_system(ModelSystemImpl {
+                            stage,
+                            priority,
+                            kind,
+                            label: label.clone(),
+                            value: seq as i64,
+                            ctx: ctx.clone(),
+                            spawned: Arc::new(AtomicBool::new(false)),
+                            nested_used: Arc::new(AtomicBool::new(false)),
+                            registered: Arc::new(AtomicBool::new(false)),
+                            panics_left: Arc::new(AtomicU32::new(panics_left)),
+                        });
+                        model.systems.push(ModelSystem {
+                            stage,
+                            priority,
+                            kind,
+                            label,
+                            value: seq as i64,
+                            spawned: false,
+                            nested_used: false,
+                            registered: false,
+                            panics_left,
+                        });
+                        model.coverage("system-add");
+                    }
+                }
+                ModelOp::RunStage => {
+                    let stage = match rng.below(100) {
+                        0..=49 => SystemStage::Update,
+                        50..=69 => SystemStage::Render,
+                        70..=84 => SystemStage::PreUpdate,
+                        _ => [
+                            SystemStage::PostUpdate,
+                            SystemStage::PreRender,
+                            SystemStage::PostRender,
+                        ][rng.below(3) as usize],
+                    };
+                    let expected_panic = model.simulate_run(stage, 0);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        world.run_systems(stage, 0.016);
+                    }));
+                    assert_eq!(
+                        result.is_err(),
+                        expected_panic,
+                        "step {step}: panic mismatch running {stage:?}"
+                    );
+                    assert_eq!(
+                        *ctx.log.lock().unwrap(),
+                        model.log,
+                        "step {step}: system log diverged"
+                    );
+                    assert_eq!(
+                        *ctx.resources.lock().unwrap(),
+                        model.resources,
+                        "step {step}: resource map diverged"
+                    );
+                    assert_eq!(
+                        *ctx.observed_counts.lock().unwrap(),
+                        model.observed,
+                        "step {step}: system_count during runs diverged"
+                    );
+                    assert_eq!(
+                        world.system_count(),
+                        model.systems.len(),
+                        "step {step}: system count after run"
+                    );
+                    assert_eq!(
+                        *world.in_flight_systems.read(),
+                        0,
+                        "step {step}: in-flight count leaked"
+                    );
+                    model.coverage(if expected_panic { "run-panic" } else { "run-ok" });
+                }
+                ModelOp::DestroyDuringIteration => {
+                    let mut ids: Vec<EntityId> = model.alive.keys().copied().collect();
+                    ids.sort_by_key(|id| (id.id, id.generation));
+                    for (index, id) in ids.iter().enumerate() {
+                        // Destroying earlier entities must not invalidate
+                        // handles to the ones not yet visited.
+                        assert!(
+                            world.get_entity(*id).is_some(),
+                            "step {step}: iteration lost {id:?}"
+                        );
+                        if index % 2 == 0 {
+                            world.destroy_entity(*id);
+                            model.destroy(*id);
+                        }
+                    }
+                    for (index, id) in ids.iter().enumerate() {
+                        assert_eq!(
+                            world.get_entity(*id).is_some(),
+                            index % 2 == 1,
+                            "step {step}: iteration survivor {id:?}"
+                        );
+                    }
+                    model.coverage("destroy-during-iteration");
+                }
+            }
+
+            if retained.len() > 96 {
+                retained.remove(0);
+            }
+            model.assert_world(&world, &ctx, &retained);
+        }
+
+        // The sequence must actually have exercised every modelled area.
+        let required = [
+            "create",
+            "destroy",
+            "double-destroy",
+            "stale-write",
+            "component-write",
+            "component-remove",
+            "system-add",
+            "run-ok",
+            "run-panic",
+            "nested-run",
+            "spawn",
+            "observe",
+            "register",
+            "churn",
+            "destroy-during-iteration",
+        ];
+        for area in required {
+            assert!(
+                model.coverage.get(area).copied().unwrap_or(0) >= 1,
+                "model check never exercised {area}: {:?}",
+                model.coverage
+            );
+        }
+    }
+
+    #[test]
+    fn model_check_hostile_id_and_generation_caps() {
+        use crate::component::Health;
+
+        // --- the u64 id space ---
+        let world = World::new();
+        let existing = world.create_entity();
+        *world.next_entity_id.write() = u64::MAX - 1;
+
+        let last = world.create_entity();
+        assert_eq!(
+            last,
+            EntityId {
+                id: u64::MAX - 1,
+                generation: 0
+            }
+        );
+        assert_eq!(*world.next_entity_id.read(), u64::MAX);
+
+        // At the cap, create panics instead of wrapping to id 0.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.create_entity()));
+        assert!(result.is_err(), "create at the id cap must panic");
+        assert_eq!(*world.next_entity_id.read(), u64::MAX);
+        assert_eq!(world.entity_count(), 2);
+        assert!(world.get_entity(existing).is_some());
+        assert!(world.get_entity(last).is_some());
+        // `u64::MAX` itself is never handed out: the increment panics first,
+        // so no handle can alias it later.
+        assert!(world
+            .get_entity(EntityId {
+                id: u64::MAX,
+                generation: 0
+            })
+            .is_none());
+
+        // The world stays usable: existing entities keep working and free
+        // slots are still recyclable even at the cap.
+        world.destroy_entity(existing);
+        let reused = world.create_entity();
+        assert_eq!(
+            reused,
+            EntityId {
+                id: existing.id,
+                generation: 1
+            }
+        );
+        let entity = world.get_entity(reused).unwrap();
+        entity.add_component(Health::new(5.0));
+        assert_eq!(entity.get_component::<Health>().unwrap().max, 5.0);
+
+        // Draining the free list returns to the documented panic.
+        world.destroy_entity(last);
+        world.destroy_entity(reused);
+        assert_eq!(
+            world.create_entity(),
+            EntityId {
+                id: reused.id,
+                generation: 2
+            }
+        );
+        assert_eq!(
+            world.create_entity(),
+            EntityId {
+                id: last.id,
+                generation: 1
+            }
+        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.create_entity()))
+            .is_err());
+
+        // --- the u32 generation space ---
+        let world = World::new();
+        *world.next_entity_id.write() = 1;
+        world.free_entity_slots.write().push((0, u32::MAX - 1));
+
+        let penultimate = world.create_entity();
+        assert_eq!(
+            penultimate,
+            EntityId {
+                id: 0,
+                generation: u32::MAX - 1
+            }
+        );
+        world.destroy_entity(penultimate);
+        let final_generation = world.create_entity();
+        assert_eq!(
+            final_generation,
+            EntityId {
+                id: 0,
+                generation: u32::MAX
+            }
+        );
+        let clone = world.get_entity(final_generation).unwrap();
+
+        world.destroy_entity(final_generation);
+        // Double destroy and the older stale handle are no-ops.
+        world.destroy_entity(final_generation);
+        world.destroy_entity(penultimate);
+
+        // The slot retires instead of wrapping back to generation 0.
+        let fresh = world.create_entity();
+        assert_eq!(
+            fresh,
+            EntityId {
+                id: 1,
+                generation: 0
+            }
+        );
+        assert!(world
+            .get_entity(EntityId {
+                id: 0,
+                generation: 0
+            })
+            .is_none());
+        assert!(world.get_entity(penultimate).is_none());
+        assert!(world.get_entity(final_generation).is_none());
+        assert_eq!(clone.component_count(), 0);
+        assert_eq!(world.entity_count(), 1);
     }
 }
